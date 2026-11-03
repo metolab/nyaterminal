@@ -1,0 +1,234 @@
+import DesignSystem
+import Domain
+import MachineRuntime
+import Navigation
+import SwiftUI
+
+/// The detail column for anything live, chosen by the route alone, so that the sidebar, the up button and
+/// shortcuts cannot disagree. A `NavigationStack` path is no good here: it writes an empty path back through its
+/// binding when a route changes during a sheet's dismissal, which drops the selection.
+public struct WorkspaceDetailRoot: View {
+    private let model: WorkspaceModel
+    private let surface: PaneSurfaceBuilder
+    private let machine: MachineID
+
+    public init(model: WorkspaceModel, machine: MachineID, surface: PaneSurfaceBuilder) {
+        self.model = model
+        self.machine = machine
+        self.surface = surface
+    }
+
+    public var body: some View {
+        CompactWidthReader { isCompact in
+            NavigationStack {
+                content(isCompact: isCompact)
+            }
+            .id(machine)
+        }
+    }
+
+    @ViewBuilder private func content(isCompact: Bool) -> some View {
+        switch model.selection.route {
+        case .workspace(_, let id):
+            if isCompact, let pane = shownPane(in: id) {
+                // A phone goes straight to the terminal: the tab's pane, the others a choice in the title's menu.
+                PaneScreen(machineID: machine, paneID: pane, model: model, surface: surface)
+                    .id(pane)
+            } else {
+                workspace(id, isCompact: isCompact)
+            }
+        case .pane(_, let id):
+            if isCompact {
+                // A pane of its own each: going from one pane to another must not keep the first one's surface and keyboard.
+                PaneScreen(machineID: machine, paneID: id, model: model, surface: surface)
+                    .id(id)
+            } else if let owner = paneOwner(id) {
+                workspace(owner, isCompact: false)
+            } else if let snapshot = model.fleet.machine(machine), snapshot.session == nil {
+                // A link into a machine still connecting, as from outside on a cold start. The pane appears when it can.
+                MachineDetailView(machine: snapshot, model: model)
+            } else if model.fleet.generation == 0 {
+                ProgressView().accessibilityIdentifier("machine.loading")
+            } else {
+                gone
+            }
+        default:
+            if let snapshot = model.fleet.machine(machine) {
+                MachineDetailView(machine: snapshot, model: model)
+            } else {
+                gone
+            }
+        }
+    }
+
+    private func workspace(_ id: WorkspaceID, isCompact: Bool) -> some View {
+        WorkspaceDetailView(machineID: machine, workspaceID: id, isCompact: isCompact, model: model, surface: surface)
+    }
+
+    private var gone: some View {
+        ContentUnavailableView(L10n.text("detail.gone.title"), systemImage: "questionmark.circle")
+            .accessibilityIdentifier("machine.gone")
+    }
+
+    private func paneOwner(_ id: PaneID) -> WorkspaceID? {
+        model.fleet.machine(machine)?.session?.pane(id)?.workspaceID
+    }
+
+    /// The pane a workspace shows: its current tab's current pane.
+    private func shownPane(in id: WorkspaceID) -> PaneID? {
+        guard let snapshot = model.fleet.machine(machine), let workspace = snapshot.session?.workspace(id),
+              let tab = model.currentTab(in: workspace, machine: snapshot) else { return nil }
+        return model.currentPane(in: tab, machine: snapshot)?.id
+    }
+}
+
+/// One workspace: the current tab's panes. On a Mac the tabs, the Files toggle and the More menu are in the compact toolbar beside
+/// the traffic lights (`WorkspaceHeaderToolbar`); on iOS they are in the navigation bar. Nothing is stacked above the terminals but a notice for a machine
+/// that is not well.
+struct WorkspaceDetailView: View {
+    let machineID: MachineID
+    let workspaceID: WorkspaceID
+    let isCompact: Bool
+    let model: WorkspaceModel
+    let surface: PaneSurfaceBuilder
+    @Environment(\.nyaSidebarShown) private var sidebarShown
+    /// What the tabs in the toolbar spread over. See `settleTabsWidth`.
+    @State private var tabsWidth: CGFloat = 80
+    @State private var growing: Task<Void, Never>?
+    @Environment(\.nyaSidebarWidth) private var sidebarWidth
+
+    var body: some View {
+        if let machine = model.fleet.machine(machineID), let workspace = machine.session?.workspace(workspaceID) {
+            content(machine: machine, workspace: workspace)
+        } else {
+            ContentUnavailableView(L10n.text("detail.gone.title"), systemImage: "questionmark.circle")
+                .accessibilityIdentifier("workspace.gone")
+        }
+    }
+
+    private func content(machine: MachineSnapshot, workspace: Workspace) -> some View {
+        let tab = model.currentTab(in: workspace, machine: machine)
+        let pane = tab.flatMap { model.currentPane(in: $0, machine: machine) }
+        return VStack(spacing: 0) {
+            if machine.connection != .online || machine.refreshIsFailing {
+                MachineStateNotice(machine: machine, model: model).padding(Spacing.medium)
+            }
+            panes(machine: machine, tab: tab)
+                .opacity(machine.isStale ? 0.55 : 1)
+                .allowsHitTesting(!machine.isStale)
+        }
+        .background {
+            // A Mac's header only: iOS has no tabs to spread.
+            if isMac { tabsRoom }
+        }
+        .navigationTitle(workspace.label)
+        .nyaChromelessTitle()
+        .modifier(WorkspaceChrome(header: header(machine: machine, workspace: workspace, tab: tab, pane: pane)) {
+            toolbar(machine: machine, workspace: workspace, tab: tab)
+        })
+        .nyaTerminalToolbarBackground()
+    }
+
+    /// A Mac's header, or iOS's navigation bar.
+    private func header(
+        machine: MachineSnapshot, workspace: Workspace, tab: WorkspaceTab?, pane: Pane?
+    ) -> WorkspaceChromeMode {
+        guard isMac else { return .navigationBar }
+        return .header(WorkspaceHeaderToolbar(
+            machine: machine, workspace: workspace, tab: tab, pane: pane, model: model,
+            tabsWidth: tabsWidth, leadingRoom: sidebarShown ? max(0, sidebarWidth - Self.beforeTabs) : 0
+        ))
+    }
+
+    /// Measures the terminals' column, for how far the tabs in the header spread.
+    private var tabsRoom: some View {
+        GeometryReader { proxy in
+            let room = proxy.size.width - Self.reserve(sidebarShown: sidebarShown)
+            Color.clear.onChange(of: room, initial: true) { _, room in settleTabsWidth(max(80, room)) }
+                // The sidebar's room in the header comes at once, the column narrows after: the tabs give it up at once.
+                .onChange(of: sidebarShown) { _, shown in
+                    guard shown else { return }
+                    settleTabsWidth(max(80, proxy.size.width - sidebarWidth - Self.reserve(sidebarShown: true)))
+                }
+        }
+    }
+
+    /// Narrower at once, wider only once the window has settled. A toolbar whose items ask for more room than it has moves one into its
+    /// overflow and was slow to bring it back: showing the sidebar takes room from the line before the column is narrower, and the tabs
+    /// went missing for a few presses.
+    private func settleTabsWidth(_ room: CGFloat) {
+        growing?.cancel()
+        if room <= tabsWidth {
+            tabsWidth = room
+            return
+        }
+        growing = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            tabsWidth = room
+        }
+    }
+
+    /// Where the line's tabs would start with no room before them: after the traffic lights and the sidebar's button.
+    static let beforeTabs: CGFloat = 133
+    /// Files and More at the line's end, the toolbar's margins, and a margin of room so that the toolbar never runs out.
+    static let afterTabs: CGFloat = 150
+
+    /// What the line keeps besides the tabs over the terminals' column: with the sidebar hidden, the traffic lights and its button
+    /// share that line too.
+    static func reserve(sidebarShown: Bool) -> CGFloat {
+        afterTabs + (sidebarShown ? 0 : beforeTabs)
+    }
+
+    /// A Mac's header is its compact toolbar, iTerm2-like (`WorkspaceHeaderToolbar`). iOS keeps its navigation bar.
+    private var isMac: Bool { PlatformTraits.isMac }
+
+    @ViewBuilder private func panes(machine: MachineSnapshot, tab: WorkspaceTab?) -> some View {
+        // A phone shows a workspace's pane on a screen of its own (`PaneScreen`), so it is here only with no pane to show.
+        if let tab {
+            TabLayoutView(machine: machine, tab: tab, model: model, surface: surface)
+        } else {
+            ContentUnavailableView(L10n.text("workspace.noTabs"), systemImage: "rectangle.dashed")
+                .accessibilityIdentifier("workspace.noTabs")
+        }
+    }
+
+    @ToolbarContentBuilder private func toolbar(
+        machine: MachineSnapshot, workspace: Workspace, tab: WorkspaceTab?
+    ) -> some ToolbarContent {
+        // One item: iOS shows only the first of a principal group, and the plus went missing.
+        ToolbarItem(placement: .principal) {
+            HStack(spacing: Spacing.small) {
+                TabPicker(machine: machine, workspace: workspace, current: tab, model: model)
+                NewTabButton(machine: machine, workspace: workspace, model: model)
+            }
+        }
+        ToolbarItem(placement: .primaryAction) {
+            FilesToggleButton(selection: model.selection)
+        }
+        ToolbarItem(placement: .primaryAction) {
+            let pane = tab.flatMap { model.currentPane(in: $0, machine: machine) }
+            WorkspaceMoreMenu(
+                machine: machine, workspace: workspace, tab: tab, pane: isCompact ? nil : pane, model: model
+            ).equatable()
+        }
+    }
+}
+
+/// A Mac's header, or iOS's navigation bar items.
+enum WorkspaceChromeMode {
+    case header(WorkspaceHeaderToolbar)
+    case navigationBar
+}
+
+struct WorkspaceChrome<Items: ToolbarContent>: ViewModifier {
+    let header: WorkspaceChromeMode
+    @ToolbarContentBuilder let items: () -> Items
+
+    func body(content: Content) -> some View {
+        switch header {
+        case .header(let header): content.workspaceHeader(header)
+        case .navigationBar: content.toolbar { items() }
+        }
+    }
+}

@@ -1,0 +1,247 @@
+import DesignSystem
+import Domain
+import FeatureFiles
+import FeatureHosts
+import FeatureKeys
+import FeatureTerminal
+import FeatureWorkspace
+import Fleet
+import Foundation
+import HostCatalog
+import Navigation
+import Observation
+import SSHHostLink
+import SwiftUI
+import Transfers
+import Vault
+
+/// The dependency graph: built once by the app, and injected. Nothing else creates these objects.
+@MainActor
+@Observable
+public final class AppGraph {
+    public let selection: SelectionStore
+    /// What Settings shows: hosts and keys live there, with a selection of their own, so that choosing one never changes what the
+    /// main window shows.
+    public let settings: SelectionStore
+    /// Grows each time something asks for Settings. Each shell opens it its own way: a window on a Mac, a sheet on iOS.
+    public private(set) var settingsRequests = 0
+    /// Whether a Mac's window shows its sidebar. The header's button and View › Toggle Sidebar change it.
+    public var sidebarShown = true
+    public let catalog: HostCatalog
+    public let hosts: HostsModel
+    public let keys: KeysModel
+    public let workspace: WorkspaceModel
+    public let workspaceMenuState = WorkspaceMenuState()
+    public let terminals: TerminalHub
+    public let files: FilesHub
+    public let secrets: SecretsBackend
+    public let dataDirectory: URL
+    #if DEBUG
+    /// Where the controls that report it are, for scripted runs to press them. See `FrameRecorder`.
+    public let frameRecorder = FrameRecorder()
+    #endif
+
+    @ObservationIgnored private var startup: Task<Void, Never>?
+    @ObservationIgnored let vault: KeyVault
+    @ObservationIgnored let knownHosts: KnownHostsStore
+    @ObservationIgnored let fleet: Fleet
+    @ObservationIgnored private let connectivity = ConnectivityMonitor()
+    @ObservationIgnored let transfers: TransferCenter
+    @ObservationIgnored private var machineFollower: Task<Void, Never>?
+    @ObservationIgnored private let backgroundKeeper = TransferBackgroundKeeper(time: SystemBackgroundTime())
+    @ObservationIgnored private var transferFollower: Task<Void, Never>?
+
+    public convenience init() {
+        self.init(launch: .current())
+    }
+
+    init(launch: LaunchSettings) {
+        dataDirectory = launch.dataDirectory
+        let backend = SecretsBackend.make(directory: launch.dataDirectory)
+        secrets = backend
+        let vault = KeyVault(store: backend.store)
+        let knownHosts = KnownHostsStore(store: backend.store)
+        self.vault = vault
+        self.knownHosts = knownHosts
+        let selection = SelectionStore()
+        let settings = SelectionStore()
+        let catalog = HostCatalog(directory: launch.dataDirectory)
+        self.selection = selection
+        self.settings = settings
+        self.catalog = catalog
+        let probe = ConnectionProbe(keys: vault, secrets: backend.store, knownHosts: knownHosts)
+        hosts = HostsModel(dependencies: HostsDependencies(
+            catalog: catalog, selection: settings, keys: vault, secrets: backend.store,
+            knownHosts: knownHosts, tester: AppConnectionTester(probe: probe),
+            supportsLocalMachine: LocalMachine.isSupported
+        ))
+        let installer = KeyInstaller(keys: vault, secrets: backend.store, knownHosts: knownHosts)
+        keys = KeysModel(dependencies: KeysDependencies(
+            vault: vault, catalog: catalog, selection: settings, knownHosts: knownHosts,
+            installer: SSHPublicKeyInstaller(installer: installer)
+        ))
+        keys.onKeysChanged = { [hosts] in await hosts.refreshKeys() }
+        let fleet = Fleet(
+            hosts: catalog.updates(),
+            links: AppMachineLinkFactory(keys: vault, secrets: backend.store, knownHosts: knownHosts)
+        )
+        self.fleet = fleet
+        workspace = WorkspaceModel(dependencies: WorkspaceDependencies(fleet: fleet, selection: selection))
+        let preferences = TerminalPreferences(directory: launch.dataDirectory)
+        terminals = TerminalHub(
+            fleet: fleet, renderers: GhosttyRendererFactory(preferences: preferences), preferences: preferences
+        )
+        let fileSystems = FleetFileSystems(fleet: fleet)
+        let transfers = TransferCenter(provider: fileSystems)
+        self.transfers = transfers
+        files = FilesHub(dependencies: LaunchSettings.filesDependencies(fileSystems, transfers, launch: launch))
+        terminals.pasteUploader = PasteUploader(provider: fileSystems)
+        wireModels()
+    }
+
+    /// What one model tells another, once all of them exist.
+    private func wireModels() {
+        let (workspace, fleet, selection) = (workspace, fleet, selection)
+        // A surface that took the keyboard from a click: the selection in the workspace follows it.
+        terminals.focusGained = { [workspace] key in workspace.selectPane(key.pane, on: key.machine) }
+        // A key accepted in the connection test is the answer a machine in `attention` was waiting for.
+        hosts.onConnectionTestPassed = { id in Task { await fleet.retry(id) } }
+        // A machine added from the main window is where that window goes next.
+        hosts.onSaved = { [selection] id, surface in
+            if surface == .window { selection.route = .machine(id) }
+        }
+        selection.onSettingsRoute = { [weak self] route in self?.showSettings(route) }
+    }
+
+    /// Opens Settings, at a host or key if given.
+    public func showSettings(_ route: AppRoute? = nil) {
+        if let route { settings.route = route }
+        settingsRequests += 1
+    }
+
+    @ObservationIgnored private var scenes = SceneActivity()
+
+    /// One window's phase, `nil` once it is gone. Streams go only when no window can be seen, and a transfer in progress gets
+    /// what time the system gives once every window has left the screen. See `SceneActivity`.
+    public func scene(_ scene: UUID, changedTo phase: ScenePhase?) {
+        scenes.set(scene, phase)
+        terminals.setSceneActive(scenes.anyVisible)
+        backgroundKeeper.sceneChanged(inBackground: scenes.allInBackground)
+    }
+
+    private func followTransfers() {
+        guard transferFollower == nil else { return }
+        let (transfers, keeper) = (transfers, backgroundKeeper)
+        transferFollower = Task {
+            for await records in await transfers.updates() {
+                keeper.transfersChanged(active: records.contains { !$0.state.isFinal })
+            }
+        }
+    }
+
+    /// Transfers that wait for a machine hear about it coming back as soon as anything does.
+    private func followMachines() {
+        guard machineFollower == nil else { return }
+        let (fleet, transfers) = (fleet, transfers)
+        machineFollower = Task {
+            var epochs: [MachineID: UInt64] = [:]
+            for await snapshot in await fleet.updates() {
+                for machine in snapshot.machines where epochs[machine.machine] != machine.onlineEpoch {
+                    epochs[machine.machine] = machine.onlineEpoch
+                    await transfers.connectivityChanged(on: machine.machine)
+                }
+            }
+        }
+    }
+
+    /// Loads everything from disk. Runs once, when the first window appears.
+    public func start() async {
+        if startup == nil {
+            startup = Task {
+                await catalog.load()
+                await addLocalMachineOnFirstRun()
+                await runTestHooks()
+                await keys.refresh()
+                await hosts.start()
+                workspace.start()
+                terminals.start()
+                files.start()
+                followMachines()
+                followTransfers()
+                await fleet.start()
+                connectivity.start { [fleet] in await fleet.retryBackingOff() }
+            }
+        }
+        await startup?.value
+    }
+
+    /// A Mac's own herdr is in the list from the start, once. If a person deletes it, it stays deleted. It only looks: connecting reads
+    /// the server's state and attaches nothing until a pane is opened.
+    private func addLocalMachineOnFirstRun() async {
+        guard catalog.isFirstRun, catalog.loadState == .loaded, let host = LocalMachine.firstRunHost() else { return }
+        try? await catalog.upsert(host)
+    }
+
+    /// Foreground, Mac wake: no need to sit out a backoff from before.
+    public func connectivityMayHaveChanged() {
+        let (fleet, transfers) = (fleet, transfers)
+        Task {
+            await fleet.retryBackingOff()
+            for machine in await fleet.currentSnapshot().machines {
+                await transfers.connectivityChanged(on: machine.machine)
+            }
+        }
+    }
+
+    public var commands: AppCommandActions {
+        AppCommandActions(graph: self)
+    }
+}
+
+/// What the app's menus and shortcuts do. A host's commands act on the one Settings shows, or else on the machine the main
+/// window shows, and open Settings, where their answers appear.
+@MainActor
+public struct AppCommandActions {
+    fileprivate let graph: AppGraph
+
+    private var host: Domain.Host? {
+        graph.hosts.selectedHost ?? graph.selection.route?.liveMachine.flatMap(graph.catalog.host(id:))
+    }
+
+    public var hasSelectedHost: Bool { host != nil }
+    public var hasSelectedKey: Bool { graph.keys.selectedKey != nil }
+
+    public func newHost() { graph.hosts.beginAdd(on: .window) }
+
+    public func generateKey() {
+        graph.showSettings()
+        graph.keys.beginGenerate()
+    }
+
+    public func importKey() {
+        graph.showSettings()
+        graph.keys.beginImport()
+    }
+
+    public func testSelectedHost() {
+        guard let host else { return }
+        graph.showSettings(.host(host.id))
+        graph.hosts.startTest(host)
+    }
+
+    public func editSelectedHost() {
+        guard let host else { return }
+        graph.showSettings(.host(host.id))
+        graph.hosts.beginEdit(host)
+    }
+
+    public func deleteSelection() {
+        if let host = graph.hosts.selectedHost {
+            graph.showSettings()
+            graph.hosts.requestDelete(host)
+        } else if let key = graph.keys.selectedKey {
+            graph.showSettings()
+            graph.keys.requestDelete(key)
+        }
+    }
+}

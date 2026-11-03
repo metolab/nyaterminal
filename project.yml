@@ -1,0 +1,96 @@
+name: NyaTerminal
+options:
+  bundleIdPrefix: dev.nyaterminal
+  createIntermediateGroups: true
+  developmentLanguage: en
+  deploymentTarget:
+    macOS: "14.0"
+    iOS: "18.0"
+packages:
+  NyaTerminalPackage:
+    path: .
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    GENERATE_INFOPLIST_FILE: YES
+    CURRENT_PROJECT_VERSION: 1
+    MARKETING_VERSION: 0.1.0
+targets:
+  NyaMac:
+    type: application
+    platform: macOS
+    sources: [Apps/NyaMac]
+    info:
+      path: Apps/NyaMac/Info.plist
+      properties:
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.nyaterminal.link
+            CFBundleURLSchemes: [nyaterminal]
+    settings:
+      base:
+        PRODUCT_NAME: nyaterminal
+        PRODUCT_BUNDLE_IDENTIFIER: dev.nyaterminal.mac
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connects to your machines over SSH.
+    dependencies:
+      - package: NyaTerminalPackage
+        product: AppComposition
+      - package: NyaTerminalPackage
+        product: FeatureWorkspace
+      - package: NyaTerminalPackage
+        product: FeatureTerminal
+  NyaiOS:
+    type: application
+    platform: iOS
+    sources: [Apps/NyaiOS]
+    info:
+      path: Apps/NyaiOS/Info.plist
+      properties:
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.nyaterminal.link
+            CFBundleURLSchemes: [nyaterminal]
+        # Downloads are in the app's documents, and this is how a person gets at them in the Files app.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+    settings:
+      base:
+        PRODUCT_NAME: nyaterminal
+        PRODUCT_BUNDLE_IDENTIFIER: dev.nyaterminal.ios
+        # The native artifacts have no x86_64 simulator slice.
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connects to your machines over SSH.
+        TARGETED_DEVICE_FAMILY: "1,2"
+    dependencies:
+      - package: NyaTerminalPackage
+        product: AppComposition
+      - package: NyaTerminalPackage
+        product: FeatureWorkspace
+      - package: NyaTerminalPackage
+        product: FeatureTerminal
+  NyaiOSUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [Tests/UITests/iOS]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.nyaterminal.ios.uitests
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_STRICT_CONCURRENCY: minimal
+    dependencies:
+      - target: NyaiOS
+schemes:
+  NyaMac:
+    build:
+      targets:
+        NyaMac: all
+  NyaiOS:
+    build:
+      targets:
+        NyaiOS: all
+    test:
+      targets: [NyaiOSUITests]

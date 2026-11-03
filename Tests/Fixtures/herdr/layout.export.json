@@ -1,0 +1,27 @@
+{
+  "id": "req",
+  "result": {
+    "layout": {
+      "focused_pane_id": "wA:p1",
+      "root": {
+        "direction": "right",
+        "first": {
+          "cwd": "/tmp/fixture",
+          "pane_id": "wA:p1",
+          "type": "pane"
+        },
+        "ratio": 0.5,
+        "second": {
+          "cwd": "/tmp/fixture",
+          "pane_id": "wA:p2",
+          "type": "pane"
+        },
+        "type": "split"
+      },
+      "tab_id": "wA:t1",
+      "workspace_id": "wA",
+      "zoomed": false
+    },
+    "type": "layout_export"
+  }
+}

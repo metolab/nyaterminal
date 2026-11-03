@@ -1,0 +1,16 @@
+{
+  "id": "req",
+  "result": {
+    "read": {
+      "format": "text",
+      "pane_id": "wA:p1",
+      "revision": 0,
+      "source": "visible",
+      "tab_id": "wA:t1",
+      "text": "user@box:/tmp/fixture#\n",
+      "truncated": false,
+      "workspace_id": "wA"
+    },
+    "type": "pane_read"
+  }
+}

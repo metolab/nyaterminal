@@ -1,0 +1,7 @@
+{"reason": "detached", "type": "terminal.closed"}
+{"reason": "server is shutting down", "type": "terminal.closed"}
+{"reason": "terminal attach taken over", "type": "terminal.closed"}
+{"reason": "terminal attach failed: terminal term_1 already has an attached client; retry with --takeover", "type": "terminal.closed"}
+{"reason": "terminal session control failed: terminal target w99:p99 not found", "type": "terminal.closed"}
+{"reason": "terminal attach ended: terminal term_1 not found", "type": "terminal.closed"}
+{"reason": "terminal term_1 exited", "type": "terminal.closed"}

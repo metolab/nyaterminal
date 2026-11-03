@@ -1,0 +1,154 @@
+import DesignSystem
+import Domain
+import FeatureFiles
+import FeatureWorkspace
+import Navigation
+import SwiftUI
+
+/// Under the sidebar: in Debug builds the warning that secrets are in a plain file. Otherwise nothing.
+struct SidebarFooter: View {
+    let graph: AppGraph
+
+    var body: some View {
+        if graph.secrets.kind == .developmentFile {
+            HStack(spacing: Spacing.small) {
+                Label {
+                    Text(verbatim: L10n.text("dev.secrets.label"))
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Palette.warning)
+                }
+                // Not `.secondary`: a warning, and over the bar's material the audit measured it too faint to read.
+                .font(Typeface.caption)
+                .dynamicTypeSize(...DynamicTypeSize.xLarge)
+                .accessibilityIdentifier("dev.secrets.label")
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, Spacing.medium)
+            .padding(.vertical, Spacing.small)
+            // Rows scroll under this: on a Mac in the sidebar's own colour, so that the column is one colour to its foot.
+            .background { if PlatformTraits.isMac { Palette.terminalBackground } else { Rectangle().fill(.bar) } }
+        }
+    }
+}
+
+/// The sidebar's navigation bar on iOS: Settings at its start, which a Mac has in its app menu, and the search across machines at its end.
+/// Machines are added in Settings.
+struct SidebarBarItems: ToolbarContent {
+    let graph: AppGraph
+
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            Button {
+                graph.showSettings()
+            } label: {
+                Label { Text(verbatim: L10n.text("settings.open")) } icon: { Image(systemName: "gearshape") }
+            }
+            .help(L10n.text("settings.open"))
+            .accessibilityIdentifier("settings.open")
+        }
+        ToolbarItem(placement: .primaryAction) {
+            SidebarSwitcherButton(model: graph.workspace)
+        }
+    }
+}
+
+/// Nothing selected: the way to start, if there is nothing yet, or else where to look.
+struct EmptyDetail: View {
+    let graph: AppGraph
+
+    var body: some View {
+        if graph.catalog.hosts.isEmpty {
+            ContentUnavailableView {
+                Label { Text(verbatim: L10n.text("detail.start.title")) } icon: { Image(systemName: "server.rack") }
+            } description: {
+                Text(verbatim: L10n.text("detail.start.message"))
+            } actions: {
+                Button(L10n.text("detail.start.add")) { graph.hosts.beginAdd(on: .window) }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("detail.addMachine")
+            }
+            .accessibilityIdentifier("detail.empty")
+        } else {
+            ContentUnavailableView(
+                L10n.text("detail.empty.title"), systemImage: "server.rack",
+                description: Text(verbatim: L10n.text("detail.empty.message"))
+            )
+            .accessibilityIdentifier("detail.empty")
+        }
+    }
+}
+
+/// The selected machine's files, beside what the window shows. It starts where it was asked to, by a link or a pane's Files
+/// Here, and otherwise follows the directory of the selected pane as the server reports it.
+struct FilesPanel: View {
+    let graph: AppGraph
+    let machine: MachineID
+
+    private var request: FilesRequest? {
+        graph.selection.filesPanel.request.flatMap { $0.machine == machine ? $0 : nil }
+    }
+
+    private var paneDirectory: String? {
+        guard let position = graph.workspace.position, position.machine.machine == machine,
+              let pane = position.pane else { return nil }
+        return pane.foregroundCWD ?? pane.cwd
+    }
+
+    var body: some View {
+        FileBrowserView(
+            hub: graph.files, machine: machine,
+            machineName: graph.workspace.fleet.machine(machine)?.name ?? L10n.text("files.unknownMachine"),
+            startPath: request?.path ?? paneDirectory
+        ) {
+            graph.selection.filesPanel.isOpen = false
+        }
+        .id(machine)
+        .onChange(of: request) { _, new in
+            if let path = new?.path { graph.files.browser(for: machine).start(at: path) }
+        }
+        .onChange(of: paneDirectory) { _, new in
+            if let new { graph.files.browser(for: machine).start(at: new) }
+        }
+        .inspectorColumnWidth(
+            min: ColumnWidths.panel.lowerBound, ideal: ColumnWidths.panelDefault, max: ColumnWidths.panel.upperBound
+        )
+    }
+}
+
+/// The sidebar's button, at the start of a Mac's header line after the traffic lights. Only the button: the room up to the sidebar's
+/// edge is the tabs' (`WorkspaceHeaderToolbar`), so that when it changes the tabs move and the button stays where it is. With the room
+/// in this item, the toolbar placed the item anew as it grew and shrank, and the button rocked from side to side.
+struct SidebarToggle: View {
+    let graph: AppGraph
+
+    var body: some View {
+        Button {
+            withAnimation(.snappy) { graph.sidebarShown.toggle() }
+        } label: {
+            Label { Text(verbatim: L10n.text("sidebar.toggle")) } icon: { Image(systemName: "sidebar.left") }
+                .labelStyle(.iconOnly)
+        }
+        .buttonStyle(.borderless)
+        .frame(width: 28)
+        .help(L10n.text("sidebar.toggle"))
+        .nyaRecordsFrame("sidebar.toggle")
+        .accessibilityIdentifier("sidebar.toggle")
+    }
+}
+
+/// The sidebar's button as a toolbar item, without the glass macOS 26 puts behind an item, which filled the item as one block. Chosen in a view builder, since an availability check in a toolbar's builder does
+/// not link in Release.
+struct SidebarToggleItem: ViewModifier {
+    let graph: AppGraph
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, iOS 26.0, *) {
+            content.toolbar {
+                ToolbarItem(placement: .navigation) { SidebarToggle(graph: graph) }
+                    .sharedBackgroundVisibility(.hidden)
+            }
+        } else {
+            content.toolbar { ToolbarItem(placement: .navigation) { SidebarToggle(graph: graph) } }
+        }
+    }
+}

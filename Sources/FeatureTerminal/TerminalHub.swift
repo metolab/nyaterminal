@@ -1,0 +1,279 @@
+import Domain
+import Fleet
+import Foundation
+import HerdrClient
+import MachineRuntime
+import Observation
+import Transfers
+
+/// All terminals in the app: who exists, who is on screen, and who gets a stream. See `AttachPlanner` for the last one.
+///
+/// Sessions outlive their views, so that flipping between tabs keeps a screen and its stream for a while. A pane going away
+/// on the server ends its session, and so does its machine leaving the fleet.
+@MainActor
+@Observable
+public final class TerminalHub {
+    /// A hidden link to the app's way of opening things, set by whoever hosts the views.
+    @ObservationIgnored public var openURL: @MainActor (URL) -> Void = { _ in }
+    /// A surface took the keyboard because a person clicked on it. Their selection should follow.
+    @ObservationIgnored public var focusGained: @MainActor (TerminalPaneKey) -> Void = { _ in }
+
+    public let preferences: TerminalPreferences
+    /// How pasted files and images reach a machine. Without one, they are not offered.
+    @ObservationIgnored public var pasteUploader: (any PasteUploading)?
+
+    @ObservationIgnored private let fleet: any FleetControlling
+    @ObservationIgnored private let renderers: any TerminalRendererMaking
+    @ObservationIgnored private let limits: TerminalLimits
+    @ObservationIgnored private var sessions: [TerminalPaneKey: TerminalPaneSession] = [:]
+    @ObservationIgnored private var claims: [TerminalPaneKey: ClaimState] = [:]
+    @ObservationIgnored private var machines: [MachineID: MachineView] = [:]
+    @ObservationIgnored private var clock: UInt64 = 0
+    @ObservationIgnored private var sceneIsActive = true
+    @ObservationIgnored private var follower: Task<Void, Never>?
+    @ObservationIgnored private var graceTimers: [TerminalPaneKey: Task<Void, Never>] = [:]
+    @ObservationIgnored private var retiring: [UUID: Task<Void, Never>] = [:]
+
+    private struct ClaimState {
+        /// Views of this pane on screen. SwiftUI may show a replacement before the view it replaces is gone, so one disappearing
+        /// does not mean none is left.
+        var views = 0
+        var isVisible = false
+        var isSelected = false
+        var isWithinGrace = false
+        var lastActive: UInt64 = 0
+    }
+
+    private struct MachineView {
+        var online: Bool
+        var epoch: UInt64
+    }
+
+    public init(
+        fleet: any FleetControlling, renderers: any TerminalRendererMaking, preferences: TerminalPreferences,
+        limits: TerminalLimits = .standard
+    ) {
+        self.fleet = fleet
+        self.renderers = renderers
+        self.preferences = preferences
+        self.limits = limits
+    }
+
+    // MARK: Following the fleet
+
+    public func start() {
+        guard follower == nil else { return }
+        let fleet = fleet
+        follower = Task { [weak self] in
+            for await snapshot in await fleet.updates() {
+                self?.receive(snapshot)
+            }
+        }
+    }
+
+    /// Ends every stream and waits for all of it.
+    public func stop() async {
+        follower?.cancel()
+        follower = nil
+        for timer in graceTimers.values { timer.cancel() }
+        graceTimers = [:]
+        let all = Array(sessions.values)
+        sessions = [:]
+        claims = [:]
+        for session in all { await session.close() }
+        for task in Array(retiring.values) { await task.value }
+    }
+
+    private func receive(_ snapshot: FleetSnapshot) {
+        machines = Dictionary(uniqueKeysWithValues: snapshot.machines.map {
+            ($0.machine, MachineView(online: $0.connection == .online, epoch: $0.onlineEpoch))
+        })
+        for (key, session) in sessions {
+            guard let machine = snapshot.machine(key.machine) else {
+                retire(key)
+                continue
+            }
+            session.machineChanged(online: machine.connection == .online, epoch: machine.onlineEpoch)
+            // While the machine is stale, a missing pane proves nothing.
+            let isCurrent = machine.connection == .online && !machine.isStale
+            if let pane = machine.session?.pane(key.pane) {
+                session.update(pane: pane, isLive: machine.acceptsCommands)
+            } else if isCurrent, machine.session != nil {
+                retire(key)
+            }
+        }
+        for machine in Set(sessions.keys.map(\.machine)) { replan(machine) }
+    }
+
+    private func retire(_ key: TerminalPaneKey) {
+        guard let session = sessions.removeValue(forKey: key) else { return }
+        claims[key] = nil
+        graceTimers.removeValue(forKey: key)?.cancel()
+        let token = UUID()
+        retiring[token] = Task { [weak self] in
+            await session.close()
+            self?.retiring[token] = nil
+        }
+    }
+
+    // MARK: What the views say
+
+    /// The session for a pane, made on first sight.
+    public func session(for key: TerminalPaneKey) -> TerminalPaneSession {
+        if let session = sessions[key] { return session }
+        let session = TerminalPaneSession(key: key, dependencies: makeDependencies())
+        sessions[key] = session
+        claims[key] = ClaimState()
+        if let machine = machines[key.machine] { session.machineChanged(online: machine.online, epoch: machine.epoch) }
+        return session
+    }
+
+    private func makeDependencies() -> TerminalPaneSession.Dependencies {
+        let fleet = fleet
+        return TerminalPaneSession.Dependencies(
+            access: { try await fleet.terminalAccess(for: $0) },
+            makeRenderer: { [renderers] in renderers.makeRenderer(events: $0) },
+            limits: limits,
+            openURL: { [weak self] in self?.openURL($0) },
+            fontSizeChanged: { [weak self] in self?.setFontSize($0) },
+            focusGained: { [weak self] in self?.surfaceTookFocus($0) },
+            slotMayHaveChanged: { [weak self] in self?.replan($0.machine) },
+            pasteUploader: pasteUploader,
+            warnsOnMultilinePaste: { [preferences] in preferences.warnsOnMultilinePaste }
+        )
+    }
+
+    func paneAppeared(_ context: TerminalPaneContext) {
+        let key = context.key
+        graceTimers.removeValue(forKey: key)?.cancel()
+        var claim = claims[key] ?? ClaimState()
+        claim.views += 1
+        claim.isVisible = true
+        claim.isWithinGrace = false
+        claim.isSelected = context.isSelected
+        claim.lastActive = tick()
+        claims[key] = claim
+        sessions[key]?.update(pane: context.pane, isLive: context.isLive)
+        replan(key.machine)
+    }
+
+    func paneDisappeared(_ key: TerminalPaneKey) {
+        guard var claim = claims[key] else { return }
+        claim.views = max(0, claim.views - 1)
+        guard claim.views == 0 else {
+            claims[key] = claim
+            return
+        }
+        claim.isVisible = false
+        claim.isSelected = false
+        claim.isWithinGrace = true
+        claim.lastActive = tick()
+        claims[key] = claim
+        replan(key.machine)
+        let grace = limits.hiddenGrace
+        graceTimers[key] = Task { [weak self] in
+            try? await Task.sleep(for: grace)
+            guard !Task.isCancelled else { return }
+            self?.graceEnded(key)
+        }
+    }
+
+    func contextChanged(_ context: TerminalPaneContext) {
+        sessions[context.key]?.update(pane: context.pane, isLive: context.isLive)
+        guard claims[context.key]?.isSelected != context.isSelected else { return }
+        claims[context.key]?.isSelected = context.isSelected
+        if context.isSelected { claims[context.key]?.lastActive = tick() }
+        replan(context.machine)
+    }
+
+    /// Only for a pane that was not the selected one already, as when a person clicks on a neighbor. The selection moving
+    /// to a pane also focuses it, and this must not then go round again.
+    private func surfaceTookFocus(_ key: TerminalPaneKey) {
+        guard claims[key]?.isSelected != true else { return }
+        focusGained(key)
+    }
+
+    private func graceEnded(_ key: TerminalPaneKey) {
+        graceTimers[key] = nil
+        claims[key]?.isWithinGrace = false
+        replan(key.machine)
+    }
+
+    /// A person asked for this pane: it goes ahead of the others on screen, and whatever held it back is forgotten.
+    public func reattach(_ key: TerminalPaneKey) {
+        claims[key]?.lastActive = tick()
+        sessions[key]?.reattach()
+        replan(key.machine)
+    }
+
+    /// Background on iOS: streams go, since the system would cut them anyway and they hold session slots. Foreground brings
+    /// back what is on screen, over the same rules as any reattach.
+    public func setSceneActive(_ active: Bool) {
+        guard active != sceneIsActive else { return }
+        sceneIsActive = active
+        for machine in Set(sessions.keys.map(\.machine)) { replan(machine) }
+    }
+
+    private func tick() -> UInt64 {
+        clock += 1
+        return clock
+    }
+
+    // MARK: Planning
+
+    private func replan(_ machine: MachineID) {
+        let keys = sessions.keys.filter { $0.machine == machine }
+        let attached: Set<TerminalPaneKey> = sceneIsActive
+            ? AttachPlanner.plan(keys.compactMap(claim(for:)), limit: limits.maxAttachedPerMachine) : []
+        for key in keys {
+            sessions[key]?.setPlanned(attached.contains(key), isVisible: claims[key]?.isVisible ?? false)
+        }
+        evictSurfaces()
+    }
+
+    private func claim(for key: TerminalPaneKey) -> AttachClaim? {
+        guard let state = claims[key], sessions[key]?.claimsSlot == true else { return nil }
+        return AttachClaim(
+            key: key, isSelected: state.isSelected, isVisible: state.isVisible, isWithinGrace: state.isWithinGrace,
+            lastActive: state.lastActive
+        )
+    }
+
+    /// The surfaces of panes that have been off screen longest go first. A later look at one reattaches and gets a full
+    /// frame, so nothing is lost but a moment.
+    private func evictSurfaces() {
+        let idle = sessions.values
+            .filter { $0.hasRenderer && !$0.hasStream && claims[$0.key]?.isVisible != true }
+            .sorted { (claims[$0.key]?.lastActive ?? 0) < (claims[$1.key]?.lastActive ?? 0) }
+        for session in idle.dropLast(max(limits.maxRetainedSurfaces, 0)) { session.dropRenderer() }
+    }
+
+    // MARK: Font size
+
+    private func setFontSize(_ points: Float) {
+        preferences.fontSize = points
+        renderers.apply(preferences)
+    }
+
+    public func changeFontSize(by step: Float) {
+        let current = preferences.fontSize ?? sessions.values.compactMap(\.currentFontSize).first ?? 13
+        setFontSize(current + step)
+    }
+
+    public func resetFontSize() {
+        preferences.fontSize = nil
+        renderers.apply(preferences)
+    }
+
+    public func applyPreferences() {
+        renderers.apply(preferences)
+    }
+
+    // MARK: Reading, for tests and automation
+
+    public var sessionCount: Int { sessions.count }
+
+    public var attachedCount: Int { sessions.values.filter(\.hasStream).count }
+
+    public func existingSession(for key: TerminalPaneKey) -> TerminalPaneSession? { sessions[key] }
+}

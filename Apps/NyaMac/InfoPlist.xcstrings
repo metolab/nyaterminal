@@ -1,0 +1,13 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "NSLocalNetworkUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {"stringUnit": {"state": "translated", "value": "Connects to your machines over SSH."}},
+        "zh-Hans": {"stringUnit": {"state": "translated", "value": "通过 SSH 连接到您的机器。"}}
+      }
+    }
+  },
+  "version": "1.0"
+}

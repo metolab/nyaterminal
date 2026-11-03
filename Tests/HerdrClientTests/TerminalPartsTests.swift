@@ -1,0 +1,380 @@
+import Domain
+@testable import FeatureTerminal
+import Foundation
+import HerdrClient
+import HostLink
+import MachineRuntime
+import Testing
+
+@Suite(.timeLimit(.minutes(1))) struct OutboxTests {
+    private func drained(_ queue: inout OutboxQueue) -> [TerminalCommand] {
+        var out: [TerminalCommand] = []
+        while let command = queue.take() { out.append(command) }
+        return out
+    }
+
+    @Test func keystrokesMergeAndKeepTheirOrder() {
+        var queue = OutboxQueue(byteLimit: 1024)
+        queue.add(.input(Data("a".utf8)))
+        queue.add(.input(Data("b".utf8)))
+        queue.add(.scroll(.older, lines: 1))
+        queue.add(.input(Data("c".utf8)))
+        #expect(drained(&queue) == [.input(Data("ab".utf8)), .scroll(.older, lines: 1), .input(Data("c".utf8))])
+    }
+
+    @Test func aPasteIsNeverMergedWithAnything() {
+        var queue = OutboxQueue(byteLimit: 1024)
+        queue.add(.input(Data("a".utf8)))
+        queue.add(.paste(Data("p".utf8)))
+        queue.add(.input(Data("\r".utf8)))
+        #expect(drained(&queue) == [.input(Data("a".utf8)), .paste(Data("p".utf8)), .input(Data("\r".utf8))])
+    }
+
+    @Test func onlyTheLatestSizeIsKept() {
+        var queue = OutboxQueue(byteLimit: 1024)
+        queue.add(.resize(cols: 10, rows: 10))
+        queue.add(.input(Data("x".utf8)))
+        queue.add(.resize(cols: 20, rows: 20))
+        #expect(drained(&queue) == [.input(Data("x".utf8)), .resize(cols: 20, rows: 20)])
+    }
+
+    @Test func scrollsInOneDirectionAddUp() {
+        var queue = OutboxQueue(byteLimit: 1024)
+        queue.add(.scroll(.older, lines: 1))
+        queue.add(.scroll(.older, lines: 2))
+        queue.add(.scroll(.newer, lines: 4))
+        #expect(drained(&queue) == [.scroll(.older, lines: 3), .scroll(.newer, lines: 4)])
+    }
+
+    @Test func dragsCollapseToTheLatest() {
+        var queue = OutboxQueue(byteLimit: 1024)
+        queue.add(.mouse(.drag, button: .left, cell: TerminalCell(column: 1, row: 1)))
+        queue.add(.mouse(.drag, button: .left, cell: TerminalCell(column: 2, row: 1)))
+        queue.add(.mouse(.release, button: .left, cell: TerminalCell(column: 2, row: 1)))
+        #expect(drained(&queue) == [
+            .mouse(.drag, button: .left, cell: TerminalCell(column: 2, row: 1)),
+            .mouse(.release, button: .left, cell: TerminalCell(column: 2, row: 1))
+        ])
+    }
+
+    @Test func aStuckTransportCannotGrowItPastTheBound() {
+        var queue = OutboxQueue(byteLimit: 100)
+        for _ in 0..<1000 { queue.add(.input(Data(repeating: 65, count: 10))) }
+        #expect(queue.pendingBytes <= 100)
+        #expect(queue.droppedInputBytes == 9900)
+        for row in 0..<10000 {
+            queue.add(.mouse(.press, button: .left, cell: TerminalCell(column: 0, row: UInt16(clamping: row))))
+        }
+        #expect(queue.commands.count <= 4097)
+    }
+
+    @Test func drainingWritesInOrderAndEndsWhenFinished() async throws {
+        let outbox = TerminalOutbox(byteLimit: 1024)
+        outbox.add(.input(Data("a".utf8)))
+        outbox.add(.resize(cols: 5, rows: 5))
+        let seen = Recorder<TerminalCommand>()
+        outbox.finish()
+        try await outbox.drain { await seen.add($0) }
+        #expect(await seen.items == [.input(Data("a".utf8)), .resize(cols: 5, rows: 5)])
+    }
+
+    @Test func drainingEndsOnCancellation() async {
+        let outbox = TerminalOutbox(byteLimit: 1024)
+        let task = Task { try await outbox.drain { _ in } }
+        try? await Task.sleep(for: .milliseconds(20))
+        task.cancel()
+        // The wait is on an AsyncStream, which ends for a cancelled task.
+        _ = await task.result
+    }
+
+    @Test func aRouterWithNowhereToGoIgnoresKeys() {
+        let router = TerminalInputRouter()
+        router.sendInput(.input(Data("x".utf8)))
+        let outbox = TerminalOutbox(byteLimit: 1024)
+        router.route(to: outbox)
+        router.setAcceptsInput(false)
+        router.sendInput(.input(Data("x".utf8)))
+        router.sendControl(.resize(cols: 1, rows: 1))
+        #expect(outbox.droppedInputBytes == 0)
+    }
+}
+
+@Suite(.timeLimit(.minutes(1))) struct BackpressureGateTests {
+    @Test func anOpenGatePasses() async throws {
+        try await BackpressureGate().waitUntilOpen()
+    }
+
+    @Test func aShutGateHoldsUntilOpened() async throws {
+        let gate = BackpressureGate()
+        gate.setShut(true)
+        let passed = Recorder<Int>()
+        let task = Task {
+            try await gate.waitUntilOpen()
+            await passed.add(1)
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(await passed.items.isEmpty)
+        gate.setShut(false)
+        try await task.value
+        #expect(await passed.items == [1])
+    }
+
+    @Test func aCancelledWaitEndsEvenIfNeverOpened() async {
+        let gate = BackpressureGate()
+        gate.setShut(true)
+        let task = Task { try await gate.waitUntilOpen() }
+        try? await Task.sleep(for: .milliseconds(20))
+        task.cancel()
+        let result = await task.result
+        #expect(throws: CancellationError.self) { try result.get() }
+    }
+}
+
+@Suite(.timeLimit(.minutes(1))) struct ReattachPolicyTests {
+    private let policy = ReattachPolicy(limits: {
+        var limits = TerminalLimits()
+        limits.backoff = BackoffPolicy(base: .seconds(1), maximum: .seconds(30), jitter: 0)
+        limits.maxReattachAttempts = 3
+        return limits
+    }())
+
+    @Test func takeoverIsNeverRetried() {
+        for attempt in 1...5 {
+            #expect(policy.decide(.closed(.takenOver), attempt: attempt, machineOnline: true) == .hold(.takenOver))
+            #expect(policy.decide(.closed(.alreadyControlled), attempt: attempt, machineOnline: true) == .hold(.takenOver))
+        }
+    }
+
+    @Test func whatIsGoneIsNotPolled() {
+        #expect(policy.decide(.closed(.terminalNotFound), attempt: 1, machineOnline: true) == .hold(.paneClosed))
+        #expect(policy.decide(.closed(.targetNotFound), attempt: 1, machineOnline: true) == .hold(.paneClosed))
+        #expect(policy.decide(.closed(.terminalExited), attempt: 1, machineOnline: true) == .hold(.processExited))
+        #expect(policy.decide(.closed(.serverShuttingDown), attempt: 1, machineOnline: true) == .waitForMachine(.serverStopped))
+    }
+
+    @Test func aLostConnectionRetriesWithBackoffThenAsks() {
+        let end = TerminalEnd.link(.disconnected("gone"))
+        #expect(policy.decide(end, attempt: 1, machineOnline: true) == .retry(after: .seconds(1), status: .reconnecting(attempt: 1)))
+        #expect(policy.decide(end, attempt: 2, machineOnline: true) == .retry(after: .seconds(2), status: .reconnecting(attempt: 2)))
+        guard case .hold(.failed) = policy.decide(end, attempt: 3, machineOnline: true) else {
+            Issue.record("should have given up")
+            return
+        }
+    }
+
+    @Test func withTheMachineAwayItWaitsForTheMachineAndDoesNotCount() {
+        let end = TerminalEnd.link(.disconnected("gone"))
+        #expect(policy.decide(end, attempt: 99, machineOnline: false) == .waitForMachine(.offline))
+        #expect(policy.decide(.machineNotConnected, attempt: 1, machineOnline: true) == .waitForMachine(.offline))
+    }
+
+    @Test func refusedChannelsSayItIsAboutSlots() {
+        let end = TerminalEnd.link(.channelRefused("too many"))
+        #expect(policy.decide(end, attempt: 1, machineOnline: true) == .retry(after: .seconds(1), status: .waitingForSlot))
+    }
+
+    @Test func aGapGetsAFullFrameAtOnce() {
+        #expect(policy.decide(.gap, attempt: 1, machineOnline: true) == .retry(after: .zero, status: .reconnecting(attempt: 1)))
+    }
+
+    @Test func aHostKeyProblemIsLeftToTheMachinesAttention() {
+        let key = HostKeyDescription(algorithm: "x", fingerprint: "y")
+        #expect(policy.decide(.link(.hostKeyUnknown(key)), attempt: 1, machineOnline: true) == .waitForMachine(.offline))
+    }
+
+    @Test func errorsMapToEnds() {
+        #expect(TerminalEnd.from(HerdrError.responseTooLarge(limit: 5)) == .protocolError("a record went past 5 bytes"))
+        #expect(TerminalEnd.from(HostLinkError.channelRefused("x")) == .link(.channelRefused("x")))
+        #expect(TerminalEnd.from(HerdrError.link(.cancelled)) == .cancelled)
+    }
+}
+
+@Suite(.timeLimit(.minutes(1))) struct AttachPlannerTests {
+    private let machine = MachineID()
+
+    private func claim(
+        _ name: String, selected: Bool = false, visible: Bool = false, grace: Bool = false, active: UInt64 = 0
+    ) -> AttachClaim {
+        AttachClaim(
+            key: TerminalPaneKey(machine: machine, pane: PaneID(name)), isSelected: selected, isVisible: visible,
+            isWithinGrace: grace, lastActive: active
+        )
+    }
+
+    private func names(_ keys: Set<TerminalPaneKey>) -> Set<String> {
+        Set(keys.map(\.pane.rawValue))
+    }
+
+    @Test func theLimitHoldsWhateverIsAsked() {
+        let claims = (0..<30).map { claim("p\($0)", visible: true, active: UInt64($0)) }
+        #expect(AttachPlanner.plan(claims, limit: 12).count == 12)
+        #expect(AttachPlanner.plan(claims, limit: 0).isEmpty)
+    }
+
+    @Test func theSelectedOneAlwaysGoesFirst() {
+        let claims = [claim("old", selected: true, visible: true, active: 1), claim("new", visible: true, active: 9)]
+        #expect(names(AttachPlanner.plan(claims, limit: 1)) == ["old"])
+    }
+
+    @Test func onScreenBeatsJustLeftAndNewestBeatsOldest() {
+        let claims = [
+            claim("hidden", grace: true, active: 100),
+            claim("older", visible: true, active: 1),
+            claim("newer", visible: true, active: 2)
+        ]
+        #expect(names(AttachPlanner.plan(claims, limit: 2)) == ["older", "newer"])
+        #expect(names(AttachPlanner.plan(claims, limit: 1)) == ["newer"])
+        #expect(names(AttachPlanner.plan(claims, limit: 3)) == ["older", "newer", "hidden"])
+    }
+
+    @Test func pastItsGracePeriodAPaneClaimsNothing() {
+        #expect(AttachPlanner.plan([claim("gone")], limit: 12).isEmpty)
+    }
+}
+
+@Suite(.timeLimit(.minutes(1))) @MainActor struct GridResizerTests {
+    private func resizer(_ sent: Recorder<TerminalGrid>) -> GridResizer {
+        GridResizer(debounce: .milliseconds(20)) { grid in Task { await sent.add(grid) } }
+    }
+
+    @Test func aBurstOfSizesIsOneResize() async throws {
+        let sent = Recorder<TerminalGrid>()
+        let resizer = resizer(sent)
+        resizer.attached(with: TerminalGrid(columns: 80, rows: 24))
+        for width in 81..<120 { resizer.viewReported(TerminalGrid(columns: UInt16(width), rows: 24)) }
+        // By waiting for the send, not a fixed time: other suites share the main actor, and run real terminals on it.
+        try await eventually("the resize") { await !sent.items.isEmpty }
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(await sent.items == [TerminalGrid(columns: 119, rows: 24)])
+    }
+
+    @Test func theSameSizeIsNotSentAgain() async throws {
+        let sent = Recorder<TerminalGrid>()
+        let resizer = resizer(sent)
+        let grid = TerminalGrid(columns: 80, rows: 24)
+        resizer.viewReported(grid)
+        resizer.attached(with: grid)
+        resizer.viewReported(grid)
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(await sent.items.isEmpty)
+    }
+
+    @Test func sizesNoTerminalShouldGetAreIgnored() async throws {
+        let sent = Recorder<TerminalGrid>()
+        let resizer = resizer(sent)
+        resizer.attached(with: TerminalGrid(columns: 80, rows: 24))
+        resizer.viewReported(TerminalGrid(columns: 0, rows: 0))
+        resizer.viewReported(TerminalGrid(columns: 1, rows: 24))
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(await sent.items.isEmpty)
+        #expect(resizer.latest == nil)
+    }
+
+    @Test func withNoStreamNothingIsSentAndTheNextAttachCarriesIt() async throws {
+        let sent = Recorder<TerminalGrid>()
+        let resizer = resizer(sent)
+        resizer.viewReported(TerminalGrid(columns: 90, rows: 30))
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(await sent.items.isEmpty)
+        #expect(resizer.latest == TerminalGrid(columns: 90, rows: 30))
+    }
+
+    @Test func aSizeThatChangedDuringAttachIsSentAtOnce() async throws {
+        let sent = Recorder<TerminalGrid>()
+        let resizer = resizer(sent)
+        resizer.viewReported(TerminalGrid(columns: 100, rows: 30))
+        resizer.attached(with: TerminalGrid(columns: 80, rows: 24))
+        try await eventually("the resize") { await !sent.items.isEmpty }
+        #expect(await sent.items == [TerminalGrid(columns: 100, rows: 30)])
+    }
+}
+
+@Suite(.timeLimit(.minutes(1))) struct ScrollAndLinkTests {
+    @Test func slowScrollingAddsUpToLines() {
+        var scroll = ScrollAccumulator()
+        #expect(scroll.lines(forPoints: 5, rowHeight: 20) == nil)
+        #expect(scroll.lines(forPoints: 5, rowHeight: 20) == nil)
+        let result = scroll.lines(forPoints: 12, rowHeight: 20)
+        #expect(result?.0 == .older && result?.1 == 1)
+    }
+
+    @Test func aFlickIsManyLinesAndChangingDirectionForgetsTheRest() {
+        var scroll = ScrollAccumulator()
+        let up = scroll.lines(forPoints: 95, rowHeight: 20)
+        #expect(up?.0 == .older && up?.1 == 4)
+        let down = scroll.lines(forPoints: -40, rowHeight: 20)
+        #expect(down?.0 == .newer && down?.1 == 2)
+    }
+
+    @Test func notchesAreWholeLines() {
+        let result = ScrollAccumulator.lines(forNotches: -1)
+        #expect(result?.0 == .newer && result?.1 == 3)
+        #expect(ScrollAccumulator.lines(forNotches: 0) == nil)
+    }
+
+    @Test func onlySafeSchemesCanBeOpened() {
+        #expect(TerminalLinks.openable("https://example.com/a?b=c") != nil)
+        #expect(TerminalLinks.openable(" mailto:a@b.c ") != nil)
+        #expect(TerminalLinks.openable("file:///etc/passwd") == nil)
+        #expect(TerminalLinks.openable("x-evil://do-something") == nil)
+        #expect(TerminalLinks.openable("javascript:alert(1)") == nil)
+        #expect(TerminalLinks.openable("not a url") == nil)
+    }
+
+    @Test func aLinkIsFoundByColumnWithWideCharactersCountedAsTwo() {
+        let row = "看这里 https://example.com/x 结束"
+        // 3 wide characters and a space are 7 columns.
+        #expect(TerminalLinks.link(inRow: row, atColumn: 8)?.host == "example.com")
+        #expect(TerminalLinks.link(inRow: row, atColumn: 1) == nil)
+        #expect(TerminalLinks.link(inRow: row, atColumn: 60) == nil)
+    }
+
+    @Test func everyStateThatNeedsWordsHasThemAndOnlyTheRightOnesOfferAButton() {
+        #expect(TerminalNotice(status: .live) == nil)
+        #expect(TerminalNotice(status: .starting) == nil)
+        #expect(TerminalNotice(status: .takenOver)?.action != nil)
+        #expect(TerminalNotice(status: .waitingForSlot)?.action != nil)
+        #expect(TerminalNotice(status: .failed("x"))?.action != nil)
+        #expect(TerminalNotice(status: .failed("x"))?.detail == "x")
+        for status: TerminalPaneStatus in [.offline, .serverStopped, .paneClosed, .processExited, .connecting] {
+            #expect(TerminalNotice(status: status)?.action == nil, "\(status) comes back by itself or not at all")
+        }
+    }
+
+    @MainActor @Test func preferencesSurviveAndStayInRange() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = TerminalPreferences(directory: directory)
+        #expect(first.fontSize == nil)
+        #expect(first.optionKey == .left)
+        first.fontSize = 500
+        first.optionKey = .both
+        let second = TerminalPreferences(directory: directory)
+        #expect(second.fontSize == TerminalPreferences.fontSizeRange.upperBound)
+        #expect(second.optionKey == .both)
+    }
+}
+
+actor Recorder<Item: Sendable> {
+    private(set) var items: [Item] = []
+    func add(_ item: Item) { items.append(item) }
+}
+
+@Suite(.timeLimit(.minutes(1))) struct KeyboardReturnTests {
+    @Test func aTapJustAfterComingBackLeavesTheKeyboardAndALaterOneDoesNot() {
+        let now = ContinuousClock.now
+        var state = KeyboardReturn()
+        #expect(!state.holdsTap(at: now), "nothing came back yet")
+        state.cameBack(hasKeyboard: true, at: now)
+        #expect(state.holdsTap(at: now + .milliseconds(100)))
+        #expect(state.holdsTap(at: now + KeyboardReturn.window - .milliseconds(1)))
+        #expect(!state.holdsTap(at: now + KeyboardReturn.window))
+    }
+
+    @Test func aSurfaceThatHadNoKeyboardTakesATapAsUsual() {
+        let now = ContinuousClock.now
+        var state = KeyboardReturn()
+        state.cameBack(hasKeyboard: false, at: now)
+        #expect(!state.holdsTap(at: now + .milliseconds(100)))
+    }
+}

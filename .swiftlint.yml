@@ -1,0 +1,44 @@
+# Limits come from docs/ARCHITECTURE.md. Warning and error thresholds are equal, and
+# scripts/check.sh runs `swiftlint --strict`, so every violation fails the check.
+# Statement nesting and boundary rules are not expressible here: see scripts/check-boundaries.pl.
+included:
+  - Sources
+  - Apps
+excluded:
+  - .build
+  - Vendor
+  - Spikes
+  - Tests
+
+file_length:
+  warning: 400
+  error: 400
+  ignore_comment_only_lines: false
+type_body_length:
+  warning: 250
+  error: 250
+function_body_length:
+  warning: 50
+  error: 50
+nesting:
+  type_level:
+    warning: 2
+    error: 2
+  function_level:
+    warning: 3
+    error: 3
+force_try: error
+force_cast: error
+line_length:
+  warning: 120
+  error: 160
+  ignores_comments: true
+identifier_name:
+  excluded: [id, ok, fd, to, ip]
+
+custom_rules:
+  no_fatal_error:
+    name: "No fatalError"
+    regex: '\b(fatalError|preconditionFailure)\s*\('
+    message: "fatalError is not allowed outside tests"
+    severity: error

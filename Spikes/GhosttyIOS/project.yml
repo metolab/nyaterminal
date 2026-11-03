@@ -1,0 +1,27 @@
+# iOS half of spike (d). Commands are in docs/TESTING.md.
+name: GhosttySpikeiOS
+options:
+  bundleIdPrefix: dev.nyaterminal.spike
+  deploymentTarget:
+    iOS: "18.0"
+packages:
+  libghostty-spm:
+    url: https://github.com/Lakr233/libghostty-spm
+    exactVersion: 2.2.2026103001
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    GENERATE_INFOPLIST_FILE: YES
+    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+    INFOPLIST_KEY_UILaunchScreen_Generation: YES
+targets:
+  GhosttySpikeiOS:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.nyaterminal.spike.ghostty
+    dependencies:
+      - package: libghostty-spm
+        product: GhosttyTerminal
