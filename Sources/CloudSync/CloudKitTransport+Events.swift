@@ -14,14 +14,39 @@ extension CloudKitTransport {
             if changes.deletions.contains(where: { $0.zoneID == CloudKitRecords.zoneID }) { await zoneLost() }
         case .fetchedRecordZoneChanges(let changes):
             await fetched(changes)
+        case .sentDatabaseChanges(let changes):
+            sentZones(changes)
         case .sentRecordZoneChanges(let changes):
             await sent(changes)
-        case .willFetchChanges, .willSendChanges:
-            await delegate?.statusChanged(.syncing)
-        case .didFetchChanges, .didSendChanges:
-            await delegate?.statusChanged(.upToDate(Date()))
+        case .willFetchChanges, .willSendChanges, .didFetchChanges, .didSendChanges:
+            await progressed(event)
         default:
             break
+        }
+    }
+
+    /// The start and end of a fetch or a send. A send starts again without the last one's refusal. The end is failed if the send
+    /// was refused, still syncing while changes wait to be sent (a retry once the network is back, say), and up to date only once
+    /// nothing does.
+    private func progressed(_ event: CKSyncEngine.Event) async {
+        switch event {
+        case .willSendChanges:
+            sendFailure = nil
+            await delegate?.statusChanged(.syncing)
+        case .willFetchChanges:
+            await delegate?.statusChanged(.syncing)
+        default:
+            var pending = false
+            if let state = engine?.state {
+                pending = !state.pendingRecordZoneChanges.isEmpty || !state.pendingDatabaseChanges.isEmpty
+            }
+            await delegate?.statusChanged(Self.settled(failure: sendFailure, pending: pending))
+        }
+    }
+
+    private func sentZones(_ changes: CKSyncEngine.Event.SentDatabaseChanges) {
+        for failure in changes.failedZoneSaves where !Self.isTransient(failure.error) {
+            sendFailure = failure.error.localizedDescription
         }
     }
 
@@ -110,8 +135,8 @@ extension CloudKitTransport {
             engine?.state.add(pendingRecordZoneChanges: [.saveRecord(recordID)])
             return nil
         default:
-            // The engine retries what is passing, such as the network or a rate limit.
-            if !Self.isTransient(error) { await delegate?.statusChanged(.failed(error.localizedDescription)) }
+            // The engine retries what is passing, such as the network or a rate limit. Anything else is what the send ends with.
+            if !Self.isTransient(error) { sendFailure = error.localizedDescription }
             return nil
         }
     }

@@ -16,6 +16,9 @@ public actor CloudKitTransport: CloudTransport, CKSyncEngineDelegate {
     var engine: CKSyncEngine?
     weak var delegate: (any CloudTransportDelegate)?
     private var pendingSend: Task<Void, Never>?
+    /// Why something in the send under way was refused, for good: what its end reports instead of "up to date". A send that is
+    /// retried starts again without it.
+    var sendFailure: String?
 
     public init(containerIdentifier: String, directory: URL) {
         container = CKContainer(identifier: containerIdentifier)
@@ -32,10 +35,23 @@ public actor CloudKitTransport: CloudTransport, CKSyncEngineDelegate {
         configuration.automaticallySync = true
         let engine = CKSyncEngine(configuration)
         self.engine = engine
-        if state.engine == nil { needZone() }
+        if state.engine == nil {
+            // The engine's sign-in event, on its first run, sends everything.
+            needZone()
+        } else {
+            await resendUnconfirmed(delegate)
+        }
         if (try? await container.accountStatus()) != .available {
             await delegate.statusChanged(.noAccount)
         }
+    }
+
+    /// Sends again what the server has never confirmed. A save the server refused for good leaves the engine's queue, and nothing
+    /// sent it again until it was changed: before the Production schema was deployed every save was refused, and after it nothing
+    /// went up. Something the server does have comes back as a conflict, which the delegate settles as any other.
+    private func resendUnconfirmed(_ delegate: any CloudTransportDelegate) async {
+        let unconfirmed = await delegate.everything().filter { state.systemFields[$0.recordName] == nil }
+        if !unconfirmed.isEmpty { enqueue(saves: unconfirmed, deletions: []) }
     }
 
     public func enqueue(saves: [SyncItem], deletions: [SyncItem]) {
@@ -104,6 +120,14 @@ public actor CloudKitTransport: CloudTransport, CKSyncEngineDelegate {
 
     func saveState() {
         stateFile.save(state)
+    }
+
+    /// How things stand once the engine has finished fetching or sending. The end of a send came after its refusals, and said
+    /// "up to date" over them: a Production container without the schema refused every save, and Settings said synced.
+    static func settled(failure: String?, pending: Bool, now: Date = Date()) -> CloudStatus {
+        if let failure { return .failed(failure) }
+        if pending { return .syncing }
+        return .upToDate(now)
     }
 
     static func status(for error: any Error) -> CloudStatus {
