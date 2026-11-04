@@ -53,12 +53,11 @@ public actor CloudKitTransport: CloudTransport, CKSyncEngineDelegate {
 
     public func syncNow() async {
         guard let engine else { return }
-        do {
+        let failure = await Self.outsideCallbacks {
             try await engine.fetchChanges()
             try await engine.sendChanges()
-        } catch {
-            await delegate?.statusChanged(Self.status(for: error))
         }
+        if let failure { await delegate?.statusChanged(Self.status(for: failure)) }
     }
 
     public func stop() {
@@ -79,11 +78,23 @@ public actor CloudKitTransport: CloudTransport, CKSyncEngineDelegate {
 
     private func sendNow() async {
         guard let engine else { return }
-        do {
-            try await engine.sendChanges()
-        } catch {
-            await delegate?.statusChanged(Self.status(for: error))
-        }
+        let failure = await Self.outsideCallbacks { try await engine.sendChanges() }
+        if let failure { await delegate?.statusChanged(Self.status(for: failure)) }
+    }
+
+    /// Runs a call into the engine as a detached task. A task started inside one of the engine's delegate callbacks inherits that
+    /// callback's task-local state, and an engine call that would call the delegate back from there stops the process: "BUG IN
+    /// CLIENT OF CLOUDKIT: Cannot await a call into CKSyncEngine from within a delegate callback". The first launch of a signed
+    /// build did that every time: the engine's sign-in event queues everything, and the send that followed was such a task.
+    private static func outsideCallbacks(_ call: @escaping @Sendable () async throws -> Void) async -> (any Error)? {
+        await Task.detached {
+            do {
+                try await call()
+                return nil
+            } catch {
+                return error
+            }
+        }.value
     }
 
     /// The zone, made before anything is saved in it, and again after the server lost it.
