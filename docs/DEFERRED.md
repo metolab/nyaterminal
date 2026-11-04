@@ -300,12 +300,15 @@ test Apple ID, or in builds signed for development but configured Release.
 
 What the repository now carries: the version from `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` (`project.yml`, one place
 for both apps), a privacy manifest in both apps, the open source notices in Settings › About, and the hardened runtime on the
-Mac. iOS 0.1.0 (1) went to TestFlight on 2026-11-04 through `scripts/release-ios.sh`; the Mac has not been through the notary
-service. In order:
+Mac. iOS 0.1.0 (1) went to TestFlight on 2026-11-04 through `scripts/release-ios.sh`, and the Mac's 0.1.0 (1) was signed,
+notarized and installed in /Applications the same day through `scripts/release-mac.sh`. In order:
 
 1. Sections 1 and 16 first: the Keychain and iCloud have never run in a signed build.
-2. CloudKit Console: deploy the Development schema to Production. A TestFlight or App Store build talks to Production only, and
-   with no schema there every save fails.
+2. CloudKit: the schema is `CloudKit/schema.ckdb` (SyncItem.Kind's record types, CloudKitRecords' encrypted fields).
+   `scripts/cloudkit-schema.sh import` writes it into Development, with a management token saved by
+   `xcrun cktool save-token --type management --method file`. Production can be changed from the CloudKit Console only (Deploy
+   Schema Changes…), and a signed Release build talks to Production only: with no schema there every save fails. A change to
+   the record types is a change to the file, imported and deployed before the build that uses it ships. Production only adds.
 3. App Store Connect: the app (Nya Terminal, `moe.lyn.nyaterminal`, id 6830545849) exists. Export compliance, for each build:
    standard encryption algorithms (SSH through the app's own OpenSSL and libssh2), not proprietary, not on the French store. That
    answer takes no declaration and so gives no compliance code, which is why the Info.plist has no `ITSAppUsesNonExemptEncryption`:
@@ -317,9 +320,14 @@ service. In order:
    (the account's own people, no review) and Public (a public link, after Beta App Review). In the
    upload's email or the build's page, look for ITMS-91053 (a required-reason API missing from the privacy manifest) and add
    what it names to `Apps/Shared/PrivacyInfo.xcprivacy`.
-6. Mac: Product › Archive, Distribute App › Direct Distribution (Developer ID, notarized). Check the exported app's
-   entitlements (`codesign -d --entitlements - nyaterminal.app`): `com.apple.developer.icloud-container-environment` should be
-   `Production` and `com.apple.developer.aps-environment` `production`. Run it on a Mac that has never seen a Debug build: it
+6. Mac: `scripts/release-mac.sh [--install]`. It signs with a Developer ID certificate whose key is on this Mac, in a keychain
+   of its own made once by `scripts/setup-mac-signing.sh` (no Keychain prompt), and a Developer ID provisioning profile, which
+   is what lets a Developer ID app use iCloud and the Keychain group. Only the Account Holder can make the certificate, and an
+   API key may not use the cloud-managed one, so automatic signing does not work here. The script checks the signature, the
+   hardened runtime, the entitlements (`icloud-container-environment` `Production`, `aps-environment` `production`, the
+   container, the key-value store, the Keychain group) and the profile, notarizes and staples the app and then the signed disk
+   image, and asks Gatekeeper and `syspolicy_check`. What it hands out is `.build/release/mac/nyaterminal-<version>-<build>.dmg`.
+   Run it on a Mac that has never seen a Debug build: it
    opens with no Gatekeeper warning, the Local machine starts herdr under the hardened runtime, iCloud reaches the
    Production container, and Keychain items survive an update to a newer build.
 7. Settings › About on both: the version line shows the release's version and build, and Open Source Licenses opens.
