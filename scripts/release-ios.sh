@@ -2,7 +2,11 @@
 # Archives the iOS app in Release and uploads it to App Store Connect, for TestFlight. Signing is Xcode's automatic, cloud
 # managed signing through an App Store Connect API key (Admin), so no certificate or Keychain prompt is needed on this Mac.
 #
-#   ASC_KEY_PATH=…/AuthKey_XXXX.p8 ASC_KEY_ID=XXXX ASC_ISSUER_ID=… scripts/release-ios.sh
+#   ASC_KEY_PATH=…/AuthKey_XXXX.p8 ASC_KEY_ID=XXXX ASC_ISSUER_ID=… scripts/release-ios.sh [--external] [--notes FILE]
+#
+# After the upload scripts/testflight.py waits for processing and answers export compliance, so the build reaches internal
+# testers with nothing to do on the website. --external also submits it for Beta App Review behind the Public group's link;
+# --notes FILE is what to test, a "zh-Hans:" and an "en-US:" paragraph.
 #
 # The build number is CURRENT_PROJECT_VERSION in project.yml, and App Store Connect refuses one it has seen: raise it first.
 # The archive and its logs are in .build/release/ios/.
@@ -13,6 +17,15 @@ cd "$ROOT"
 : "${ASC_KEY_PATH:?set to the .p8 of an App Store Connect API key}" "${ASC_KEY_ID:?set to its key ID}"
 : "${ASC_ISSUER_ID:?set to its issuer ID}"
 TEAM="${DEVELOPMENT_TEAM:-69SRA4N9BH}"
+AFTER=()
+while (( $# )); do
+    case "$1" in
+        --external) AFTER+=(--external) ;;
+        --notes) AFTER+=(--notes "$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"); shift ;;
+        *) echo "usage: $0 [--external] [--notes FILE]" >&2; exit 2 ;;
+    esac
+    shift
+done
 OUT=".build/release/ios"
 rm -rf "$OUT"
 mkdir -p "$OUT"
@@ -52,4 +65,5 @@ if ! xcodebuild -exportArchive -archivePath "$OUT/NyaiOS.xcarchive" -exportOptio
     echo "Upload failed: $OUT/upload.log" >&2
     exit 1
 fi
-echo "Uploaded. App Store Connect processes it for a few minutes before TestFlight shows it."
+echo "Uploaded."
+python3 -I "$ROOT/scripts/testflight.py" "$(plist CFBundleVersion)" ${AFTER[@]+"${AFTER[@]}"}
