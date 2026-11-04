@@ -86,9 +86,11 @@ targets:
       properties:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        # No ITSAppUsesNonExemptEncryption. SSH through the app's own OpenSSL and libssh2 is standard encryption, outside the
-        # French store: App Store Connect takes no declaration for that, so there is no compliance code, and an upload that says
-        # YES without one is refused (ITMS-90592). Each build is answered in App Store Connect instead.
+        # Export compliance, the Account Holder's answer for every build so far, given in App Store Connect: no non-exempt
+        # encryption (SSH through the app's own OpenSSL and libssh2, standard algorithms, not on the French store). Written here,
+        # App Store Connect stops asking for each build. YES would need a compliance code, which App Store Connect gives only for
+        # proprietary algorithms or the French store; YES without one is refused at upload (ITMS-90592).
+        ITSAppUsesNonExemptEncryption: false
         CFBundleURLTypes:
           - CFBundleURLName: moe.lyn.nyaterminal.link
             CFBundleURLSchemes: [nyaterminal]

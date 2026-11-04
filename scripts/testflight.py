@@ -1,10 +1,10 @@
-"""After an upload: waits for App Store Connect to process the build, answers its export compliance, sets what to test, and with
---external puts it in the Public group and submits it for Beta App Review. Called by scripts/release-ios.sh; standard library only.
+"""After an upload: waits for App Store Connect to process the build, checks it carries its export compliance answer, sets what to
+test, and with --external puts it in the Public group and submits it for Beta App Review. Called by scripts/release-ios.sh;
+standard library only.
 
     ASC_KEY_PATH=… ASC_KEY_ID=… ASC_ISSUER_ID=… python3 -I scripts/testflight.py BUILD_NUMBER [--external] [--notes FILE]
 
-Export compliance: the app's SSH is standard encryption, through its own OpenSSL and libssh2, and it is not on the French store.
-App Store Connect takes no declaration for that and so gives no code for the Info.plist; each build is answered here instead.
+Export compliance is answered by the Info.plist's ITSAppUsesNonExemptEncryption (project.yml), so App Store Connect does not ask.
 FILE holds what to test, a "zh-Hans:" and an "en-US:" paragraph.
 """
 import base64
@@ -118,15 +118,12 @@ def main():
     if not build:
         sys.exit("build processing timed out")
 
+    # The Info.plist answers it (ITSAppUsesNonExemptEncryption). A build without that answer waits for the Account Holder in
+    # App Store Connect: an answer of YES through the API is not taken without a declaration, and none is made for this app.
     answered = get(f"/v1/builds/{build}?fields[builds]=usesNonExemptEncryption")["attributes"]["usesNonExemptEncryption"]
     if answered is None:
-        status, result = call("PATCH", f"/v1/builds/{build}", {"data": {
-            "type": "builds", "id": build, "attributes": {"usesNonExemptEncryption": True}}})
-        if status >= 300:
-            sys.exit(f"export compliance: {status} {detail(result)}")
-        log("export compliance answered: standard encryption, not on the French store")
-    else:
-        log("export compliance already answered:", "uses" if answered else "no", "non-exempt encryption")
+        sys.exit("export compliance is unanswered: the Info.plist lacks ITSAppUsesNonExemptEncryption; answer it in App Store Connect")
+    log("export compliance:", "uses" if answered else "no", "non-exempt encryption")
 
     texts = notes(notes_file)
     for item in get(f"/v1/builds/{build}/betaBuildLocalizations"):

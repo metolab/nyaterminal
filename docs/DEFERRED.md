@@ -309,16 +309,16 @@ notarized and installed in /Applications the same day through `scripts/release-m
    `xcrun cktool save-token --type management --method file`. Production can be changed from the CloudKit Console only (Deploy
    Schema Changes…), and a signed Release build talks to Production only: with no schema there every save fails. A change to
    the record types is a change to the file, imported and deployed before the build that uses it ships. Production only adds.
-3. App Store Connect: the app (Nya Terminal, `moe.lyn.nyaterminal`, id 6830545849) exists. Export compliance, for each build:
-   standard encryption algorithms (SSH through the app's own OpenSSL and libssh2), not proprietary, not on the French store. That
-   answer takes no declaration and so gives no compliance code, which is why the Info.plist has no `ITSAppUsesNonExemptEncryption`:
-   YES without a code is refused at upload (ITMS-90592). `scripts/testflight.py`, run by `release-ios.sh`, answers each build
-   through the API, so nothing is clicked on the website; App Store Connect then records the build as using no non-exempt
-   encryption, its name for the case that needs no documents. Selling in France needs the French declaration first. App Privacy: no
-   data collected, no tracking; what syncs goes to the person's own iCloud.
+3. App Store Connect: the app (Nya Terminal, `moe.lyn.nyaterminal`, id 6830545849) exists. Export compliance: the Account
+   Holder answered no non-exempt encryption for builds 1 to 3 in App Store Connect (SSH through the app's own OpenSSL and
+   libssh2, standard algorithms, not on the French store), and from build 4 the Info.plist says so
+   (`ITSAppUsesNonExemptEncryption` NO), so App Store Connect stops asking. YES needs a compliance code, which App Store Connect
+   gives only for proprietary algorithms or the French store; YES without one is refused at upload (ITMS-90592), and an answer
+   of YES through the API is not taken without a declaration. Selling in France needs the French declaration first. App
+   Privacy: no data collected, no tracking; what syncs goes to the person's own iCloud.
 4. Raise `CURRENT_PROJECT_VERSION` for every upload, and `MARKETING_VERSION` for every release.
 5. iOS: `scripts/release-ios.sh [--external] [--notes FILE]` with an App Store Connect API key (Admin) in `ASC_KEY_PATH`,
-   `ASC_KEY_ID`, `ASC_ISSUER_ID` archives, signs in the cloud, uploads, waits for processing and answers export compliance;
+   `ASC_KEY_ID`, `ASC_ISSUER_ID` archives, signs in the cloud, uploads, waits for processing and checks the build carries its export compliance answer;
    `--external` also submits for Beta App Review (refused while another build of the version is in review). Xcode turns `aps-environment` to production on export. TestFlight groups: Internal
    (the account's own people, no review) and Public (a public link, after Beta App Review). In the
    upload's email or the build's page, look for ITMS-91053 (a required-reason API missing from the privacy manifest) and add
