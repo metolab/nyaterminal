@@ -779,7 +779,7 @@ comes from one `pane.scroll_changed` subscription per attach, which costs a sock
 
 **Dark text on a dark background, the note from M0.** Found from cursor-agent's real frames on `lyn`: its composer is drawn with `0;39;48;2;21;21;21`, the *default* foreground on a hard-coded `#151515`. It assumes the
 terminal's foreground is light. `terminal session control` has no way to tell the server this client's colors (its handshake passes none), so the application cannot learn the theme, and with a light theme the default foreground is dark. The client cannot
-change what the application sends, so the fix is on this side: `minimum-contrast = 3` in both palettes, which makes libghostty lighten or darken a cell's foreground when it is too close to that cell's background. `docs/screenshots/lyn-cursor-agent-composer-*.png` are the real thing, in both. The same setting catches
+change what the application sends, so the fix is on this side: `minimum-contrast = 3` in both palettes, which makes libghostty lighten or darken a cell's foreground when it is too close to that cell's background. `lyn-cursor-agent-composer-*.png`, from `scripts/ui-test-mac.sh --screenshots` into `docs/screenshots/` (not committed), show the real thing, in both. The same setting catches
 any application with such an assumption, and apps that use ANSI white on a light theme.
 
 The default palette's light side also had ANSI 7 and 15 equal to its background, so the palettes are this app's own (`TerminalPalette`). Light and dark follow the system through `TerminalController.setColorScheme`, which the views call themselves.

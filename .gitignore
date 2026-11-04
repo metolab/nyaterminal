@@ -8,3 +8,5 @@ Vendor/artifacts/
 .DS_Store
 .claude/scheduled_tasks.lock
 .claude/settings.local.json
+# Screenshots from scripts/ui-test-*.sh --screenshots: generated, never committed.
+docs/screenshots/

@@ -109,7 +109,7 @@ The `terminal` scenario sends real key and mouse events through `NSApp.sendEvent
 
 ## 3. Real macOS screenshots
 
-`screencapture` needs Screen Recording permission (TCC). The Mac screenshots in `docs/screenshots/` are rendered
+`screencapture` needs Screen Recording permission (TCC). The Mac screenshots in `docs/screenshots/` (written by `--screenshots` runs, not committed) are rendered
 inside the app with `cacheDisplay`, plus libghostty's surfaces read from their `IOSurface`, which is in-process and asks nothing. `cacheDisplay` cannot draw backdrop materials: **the glass sidebar comes out blank
 and glass toolbar buttons come out as blocks, in the images only**. A view dump showed the sidebar's rows
 present, but **how the Mac sidebar looks has never been seen**, including its match with herdrm's style.
