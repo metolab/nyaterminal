@@ -299,17 +299,22 @@ test Apple ID, or in builds signed for development but configured Release.
 ## 17. Before TestFlight and a release
 
 What the repository now carries: the version from `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` (`project.yml`, one place
-for both apps), `ITSAppUsesNonExemptEncryption` on iOS, a privacy manifest in both apps, the open source notices in Settings ›
-About, and the hardened runtime on the Mac. None of this has been through App Store Connect or the notary service. In order:
+for both apps), a privacy manifest in both apps, the open source notices in Settings › About, and the hardened runtime on the
+Mac. iOS 0.1.0 (1) went to TestFlight on 2026-11-04 through `scripts/release-ios.sh`; the Mac has not been through the notary
+service. In order:
 
 1. Sections 1 and 16 first: the Keychain and iCloud have never run in a signed build.
 2. CloudKit Console: deploy the Development schema to Production. A TestFlight or App Store build talks to Production only, and
    with no schema there every save fails.
-3. App Store Connect: create the app for `moe.lyn.nyaterminal`. Export compliance: the app uses standard encryption algorithms
-   (SSH through its own OpenSSL and libssh2), not only Apple's. App Privacy: no data collected, no tracking; what syncs goes to the
-   person's own iCloud.
+3. App Store Connect: the app (Nya Terminal, `moe.lyn.nyaterminal`, id 6830545849) exists. Export compliance, for each build:
+   standard encryption algorithms (SSH through the app's own OpenSSL and libssh2), not proprietary, not on the French store. That
+   answer takes no declaration and so gives no compliance code, which is why the Info.plist has no `ITSAppUsesNonExemptEncryption`:
+   YES without a code is refused at upload (ITMS-90592). Selling in France needs the French declaration first. App Privacy: no
+   data collected, no tracking; what syncs goes to the person's own iCloud.
 4. Raise `CURRENT_PROJECT_VERSION` for every upload, and `MARKETING_VERSION` for every release.
-5. iOS: Product › Archive, Distribute App › App Store Connect. Xcode turns `aps-environment` to production on export. In the
+5. iOS: `scripts/release-ios.sh` with an App Store Connect API key (Admin) in `ASC_KEY_PATH`, `ASC_KEY_ID`, `ASC_ISSUER_ID`
+   archives, signs in the cloud and uploads. Xcode turns `aps-environment` to production on export. TestFlight groups: Internal
+   (the account's own people, no review) and Public (a public link, after Beta App Review). In the
    upload's email or the build's page, look for ITMS-91053 (a required-reason API missing from the privacy manifest) and add
    what it names to `Apps/Shared/PrivacyInfo.xcprivacy`.
 6. Mac: Product › Archive, Distribute App › Direct Distribution (Developer ID, notarized). Check the exported app's
