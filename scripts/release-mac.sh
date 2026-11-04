@@ -95,6 +95,10 @@ plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$APP/Contents/Info.plist"; }
 VERSION="$(plist CFBundleShortVersionString)"
 BUILD="$(plist CFBundleVersion)"
 NAME="nyaterminal-$VERSION-$BUILD"
+# Kept where Xcode's Organizer looks, for symbolicating a crash report from this build: .build/release is emptied by the next run.
+KEEP="$HOME/Library/Developer/Xcode/Archives/$(date +%Y-%m-%d)"
+mkdir -p "$KEEP"
+ditto "$OUT/NyaMac.xcarchive" "$KEEP/$NAME-mac.xcarchive"
 
 echo "Checking the signature and entitlements of $VERSION ($BUILD)…"
 codesign --verify --deep --strict "$APP" || fail "the signature does not verify"

@@ -3,8 +3,8 @@
 A native iOS and macOS client for [herdr](https://github.com/herdrdev/herdr). One window, many machines, each running its own herdr
 server, reached over SSH with libssh2. A Mac also has a Local machine, for the herdr on that Mac.
 
-The design is in `docs/ARCHITECTURE.md`, how it is tested in `docs/TESTING.md`, and what a person still has to verify by hand in
-`docs/DEFERRED.md`.
+The design is in `docs/ARCHITECTURE.md`, how it is tested in `docs/TESTING.md`, how a build is released in `docs/RELEASING.md`, and
+what a person still has to verify by hand in `docs/DEFERRED.md`.
 
 ## What you need
 

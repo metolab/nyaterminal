@@ -298,6 +298,8 @@ test Apple ID, or in builds signed for development but configured Release.
 
 ## 17. Before TestFlight and a release
 
+The procedure for each release is `docs/RELEASING.md`; this is what is still to check by hand.
+
 What the repository now carries: the version from `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` (`project.yml`, one place
 for both apps), a privacy manifest in both apps, the open source notices in Settings › About, and the hardened runtime on the
 Mac. iOS 0.1.0 (1) went to TestFlight on 2026-11-04 through `scripts/release-ios.sh`, and the Mac's 0.1.0 (1) was signed,

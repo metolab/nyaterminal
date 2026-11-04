@@ -66,4 +66,8 @@ if ! xcodebuild -exportArchive -archivePath "$OUT/NyaiOS.xcarchive" -exportOptio
     exit 1
 fi
 echo "Uploaded."
+# Kept where Xcode's Organizer looks, for its symbols: .build/release is emptied by the next run.
+KEEP="$HOME/Library/Developer/Xcode/Archives/$(date +%Y-%m-%d)"
+mkdir -p "$KEEP"
+ditto "$OUT/NyaiOS.xcarchive" "$KEEP/nyaterminal-$(plist CFBundleShortVersionString)-$(plist CFBundleVersion)-ios.xcarchive"
 python3 -I "$ROOT/scripts/testflight.py" "$(plist CFBundleVersion)" ${AFTER[@]+"${AFTER[@]}"}
