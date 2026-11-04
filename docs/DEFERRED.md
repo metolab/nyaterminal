@@ -326,7 +326,8 @@ notarized and installed in /Applications the same day through `scripts/release-m
    API key may not use the cloud-managed one, so automatic signing does not work here. The script checks the signature, the
    hardened runtime, the entitlements (`icloud-container-environment` `Production`, `aps-environment` `production`, the
    container, the key-value store, the Keychain group) and the profile, notarizes and staples the app and then the signed disk
-   image, and asks Gatekeeper and `syspolicy_check`. What it hands out is `.build/release/mac/nyaterminal-<version>-<build>.dmg`.
+   image, and asks Gatekeeper and `syspolicy_check`. What it hands out is `.build/release/mac/nyaterminal-<version>-<build>.dmg`;
+   `scripts/install-mac.sh` puts the app from that disk image in /Applications (`--install` does it at the end).
    Run it on a Mac that has never seen a Debug build: it
    opens with no Gatekeeper warning, the Local machine starts herdr under the hardened runtime, iCloud reaches the
    Production container, and Keychain items survive an update to a newer build.

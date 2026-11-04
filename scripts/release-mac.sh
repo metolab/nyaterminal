@@ -159,17 +159,6 @@ if command -v syspolicy_check > /dev/null; then
 fi
 
 if (( INSTALL )); then
-    echo "Installing from the disk image…"
-    if pgrep -f "^/Applications/nyaterminal.app/Contents/MacOS/nyaterminal" > /dev/null; then
-        fail "nyaterminal is running from /Applications: quit it, then install with --install again"
-    fi
-    MOUNT="$(mktemp -d)"
-    hdiutil attach -quiet -nobrowse -readonly -mountpoint "$MOUNT" "$OUT/$NAME.dmg"
-    rm -rf /Applications/nyaterminal.app
-    ditto "$MOUNT/nyaterminal.app" /Applications/nyaterminal.app
-    hdiutil detach -quiet "$MOUNT"
-    rmdir "$MOUNT"
-    spctl --assess --type execute /Applications/nyaterminal.app || fail "Gatekeeper refuses the installed app"
-    echo "Installed /Applications/nyaterminal.app"
+    "$ROOT/scripts/install-mac.sh" "$OUT/$NAME.dmg"
 fi
 echo "Done: $OUT/$NAME.dmg and $OUT/$NAME.zip"
