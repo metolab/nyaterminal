@@ -38,17 +38,20 @@ struct NyaMacApp: App {
                 Button(L10n.text("menu.toggleSidebar")) { graph.sidebarShown.toggle() }
                     .keyboardShortcut("s", modifiers: [.control, .command])
             }
+            SettingsCommand()
             NyaCommands(actions: graph.commands, state: menuState)
             WorkspaceMenus(model: graph.workspace, state: graph.workspaceMenuState)
             TerminalMenus(hub: graph.terminals)
         }
 
-        Settings {
+        // A window of its own, as System Settings is, not the `Settings` scene: that scene's toolbar is a preferences window's, which
+        // ignores `windowToolbarStyle`, centres the title and puts any item on a row under it, so a back button came out as a tall
+        // capsule there, and the sidebar's glass started under the taller toolbar, away from the traffic lights. The app menu's
+        // Settings… opens it, see `SettingsCommand`.
+        Window(L10n.text("settings.window"), id: SettingsWindow.id) {
             SettingsRootView(graph: graph)
         }
-        // System Settings' toolbar: the title and any back button on one line of a fixed height. The Settings scene's own style
-        // centres items under the title, as tabs, so a page that had one, or a pushed page's back button, made the toolbar taller
-        // and moved the sidebar.
+        // System Settings' toolbar: the traffic lights over the sidebar, and the page's title with any back button on one line beside.
         .windowToolbarStyle(.unified)
         // A size a person sets, from the content's minimum, rather than the content's ideal: that differs from page to page, and the
         // window grew and shrank under the sidebar as a person went through them.
@@ -67,7 +70,7 @@ struct NyaMacApp: App {
 struct MainWindow: View {
     let graph: AppGraph
     let menuState: MenuState
-    @Environment(\.openSettings) private var openSettings
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         AppRootView(graph: graph)
@@ -75,7 +78,7 @@ struct MainWindow: View {
             .onChange(of: graph.commands.hasSelectedHost, initial: true) { menuState.hasSelectedHost = $1 }
             .onChange(of: graph.commands.hasSelectedKey, initial: true) { menuState.hasSelectedKey = $1 }
             // Hosts and keys are kept in Settings, which is a window of its own here.
-            .onChange(of: graph.settingsRequests) { openSettings() }
+            .onChange(of: graph.settingsRequests) { openWindow(id: SettingsWindow.id) }
             // CloudKit's pushes tell the sync engine that another device changed something. It handles them itself.
             .onChange(of: graph.cloud.wantsPushes, initial: true) { _, wants in
                 if wants { NSApplication.shared.registerForRemoteNotifications() }
@@ -83,6 +86,23 @@ struct MainWindow: View {
             .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
                 graph.connectivityMayHaveChanged()
             }
+    }
+}
+
+enum SettingsWindow {
+    static let id = "settings"
+}
+
+/// The app menu's Settings… (⌘,), which the `Settings` scene would add itself, for Settings' own window.
+struct SettingsCommand: Commands {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button(L10n.text("menu.settings")) { openWindow(id: SettingsWindow.id) }
+                .accessibilityIdentifier("menu.settings")
+                .keyboardShortcut(",")
+        }
     }
 }
 

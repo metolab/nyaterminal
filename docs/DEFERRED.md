@@ -293,7 +293,10 @@ test Apple ID, or in builds signed for development but configured Release.
 9. Change the sidebar style on one: the other follows.
 10. Quit the phone app, change something on the Mac, open the phone app: it is there on foreground.
 11. Sign out of iCloud on the phone: Settings says to sign in, and the machines stay.
-12. Unsigned Mac Debug build from `scripts/check.sh`: Settings says iCloud is not available in this build, and the app does
+12. Drag a machine up or down in the Mac's sidebar: the insertion line shows and it lands there, and the phone has the same
+    order on its next sync. Keep one machine only on the Mac, between two synced ones: after moves on the phone it stays
+    where it was put on the Mac. A scripted run moves machines through the sidebar's model, not with the pointer.
+13. Unsigned Mac Debug build from `scripts/check.sh`: Settings says iCloud is not available in this build, and the app does
     not stop when it starts.
 
 ## 17. Before TestFlight and a release

@@ -3,6 +3,15 @@ import Foundation
 import HostCatalog
 import Testing
 
+/// Hosts as they were given: the catalog gives each a position, which a test that made them did not.
+func unplaced(_ hosts: [Domain.Host]) -> [Domain.Host] {
+    hosts.map { host in
+        var host = host
+        host.position = nil
+        return host
+    }
+}
+
 @Suite(.timeLimit(.minutes(1))) @MainActor struct CatalogTests {
     private let temporary = TemporaryDirectory("nya-catalog")
     private var directory: URL { temporary.url }
@@ -57,7 +66,7 @@ import Testing
         let original = host()
         try await first.upsert(original)
         let second = await loaded()
-        #expect(second.hosts == [original])
+        #expect(unplaced(second.hosts) == [original])
     }
 
     @Test func fileIsPrivateVersionedAndHoldsNoSecretValues() async throws {
@@ -81,7 +90,7 @@ import Testing
         try await catalog.upsert(first)
         #expect(catalog.hosts.map(\.name) == ["renamed", "b"])
         try await catalog.delete(id: first.id)
-        #expect(await loaded().hosts == [second])
+        #expect(unplaced(await loaded().hosts) == [second])
     }
 
     @Test func moveReorders() async throws {
@@ -109,14 +118,14 @@ import Testing
         // The main file now holds two hosts, and the backup the one before.
         try write("{ not json")
         let recovered = await loaded()
-        #expect(recovered.hosts == [good])
+        #expect(unplaced(recovered.hosts) == [good])
         let recovery = try #require(recovered.recovery)
         #expect(recovery.kind == .restoredFromBackup)
         #expect(try String(contentsOf: recovery.preservedFile, encoding: .utf8) == "{ not json")
         // Written back clean, so the next launch has nothing to report and the copy stays.
         let again = await loaded()
         #expect(again.recovery == nil)
-        #expect(again.hosts == [good])
+        #expect(unplaced(again.hosts) == [good])
         #expect(try corruptFiles().count == 1)
         #expect(await again.hasPreservedFiles())
     }
@@ -144,7 +153,7 @@ import Testing
         entries.append(copy)
         document["hosts"] = entries
         try JSONSerialization.data(withJSONObject: document).write(to: main)
-        #expect(await loaded().hosts == [first])
+        #expect(unplaced(await loaded().hosts) == [first])
     }
 
     @Test func oneBadEntryKeepsTheOthers() async throws {
@@ -158,7 +167,7 @@ import Testing
         document["hosts"] = entries
         try JSONSerialization.data(withJSONObject: document).write(to: main)
         let recovered = await loaded()
-        #expect(recovered.hosts == [good])
+        #expect(unplaced(recovered.hosts) == [good])
         #expect(recovered.recovery?.kind == .droppedEntries(count: 1))
         let preserved = try #require(recovered.recovery?.preservedFile)
         #expect(try String(contentsOf: preserved, encoding: .utf8).contains("no id"))
@@ -208,7 +217,7 @@ import Testing
             },
         ])
         let catalog = await loaded(schema: schema)
-        #expect(catalog.hosts == [original])
+        #expect(unplaced(catalog.hosts) == [original])
         #expect(catalog.recovery == nil)
         try await catalog.upsert(host("second"))
         let saved = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: main)) as? [String: Any])
@@ -228,7 +237,7 @@ import Testing
         #expect(await iterator.next() == [])
         let original = host()
         try await catalog.upsert(original)
-        #expect(await iterator.next() == [original])
+        #expect(await iterator.next().map(unplaced) == [original])
     }
 }
 

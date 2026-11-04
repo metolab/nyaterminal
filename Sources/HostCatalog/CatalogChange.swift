@@ -20,7 +20,7 @@ public struct HostChange: Hashable, Sendable {
     public var id: MachineID? { new?.id ?? old?.id }
 }
 
-/// What one write did to the list. A reorder alone changes no host, and is not reported.
+/// What one write did to the list. A move changes the position of the hosts moved, and only theirs.
 public struct CatalogChange: Hashable, Sendable {
     public let origin: ChangeOrigin
     public let hosts: [HostChange]

@@ -41,6 +41,12 @@ public struct WorkspaceSidebarSections: View {
                 if model.isExpanded(machine.machine) { workspaceRows(of: machine) }
             }
         }
+        // A machine is dragged up or down by its row, as a Mac's source list moves a row, and the order goes to the other devices
+        // with the machine (`SortKey`). A Mac's only: on iOS a machine's workspaces are rows of the same list, which a move would
+        // take apart, and Settings' list has its own.
+        .onMove(perform: PlatformTraits.isMac ? { source, destination in
+            Task { await model.moveMachines(fromOffsets: source, toOffset: destination) }
+        } : nil)
     }
 
     private func expansion(of machine: MachineID) -> Binding<Bool> {

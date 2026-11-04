@@ -12,6 +12,12 @@ struct SidebarLook: Equatable {
 
     var body: Font { font == .monospaced ? .body.monospaced() : .body }
     var detail: Font { font == .monospaced ? .callout.monospaced() : .callout }
+    /// A workspace's second line: a size down on a Mac, where the two lines of a row are close, as Mail's are. A finger's rows keep
+    /// theirs.
+    var workspaceDetail: Font {
+        guard PlatformTraits.isMac else { return detail }
+        return font == .monospaced ? .subheadline.monospaced() : .subheadline
+    }
 }
 
 /// A workspace's state at the start of its row, in the style chosen. Always the same width, so that names line up.
@@ -133,6 +139,7 @@ struct MachineRow: View {
             .accessibilityValue(Text(verbatim: machine.stateLine))
             .accessibilityAddTraits(.isButton)
             .accessibilityIdentifier("machines.row.\(machine.name)")
+            .nyaRecordsFrame("machines.row.\(machine.name)")
         }
         .nyaSidebarRow(isSelected: isSelected) { model.open(machine: machine.machine) }
         .contextMenu { MachineMenuItems(machine: machine, model: model) }
@@ -157,10 +164,13 @@ struct MachineRow: View {
     }
 }
 
-/// The same room above and below every row, whatever its lines, so that a one-line row and a two-line one sit evenly.
+/// The same room above and below every row, whatever its lines, so that a one-line row and a two-line one sit evenly. A Mac's source
+/// list already puts 4 points above and below each row, and a workspace's two lines sit closer there: 41 points a row was too tall.
 enum SidebarSpacing {
     static let machine: CGFloat = 1
-    static let workspace: CGFloat = 1
+    static let workspace: CGFloat = PlatformTraits.isMac ? 0 : 1
+    /// Between a workspace's name and its second line.
+    static let workspaceLines: CGFloat = PlatformTraits.isMac ? -2 : 0
 }
 
 /// A workspace: its state and name, semibold while it is the one shown, and the chosen second line under the name, in the accent
@@ -179,7 +189,7 @@ struct WorkspaceRow: View {
 
     var body: some View {
         let detail = model.detail(line, of: workspace, on: machine)
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: SidebarSpacing.workspaceLines) {
             HStack(spacing: 0) {
                 WorkspaceStatusIndicator(status: workspace.agentStatus, style: look.status)
                 Text(verbatim: workspace.label)
@@ -188,7 +198,7 @@ struct WorkspaceRow: View {
             }
             if let detail {
                 Text(verbatim: detail)
-                    .font(look.detail)
+                    .font(look.workspaceDetail)
                     .foregroundStyle(isShown ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -205,6 +215,7 @@ struct WorkspaceRow: View {
             .joined(separator: ", ")))
         .accessibilityAddTraits(.isButton)
         .accessibilityIdentifier("workspaces.row.\(workspace.label)")
+        .nyaRecordsFrame("sidebar.workspace.\(workspace.label)")
         .contextMenu { WorkspaceMenuItems(workspace: workspace, machine: machine, model: model) }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             DestructiveSwipeButton(L10n.text("action.close"), identifier: "workspaces.swipe.close") {

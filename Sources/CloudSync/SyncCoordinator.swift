@@ -59,6 +59,12 @@ public actor SyncCoordinator: CloudTransportDelegate {
         followers.append(Task { [weak self] in
             for await account in accounts { await self?.localSecretChange(account) }
         })
+        // Positions the load gave a list from before them, which happened before this was listening.
+        let placed = Set(await catalog.takePlacedAtLoad())
+        if !placed.isEmpty {
+            let synced = await catalog.hosts.filter { placed.contains($0.id) && $0.syncsToCloud }
+            await enqueue(saves: synced.map { .machine($0.id) }, deletions: [])
+        }
     }
 
     /// Sync is on: hands the transport what waited, everything on a first sync, and syncs.

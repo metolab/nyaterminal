@@ -130,6 +130,54 @@ extension AutomationRun {
         try require(graph.workspace.fleet.onlineCount == 2, "two online while two are not")
     }
 
+    /// A workspace's row in the sidebar, with its name and its directory under it, no taller than it has to be: measured from the
+    /// machine's row above it to its own, which is the list's row and not only what is in it.
+    private func sidebarRowsAreCompact() async throws {
+        let machineID = try unwrap(graph.workspace.position?.machine.machine, "the machine shown")
+        var host = try unwrap(graph.catalog.host(id: machineID), "its host")
+        let line = host.sidebarDetail
+        host.sidebarDetail = .path
+        try await graph.catalog.upsert(host)
+        try await wait("alpha's second line") {
+            guard let machine = self.graph.workspace.position?.machine,
+                  let workspace = machine.session?.workspaces.first(where: { $0.label == "alpha" })
+            else { return false }
+            return self.graph.workspace.detail(.path, of: workspace, on: machine) != nil
+        }
+        try await settle()
+        let frames = graph.frameRecorder.frames
+        let row = try unwrap(frames["sidebar.workspace.alpha"], "alpha's row in the sidebar")
+        let machine = try unwrap(frames["machines.row.\(host.name)"], "the machine's row")
+        let pitch = abs(row.midY - machine.midY)
+        host.sidebarDetail = line
+        try await graph.catalog.upsert(host)
+        try require(pitch <= Self.workspaceRowPitch, "a workspace's row is compact (\(pitch) points from the machine's,"
+            + " its content \(row.height), the machine's \(machine.height))")
+    }
+
+    /// Half the machine's row and half the workspace's: 33.5 when a two-line row was 41 points, and 31 or less once it is flatter.
+    static let workspaceRowPitch: CGFloat = 31.5
+
+    /// A drag in the sidebar, as the list hands it over: the last machine to the top, and back. The catalog and the sidebar follow,
+    /// and only the moved machine's position changes.
+    private func machinesMoveInTheSidebar() async throws {
+        let before = graph.catalog.hosts
+        let last = try unwrap(before.last, "a machine to move")
+        await graph.workspace.moveMachines(fromOffsets: IndexSet(integer: before.count - 1), toOffset: 0)
+        try await waitFor("the moved machine is first in the sidebar") {
+            self.graph.workspace.fleet.machines.first?.machine == last.id
+        }
+        let after = graph.catalog.hosts
+        try require(after.map(\.id) == [last.id] + before.dropLast().map(\.id), "the others keep their order")
+        try require(
+            zip(before.dropLast(), after.dropFirst()).allSatisfy { $0.position == $1.position },
+            "only the moved machine's position changed"
+        )
+        await graph.workspace.moveMachines(fromOffsets: IndexSet(integer: 0), toOffset: after.count)
+        try await waitFor("and back at the end") { self.graph.workspace.fleet.machines.last?.machine == last.id }
+        try require(graph.catalog.hosts.map(\.id) == before.map(\.id), "the order is as it was")
+    }
+
     private func createAndName(on id: MachineID) async throws -> WorkspaceID {
         graph.selection.route = .machine(id)
         try await settle()
@@ -142,6 +190,8 @@ extension AutomationRun {
         await entry.confirm()
         let workspace = try unwrap(graph.workspace.position?.workspace, "the new workspace")
         try require(workspace.label == "alpha", "the new workspace is selected")
+        try await sidebarRowsAreCompact()
+        try await machinesMoveInTheSidebar()
         try await oneLowHeaderAboveTheTerminal()
         try await press("Rename Tab…")
         try await wait("the rename sheet") { self.graph.workspace.nameEntry != nil }

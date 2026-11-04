@@ -213,7 +213,8 @@ NYA_E2E_HOST=... NYA_E2E_USER=root NYA_E2E_KEY_PATH=~/.ssh/lynkey scripts/run-te
 **Settings on a Mac.** Scenario `settings` (`NYA_UI_ONLY=settings`) goes through every page of the Settings window, a machine's and a
 key's page and back, and measures from the frames the controls report, as its glass does not render in a scripted screenshot: the
 sidebar stays where it is and the window keeps its size whatever the page, the add controls under the lists are at their full size, and
-About has the icon and the logo. A toolbar item on the list pages alone, and a pushed page's back button, each once made the sidebar move.
+About has the icon and the name. A toolbar item on the list pages alone, and a pushed page's back button, each once made the sidebar move, under
+the `Settings` scene's preferences toolbar, which is why Settings is a `Window` of its own now.
 
 **Files and pastes in the apps.** `scripts/ui-test-mac.sh` has scenarios `files` and `paste`, and `scripts/ui-test-ios.sh` has stages `files` and `paste`. `NYA_UI_ONLY=files` or `paste` runs that one after the first run's setup, in either script.
 

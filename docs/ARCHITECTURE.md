@@ -1429,6 +1429,12 @@ is what is current.
   a deletion from iCloud does not forget one that a machine only on this device still needs. One that arrives is trusted
   as it comes, a changed one too, with no prompt on this device: the prompt was on the device that accepted it. So the
   iCloud account is part of what host keys rest on, as it is for the secrets it holds.
+- **The order of machines is a position in each machine's record** (`SortKey`, fractional indexing). A move gives the moved
+  machine a key between its new neighbours' and changes nothing else, so it syncs as an edit of that machine, and the later
+  edit wins as for any other. A key is a place in an order every device shares, not "after that machine", so a machine only on
+  one device, or not yet on another, leaves the others in the same order everywhere; equal keys go by id. An edit never
+  changes a position (`HostCatalog.upsert`), a record from a version before positions keeps this device's, and a list from
+  before them gets keys at load, which the sync sends when it starts (`takePlacedAtLoad`).
 - **Account changes keep what is on the device.** Signing in or switching uploads it all to the account; signing out stops.
   A zone deleted on the server (from settings, or an encryption reset) is made again and everything goes up again: to take
   machines out of iCloud, turn sync off first.

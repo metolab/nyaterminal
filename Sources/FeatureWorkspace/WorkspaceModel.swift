@@ -10,10 +10,16 @@ import Observation
 public struct WorkspaceDependencies: Sendable {
     public let fleet: any FleetControlling
     public let selection: SelectionStore
+    /// Puts machines before another, or at the end: the host list's order, which the fleet follows. See `HostCatalog.move`.
+    public let moveMachines: @MainActor @Sendable ([MachineID], MachineID?) async -> Void
 
-    public init(fleet: any FleetControlling, selection: SelectionStore) {
+    public init(
+        fleet: any FleetControlling, selection: SelectionStore,
+        moveMachines: @escaping @MainActor @Sendable ([MachineID], MachineID?) async -> Void = { _, _ in }
+    ) {
         self.fleet = fleet
         self.selection = selection
+        self.moveMachines = moveMachines
     }
 }
 
@@ -287,6 +293,12 @@ public final class WorkspaceModel {
     public func split(_ pane: PaneID, _ direction: SplitDirection, on machine: MachineID) async {
         guard let outcome = await run(.splitPane(pane, direction), on: machine) else { return }
         if let tab = outcome.tab, let created = outcome.pane { selectedPanes[tab] = created }
+    }
+
+    /// A drag in the sidebar, by the offsets of the fleet's machines.
+    public func moveMachines(fromOffsets source: IndexSet, toOffset destination: Int) async {
+        let move = ListMove.resolve(source, toOffset: destination, in: fleet.machines.map(\.machine))
+        await dependencies.moveMachines(move.moved, move.before)
     }
 
     /// SwiftUI's offsets mean what herdr's `insert_index` means: a position before the item is taken out.

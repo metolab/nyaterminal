@@ -5,7 +5,7 @@ import Foundation
 extension AutomationRun {
     /// The sidebar stays where it is whichever page is beside it, a machine's own page included: a toolbar item on the list pages
     /// alone once made the toolbar taller there, so the sidebar moved, and squeezed the plus. Each page shows what it should: the
-    /// add controls at their full size under the lists, and the icon and logo on About.
+    /// add controls at their full size under the lists, and the icon and the name on About.
     func settingsScenario() async throws {
         graph.showSettings()
         try await wait("the Settings window") { self.graph.frameRecorder.frames["settings.row.machines"] != nil }
@@ -60,7 +60,7 @@ extension AutomationRun {
         let expected: [String] = switch page {
         case .machines: ["hosts.add"]
         case .keys: ["keys.add"]
-        case .about: ["about.icon", "about.logo"]
+        case .about: ["about.icon", "about.name"]
         default: []
         }
         for name in expected {

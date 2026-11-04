@@ -72,6 +72,9 @@ public struct Host: Hashable, Sendable, Codable, Identifiable {
     public var herdrPath: String?
     /// What this machine's workspaces say on their second line in the sidebar. `nil` follows the default in Settings.
     public var sidebarDetail: WorkspaceDetailLine?
+    /// Where it stands in the list, the same on every device that has it. The catalog gives one to a host that has none, and only a
+    /// move changes it: see `SortKey`. Shared, with the rest of a synced machine.
+    public var position: SortKey?
 
     /// Whether this is the Mac the app runs on. It has no address, user or proxy: those keep neutral values.
     public var isLocal: Bool { auth == .localAccount }
@@ -82,6 +85,16 @@ public struct Host: Hashable, Sendable, Codable, Identifiable {
         if case .password(let secretID) = auth { accounts.insert(secretID) }
         if let secretID = socks5?.passwordSecretID { accounts.insert(secretID) }
         return accounts
+    }
+
+    /// The list's order: by position, then by id, so that two hosts with the same key are in the same order everywhere.
+    public func sortsBefore(_ other: Host) -> Bool {
+        switch (position, other.position) {
+        case let (mine?, theirs?) where mine != theirs: mine < theirs
+        case (nil, _?): false
+        case (_?, nil): true
+        default: id.rawValue.uuidString < other.id.rawValue.uuidString
+        }
     }
 
     /// Whether iCloud holds this machine. A Local machine is this Mac's own, so it never leaves it.
@@ -130,7 +143,7 @@ public struct Host: Hashable, Sendable, Codable, Identifiable {
 
     private enum CodingKeys: String, CodingKey {
         case id, name, address, port, user, auth, herdrSession, socks5, keepalive, enabled, scope, herdrPath
-        case sidebarDetail
+        case sidebarDetail, position
     }
 
     /// Fields added after a host was saved fall back to their defaults, so old catalogs still load.
@@ -150,5 +163,7 @@ public struct Host: Hashable, Sendable, Codable, Identifiable {
         herdrPath = try container.decodeIfPresent(String.self, forKey: .herdrPath)
         // A choice a later version added is the default here, rather than a catalog that does not load.
         sidebarDetail = (try? container.decodeIfPresent(WorkspaceDetailLine.self, forKey: .sidebarDetail)) ?? nil
+        // One that is not a key is none: the catalog gives the host a new one.
+        position = (try? container.decodeIfPresent(SortKey.self, forKey: .position)) ?? nil
     }
 }

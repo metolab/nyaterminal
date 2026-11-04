@@ -22,6 +22,8 @@ import Testing
         var first = host("a")
         try await catalog.upsert(first)
         let added = try #require(await changes.next())
+        first = try #require(catalog.hosts.first)
+        #expect(first.position != nil, "placed at the end")
         #expect(added == CatalogChange(origin: .local, hosts: [HostChange(old: nil, new: first)]))
 
         let renamed = { var host = first; host.name = "b"; return host }()
@@ -35,19 +37,20 @@ import Testing
         #expect(deleted.hosts == [HostChange(old: first, new: nil)])
     }
 
-    @Test func aReorderOrAWriteThatChangesNothingIsNotReported() async throws {
+    @Test func aWriteThatChangesNothingIsNotReported() async throws {
         let catalog = await loaded()
         let (one, two) = (host("one"), host("two"))
         try await catalog.upsert(one)
         try await catalog.upsert(two)
-        var changes = catalog.changes().makeAsyncIterator()
         try await catalog.move(fromOffsets: IndexSet(integer: 1), toOffset: 0)
+        var changes = catalog.changes().makeAsyncIterator()
         try await catalog.upsert(one)
+        try await catalog.move(fromOffsets: IndexSet(integer: 0), toOffset: 1)
         var three = host("three")
         three.scope = .deviceOnly
         try await catalog.upsert(three)
         // The first change reported is the third write.
-        #expect(try #require(await changes.next()).hosts.map(\.new) == [three])
+        #expect(try #require(await changes.next()).hosts.map(\.new?.name) == ["three"])
         #expect(catalog.hosts.map(\.name) == ["two", "one", "three"])
     }
 

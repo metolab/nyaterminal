@@ -70,9 +70,9 @@ struct SettingsView: View {
     var body: some View {
         CompactWidthReader { isCompact in
             NavigationSplitView(columnVisibility: .constant(.all)) {
-                sidebar
+                sidebar.modifier(SettingsSidebarTint())
             } detail: {
-                detail.toolbar { backItem }
+                detail.toolbar { backItem }.tint(Palette.linkText)
             }
             // Where there is room for both columns the first page is shown, as in the Settings app. On the width as it settles, not
             // on appearing: an iPad's sheet first lays out compact, and Settings opened with nothing beside its list.
@@ -81,7 +81,6 @@ struct SettingsView: View {
             }
         }
         .modifier(SettingsWindowSize())
-        .tint(Palette.linkText)
         .hostsPresentations(model: graph.hosts, on: .settings)
         .keysPresentations(model: graph.keys)
         .onChange(of: graph.settings.route) { _, route in
@@ -131,8 +130,9 @@ struct SettingsView: View {
         }
     }
 
-    /// A Mac's back button, always there and greyed out on a list, as System Settings has it, from a machine's or a key's page to
-    /// its list. The toolbar keeps one height that way.
+    /// A Mac's back button, from a machine's or a key's page to its list, beside the page's title, as System Settings has it: always
+    /// there, and greyed out where there is nothing to go back to. A toolbar with an item is taller than one without, and the
+    /// sidebar's first row moved up on the pages that had it.
     @ToolbarContentBuilder private var backItem: some ToolbarContent {
         if PlatformTraits.isMac {
             ToolbarItem(placement: .navigation) {
@@ -141,10 +141,19 @@ struct SettingsView: View {
                 } label: {
                     Label { Text(verbatim: L10n.text("settings.back")) } icon: { Image(systemName: "chevron.left") }
                 }
-                .disabled(graph.settings.route == nil || graph.settings.route == .preferences)
+                .disabled(!isOnSettingsDetail)
                 .help(L10n.text("settings.back"))
                 .accessibilityIdentifier("settings.back")
             }
+        }
+    }
+
+    /// Whether the page beside the sidebar is a machine's or a key's, in its list's place.
+    private var isOnSettingsDetail: Bool {
+        switch page {
+        case .machines: graph.settings.selectedMachine.flatMap { graph.catalog.host(id: $0) } != nil
+        case .keys: graph.settings.selectedKey.map { id in graph.keys.keys.contains { $0.id == id } } ?? false
+        default: false
         }
     }
 
@@ -233,6 +242,18 @@ private struct SettingsSidebarWidth: ViewModifier {
             content.frame(minWidth: 215).navigationSplitViewColumnWidth(215)
         } else {
             content.navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 320)
+        }
+    }
+}
+
+/// The selection in the sidebar: the system's accent on a Mac, which a person chooses, as System Settings' and every Mac sidebar's
+/// is. The app's link colour there came out darker than the glass around it. The pages keep the app's colour for their controls.
+private struct SettingsSidebarTint: ViewModifier {
+    func body(content: Content) -> some View {
+        if PlatformTraits.isMac {
+            content
+        } else {
+            content.tint(Palette.linkText)
         }
     }
 }

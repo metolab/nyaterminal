@@ -125,6 +125,7 @@ public struct AppRootView: View {
         // On the list itself. After the inset it landed on the label instead, over the label's own.
         .accessibilityIdentifier("sidebar")
         .safeAreaInset(edge: .bottom) { SidebarFooter(graph: graph) }
+        .modifier(AutomationFrames(graph: graph))
     }
 
     /// The panel shows the selected machine's files, so with no machine selected there is nothing to show. A column beside the

@@ -90,7 +90,10 @@ public final class AppGraph {
             links: AppMachineLinkFactory(keys: vault, secrets: backend.store, knownHosts: knownHosts)
         )
         self.fleet = fleet
-        workspace = WorkspaceModel(dependencies: WorkspaceDependencies(fleet: fleet, selection: selection))
+        workspace = WorkspaceModel(dependencies: WorkspaceDependencies(
+            fleet: fleet, selection: selection,
+            moveMachines: { ids, target in try? await catalog.move(ids, before: target) }
+        ))
         let preferences = TerminalPreferences(directory: launch.dataDirectory)
         let cloud = CloudSyncController(catalog: catalog, secrets: backend.observed, directory: launch.dataDirectory)
         cloud.preferences = SyncedPreferences.standard(terminal: preferences, cloud: cloud)

@@ -24,32 +24,47 @@ public struct SettingsRootView: View {
     }
 }
 
-/// The icon, the full logo under it, and this build's version, for a report: as an app's About window has them.
+/// The app's icon and name, and this build's version, for a report: as a Mac's About window and System Settings' About have them.
+/// One mark: the icon is the logo, and the name is set as text under it. The icon and name stand on the page itself, as the header
+/// of the version's section: a section's own row is a card on a Mac, which no row background takes away.
 struct AboutSettingsSection: View {
+    private var info: [String: Any] { Bundle.main.infoDictionary ?? [:] }
+
+    private var name: String {
+        info["CFBundleDisplayName"] as? String ?? info["CFBundleName"] as? String ?? "nyaterminal"
+    }
+
     private var version: String {
-        let info = Bundle.main.infoDictionary
-        let short = info?["CFBundleShortVersionString"] as? String ?? "–"
-        let build = info?["CFBundleVersion"] as? String
+        let short = info["CFBundleShortVersionString"] as? String ?? "–"
+        let build = info["CFBundleVersion"] as? String
         return build.map { "\(short) (\($0))" } ?? short
     }
 
     var body: some View {
         Section {
-            VStack(spacing: Spacing.medium) {
-                BrandIcon(size: 72)
-                    .nyaRecordsFrame("about.icon")
-                BrandLockup(height: 40)
-                    .accessibilityIdentifier("about.logo")
-                    .nyaRecordsFrame("about.logo")
-                Text(verbatim: L10n.text("info.version.line \(version)"))
-                    .font(Typeface.rowSubtitle)
-                    .foregroundStyle(.secondary)
+            LabeledContent {
+                Text(verbatim: version)
+                    .monospacedDigit()
+                    .textSelection(.enabled)
                     .accessibilityIdentifier("info.version")
+            } label: {
+                Text(verbatim: L10n.text("info.version"))
+            }
+        } header: {
+            VStack(spacing: Spacing.medium + Spacing.small) {
+                BrandIcon(size: 80)
+                    .nyaRecordsFrame("about.icon")
+                Text(verbatim: name)
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .accessibilityIdentifier("about.name")
+                    .nyaRecordsFrame("about.name")
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, Spacing.large)
-            // On the page itself, not in a card: the logo stands on its own, as in an About window.
-            .listRowBackground(Color.clear)
+            .padding(.top, Spacing.medium)
+            .padding(.bottom, Spacing.large)
+            .textCase(nil)
+            .accessibilityElement(children: .combine)
         }
     }
 }

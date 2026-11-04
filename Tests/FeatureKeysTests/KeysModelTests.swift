@@ -120,7 +120,7 @@ private func unencryptedKeyText() throws -> String {
         let other = Domain.Host(name: "other", address: "b", user: "u", auth: .privateKey(keyID: UUID()))
         try await harness.catalog.upsert(user)
         try await harness.catalog.upsert(other)
-        #expect(harness.model.hostsUsing(key) == [user])
+        #expect(harness.model.hostsUsing(key).map(\.id) == [user.id])
 
         harness.model.requestDelete(key)
         #expect(harness.model.keys.count == 1)

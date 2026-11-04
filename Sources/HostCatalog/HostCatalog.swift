@@ -34,6 +34,7 @@ actor CatalogStorage {
         guard hasLoaded else { throw CatalogFileError.unreadable("the host list has not been read yet") }
         var updated = hosts
         change(&updated)
+        updated = HostOrder.settled(updated)
         try file.save(updated)
         let difference = CatalogChange.difference(from: hosts, to: updated)
         hosts = updated
@@ -67,6 +68,8 @@ public final class HostCatalog {
 
     @ObservationIgnored private let storage: CatalogStorage
     @ObservationIgnored private var loading: Task<Void, Never>?
+    /// Hosts the last load gave a position, which a list from before positions has none of. See `takePlacedAtLoad`.
+    @ObservationIgnored private var placedAtLoad: [MachineID] = []
     @ObservationIgnored private var changeReaders: [UUID: AsyncStream<CatalogChange>.Continuation] = [:]
 
     /// - Parameter directory: where the catalog files live, created when first needed.
@@ -106,8 +109,19 @@ public final class HostCatalog {
         }
         // Recovered content is written back so the next launch starts clean; the damaged file has already been preserved. Failing that
         // is not failing to load: the hosts are here, and the next change writes the file anyway. Counted as a failed load, every
-        // later change was refused for the rest of the run.
-        if recovery != nil { _ = try? await commit(.local) { _ in } }
+        // later change was refused for the rest of the run. So is a list from before positions, whose hosts get theirs in the order
+        // they are in, as a local change that iCloud then carries.
+        let unplaced = hosts.filter { $0.position == nil }.map(\.id)
+        if recovery != nil || HostOrder.settled(hosts) != hosts, (try? await commit(.local) { _ in }) != nil {
+            placedAtLoad = unplaced
+        }
+    }
+
+    /// The hosts the load gave positions, once: the iCloud sync starts after the load, and so does not hear that change, and sends
+    /// these when it starts. Otherwise each device would keep the order it had until a machine was moved.
+    public func takePlacedAtLoad() -> [MachineID] {
+        defer { placedAtLoad = [] }
+        return placedAtLoad
     }
 
     public func dismissRecovery() {
@@ -123,11 +137,15 @@ public final class HostCatalog {
         hosts.first { $0.id == id }
     }
 
-    /// Adds `host`, or replaces the one with the same id in place.
+    /// Adds `host` at the end, or replaces the one with the same id where it is: an edit keeps the position the catalog has, whatever
+    /// the copy says. A form knows nothing of the order, and a copy taken before a move, from here or from iCloud, would undo it.
+    /// Only `move` and what iCloud brings change a position.
     public func upsert(_ host: Domain.Host) async throws {
         try await ensureLoaded()
         try await commit(.local) { list in
             if let index = list.firstIndex(where: { $0.id == host.id }) {
+                var host = host
+                host.position = list[index].position
                 list[index] = host
             } else {
                 list.append(host)
@@ -142,14 +160,18 @@ public final class HostCatalog {
         }
     }
 
+    /// A list's move, by the offsets of `hosts` as a list shows them: see `move(_:before:)`.
     public func move(fromOffsets source: IndexSet, toOffset destination: Int) async throws {
         try await ensureLoaded()
-        try await commit(.local) { list in
-            let moved = source.map { list[$0] }
-            let before = source.filter { $0 < destination }.count
-            for index in source.sorted(by: >) { list.remove(at: index) }
-            list.insert(contentsOf: moved, at: destination - before)
-        }
+        let resolved = ListMove.resolve(source, toOffset: destination, in: hosts.map(\.id))
+        try await move(resolved.moved, before: resolved.before)
+    }
+
+    /// Puts these hosts, in the order they are in, before `target`, or at the end. Only the moved hosts change: each gets a position
+    /// between its new neighbours'. See `SortKey`.
+    public func move(_ ids: [MachineID], before target: MachineID?) async throws {
+        try await ensureLoaded()
+        try await commit(.local) { list in HostOrder.move(ids, before: target, in: &list) }
     }
 
     /// What iCloud brought in, which `change` merges into the list as it is at that moment. Readers of `changes()` hear it as

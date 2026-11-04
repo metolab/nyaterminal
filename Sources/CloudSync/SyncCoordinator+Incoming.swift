@@ -77,6 +77,9 @@ extension SyncCoordinator {
         }
         var merged = remote
         merged.scope = .synced
+        // A record from a version before positions has none: the machine stays where it is here, or the catalog puts a new one at
+        // the end. Either way its record is not what this device holds, which is fine: the next move here sends one.
+        merged.position = remote.position ?? previous?.position
         do {
             try await catalog.applyRemote { [merged] list in
                 var merged = merged
@@ -94,13 +97,19 @@ extension SyncCoordinator {
         } catch {
             return false
         }
-        // Not taken if an edit here came first.
-        guard let current = await catalog.host(id: remote.id),
-              Self.shared(current) == Self.shared(merged) else { return false }
+        guard await wasTaken(merged) else { return false }
         for account in previous?.secretAccounts.subtracting(remote.secretAccounts) ?? [] {
             try? await secrets.unobserved.delete(account: account)
         }
         return true
+    }
+
+    /// Whether the catalog holds what was merged: not if an edit here came first. A machine that came without a position has the
+    /// one the catalog gave it.
+    private func wasTaken(_ merged: Domain.Host) async -> Bool {
+        guard var current = await catalog.host(id: merged.id) else { return false }
+        if merged.position == nil { current.position = nil }
+        return Self.shared(current) == Self.shared(merged)
     }
 
     /// Without its private part, a key renames one this device already has, or is the same key as one here under another id, whose
