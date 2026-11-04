@@ -24,6 +24,7 @@ public struct HostFormView: View {
                     HostFormProxySection(model: model)
                     HostFormKeepaliveSection(model: model)
                 }
+                deviceSection
                 ConnectionTestSection(test: model.test, onStart: { model.startTest() })
             }
             .nyaForm()
@@ -37,6 +38,13 @@ public struct HostFormView: View {
                 actions: { Button(L10n.text("common.ok"), role: .cancel) {} },
                 message: { Text(verbatim: model.failure ?? "") }
             )
+            .alert(L10n.text("form.deviceOnly.confirm.title"), isPresented: $model.asksToKeepOnDevice) {
+                Button(L10n.text("form.deviceOnly.confirm.action")) { Task { await model.confirmKeepOnDevice() } }
+                    .accessibilityIdentifier("hostForm.deviceOnly.confirm")
+                Button(L10n.text("common.cancel"), role: .cancel) {}
+            } message: {
+                Text(verbatim: L10n.text("form.deviceOnly.confirm.message"))
+            }
         }
         .nyaSheetSize(width: 560, height: 680)
         // A tap beside the sheet must not throw away what was typed.
@@ -69,8 +77,23 @@ public struct HostFormView: View {
                 L10n.text("form.name"), text: $model.draft.name, prompt: L10n.text("form.name.prompt"),
                 issue: model.visibleIssue(.name), identifier: "hostForm.name"
             )
+        }
+    }
+
+    /// What this device does with the machine, and whether the others have it at all.
+    private var deviceSection: some View {
+        Section {
             Toggle(L10n.text("form.enabled"), isOn: $model.draft.enabled)
                 .accessibilityIdentifier("hostForm.enabled")
+            if !model.draft.isLocal {
+                Toggle(L10n.text("form.deviceOnly"), isOn: $model.draft.deviceOnly)
+                    .accessibilityIdentifier("hostForm.deviceOnly")
+            }
+        } header: {
+            Text(verbatim: L10n.text("form.section.device"))
+        } footer: {
+            Text(verbatim: model.draft.isLocal
+                ? L10n.text("form.device.localFooter") : L10n.text("form.deviceOnly.footer"))
         }
     }
 

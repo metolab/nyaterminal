@@ -165,6 +165,7 @@ final class AutomationRun {
             "paste": AutomationRun.pasteScenario,
             "walkthrough": AutomationRun.walkthroughScenario,
             "local": AutomationRun.localScenario,
+            "settings": AutomationRun.settingsScenario,
             "launch": { run in { try await run.settle() } }
         ]
     }

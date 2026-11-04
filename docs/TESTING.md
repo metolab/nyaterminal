@@ -99,15 +99,24 @@ run shows them all. `NYA_UI_AUDIT_COLLECT=1` records without failing, for collec
 `audit-<device>.txt` beside the failure screenshots. `NYA_UI_POLISH_SHOTS=DIR` keeps a screenshot of each screen of each walk, which is
 how the largest-type and contrast reasons were checked.
 
-**Each polish walk is two tests, each a stage of its own**: `testP1Light` walks Settings, the forms and a host key decision, and
-`testP1LightWorkspace` a workspace, its terminal and the files; the same for P2 to P5. A whole walk took 340 to over 480
-seconds on an iPad with both simulators running, and 480 is a stage's bound, so the iPad's Chinese and largest-type walks ran into it.
-Halved, each stays well within the bound, which stays where it is.
+**Each polish walk is three tests, each a stage of its own**: `testP1Light` walks Settings, each of its pages and the forms,
+`testP1LightHostKey` a host key decision, and `testP1LightWorkspace` a workspace, its terminal and the files; the same for P2 to
+P5. A whole walk took 340 to over 480 seconds on an iPad with both simulators running, and 480 is a stage's bound, so the iPad's
+Chinese and largest-type walks ran into it. Halved, the Settings half came to the bound again on an iPad alone once Settings had a
+page for each thing (2026-11-04), so the host key decision is a stage of its own. The bound stays where it is.
 
 Debug builds also publish what a terminal's screen says as an accessibility element, `terminal.text.<pane>`, with the status, grid and scroll offset as its label, for XCUITest. A Metal view has no text of its own. Compiled out of Release.
 
 ```
 ```
+
+## iCloud
+
+`CloudSyncTests` run two or three devices, each with its own catalog, secrets and `SyncCoordinator`, against one
+`InMemoryCloudServer`, and sync them in an order a test chooses, as pushes would. They wait for what the coordinator takes in
+from a local change by its stamp (`Device.stamped`), within a bound. A run with `NYA_TEST_DATA_DIR` never uses iCloud or the
+key-value store, and an unsigned build cannot (`CloudGate`), so neither the check nor the UI scripts can reach an account.
+What only a signed build with an account can show is in `docs/DEFERRED.md`, section 16.
 
 ## Remote test host
 
@@ -200,6 +209,11 @@ NYA_E2E_HOST=... NYA_E2E_USER=root NYA_E2E_KEY_PATH=~/.ssh/lynkey scripts/run-te
 **Killing a connection on lyn** finds the `sftp-server` that holds a file open under `/tmp/nyatest`, which only this test can be, requires exactly one, and sends `TERM` to its parent `sshd` by exact PID, refusing the three foreign PIDs. Terminal connections are cut by `$PPID` of their own exec.
 
 **Permission denied on lyn** runs as root, whom mode bits do not stop, so it uses `chattr +i` on a file under `/tmp/nyatest`, which `tmpfs` there supports. The fixture is not root and covers read, directory and write.
+
+**Settings on a Mac.** Scenario `settings` (`NYA_UI_ONLY=settings`) goes through every page of the Settings window, a machine's and a
+key's page and back, and measures from the frames the controls report, as its glass does not render in a scripted screenshot: the
+sidebar stays where it is and the window keeps its size whatever the page, the add controls under the lists are at their full size, and
+About has the icon and the logo. A toolbar item on the list pages alone, and a pushed page's back button, each once made the sidebar move.
 
 **Files and pastes in the apps.** `scripts/ui-test-mac.sh` has scenarios `files` and `paste`, and `scripts/ui-test-ios.sh` has stages `files` and `paste`. `NYA_UI_ONLY=files` or `paste` runs that one after the first run's setup, in either script.
 

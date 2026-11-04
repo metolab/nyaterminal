@@ -99,7 +99,7 @@ if [[ "$APPS" -eq 1 ]]; then
     # Release must not be able to reach the plaintext store or the test hooks. The Debug binary is the
     # control: if these names were not visible there, their absence in Release would prove nothing.
     step "development store and test hooks stay out of Release"
-    DEV_MARKERS='DevelopmentFileSecretStore|NYA_TEST_|NYA_AUTOMATION'
+    DEV_MARKERS='DevelopmentFileSecretStore|NYA_TEST_|NYA_AUTOMATION|NYA_FIXTURE|NYA_UI_'
     PRODUCTS=.build/xcode/Build/Products
     # Debug builds keep their code in a dylib beside a stub executable. `-a` searches every section.
     # Output is captured, not piped into `grep -q` or `head`: under pipefail, their early exit would make

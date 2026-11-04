@@ -161,7 +161,7 @@ public actor Fleet: FleetControlling {
 
     private func follow(_ hosts: [Domain.Host]) {
         self.hosts = hosts
-        let wanted = Dictionary(uniqueKeysWithValues: hosts.filter(\.enabled).map { ($0.id, $0) })
+        let wanted = Dictionary(hosts.filter(\.enabled).map { ($0.id, $0) }) { first, _ in first }
         for id in Array(running.keys) where wanted[id] == nil {
             retire(id)
         }

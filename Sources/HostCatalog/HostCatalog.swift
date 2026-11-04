@@ -28,14 +28,16 @@ actor CatalogStorage {
         }
     }
 
-    func mutate(_ change: @Sendable (inout [Domain.Host]) -> Void) throws -> [Domain.Host] {
+    /// The list after `change`, and what it did to each host.
+    func mutate(_ change: @Sendable (inout [Domain.Host]) -> Void) throws -> ([Domain.Host], [HostChange]) {
         if let blockingError { throw blockingError }
         guard hasLoaded else { throw CatalogFileError.unreadable("the host list has not been read yet") }
         var updated = hosts
         change(&updated)
         try file.save(updated)
+        let difference = CatalogChange.difference(from: hosts, to: updated)
         hosts = updated
-        return updated
+        return (updated, difference)
     }
 
     func preservedFiles() -> [URL] {
@@ -65,6 +67,7 @@ public final class HostCatalog {
 
     @ObservationIgnored private let storage: CatalogStorage
     @ObservationIgnored private var loading: Task<Void, Never>?
+    @ObservationIgnored private var changeReaders: [UUID: AsyncStream<CatalogChange>.Continuation] = [:]
 
     /// - Parameter directory: where the catalog files live, created when first needed.
     public init(directory: URL, schema: CatalogSchema = .live) {
@@ -104,7 +107,7 @@ public final class HostCatalog {
         // Recovered content is written back so the next launch starts clean; the damaged file has already been preserved. Failing that
         // is not failing to load: the hosts are here, and the next change writes the file anyway. Counted as a failed load, every
         // later change was refused for the rest of the run.
-        if recovery != nil { _ = try? await storage.mutate { _ in } }
+        if recovery != nil { _ = try? await commit(.local) { _ in } }
     }
 
     public func dismissRecovery() {
@@ -123,7 +126,7 @@ public final class HostCatalog {
     /// Adds `host`, or replaces the one with the same id in place.
     public func upsert(_ host: Domain.Host) async throws {
         try await ensureLoaded()
-        hosts = try await storage.mutate { list in
+        try await commit(.local) { list in
             if let index = list.firstIndex(where: { $0.id == host.id }) {
                 list[index] = host
             } else {
@@ -134,19 +137,48 @@ public final class HostCatalog {
 
     public func delete(id: MachineID) async throws {
         try await ensureLoaded()
-        hosts = try await storage.mutate { list in
+        try await commit(.local) { list in
             list.removeAll { $0.id == id }
         }
     }
 
     public func move(fromOffsets source: IndexSet, toOffset destination: Int) async throws {
         try await ensureLoaded()
-        hosts = try await storage.mutate { list in
+        try await commit(.local) { list in
             let moved = source.map { list[$0] }
             let before = source.filter { $0 < destination }.count
             for index in source.sorted(by: >) { list.remove(at: index) }
             list.insert(contentsOf: moved, at: destination - before)
         }
+    }
+
+    /// What iCloud brought in, which `change` merges into the list as it is at that moment. Readers of `changes()` hear it as
+    /// `.remote`, so it is not sent back.
+    public func applyRemote(_ change: @escaping @Sendable (inout [Domain.Host]) -> Void) async throws {
+        try await ensureLoaded()
+        try await commit(.remote, change)
+    }
+
+    private func commit(
+        _ origin: ChangeOrigin, _ change: @escaping @Sendable (inout [Domain.Host]) -> Void
+    ) async throws {
+        let (updated, difference) = try await storage.mutate(change)
+        hosts = updated
+        guard !difference.isEmpty else { return }
+        let event = CatalogChange(origin: origin, hosts: difference)
+        for continuation in changeReaders.values { continuation.yield(event) }
+    }
+
+    /// Each write that changed a host, from now on, in order. For the iCloud sync, which needs to know what changed and who
+    /// changed it, where `updates()` only gives the list.
+    public func changes() -> AsyncStream<CatalogChange> {
+        let (stream, continuation) = AsyncStream.makeStream(of: CatalogChange.self)
+        let key = UUID()
+        changeReaders[key] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { @MainActor in self?.changeReaders[key] = nil }
+        }
+        return stream
     }
 
     /// Hosts that authenticate with this key.

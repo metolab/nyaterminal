@@ -16,6 +16,8 @@ public final class HostFormModel: Identifiable {
     public private(set) var isSaving = false
     public private(set) var isGeneratingKey = false
     public var failure: String?
+    /// Saving would take a machine out of iCloud, and so off the other devices: asked first, once.
+    public var asksToKeepOnDevice = false
     public let test: ConnectionTestModel
 
     @ObservationIgnored private let machineID: MachineID
@@ -23,6 +25,7 @@ public final class HostFormModel: Identifiable {
     @ObservationIgnored private let dependencies: HostsDependencies
     @ObservationIgnored private let maintenance: HostMaintenance
     @ObservationIgnored private weak var hosts: HostsModel?
+    @ObservationIgnored private var keepOnDeviceConfirmed = false
 
     init(
         editing host: Domain.Host?,
@@ -66,6 +69,10 @@ public final class HostFormModel: Identifiable {
     public func save() async {
         attemptedSave = true
         guard let host = draft.makeHost(id: machineID, context: context), !isSaving else { return }
+        if original?.syncsToCloud == true, !host.syncsToCloud, !keepOnDeviceConfirmed {
+            asksToKeepOnDevice = true
+            return
+        }
         isSaving = true
         defer { isSaving = false }
         test.cancel()
@@ -83,6 +90,12 @@ public final class HostFormModel: Identifiable {
             return
         }
         await finishSave(host)
+    }
+
+    /// The answer to `asksToKeepOnDevice`: save it as this device's only.
+    public func confirmKeepOnDevice() async {
+        keepOnDeviceConfirmed = true
+        await save()
     }
 
     private func finishSave(_ host: Domain.Host) async {

@@ -13,7 +13,9 @@ In scope:
 - Many machines over SSH, each with independent reconnect.
 - Pure libssh2. No system `ssh`, no reading `~/.ssh/config`. Hosts are managed in the app.
 - Host settings: name, address, port, user, auth method, herdr session name, optional SOCKS5
-  proxy, keepalive, enabled, plus a connection test.
+  proxy, keepalive, whether this device connects, whether the machine is only on this device, plus a connection test.
+- iCloud sync of machines, accepted host keys and the settings that suit every device, near real time, and of keys and
+  passwords when turned on. See "Decisions from iCloud sync".
 - Key management: generate Ed25519, import OpenSSH private keys (with passphrase), view and copy
   the public key, delete, show which hosts use a key, and install a public key into a remote
   `authorized_keys`.
@@ -27,8 +29,14 @@ In scope:
 - macOS only: a Local machine that talks to the local herdr.
 
 Out of scope: Tailscale or tailcat, Claude history, remote probes or stats, starting agents from
-the UI ("New Agent"), background push, iCloud sync, automatic remote herdr install, Windows remote
-hosts, signing and distribution work.
+the UI ("New Agent"), background push for agents, automatic remote herdr install, Windows remote
+hosts. Builds are signed with the owner's team (`project.yml`), for iCloud and the Keychain.
+
+Distribution (decided November 4): iOS through TestFlight and the App Store. The Mac with Developer ID, notarized, outside the
+Mac App Store, because the App Sandbox would take away the Local machine (it starts herdr and reaches its socket under
+`~/.config`). The Mac has the hardened runtime for notarization. Both apps carry `Apps/Shared/PrivacyInfo.xcprivacy`, and the
+open source notices are in Settings › About (`Resources/Acknowledgements.txt` in AppComposition). The steps a person runs are in
+`docs/DEFERRED.md`, "Before TestFlight and a release".
 
 Platform differences are limited to: iOS has no Local machine, iOS notifies only in or shortly
 after foreground, and each platform has its own shell (navigation, menus, keyboard, gestures,
@@ -37,14 +45,14 @@ file pickers). Everything else is shared code.
 ## Layers
 
 One SwiftPM package at the repository root. `Package.swift` enforces direction: a target may depend
-only on the layers below it, plus the same-layer edges drawn here: `SSHHostLink -> SSHKit` and
-`Fleet -> MachineRuntime`. `Fleet` also reads `HostLink`, a lower layer, for the file system it hands out. `scripts/check-boundaries.pl` holds the exact table.
+only on the layers below it, plus the same-layer edges drawn here: `SSHHostLink -> SSHKit`,
+`Fleet -> MachineRuntime` and `CloudSync -> HostCatalog`. `Fleet` also reads `HostLink`, a lower layer, for the file system it hands out. `scripts/check-boundaries.pl` holds the exact table.
 
 ```
 Apps       Apps/NyaMac, Apps/NyaiOS      scenes, menus, thin entry points
 Compose    AppComposition                builds the dependency graph
 Features   FeatureHosts FeatureKeys FeatureWorkspace FeatureTerminal FeatureFiles
-Runtime    MachineRuntime Fleet Transfers Navigation HostCatalog
+Runtime    MachineRuntime Fleet Transfers Navigation HostCatalog CloudSync
 Protocol   HerdrClient
 Transport  SSHHostLink LocalHostLink (macOS only) -> SSHKit -> CLibSSH2, COpenSSL
            HostLink (protocols only)
@@ -65,7 +73,8 @@ Base       Domain  Vault  DesignSystem
 | `Fleet` | Aggregated read models across runtimes | Send RPCs directly |
 | `Transfers` | Transfer queue, progress, cancel, conflicts, safe names, pasted-file upload, shell words | Know UI |
 | `Navigation` | `SelectionStore`, deep-link routes | Depend on features |
-| `HostCatalog` | Persisted host list, as JSON | Hold secrets |
+| `HostCatalog` | Persisted host list, as JSON, and what each write changed | Hold secrets |
+| `CloudSync` | Keeping machines, keys and host keys in step with iCloud: `SyncCoordinator`, the CloudKit transport | Know UI |
 | `Feature*` | One `@Observable` model set plus SwiftUI views for one feature | Import another feature |
 | `AppComposition` | Wires everything; the only target that sees all others | Hold business logic |
 
@@ -412,8 +421,9 @@ the list says, which closes Terrapin (CVE-2023-48795). A test checks that agains
   `SSHHostLink`'s own tests opt in to `.trustOnFirstUse` (`SSHHostLinkOptions.trustingFirstUse`), and nothing in the product uses it,
   see M1b and M2.
 - `KeychainSecretStore` uses the data protection keychain, this-device-only. **On macOS that needs a signed
-  app with a keychain access group**, and without one it throws `.missingEntitlement`. Signing is out of scope
-  for now, so an unsigned Mac build uses `.fileBased`, which `AppComposition` has to choose explicitly.
+  app with a keychain access group**, and without one it throws `.missingEntitlement`. The apps are signed with
+  the owner's team and carry one (`project.yml`); the check scripts build unsigned, and Debug builds use the development
+  store anyway. `.fileBased` remains for an unsigned Mac build, which `AppComposition` has to choose explicitly.
 - `installPublicKey` passes the key on stdin to a fixed `sh -c` script, so no key content reaches a shell.
   It refuses lines with options or control characters, and treats the same key under another comment as present. Present means
   an active line whose first two fields are the key's type and blob, compared as fields by `awk`, not text anywhere in a line: a
@@ -1204,11 +1214,16 @@ would replace the binary, and a fixture's `herdr` is a symlink to the owner's.
 key is accepted, then Save, after which the window shows the new machine. `HostsModel` presents on a `HostsSurface`, `.window` or
 `.settings`, because a sheet bound to the same model in two windows would show in both.
 
-**Settings.** On a Mac (`MacSettingsView`) a fixed-size window with toolbar tabs, Machines, Keys and General, as a Mac's Settings are:
-a list with add and remove under it, and the selected item's grouped form beside it, whose own actions (Edit, Delete, Rename) are buttons
-at the end of the form rather than in the toolbar, where they had been squeezed. Removing asks first. On iOS (`SettingsRootView`) a sheet
-with a list of Machines, Keys and General, pushing each page. General has the terminal's preferences, where secrets are kept, and the
-data directory. It has **its own `SelectionStore`**,
+**Settings** (`SettingsView`) is one layout on both platforms, as the Settings app has it: a sidebar of pages that always shows
+(Machines, Keys; Terminal, Sidebar, iCloud; About), each with its icon on a tile of colour, and the chosen page beside it. On a Mac it is
+the Settings window, laid out as System Settings; on iOS a sheet, whose columns are a stack on a phone. Machines and Keys are a grouped
+list each. On iOS add is in the navigation bar, and a row pushes its item's page onto the same column, with a back button, and that
+stack's path is Settings' selection. On a Mac the toolbar holds the title and a back button that is always there, greyed out on a
+list, and nothing else: add is a button under the list, and an item's page takes the list's place rather than being pushed. A toolbar
+item on two pages, and a push, each changed the toolbar's height or the window's, and moved the sidebar under the pointer (scenario
+`settings` checks this). The window has a unified toolbar and a size a person sets (`.windowResizability(.contentMinSize)`), never the
+content's ideal, which differs by page. A Mac's item pages have their actions (Edit, Delete, Rename) as buttons at the foot of the form,
+iOS's in the navigation bar. Removing asks first. Settings has **its own `SelectionStore`**,
 `AppGraph.settings`, so choosing a host there never changes what the main window shows. `AppGraph.settingsRequests` asks each shell to
 open it: `openSettings` on a Mac, a sheet on iOS, which starts at its list each time it opens. Menus that act on a host act on Settings'
 host, else the main window's machine, and open Settings, where the answer shows.
@@ -1368,6 +1383,74 @@ from a desktop). Running the TUI over a PTY to answer its questions would set ev
 | `oneRequestAndAReplyAndEndOfFile` (`LocalStreamTests`), once in this phase | The client did not read "pong\n" sent just before the server closed. The reader hands over buffered bytes before it reports the end, so a hang-up does not overtake data there. The cause is not established | Recorded |
 | **All of the "not established" rows above**, and after the review `manySmallCommandsInARow` ("public key authentication: the connection was lost"), `hostKeyIsTrustedOnFirstUseThenPinned` and `aDeadSetReconnectsOnTheNextCallAndReadsHomeAgain` ("Failed getting banner"), `socketsDoNotCountAgainstMaxSessions` (a read came back empty), `.timedOut("authentication")` after 121 s, and a run that hung | **Cause: a test closed other tests' descriptors.** `noDescriptorIsInherited` (`LocalStreamTests`) made a descriptor that is not close-on-exec with `dup2(open("/dev/null"), 77)`. `dup2` closes whatever is at 77 first, and with every suite in one process 77 was often another test's SSH socket, its engine's wake pipe or a Unix socket; then it put `/dev/null` there, and at its end closed 77 again. A socket turned into `/dev/null` reads as an end (no banner, a lost connection, an empty read) and swallows writes: the fixture's `sshd` log showed `SERVICE_ACCEPT` sent and no `USERAUTH_REQUEST` ever received, since it went to `/dev/null`. A wake pipe turned into `/dev/null` left the engine to its 60 s poll, so a timeout of 20 s answered at 121 s. Not reproduced with CPU load (`yes`, 36 filtered and 4 full runs) or beside an `xcodebuild` (3 runs); three full runs at once failed in 5 of 6 runs. Found with a `DYLD_INSERT_LIBRARIES` library interposing `close`: every `EBADF` was on descriptor 77, the victim's own close (`Waker.deinit` in `SSHConnection.connect`'s failure path, `ServerThreads`), see `docs/TESTING.md`. Nothing in the product: the engine read what its socket held | The test takes a free number at 200 or above (`fcntl(F_DUPFD, 200)`). Also fixed on the way: `ServerThreads.stop` could write to its stop pipe after the accept loop closed it, `Socks5TestServer.stop` shut down descriptors after unlocking, and `LocalReader` and `LocalWriter(resuming:)` closed their descriptor in a failing init that their `deinit` closed again. After: three full runs beside a clean `xcodebuild`, as when it was first seen, passed 3 of 3; three full runs at once, 9 runs, had no failure of these kinds and no `EBADF`. What still failed there, at three times the load `check.sh` makes, were assertions on time and pacing (`aFastWriterIsPacedByASlowConsumer`, `closeEndsAProcessThatIgnoresStandardInput`'s 3 s, slot tests), which failed the same way before |
 | `pipesAreAllOrNothing`, November, twice | It asked closed descriptor numbers with `fcntl`, and another test had the number a moment later. Rewritten to watch the pipes, it failed again: a child another test spawns in the gap between `pipe()` and close-on-exec (macOS has no `pipe2`) holds the ends open | `makePipes` takes the close function, and the test checks which descriptors were closed. It fails with the closing taken out |
+
+## Decisions from iCloud sync
+
+Asked for by the owner in November: near real time, CloudKit with `CKSyncEngine` (A), and keys and passwords end-to-end
+encrypted in the same records (S1). A machine can be kept on one device, and each device decides whether to connect.
+
+**What goes where.**
+
+| Data | Where | Shared |
+| --- | --- | --- |
+| Machines | CloudKit private database, zone `Machines`, one `Machine` record each | Yes, except whether a device connects (`enabled`) and `scope` |
+| Keys | One `Key` record each: the metadata, and the private part only while keys and passwords sync | Yes |
+| Accepted host keys | One `KnownHost` record per address and port that a synced machine connects to | Yes |
+| Machine passwords | In the machine's record, only while keys and passwords sync | Yes |
+| Sidebar style, Option key, paste warning, whether keys and passwords sync | `NSUbiquitousKeyValueStore` (`SyncedPreferences`) | Yes |
+| Font size, column widths, iCloud on or off | This device | No |
+| The Local machine, and machines only on this device | This device | No |
+
+Every field of a record is in `encryptedValues`: CloudKit sees record names and types only. Record names come from ids,
+and a host key's from its address and port in base64url (`SyncItem.recordName`). Each record has a `format`, and one of a
+later format is left alone.
+
+**`SyncCoordinator`** (an actor) always follows local changes, from `HostCatalog.changes()` and `ObservedSecretStore`, and
+stamps each item with the time it changed (`cloud-sync.json`). While sync is off, changes wait in that journal. A
+transport is there only while sync is on. It asks the coordinator for a record's content only when sending it, so what goes
+is what is current.
+
+- **The later change wins.** A record from the server older than this device's stamp is answered by sending this
+  device's again. An item with no stamp predates the sync, so whatever the server has wins on a device's first sync.
+- **A deletion wins over any edit of a machine.** That is what makes "only on this device" take a machine off the other
+  devices: turning it on deletes the record, and a device that edited it meanwhile gets the deletion, or, if it saves
+  first, `unknownItem`, which also deletes. A record arriving for a machine that is only on this device here is answered
+  with a deletion again.
+- **A missing secret never deletes one.** With keys and passwords off, records go up without them, which takes them out
+  of iCloud. Every device keeps what it has. A key whose private part never arrived is not made up.
+- **The switch decides what a device sends, not what it takes.** A device takes secrets whenever a record has them, since
+  it may not have heard yet that the account turned them on. Turning them on sends again only the records this device has
+  secrets for, so a device without a password cannot send a newer version without it over the one with it.
+- **Settings go up only when a person changes one.** A new device has not downloaded the account's key-value store yet,
+  and its defaults must not replace the account's.
+- **No echo.** What comes from iCloud is written to the catalog as `.remote` and to the store underneath the observed
+  one, so neither is reported as a local change.
+- **Host keys follow synced machines.** A host key goes up only for an address and port a synced machine connects to, and
+  a deletion from iCloud does not forget one that a machine only on this device still needs. One that arrives is trusted
+  as it comes, a changed one too, with no prompt on this device: the prompt was on the device that accepted it. So the
+  iCloud account is part of what host keys rest on, as it is for the secrets it holds.
+- **Account changes keep what is on the device.** Signing in or switching uploads it all to the account; signing out stops.
+  A zone deleted on the server (from settings, or an encryption reset) is made again and everything goes up again: to take
+  machines out of iCloud, turn sync off first.
+
+**`CloudKitTransport`** wraps `CKSyncEngine`, which subscribes to pushes, fetches, batches, and retries what is passing.
+It keeps the engine's state and each record's system fields in `cloud-engine.json`, so a save names the version it
+replaces. A change is sent 0.8 seconds after the last one, rather than when the engine would get to it, and the app syncs
+on foreground and wake, as pushes can be missed. `InMemoryCloudServer` and `InMemoryCloudTransport` keep CloudKit's rules
+(versions, a change log, deletions found by a later save) for `CloudSyncTests`, which run several devices against one
+server.
+
+**When iCloud is used at all** (`CloudGate`): a build signed with the iCloud entitlement, and never a scripted run with
+`NYA_TEST_DATA_DIR`. CloudKit stops a process that touches it without the entitlement, and the check scripts build unsigned
+or ad hoc. A Mac asks its own signature (`CodeSignature`, in `Vault` for its `#if os`); iOS cannot, and every iOS build
+that runs is signed. Which CloudKit environment a build reaches is its signature's, not its configuration's: anything Xcode signs
+for development, a local Release build too, uses Development, and only an exported TestFlight, App Store or Developer ID build uses
+Production. The key-value store has no environments at all. So a Debug build on the owner's own account sees that account's machines,
+and with "Sync keys and passwords" on it takes their secrets into its unencrypted development file. Try secret sync in a Debug build
+with a test Apple ID, or with the switch off.
+
+**Identifiers.** Both apps are `moe.lyn.nyaterminal`, the container `iCloud.moe.lyn.nyaterminal`, the key-value store
+the team's `moe.lyn.nyaterminal`, signed automatically with team `69SRA4N9BH`.
 
 ## Native dependencies
 

@@ -80,6 +80,10 @@ enum AuditReason {
         Primary text on a preview sheet's own background. Reported only on an iPad on its side, whose screenshot shows black on near \
         white; in the light, dark, Chinese and largest-type walks the same element is not reported.
         """
+    static let pathBar = """
+        A button in the Files panel's path bar, a slim line of small text as the Files app's path is: 32 points high rather than 44, \
+        so that the bar is not taller than the rows under it. Each is as wide as its folder's name, and at least 32 points.
+        """
     static let clippedGuess = """
         The audit's estimate that the text may be clipped at a larger size. The largest-type walk screenshots every one of these \
         screens, and they were looked at for clipping.
@@ -220,7 +224,9 @@ enum AuditAllowances {
         AuditAllowance(.dynamicType, .label("Authentication"), AuditReason.formLabel),
         AuditAllowance(.dynamicType, .label("Compare this with the output of ssh-keygen -lf on the server."), AuditReason.formLabel),
         AuditAllowance(.dynamicType, .label("Copy Public Key"), AuditReason.formLabel),
-        AuditAllowance(.dynamicType, .label("Enabled"), AuditReason.formLabel),
+        AuditAllowance(.dynamicType, .label("Connect on this device"), AuditReason.formLabel),
+        AuditAllowance(.dynamicType, .label("Only on this device"), AuditReason.formLabel),
+        AuditAllowance(.dynamicType, .label("Sync with iCloud"), AuditReason.formLabel),
         AuditAllowance(.dynamicType, .label("General"), AuditReason.formLabel),
         AuditAllowance(.dynamicType, .label("Host Key"), AuditReason.formLabel),
         AuditAllowance(.dynamicType, .label("Keepalive"), AuditReason.formLabel),
@@ -249,7 +255,9 @@ enum AuditAllowances {
         AuditAllowance(.dynamicType, .label("会话"), AuditReason.formLabel),
         AuditAllowance(.dynamicType, .label("使用者"), AuditReason.formLabel),
         AuditAllowance(.dynamicType, .label("保活"), AuditReason.formLabel),
-        AuditAllowance(.dynamicType, .label("启用"), AuditReason.formLabel),
+        AuditAllowance(.dynamicType, .label("在此设备上连接"), AuditReason.formLabel),
+        AuditAllowance(.dynamicType, .label("仅限本机"), AuditReason.formLabel),
+        AuditAllowance(.dynamicType, .label("通过 iCloud 同步"), AuditReason.formLabel),
         AuditAllowance(.dynamicType, .label("地址"), AuditReason.formLabel),
         AuditAllowance(.dynamicType, .label("密钥"), AuditReason.formLabel),
         AuditAllowance(.dynamicType, .label("工作区"), AuditReason.formLabel),
@@ -287,6 +295,7 @@ enum AuditAllowances {
         AuditAllowance(.contrast, .identifier("hostForm.key.generate"), AuditReason.secondaryText),
         AuditAllowance(.contrast, .identifier("info.dataDirectory"), AuditReason.secondaryText),
         AuditAllowance(.contrast, .identifier("info.secrets"), AuditReason.secondaryText),
+        AuditAllowance(.contrast, .identifier("settings.cloud.status"), AuditReason.secondaryText),
         AuditAllowance(.contrast, .identifier("key.created"), AuditReason.secondaryText),
         AuditAllowance(.contrast, .identifier("key.fingerprint"), AuditReason.secondaryText),
         AuditAllowance(.contrast, .identifier("key.install"), AuditReason.secondaryText),
@@ -316,6 +325,11 @@ enum AuditAllowances {
         AuditAllowance(.contrast, .label("Settings"), AuditReason.secondaryText),
         AuditAllowance(.contrast, .label("Storage"), AuditReason.secondaryText),
         AuditAllowance(.contrast, .label("Terminal"), AuditReason.secondaryText),
+        AuditAllowance(.contrast, .label("Sidebar"), AuditReason.secondaryText),
+        AuditAllowance(.contrast, .label("iCloud"), AuditReason.secondaryText),
+        AuditAllowance(.contrast, .labelPrefix("Each machine can choose its own second line"), AuditReason.secondaryText),
+        AuditAllowance(.contrast, .labelPrefix("Machines, accepted host keys and these settings"), AuditReason.secondaryText),
+        AuditAllowance(.contrast, .labelPrefix("The font size is kept on this device only"), AuditReason.secondaryText),
         AuditAllowance(.contrast, .label("The named herdr session on this machine. Leave empty for the default session."), AuditReason.secondaryText),
         AuditAllowance(.contrast, .label("This list works without them. Turn them on to hear about agents while the app is in the background on a Mac, or shortly after leaving it on iOS."), AuditReason.secondaryText),
         AuditAllowance(.contrast, .label("Used By"), AuditReason.secondaryText),
@@ -340,6 +354,11 @@ enum AuditAllowances {
         AuditAllowance(.contrast, .label("连接到地址"), AuditReason.secondaryText),
         AuditAllowance(.contrast, .label("静音机器"), AuditReason.secondaryText),
         AuditAllowance(.contrast, .labelMatching("^\\d{1,2}:\\d{2}(.[AP]M)?$"), AuditReason.secondaryText),
+        // A file's date and size under its name in the Files panel, which change from run to run.
+        AuditAllowance(.contrast, .labelMatching("^[A-Z][a-z]{2} \\d{1,2}, \\d{4} at "), AuditReason.secondaryText),
+        AuditAllowance(.contrast, .labelMatching("^\\d{4}年\\d{1,2}月\\d{1,2}日"), AuditReason.secondaryText),
+        AuditAllowance(.textClipped, .labelMatching("^[A-Z][a-z]{2} \\d{1,2}, \\d{4} at "), AuditReason.clippedGuess),
+        AuditAllowance(.textClipped, .labelMatching("^\\d{4}年\\d{1,2}月\\d{1,2}日"), AuditReason.clippedGuess),
         AuditAllowance(.contrast, .labelPrefix("/private/tmp/nya-ui-"), AuditReason.secondaryText),
         AuditAllowance(.contrast, .labelPrefix("Needs input · "), AuditReason.secondaryText),
         AuditAllowance(.contrast, .labelPrefix("SHA256:"), AuditReason.secondaryText),
@@ -358,7 +377,12 @@ enum AuditAllowances {
         AuditAllowance(.contrast, .unnamed(onScreen: "key-import"), AuditReason.unnamed),
         AuditAllowance(.contrast, .unnamed(onScreen: "key-install"), AuditReason.unnamed),
         AuditAllowance(.contrast, .unnamed(onScreen: "settings"), AuditReason.unnamed),
-        AuditAllowance(.contrast, .unnamed(onScreen: "settings-general"), AuditReason.unnamed),
+        AuditAllowance(.contrast, .unnamed(onScreen: "settings-machines"), AuditReason.unnamed),
+        AuditAllowance(.contrast, .unnamed(onScreen: "settings-keys"), AuditReason.unnamed),
+        AuditAllowance(.contrast, .unnamed(onScreen: "settings-terminal"), AuditReason.unnamed),
+        AuditAllowance(.contrast, .unnamed(onScreen: "settings-sidebar"), AuditReason.unnamed),
+        AuditAllowance(.contrast, .unnamed(onScreen: "settings-cloud"), AuditReason.unnamed),
+        AuditAllowance(.contrast, .unnamed(onScreen: "settings-about"), AuditReason.unnamed),
         AuditAllowance(.contrast, .unnamed(onScreen: "sidebar"), AuditReason.unnamed),
         AuditAllowance(.dynamicType, .unnamed(onScreen: "host-detail"), AuditReason.unnamed),
         AuditAllowance(.dynamicType, .unnamed(onScreen: "host-form-edit"), AuditReason.unnamed),
@@ -368,6 +392,9 @@ enum AuditAllowances {
         AuditAllowance(.textClipped, .unnamed(onScreen: "sidebar"), AuditReason.unnamed),
         // valueText
         AuditAllowance(.hitRegion, .identifier("files.edit"), AuditReason.valueText),
+        AuditAllowance(.hitRegion, .identifier("files.up"), AuditReason.pathBar),
+        AuditAllowance(.hitRegion, .identifier("files.home"), AuditReason.pathBar),
+        AuditAllowance(.hitRegion, .identifierPrefix("files.crumb."), AuditReason.pathBar),
         AuditAllowance(.hitRegion, .label("home"), AuditReason.titleMenu),
         AuditAllowance(.hitRegion, .identifier("host.enabled"), AuditReason.valueText),
         AuditAllowance(.hitRegion, .identifier("host.proxy"), AuditReason.valueText),

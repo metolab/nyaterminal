@@ -37,7 +37,7 @@ extension WorkspaceDetailLine {
     }
 }
 
-/// The sidebar's part of the General page of Settings.
+/// The sidebar in Settings: its own page on iOS, part of the General tab on a Mac.
 public struct SidebarSettingsSection: View {
     @AppStorage(SidebarSettingKeys.detail) private var detail = WorkspaceDetailLine.standard
     @AppStorage(SidebarSettingKeys.status) private var status = SidebarStatusStyle.dots

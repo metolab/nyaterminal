@@ -18,15 +18,19 @@ public struct SecretsBackend: Sendable {
     }
 
     public let kind: Kind
-    public let store: any SecretStore
+    /// The store everything uses. It reports what changes through it, which is how the iCloud sync follows keys and passwords.
+    public var store: any SecretStore { observed }
+    let observed: ObservedSecretStore
 
-    static let keychainService = "dev.nyaterminal.secrets"
+    static let keychainService = "moe.lyn.nyaterminal.secrets"
 
     static func make(directory: URL) -> SecretsBackend {
         #if DEBUG
-        SecretsBackend(kind: .developmentFile, store: DevelopmentFileSecretStore(directory: directory))
+        SecretsBackend(
+            kind: .developmentFile, observed: ObservedSecretStore(DevelopmentFileSecretStore(directory: directory))
+        )
         #else
-        SecretsBackend(kind: .keychain, store: KeychainSecretStore(service: keychainService))
+        SecretsBackend(kind: .keychain, observed: ObservedSecretStore(KeychainSecretStore(service: keychainService)))
         #endif
     }
 }

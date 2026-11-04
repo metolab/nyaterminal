@@ -116,6 +116,9 @@ struct WorkspaceDetailView: View {
             panes(machine: machine, tab: tab)
                 .opacity(machine.isStale ? 0.55 : 1)
                 .allowsHitTesting(!machine.isStale)
+                // An iPad's terminals go down to the screen's edge, under the home indicator, as the sidebar's bar does: stopping
+                // above it left a strip of nothing the height of a line. The keyboard still pushes them up.
+                .ignoresSafeArea(.container, edges: .bottom)
         }
         .background {
             // A Mac's header only: iOS has no tabs to spread.

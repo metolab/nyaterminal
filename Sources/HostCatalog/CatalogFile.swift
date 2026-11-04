@@ -126,9 +126,15 @@ struct CatalogFile: Sendable {
         try schema.migrate(&document, from: version)
         guard let entries = document[Self.hostsKey] as? [Any] else { throw CatalogFileError.notADocument }
         var hosts: [Domain.Host] = []
+        var seen = Set<MachineID>()
         var dropped = 0
         for entry in entries {
-            if let host = decodeEntry(entry) { hosts.append(host) } else { dropped += 1 }
+            guard let host = decodeEntry(entry) else {
+                dropped += 1
+                continue
+            }
+            // A file edited by hand or merged can name a machine twice. The first stands: everything after keys by id.
+            if seen.insert(host.id).inserted { hosts.append(host) }
         }
         return (hosts, dropped)
     }

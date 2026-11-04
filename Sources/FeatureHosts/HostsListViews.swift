@@ -4,8 +4,9 @@ import HostCatalog
 import Navigation
 import SwiftUI
 
-/// The machines in iOS's Settings list. Rows are tagged with their `AppRoute`.
-public struct HostsSettingsSection: View {
+/// Settings › Machines: every machine, each a link to its own page, and the button that adds one. The page it links to is pushed
+/// onto Settings' detail column, whose path is Settings' selection.
+public struct HostsSettingsPage: View {
     @Bindable private var model: HostsModel
 
     public init(model: HostsModel) {
@@ -13,46 +14,62 @@ public struct HostsSettingsSection: View {
     }
 
     public var body: some View {
-        Section {
-            if case .failed(let error) = model.catalog.loadState {
-                Text(verbatim: L10n.text("list.loadFailed"))
-                    .foregroundStyle(Palette.failure)
-                    .help(String(describing: error))
-                    .accessibilityIdentifier("hosts.loadFailed")
-            } else if model.catalog.hosts.isEmpty {
-                Text(verbatim: L10n.text("list.empty"))
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("hosts.empty")
-            }
-            ForEach(model.catalog.hosts) { host in
-                HostRow(host: host, model: model)
-                    .tag(AppRoute.host(host.id))
-            }
-            .onMove { source, destination in
-                Task { try? await model.catalog.move(fromOffsets: source, toOffset: destination) }
-            }
-        } header: {
-            SidebarHeader(title: L10n.text("list.title")) {
-                SidebarAddButton(label: L10n.text("list.add"), identifier: "hosts.add") { model.beginAdd() }
+        // A grouped form on both: System Settings' list of things on a Mac, cards of rows on iOS.
+        Form {
+            Section {
+                if case .failed(let error) = model.catalog.loadState {
+                    Text(verbatim: L10n.text("list.loadFailed"))
+                        .foregroundStyle(Palette.failure)
+                        .help(String(describing: error))
+                        .accessibilityIdentifier("hosts.loadFailed")
+                } else if model.catalog.hosts.isEmpty {
+                    Text(verbatim: L10n.text("list.empty"))
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("hosts.empty")
+                }
+                ForEach(model.catalog.hosts) { host in
+                    NavigationLink(value: AppRoute.host(host.id)) {
+                        HostRow(host: host, model: model)
+                    }
+                    .modifier(HostRowActions(host: host, model: model))
+                }
+                .onMove { source, destination in
+                    Task { try? await model.catalog.move(fromOffsets: source, toOffset: destination) }
+                }
+            } footer: {
+                // A Mac's Settings window keeps its toolbar for the title: an item there made the toolbar taller on this page
+                // alone, so the sidebar moved from page to page, and squeezed the plus. Under the list, as System Settings has it.
+                if PlatformTraits.isMac {
+                    HStack {
+                        Spacer()
+                        Button(L10n.text("list.add.mac")) { model.beginAdd() }
+                            .accessibilityIdentifier("hosts.add")
+                            .nyaRecordsFrame("hosts.add")
+                    }
+                }
             }
         }
-    }
-}
-
-/// The hosts as rows and nothing else, for a list that brings its own add and remove buttons, as a Mac's Settings does.
-public struct HostRows: View {
-    private let model: HostsModel
-
-    public init(model: HostsModel) {
-        self.model = model
-    }
-
-    public var body: some View {
-        ForEach(model.catalog.hosts) { host in
-            HostRow(host: host, model: model).tag(AppRoute.host(host.id))
+        .nyaForm()
+        .accessibilityIdentifier("hosts.list")
+        .navigationTitle(L10n.text("list.title"))
+        .nyaDetailTitle()
+        .toolbar {
+            if !PlatformTraits.isMac {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        model.beginAdd()
+                    } label: {
+                        Label { Text(verbatim: L10n.text("list.add")) } icon: { Image(systemName: "plus") }
+                    }
+                    .help(L10n.text("list.add"))
+                    .accessibilityIdentifier("hosts.add")
+                }
+            }
         }
-        .onMove { source, destination in
-            Task { try? await model.catalog.move(fromOffsets: source, toOffset: destination) }
+        .navigationDestination(for: AppRoute.self) { route in
+            if case .host(let id) = route, let host = model.catalog.host(id: id) {
+                HostDetailView(model: model, host: host).id(host.id)
+            }
         }
     }
 }
@@ -83,6 +100,7 @@ struct HostRow: View {
         let subtitle = host.isLocal ? host.connectionSummary : "\(host.connectionSummary) · SSH"
         return TwoLineRow(title: host.name, subtitle: subtitle) {
             if !host.enabled { Tag(L10n.text("row.disabled")) }
+            if !host.syncsToCloud, !host.isLocal { Tag(L10n.text("row.deviceOnly")) }
             if model.isKeyMissing(host) { Tag(L10n.text("row.keyMissing")) }
             StatusDot(color: statusColor)
         }
@@ -92,20 +110,30 @@ struct HostRow: View {
         .accessibilityValue(Text(verbatim: "\(host.connectionSummary), \(statusText)"))
         .accessibilityAddTraits(.isButton)
         .accessibilityIdentifier("hosts.row.\(host.name)")
-        .contextMenu {
-            Button(L10n.text("action.edit")) { model.beginEdit(host) }
-                .accessibilityIdentifier("hosts.menu.edit")
-            Button(L10n.text("action.test")) { model.startTest(host) }
-                .accessibilityIdentifier("hosts.menu.test")
-            Divider()
-            Button(L10n.text("action.delete"), role: .destructive) { model.requestDelete(host) }
-                .accessibilityIdentifier("hosts.menu.delete")
-        }
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            DestructiveSwipeButton(L10n.text("action.delete"), identifier: "hosts.swipe.delete") {
-                model.requestDelete(host)
+    }
+}
+
+/// A machine's row's menu and swipe, on the row itself: inside a link they would be on its label, where a swipe does nothing.
+struct HostRowActions: ViewModifier {
+    let host: Domain.Host
+    let model: HostsModel
+
+    func body(content: Content) -> some View {
+        content
+            .contextMenu {
+                Button(L10n.text("action.edit")) { model.beginEdit(host) }
+                    .accessibilityIdentifier("hosts.menu.edit")
+                Button(L10n.text("action.test")) { model.startTest(host) }
+                    .accessibilityIdentifier("hosts.menu.test")
+                Divider()
+                Button(L10n.text("action.delete"), role: .destructive) { model.requestDelete(host) }
+                    .accessibilityIdentifier("hosts.menu.delete")
             }
-        }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                DestructiveSwipeButton(L10n.text("action.delete"), identifier: "hosts.swipe.delete") {
+                    model.requestDelete(host)
+                }
+            }
     }
 }
 

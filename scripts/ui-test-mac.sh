@@ -10,7 +10,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-SHOTS=""
+# NYA_UI_SHOTS=DIR keeps the screenshots somewhere other than the repository's, for looking at a change.
+SHOTS="${NYA_UI_SHOTS:-}"
 [[ "${1:-}" == "--screenshots" ]] && SHOTS="$ROOT/docs/screenshots"
 APP=".build/xcode/Build/Products/Debug/nyaterminal.app/Contents/MacOS/nyaterminal"
 LOG_DIR=".build/check-logs"
@@ -107,6 +108,7 @@ if [[ -n "${NYA_UI_ONLY:-}" ]]; then
 fi
 scenario relaunch
 scenario screens
+scenario settings
 if [[ "$HAS_HERDR" -eq 1 ]]; then scenario workspace; else echo "SKIPPED scenario workspace: no local herdr"; fi
 if [[ "$HAS_HERDR" -eq 1 ]]; then scenario terminal; else echo "SKIPPED scenario terminal: no local herdr"; fi
 scenario files

@@ -1,0 +1,274 @@
+import DesignSystem
+import FeatureHosts
+import FeatureKeys
+import FeatureTerminal
+import FeatureWorkspace
+import Navigation
+import SwiftUI
+
+/// A page of Settings, as the Settings app has them: a row in the sidebar, each with its icon on a tile of colour.
+enum SettingsPage: String, CaseIterable, Hashable {
+    case machines, keys, terminal, sidebar, cloud, about
+
+    var title: String {
+        switch self {
+        case .machines: L10n.text("settings.machines")
+        case .keys: L10n.text("settings.keys")
+        case .terminal: L10n.text("settings.page.terminal")
+        case .sidebar: L10n.text("settings.page.sidebar")
+        case .cloud: L10n.text("settings.page.cloud")
+        case .about: L10n.text("settings.page.about")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .machines: "server.rack"
+        case .keys: "key.fill"
+        case .terminal: "apple.terminal.fill"
+        case .sidebar: "sidebar.left"
+        case .cloud: "icloud.fill"
+        case .about: "info"
+        }
+    }
+
+    var tile: Color {
+        switch self {
+        case .machines: .blue
+        case .keys: .gray
+        case .terminal: Color(white: 0.2)
+        case .sidebar: .indigo
+        case .cloud: .cyan
+        case .about: .gray
+        }
+    }
+
+    /// The page a route from elsewhere shows on: a host's on Machines, a key's on Keys.
+    static func page(for route: AppRoute?) -> SettingsPage? {
+        switch route {
+        case .host: .machines
+        case .key: .keys
+        case .preferences: .terminal
+        default: nil
+        }
+    }
+}
+
+/// Settings, laid out as the Settings app is on each platform: a sidebar of pages that always shows, and the chosen page beside it.
+/// Machines and keys are a list each, whose rows push their own page in the same column, with a back button, as System Settings'
+/// do. On a phone the columns are a stack. A Mac's Settings window, and a sheet over the window on iOS.
+struct SettingsView: View {
+    let graph: AppGraph
+    @State private var page: SettingsPage?
+    @Environment(\.dismiss) private var dismiss
+
+    init(graph: AppGraph) {
+        self.graph = graph
+        _page = State(initialValue: SettingsPage.page(for: graph.settings.route))
+    }
+
+    var body: some View {
+        CompactWidthReader { isCompact in
+            NavigationSplitView(columnVisibility: .constant(.all)) {
+                sidebar
+            } detail: {
+                detail.toolbar { backItem }
+            }
+            // Where there is room for both columns the first page is shown, as in the Settings app. On the width as it settles, not
+            // on appearing: an iPad's sheet first lays out compact, and Settings opened with nothing beside its list.
+            .onChange(of: isCompact, initial: true) { _, isCompact in
+                if page == nil, !isCompact { page = .machines }
+            }
+        }
+        .modifier(SettingsWindowSize())
+        .tint(Palette.linkText)
+        .hostsPresentations(model: graph.hosts, on: .settings)
+        .keysPresentations(model: graph.keys)
+        .onChange(of: graph.settings.route) { _, route in
+            if let shown = SettingsPage.page(for: route) { page = shown }
+        }
+        // Another page leaves what was open on the last one.
+        .onChange(of: page) { _, page in
+            if SettingsPage.page(for: graph.settings.route) != page { graph.settings.route = nil }
+        }
+        #if DEBUG
+        .onChange(of: graph.automationSettingsPage) { _, asked in
+            if let asked { page = asked }
+        }
+        #endif
+    }
+
+    private var sidebar: some View {
+        List(selection: $page) {
+            Section {
+                row(.machines, detail: String(graph.catalog.hosts.count))
+                row(.keys, detail: String(graph.keys.keys.count))
+            }
+            Section {
+                row(.terminal)
+                row(.sidebar)
+                row(.cloud, detail: cloudDetail)
+            }
+            Section {
+                row(.about)
+            }
+        }
+        .nyaSettingsSidebar()
+        .accessibilityIdentifier("settings.list")
+        .nyaRecordsFrame("settings.list")
+        .navigationTitle(L10n.text("settings.title"))
+        .modifier(SettingsSidebarWidth())
+        // The sidebar stays, as the Settings app's does: there is nothing to make room for.
+        .toolbar(removing: .sidebarToggle)
+        .toolbar {
+            // A Mac's Settings is a window, closed as one.
+            if !PlatformTraits.isMac {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L10n.text("settings.done")) { dismiss() }
+                        .accessibilityIdentifier("settings.done")
+                }
+            }
+        }
+    }
+
+    /// A Mac's back button, always there and greyed out on a list, as System Settings has it, from a machine's or a key's page to
+    /// its list. The toolbar keeps one height that way.
+    @ToolbarContentBuilder private var backItem: some ToolbarContent {
+        if PlatformTraits.isMac {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    graph.settings.route = nil
+                } label: {
+                    Label { Text(verbatim: L10n.text("settings.back")) } icon: { Image(systemName: "chevron.left") }
+                }
+                .disabled(graph.settings.route == nil || graph.settings.route == .preferences)
+                .help(L10n.text("settings.back"))
+                .accessibilityIdentifier("settings.back")
+            }
+        }
+    }
+
+    private func row(_ page: SettingsPage, detail: String? = nil) -> some View {
+        SettingsPageLabel(page: page, detail: detail)
+            .tag(page)
+            // One element: the identifier also landed on the icon, which XCUITest found first and could not press.
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityIdentifier("settings.page.\(page.rawValue)")
+            .nyaRecordsFrame("settings.row.\(page.rawValue)")
+    }
+
+    private var cloudDetail: String? {
+        guard graph.cloud.isAvailable else { return nil }
+        return graph.cloud.isEnabled ? L10n.text("cloud.detail.on") : L10n.text("cloud.detail.off")
+    }
+
+    @ViewBuilder private var detail: some View {
+        switch page {
+        case .machines:
+            NavigationStack(path: path(for: .machines)) {
+                if PlatformTraits.isMac, let id = graph.settings.selectedMachine,
+                   let host = graph.catalog.host(id: id) {
+                    HostDetailView(model: graph.hosts, host: host).id(host.id)
+                } else {
+                    HostsSettingsPage(model: graph.hosts)
+                }
+            }
+        case .keys:
+            NavigationStack(path: path(for: .keys)) {
+                if PlatformTraits.isMac, let id = graph.settings.selectedKey,
+                   let key = graph.keys.keys.first(where: { $0.id == id }) {
+                    KeyDetailView(model: graph.keys, key: key).id(key.id)
+                } else {
+                    KeysSettingsPage(model: graph.keys)
+                }
+            }
+        case .terminal:
+            form(.terminal) { TerminalSettingsSection(hub: graph.terminals) }
+        case .sidebar:
+            form(.sidebar) { SidebarSettingsSection() }
+        case .cloud:
+            form(.cloud) { CloudSettingsSection(cloud: graph.cloud) }
+        case .about:
+            form(.about) {
+                AboutSettingsSection()
+                StorageSettingsSection(graph: graph)
+                AcknowledgementsSection()
+            }
+        case nil:
+            EmptyView()
+        }
+    }
+
+    private func form(_ page: SettingsPage, @ViewBuilder sections: () -> some View) -> some View {
+        NavigationStack {
+            Form { sections() }
+                .nyaForm()
+                .navigationTitle(page.title)
+                .nyaDetailTitle()
+                .accessibilityIdentifier("settings.\(page.rawValue)")
+        }
+    }
+
+    /// A list page's stack is Settings' selection: the host or key it shows, pushed over the list, and popping clears it. A Mac
+    /// shows it in the list's place instead, with the toolbar's back button, as System Settings does: a push there grew the window
+    /// and moved the sidebar.
+    private func path(for page: SettingsPage) -> Binding<[AppRoute]> {
+        Binding(
+            get: {
+                guard !PlatformTraits.isMac, let route = graph.settings.route, route != .preferences,
+                      SettingsPage.page(for: route) == page else { return [] }
+                return [route]
+            },
+            set: { graph.settings.route = $0.last }
+        )
+    }
+}
+
+/// The sidebar's width: System Settings' on a Mac, which does not change, and room for a page's name and count on iOS. On a Mac the
+/// column's width alone was not kept to, and it came out at 148 points: the list's own minimum holds it.
+private struct SettingsSidebarWidth: ViewModifier {
+    func body(content: Content) -> some View {
+        if PlatformTraits.isMac {
+            content.frame(minWidth: 215).navigationSplitViewColumnWidth(215)
+        } else {
+            content.navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 320)
+        }
+    }
+}
+
+/// A Mac's Settings window as System Settings' is: one size whatever the page, which a person can make larger, and tall enough for a
+/// machine's page, so that opening one does not grow the window. An iOS sheet sizes itself.
+private struct SettingsWindowSize: ViewModifier {
+    func body(content: Content) -> some View {
+        if PlatformTraits.isMac {
+            content.frame(minWidth: 760, idealWidth: 760, minHeight: 580, idealHeight: 580)
+        } else {
+            content
+        }
+    }
+}
+
+/// A page's row in the sidebar: its icon in white on a tile of its colour, its name, and what it holds at the end.
+private struct SettingsPageLabel: View {
+    let page: SettingsPage
+    let detail: String?
+    /// System Settings' small tiles on a Mac, the Settings app's on iOS.
+    @ScaledMetric(relativeTo: .body) private var tile: CGFloat = PlatformTraits.isMac ? 20 : 29
+
+    var body: some View {
+        HStack(spacing: PlatformTraits.isMac ? Spacing.medium : Spacing.medium + 4) {
+            Image(systemName: page.symbol)
+                .font(.system(size: tile * 0.52, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: tile, height: tile)
+                .background(page.tile.gradient, in: RoundedRectangle(cornerRadius: tile * 0.24, style: .continuous))
+                .accessibilityHidden(true)
+            Text(verbatim: page.title)
+            Spacer(minLength: Spacing.small)
+            if let detail {
+                Text(verbatim: detail).foregroundStyle(.secondary).monospacedDigit()
+            }
+        }
+    }
+}

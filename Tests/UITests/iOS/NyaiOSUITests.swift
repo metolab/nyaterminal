@@ -49,14 +49,33 @@ final class NyaiOSUITests: XCTestCase {
         field.typeText(text)
     }
 
+    /// The Files panel closed: from the window's Files button where it is a column, or on a phone by pulling its sheet down by its
+    /// header, which does not scroll. The panel has no close button of its own.
+    func closeFiles() {
+        guard element("files.browser").exists else { return }
+        let toggle = element("files.toggle")
+        if toggle.exists, toggle.isHittable {
+            toggle.tap()
+        } else {
+            let header = element("files.title").coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            header.press(forDuration: 0.1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.98)))
+        }
+        waitGone("files.browser")
+    }
+
+    /// One of the Files panel's actions, from its menu: `files.newFolder`, `files.upload` or `files.showHidden`.
+    func filesAction(_ id: String) {
+        tap("files.actions")
+        let item = app.buttons[id].firstMatch
+        XCTAssertTrue(item.waitForExistence(timeout: 5), "\(id) is not in the Files menu")
+        item.tap()
+    }
+
     /// Back to the main list: Settings closed, then on an iPhone the back button, on an iPad the sidebar toggle.
     func showList() {
         closeSettings()
         // The files panel is a sheet on an iPhone, and a column beside the detail on an iPad.
-        if element("files.close").exists, element("files.close").isHittable {
-            element("files.close").tap()
-            waitGone("files.browser")
-        }
+        closeFiles()
         if isShowingList(wait: 1) { return }
         app.navigationBars.buttons.firstMatch.tap()
         if isShowingList(wait: 3) { return }
@@ -95,10 +114,17 @@ final class NyaiOSUITests: XCTestCase {
         element(id).value as? String ?? ""
     }
 
-    /// Settings, at its list: hosts and keys are kept there, in a sheet on iOS. From the gear under the main list.
+    /// Settings, at its list of pages: hosts and keys are kept there, in a sheet on iOS. From the gear under the main list.
     /// At its list, or at a page pushed over it on an iPhone, where the list is not on screen.
     var isSettingsOpen: Bool {
-        ["settings.list", "host.detail", "key.detail", "settings.window"].contains { element($0).exists }
+        ["settings.list", "hosts.list", "keys.list", "host.detail", "key.detail", "settings.about"]
+            .contains { element($0).exists }
+    }
+
+    /// A page of Settings, chosen in its sidebar: `machines`, `keys`, `terminal`, `sidebar`, `cloud` or `about`.
+    func openSettingsPage(_ page: String) {
+        openSettings()
+        tap("settings.page.\(page)")
     }
 
     func openSettings() {
@@ -119,11 +145,11 @@ final class NyaiOSUITests: XCTestCase {
         waitGone("settings.list")
     }
 
-    /// On an iPhone a host's or key's page is pushed over the list, whose bar holds Done. The system's back button, and only one
-    /// that can be pressed: the main window's bar is under the sheet.
+    /// Back to the first screen of each column: on an iPhone the list of pages, whose bar holds Done, and on an iPad the chosen page's
+    /// own first screen, with no host or key pushed over it. The system's back button, and only one that can be pressed: the main
+    /// window's bar is under the sheet.
     private func backToSettingsList() {
-        let done = element("settings.done")
-        for _ in 0..<3 where !done.isHittable {
+        for _ in 0..<3 {
             let back = app.buttons.matching(identifier: "BackButton").allElementsBoundByIndex.first { $0.isHittable }
             guard let back else { break }
             back.tap()
@@ -133,20 +159,20 @@ final class NyaiOSUITests: XCTestCase {
 
     /// A host in Settings, its page open.
     func openHostSettings(_ name: String) {
-        openSettings()
+        openSettingsPage("machines")
         reveal("hosts.row.\(name)").tap()
         require("host.detail")
     }
 
     /// A key in Settings, its page open.
     func openKeySettings(_ name: String) {
-        openSettings()
+        openSettingsPage("keys")
         reveal("keys.row.\(name)").tap()
         require("key.detail")
     }
 
     func generateKey(named name: String) {
-        openSettings()
+        openSettingsPage("keys")
         tap("keys.add")
         let generate = app.buttons["keys.generate"]
         XCTAssertTrue(generate.waitForExistence(timeout: 5))
@@ -220,7 +246,7 @@ final class NyaiOSUITests: XCTestCase {
         if empty.waitForExistence(timeout: 2), empty.isHittable {
             empty.tap()
         } else {
-            openSettings()
+            openSettingsPage("machines")
             tap("hosts.add")
         }
         require("hostForm.name")
@@ -274,9 +300,10 @@ final class NyaiOSUITests: XCTestCase {
         launch()
         require("machines.row.fixture")
         shootOnce("list")
-        openSettings()
+        openSettingsPage("keys")
         require("keys.row.ui-key")
         shootOnce("settings")
+        openSettingsPage("machines")
         reveal("hosts.row.fixture").tap()
         require("host.detail")
         tap("test.start")
@@ -299,7 +326,7 @@ final class NyaiOSUITests: XCTestCase {
     func test4ImportScreen() {
         launch()
         require("machines.row.fixture")
-        openSettings()
+        openSettingsPage("keys")
         tap("keys.add")
         let item = app.buttons["keys.import"]
         XCTAssertTrue(item.waitForExistence(timeout: 5))
@@ -350,7 +377,7 @@ final class NyaiOSUITests: XCTestCase {
         // No screenshots of the real host go into the repository.
         shot.insert("hostkey-first")
         launch(extra: ["NYA_TEST_IMPORT_KEY_PATH": keyPath, "NYA_TEST_IMPORT_KEY_NAME": "e2e"])
-        openSettings()
+        openSettingsPage("keys")
         // Below the fold with enough rows above it: a List has no element for a row it has not laid out, so no wait would find it.
         XCTAssertTrue(reveal("keys.row.e2e").exists, "the imported key is not in the list")
         beginAddMachine()

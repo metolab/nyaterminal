@@ -26,7 +26,10 @@ public struct HostDraft: Hashable, Sendable {
     public var keepaliveEnabled = true
     public var keepaliveIntervalText = String(KeepaliveSettings.standard.intervalSeconds)
     public var keepaliveMissedText = String(KeepaliveSettings.standard.maxMissed)
+    /// Whether this device connects. Each device has its own.
     public var enabled = true
+    /// Kept out of iCloud. A Local machine always is, so the form does not offer it.
+    public var deviceOnly = false
     /// The Mac this runs on. Only the name, session, binary and enabled mean anything then.
     public var isLocal = false
     public var herdrPath = ""
@@ -64,6 +67,7 @@ public struct HostDraft: Hashable, Sendable {
             keepaliveMissedText = String(host.keepalive.maxMissed)
         }
         enabled = host.enabled
+        deviceOnly = host.scope == .deviceOnly
     }
 
     private func trimmed(_ text: String) -> String {
@@ -92,7 +96,8 @@ public struct HostDraft: Hashable, Sendable {
             herdrSession: trimmed(herdrSession).isEmpty ? nil : trimmed(herdrSession),
             socks5: makeProxy(id: id),
             keepalive: makeKeepalive(),
-            enabled: enabled
+            enabled: enabled,
+            scope: deviceOnly ? .deviceOnly : .synced
         )
     }
 
@@ -149,9 +154,6 @@ public enum HostSecrets {
 
     /// Secrets a host refers to.
     public static func accounts(of host: Domain.Host) -> Set<String> {
-        var accounts = Set<String>()
-        if case .password(let secretID) = host.auth { accounts.insert(secretID) }
-        if let secretID = host.socks5?.passwordSecretID { accounts.insert(secretID) }
-        return accounts
+        host.secretAccounts
     }
 }

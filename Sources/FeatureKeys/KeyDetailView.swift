@@ -41,7 +41,7 @@ public struct KeyDetailView: View {
         .nyaForm()
         .navigationTitle(key.name)
         .nyaDetailTitle()
-        // On iOS in the navigation bar. A Mac's Settings window has no place for them in its toolbar, which holds its tabs.
+        // On iOS in the navigation bar. On a Mac at the foot of the page, as System Settings has a page's buttons.
         .toolbar {
             if !PlatformTraits.isMac {
                 ToolbarItem { renameButton }

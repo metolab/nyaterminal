@@ -76,6 +76,12 @@ struct SSHRemoteFileSystem: RemoteFileSystem {
         }
     }
 
+    /// A call past its deadline stays at the head of the subsystem's queue, and every call after it would wait behind it: the
+    /// connection is given up, as `perform` does. Opening a file is not a `perform`, as its handle outlives the call.
+    private func abandonIfTimedOut(_ client: SFTPClient, _ error: any Error) async {
+        if case SSHError.timedOut = error { await pool.abandonSFTP(client) }
+    }
+
     func home() async throws -> RemotePath {
         RemotePath(bytes: try await perform { try await $0.realPath(SFTPPath(".")) }.bytes)
     }
@@ -114,6 +120,7 @@ struct SSHRemoteFileSystem: RemoteFileSystem {
             do {
                 return PooledFileReader(reader: try await client.openRead(path.sftp, offset: offset), lease: lease)
             } catch {
+                await abandonIfTimedOut(client, error)
                 lease.end()
                 throw error
             }
@@ -136,6 +143,7 @@ struct SSHRemoteFileSystem: RemoteFileSystem {
                     offset: offset)
                 return PooledFileWriter(writer: writer, lease: lease)
             } catch {
+                await abandonIfTimedOut(client, error)
                 lease.end()
                 throw error
             }

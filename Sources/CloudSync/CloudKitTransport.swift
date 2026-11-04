@@ -1,0 +1,133 @@
+import CloudKit
+import Foundation
+
+/// The private database of the app's iCloud container, through `CKSyncEngine`, which subscribes to its pushes, fetches, batches,
+/// and retries what failed for a reason that passes.
+///
+/// Creating one touches CloudKit, and a process without the iCloud entitlement is stopped when it does. `AppComposition` makes
+/// one only for a signed build, and never under a test.
+public actor CloudKitTransport: CloudTransport, CKSyncEngineDelegate {
+    /// How long a change waits for others before it is sent, so a save that writes a secret and then a host goes as one batch.
+    static let sendDelay: Duration = .milliseconds(800)
+
+    private let container: CKContainer
+    private let stateFile: CloudKitStateFile
+    var state: CloudKitState
+    var engine: CKSyncEngine?
+    weak var delegate: (any CloudTransportDelegate)?
+    private var pendingSend: Task<Void, Never>?
+
+    public init(containerIdentifier: String, directory: URL) {
+        container = CKContainer(identifier: containerIdentifier)
+        stateFile = CloudKitStateFile(directory: directory)
+        state = stateFile.load()
+    }
+
+    public func start(delegate: any CloudTransportDelegate) async {
+        self.delegate = delegate
+        guard engine == nil else { return }
+        var configuration = CKSyncEngine.Configuration(
+            database: container.privateCloudDatabase, stateSerialization: state.engine, delegate: self
+        )
+        configuration.automaticallySync = true
+        let engine = CKSyncEngine(configuration)
+        self.engine = engine
+        if state.engine == nil { needZone() }
+        if (try? await container.accountStatus()) != .available {
+            await delegate.statusChanged(.noAccount)
+        }
+    }
+
+    public func enqueue(saves: [SyncItem], deletions: [SyncItem]) {
+        guard let engine else { return }
+        let saveIDs = saves.map(CloudKitRecords.recordID)
+        let deleteIDs = deletions.map(CloudKitRecords.recordID)
+        // The latest wish for each record is the one that stands.
+        typealias Change = CKSyncEngine.PendingRecordZoneChange
+        let replaced = saveIDs.map { Change.deleteRecord($0) } + deleteIDs.map { Change.saveRecord($0) }
+        engine.state.remove(pendingRecordZoneChanges: replaced)
+        let wanted = saveIDs.map { Change.saveRecord($0) } + deleteIDs.map { Change.deleteRecord($0) }
+        engine.state.add(pendingRecordZoneChanges: wanted)
+        sendSoon()
+    }
+
+    public func syncNow() async {
+        guard let engine else { return }
+        do {
+            try await engine.fetchChanges()
+            try await engine.sendChanges()
+        } catch {
+            await delegate?.statusChanged(Self.status(for: error))
+        }
+    }
+
+    public func stop() {
+        pendingSend?.cancel()
+        pendingSend = nil
+        engine = nil
+        delegate = nil
+    }
+
+    private func sendSoon() {
+        pendingSend?.cancel()
+        pendingSend = Task { [weak self] in
+            try? await Task.sleep(for: Self.sendDelay)
+            guard !Task.isCancelled else { return }
+            await self?.sendNow()
+        }
+    }
+
+    private func sendNow() async {
+        guard let engine else { return }
+        do {
+            try await engine.sendChanges()
+        } catch {
+            await delegate?.statusChanged(Self.status(for: error))
+        }
+    }
+
+    /// The zone, made before anything is saved in it, and again after the server lost it.
+    func needZone() {
+        engine?.state.add(pendingDatabaseChanges: [.saveZone(CKRecordZone(zoneID: CloudKitRecords.zoneID))])
+    }
+
+    func saveState() {
+        stateFile.save(state)
+    }
+
+    static func status(for error: any Error) -> CloudStatus {
+        switch (error as? CKError)?.code {
+        case .notAuthenticated, .accountTemporarilyUnavailable: .noAccount
+        default: .failed(error.localizedDescription)
+        }
+    }
+
+    // MARK: CKSyncEngineDelegate
+
+    public func handleEvent(_ event: CKSyncEngine.Event, syncEngine: CKSyncEngine) async {
+        guard syncEngine === engine else { return }
+        await handle(event)
+    }
+
+    public func nextRecordZoneChangeBatch(
+        _ context: CKSyncEngine.SendChangesContext, syncEngine: CKSyncEngine
+    ) async -> CKSyncEngine.RecordZoneChangeBatch? {
+        guard syncEngine === engine else { return nil }
+        let pending = syncEngine.state.pendingRecordZoneChanges.filter { context.options.scope.contains($0) }
+        return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: pending) { recordID in
+            await self.outgoingRecord(recordID)
+        }
+    }
+
+    /// The record to save, with the server's version when known. Nothing for an item that is gone, which drops the change.
+    private func outgoingRecord(_ recordID: CKRecord.ID) async -> CKRecord? {
+        guard let item = SyncItem(recordName: recordID.recordName), let cloud = await delegate?.record(for: item) else {
+            engine?.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
+            return nil
+        }
+        let record = state.systemFields[recordID.recordName].flatMap(CloudKitRecords.record(fromSystemFields:))
+            ?? CKRecord(recordType: item.kind.rawValue, recordID: recordID)
+        CloudKitRecords.encode(cloud, into: record)
+        return record
+    }
+}

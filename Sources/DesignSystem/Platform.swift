@@ -38,6 +38,15 @@ public extension View {
         #endif
     }
 
+    /// Settings' list of pages, as the Settings app has it: System Settings' sidebar on a Mac, cards of rows on iOS.
+    func nyaSettingsSidebar() -> some View {
+        #if os(macOS)
+        self.listStyle(.sidebar)
+        #else
+        self.listStyle(.insetGrouped)
+        #endif
+    }
+
     /// The main window's tree of machines and workspaces: a Mac's source list as `nyaSidebarList`; on iOS a plain list, edge to edge
     /// without cards or lines, as dense as a finger allows. See `nyaTreeRow`.
     func nyaTreeList() -> some View {

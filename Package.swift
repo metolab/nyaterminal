@@ -44,6 +44,8 @@ let package = Package(
         .target(name: "Transfers", dependencies: ["Domain", "HostLink"]),
         .target(name: "Navigation", dependencies: ["Domain"]),
         .target(name: "HostCatalog", dependencies: ["Domain"]),
+        // Follows HostCatalog's changes and writes what iCloud brings into it: a same-layer edge, see docs/ARCHITECTURE.md.
+        .target(name: "CloudSync", dependencies: ["Domain", "Vault", "HostCatalog"]),
 
         // Features
         .target(
@@ -81,7 +83,7 @@ let package = Package(
             dependencies: [
                 "Domain", "Vault", "DesignSystem", "HostLink", "SSHHostLink",
                 .target(name: "LocalHostLink", condition: .when(platforms: [.macOS])),
-                "HerdrClient", "MachineRuntime", "Fleet", "Transfers", "Navigation", "HostCatalog",
+                "HerdrClient", "MachineRuntime", "Fleet", "Transfers", "Navigation", "HostCatalog", "CloudSync",
                 "FeatureHosts", "FeatureKeys", "FeatureWorkspace", "FeatureTerminal", "FeatureFiles",
             ],
             resources: [.process("Resources")]
@@ -103,6 +105,7 @@ let package = Package(
         ),
         .testTarget(name: "VaultTests", dependencies: ["Vault"]),
         .testTarget(name: "HostCatalogTests", dependencies: ["HostCatalog", "Domain"]),
+        .testTarget(name: "CloudSyncTests", dependencies: ["CloudSync", "HostCatalog", "Vault", "Domain"]),
         .testTarget(name: "NavigationTests", dependencies: ["Navigation", "Domain"]),
         .testTarget(
             name: "FeatureHostsTests",
@@ -129,7 +132,7 @@ let package = Package(
             exclude: [
                 "DomainTests", "SSHKitTests", "VaultTests", "HostLinkTests", "HostCatalogTests", "NavigationTests",
                 "FeatureHostsTests", "FeatureKeysTests", "LocalizationTests", "UITests", "TransfersTests", "FeatureFilesTests",
-                "LocalHostLinkTests", "AppCompositionTests",
+                "LocalHostLinkTests", "AppCompositionTests", "CloudSyncTests",
             ],
             sources: ["HerdrClientTests"],
             resources: [.copy("Fixtures")]

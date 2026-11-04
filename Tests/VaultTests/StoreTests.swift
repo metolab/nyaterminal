@@ -43,7 +43,7 @@ private func exerciseStore(_ store: any SecretStore) async throws {
     /// An unsigned test binary has no keychain access group, and macOS answers with this typed error
     /// instead of pretending. In a signed build, it meets the same contract as any other store.
     @Test func dataProtectionKeychainWorksOrSaysWhyNot() async throws {
-        let store = KeychainSecretStore(service: "dev.nyaterminal.tests.\(UUID().uuidString)")
+        let store = KeychainSecretStore(service: "moe.lyn.nyaterminal.tests.\(UUID().uuidString)")
         do {
             try await exerciseStore(store)
         } catch SecretStoreError.missingEntitlement {

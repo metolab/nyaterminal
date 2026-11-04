@@ -199,7 +199,7 @@ public struct AppRootView: View {
 }
 
 /// Debug builds hand the controls a recorder of where they are, for scripted runs. Release builds hand them nothing.
-private struct AutomationFrames: ViewModifier {
+struct AutomationFrames: ViewModifier {
     let graph: AppGraph
 
     func body(content: Content) -> some View {

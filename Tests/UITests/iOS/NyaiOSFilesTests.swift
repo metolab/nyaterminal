@@ -66,7 +66,7 @@ extension NyaiOSUITests {
         openFiles()
         shoot("files-home")
         // A folder: make, enter, come back by the breadcrumb.
-        tap("files.newFolder")
+        filesAction("files.newFolder")
         shootOnce("files-new-folder")
         enterFileName("photos")
         require("files.row.photos", timeout: 20)
@@ -96,13 +96,13 @@ extension NyaiOSUITests {
     func testF2TransfersAndConflicts() throws {
         launch(extra: try launchForFiles())
         openFiles()
-        element("files.upload").tap()
+        filesAction("files.upload")
         waitForTransfer("upload me.txt", "finished")
         XCTAssertEqual(
             try Data(contentsOf: fixtureHome.appendingPathComponent("upload me.txt")).count, 500_000,
             "the upload is not whole on the machine"
         )
-        element("files.upload").tap()
+        filesAction("files.upload")
         require("transfer.conflict.keepBoth", timeout: 30)
         shoot("files-conflict")
         element("transfer.conflict.keepBoth").tap()

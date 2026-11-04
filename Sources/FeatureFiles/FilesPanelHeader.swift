@@ -2,18 +2,18 @@ import DesignSystem
 import SwiftUI
 import Transfers
 
-/// The Files panel's one line of chrome: whose files, and what can be done here.
+/// The Files panel's one line of chrome: whose files, and one menu of what can be done here. The panel is closed from the window's
+/// own Files button, or on a phone by pulling its sheet down.
 struct FilesPanelHeader: View {
     let title: String
     let model: FileBrowserModel
     let upload: () -> Void
-    let close: () -> Void
 
     var body: some View {
         HStack(spacing: Spacing.small) {
             Label {
-                // Two lines at the largest sizes, where five controls leave a word only a few letters.
-                Text(verbatim: title).font(Self.titleFont).lineLimit(1...2)
+                // One line: a long name is cut in its middle, where the start and the end say which machine it is.
+                Text(verbatim: title).font(Typeface.sectionTitle).lineLimit(1).truncationMode(.middle)
             } icon: {
                 Image(systemName: "folder")
             }
@@ -21,71 +21,71 @@ struct FilesPanelHeader: View {
             .accessibilityIdentifier("files.title")
             Spacer(minLength: Spacing.small)
             Group {
-                button(L10n.text("files.newFolder"), symbol: "folder.badge.plus", id: "files.newFolder") {
-                    model.beginNewFolder()
-                }
-                .disabled(model.path == nil)
-                button(L10n.text("files.upload"), symbol: "square.and.arrow.up", id: "files.upload", action: upload)
-                    .disabled(model.path == nil)
-                FileViewOptionsMenu(model: model)
+                FilesActionsMenu(model: model, upload: upload)
                 NyaEditButton().accessibilityIdentifier("files.edit")
-                button(L10n.text("files.close"), symbol: "xmark", id: "files.close", action: close)
             }
-            // Five controls stay on one line beside a title. Like a toolbar's, they stop growing.
+            // Like a toolbar's, they stop growing.
             .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         }
         .padding(.leading, PlatformTraits.isMac ? Spacing.medium : Spacing.large)
-        .padding(.trailing, Spacing.small)
+        .padding(.trailing, PlatformTraits.isMac ? Spacing.small : Spacing.medium)
         // On iOS the sheet's grabber and its rounded corners are above this: it needs room under them, or it sits cramped against the
         // top edge. A Mac's column starts right under the window's header.
-        .padding(.top, PlatformTraits.isMac ? Spacing.xSmall : Spacing.large + Spacing.small)
+        .padding(.top, PlatformTraits.isMac ? Spacing.xSmall : Spacing.large)
         .padding(.bottom, PlatformTraits.isMac ? Spacing.xSmall : Spacing.small)
-    }
-
-    private static var titleFont: Font {
-        PlatformTraits.isMac ? Typeface.sectionTitle : .title3.weight(.semibold)
-    }
-
-    private func button(
-        _ label: String, symbol: String, id: String, action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Label { Text(verbatim: label) } icon: { Image(systemName: symbol) }
-                .labelStyle(.iconOnly)
-                .nyaTouchTarget()
-        }
-        .buttonStyle(.borderless)
-        .help(label)
-        .accessibilityIdentifier(id)
     }
 }
 
-/// Sort and hidden files.
-struct FileViewOptionsMenu: View {
+/// Everything the header can do, in one menu: make a folder, upload, and how the list is sorted and what it shows.
+struct FilesActionsMenu: View {
     @Bindable var model: FileBrowserModel
+    let upload: () -> Void
 
     var body: some View {
         Menu {
-            Picker(L10n.text("files.sortBy"), selection: $model.sort.key) {
-                Text(verbatim: L10n.text("files.sort.name")).tag(FileSortKey.name)
-                Text(verbatim: L10n.text("files.sort.size")).tag(FileSortKey.size)
-                Text(verbatim: L10n.text("files.sort.modified")).tag(FileSortKey.modified)
+            Section {
+                Button {
+                    model.beginNewFolder()
+                } label: {
+                    Self.label(L10n.text("files.newFolder"), "folder.badge.plus")
+                }
+                .disabled(model.path == nil)
+                .accessibilityIdentifier("files.newFolder")
+                Button(action: upload) {
+                    Self.label(L10n.text("files.upload"), "square.and.arrow.up")
+                }
+                .disabled(model.path == nil)
+                .accessibilityIdentifier("files.upload")
             }
-            Toggle(isOn: $model.sort.ascending) { Text(verbatim: L10n.text("files.sort.ascending")) }
-            Divider()
-            Toggle(isOn: $model.showHidden) { Text(verbatim: L10n.text("files.showHidden")) }
+            Section {
+                Picker(selection: $model.sort.key) {
+                    Text(verbatim: L10n.text("files.sort.name")).tag(FileSortKey.name)
+                    Text(verbatim: L10n.text("files.sort.size")).tag(FileSortKey.size)
+                    Text(verbatim: L10n.text("files.sort.modified")).tag(FileSortKey.modified)
+                } label: {
+                    Self.label(L10n.text("files.sortBy"), "arrow.up.arrow.down")
+                }
+                .pickerStyle(.menu)
+                Toggle(isOn: $model.sort.ascending) { Text(verbatim: L10n.text("files.sort.ascending")) }
+                Toggle(isOn: $model.showHidden) {
+                    Self.label(L10n.text("files.showHidden"), "eye")
+                }
                 .accessibilityIdentifier("files.showHidden")
-            Picker(L10n.text("files.conflicts"), selection: $model.conflictPolicy) {
+            }
+            Picker(selection: $model.conflictPolicy) {
                 Text(verbatim: L10n.text("files.conflicts.ask")).tag(ConflictPolicy.ask)
                 Text(verbatim: L10n.text("files.conflicts.skip")).tag(ConflictPolicy.skip)
                 Text(verbatim: L10n.text("files.conflicts.overwrite")).tag(ConflictPolicy.overwrite)
                 Text(verbatim: L10n.text("files.conflicts.keepBoth")).tag(ConflictPolicy.keepBoth)
+            } label: {
+                Self.label(L10n.text("files.conflicts"), "doc.on.doc")
             }
+            .pickerStyle(.menu)
         } label: {
             Label {
-                Text(verbatim: L10n.text("files.options"))
+                Text(verbatim: L10n.text("files.actions"))
             } icon: {
-                Image(systemName: "line.3.horizontal.decrease.circle")
+                Image(systemName: "ellipsis.circle")
             }
             .labelStyle(.iconOnly)
             .nyaTouchTarget()
@@ -93,8 +93,12 @@ struct FileViewOptionsMenu: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help(L10n.text("files.options"))
-        .accessibilityIdentifier("files.options")
+        .help(L10n.text("files.actions"))
+        .accessibilityIdentifier("files.actions")
+    }
+
+    private static func label(_ text: String, _ symbol: String) -> some View {
+        Label { Text(verbatim: text) } icon: { Image(systemName: symbol) }
     }
 }
 

@@ -246,7 +246,7 @@ extension AutomationRun {
         surface.typeKeys("ls -l ")
         // Keys go through the event queue, and the paste must come after them, as a person's would.
         try await settle()
-        let board = "dev.nyaterminal.automation.\(UUID().uuidString)"
+        let board = "moe.lyn.nyaterminal.automation.\(UUID().uuidString)"
         Clipboard.placeOnPrivatePasteboard(named: board, file: file, text: nil)
         session.paste(Clipboard.content(named: board))
         // A long path wraps where the pane's width says, which the Files panel beside it narrows: read the screen as one line.

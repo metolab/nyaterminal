@@ -67,6 +67,20 @@ public struct KnownHostsStore: Sendable {
         return hosts
     }
 
+    /// Whether an account of the store underneath holds a known host, for following changes to it.
+    public static func isKnownHostAccount(_ account: String) -> Bool {
+        account.hasPrefix(prefix)
+    }
+
+    /// The host and port an account holds, the inverse of `account(host:port:)`. An IPv6 address has colons of its own, so
+    /// the port is after the last one.
+    public static func target(ofAccount account: String) -> (host: String, port: UInt16)? {
+        guard account.hasPrefix(prefix), let colon = account.lastIndex(of: ":") else { return nil }
+        let host = account[account.index(account.startIndex, offsetBy: prefix.count)..<colon]
+        guard let port = UInt16(account[account.index(after: colon)...]) else { return nil }
+        return (String(host), port)
+    }
+
     private static func account(host: String, port: UInt16) -> String {
         "\(prefix)\(host.lowercased()):\(port)"
     }

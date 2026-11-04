@@ -42,7 +42,7 @@ extension NyaiOSUITests {
         openMachine("fixture")
         tap("files.toggle")
         require("files.row.notes.txt", timeout: 30)
-        element("files.upload").tap()
+        filesAction("files.upload")
         waitForTransfer("upload me.txt", "finished")
         XCTAssertEqual(
             try Data(contentsOf: fixtureHome.appendingPathComponent("upload me.txt")).count, 500_000,
@@ -55,8 +55,7 @@ extension NyaiOSUITests {
 
         // The server goes, and comes back from the app's own button, on the machine's page: the files are closed first, as a
         // phone's sheet over the page leaves nothing under it to press.
-        element("files.close").tap()
-        waitGone("files.browser")
+        closeFiles()
         try fixtureHerdr(["server", "stop"])
         require("machine.startServer", timeout: 60)
         element("machine.startServer").tap()

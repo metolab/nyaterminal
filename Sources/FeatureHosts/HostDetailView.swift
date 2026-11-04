@@ -35,7 +35,7 @@ public struct HostDetailView: View {
         .hostKeyDecisionSheet(test: test)
         .navigationTitle(host.name)
         .nyaDetailTitle()
-        // On iOS in the navigation bar. A Mac's Settings window has no place for them in its toolbar, which holds its tabs.
+        // On iOS in the navigation bar. On a Mac at the foot of the page, as System Settings has a page's buttons.
         .toolbar {
             if !PlatformTraits.isMac {
                 ToolbarItem { editButton }
@@ -81,6 +81,11 @@ public struct HostDetailView: View {
                 L10n.text("form.enabled"),
                 host.enabled ? L10n.text("detail.yes") : L10n.text("detail.no"),
                 id: "host.enabled"
+            )
+            row(
+                L10n.text("form.deviceOnly"),
+                host.syncsToCloud ? L10n.text("detail.no") : L10n.text("detail.yes"),
+                id: "host.deviceOnly"
             )
         }
     }

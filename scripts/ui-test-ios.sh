@@ -180,16 +180,21 @@ fi
 # Every screen in every way it can look, on a machine with a herdr. NYA_UI_POLISH_SHOTS=DIR keeps a screenshot of each.
 if [[ "$PART" != "core" && "$HAS_HERDR" -eq 1 && ( -z "${NYA_UI_ONLY:-}" || "${NYA_UI_ONLY:-}" == "polish" ) ]]; then
     rm -f "$LOG_DIR/audit-$LABEL.txt"
-    # Each in two halves, each a stage of its own: a whole walk came within a stage's bound on an iPad.
+    # Each in three parts, each a stage of its own: a whole walk, and then its Settings half, came to a stage's bound on an iPad.
     stage polish-light testP1Light
+    stage polish-light-hostkey testP1LightHostKey
     stage polish-light-workspace testP1LightWorkspace
     stage polish-dark testP2Dark
+    stage polish-dark-hostkey testP2DarkHostKey
     stage polish-dark-workspace testP2DarkWorkspace
     stage polish-zh testP3Chinese
+    stage polish-zh-hostkey testP3ChineseHostKey
     stage polish-zh-workspace testP3ChineseWorkspace
     stage polish-landscape testP4Landscape
+    stage polish-landscape-hostkey testP4LandscapeHostKey
     stage polish-landscape-workspace testP4LandscapeWorkspace
     stage polish-large testP5LargestType
+    stage polish-large-hostkey testP5LargestTypeHostKey
     stage polish-large-workspace testP5LargestTypeWorkspace
     stage polish-background testP6BackgroundAndBack
 fi

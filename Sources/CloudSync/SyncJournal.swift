@@ -1,0 +1,52 @@
+import Foundation
+
+/// What the sync remembers between runs. Records are named by `SyncItem.recordName`.
+struct SyncJournal: Codable, Equatable {
+    /// When this device's version of each item was made: by a change here, or by the device a received one came from. An item
+    /// with none predates the sync, and any version from the server is newer.
+    var stamps: [String: Date] = [:]
+    /// Changes made while no transport was there to take them, sent when one is.
+    var waitingSaves: Set<String> = []
+    var waitingDeletions: Set<String> = []
+    /// Everything goes up once: on the first sync, and again after the account or the server's data changed underneath.
+    var needsFullUpload = true
+    /// Whether records last went up with their secrets. Kept, so that a launch does not take the switch for a change and stamp
+    /// everything again, which would make this device's old copies win over newer edits from the others.
+    var syncsSecrets: Bool?
+
+    func stamp(_ item: SyncItem) -> Date {
+        stamps[item.recordName] ?? .distantPast
+    }
+
+    mutating func wait(saving item: SyncItem) {
+        waitingDeletions.remove(item.recordName)
+        waitingSaves.insert(item.recordName)
+    }
+
+    mutating func wait(deleting item: SyncItem) {
+        waitingSaves.remove(item.recordName)
+        waitingDeletions.insert(item.recordName)
+    }
+}
+
+/// The journal's file, `cloud-sync.json` in the data directory. A file that cannot be read starts the journal again, which costs
+/// one full upload and loses nothing: the server's versions still win over this device's unstamped ones.
+struct SyncJournalFile: Sendable {
+    let url: URL?
+
+    init(directory: URL?) {
+        url = directory?.appendingPathComponent("cloud-sync.json")
+    }
+
+    func load() -> SyncJournal {
+        guard let url, let data = try? Data(contentsOf: url),
+              let journal = try? JSONDecoder().decode(SyncJournal.self, from: data) else { return SyncJournal() }
+        return journal
+    }
+
+    func save(_ journal: SyncJournal) {
+        guard let url, let data = try? JSONEncoder().encode(journal) else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
+    }
+}

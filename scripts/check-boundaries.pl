@@ -234,7 +234,7 @@ if (-d "$root/Sources/FeatureTerminal") {
 }
 
 # Layering: each target's dependencies must be on this table. Same-layer edges are the ones
-# docs/ARCHITECTURE.md draws (SSHHostLink -> SSHKit) or names (Fleet aggregates MachineRuntime).
+# docs/ARCHITECTURE.md draws (SSHHostLink -> SSHKit) or names (Fleet aggregates MachineRuntime, CloudSync follows HostCatalog).
 my %allowed = (
     Domain => [], Vault => ['COpenSSL', 'CLibSSH2'], DesignSystem => [],
     HostLink => [], SSHKit => ['CLibSSH2', 'COpenSSL'],
@@ -243,8 +243,9 @@ my %allowed = (
     MachineRuntime => ['Domain', 'HostLink', 'HerdrClient', 'Vault'],
     Fleet => ['Domain', 'HostLink', 'MachineRuntime'],
     Transfers => ['Domain', 'HostLink'], Navigation => ['Domain'], HostCatalog => ['Domain'],
+    CloudSync => ['Domain', 'Vault', 'HostCatalog'],
 );
-my @runtime = qw(MachineRuntime Fleet Transfers Navigation HostCatalog);
+my @runtime = qw(MachineRuntime Fleet Transfers Navigation HostCatalog CloudSync);
 my @base = qw(Domain Vault DesignSystem HostLink HerdrClient);
 $allowed{$_} = [@base, @runtime] for qw(FeatureHosts FeatureKeys FeatureWorkspace FeatureTerminal FeatureFiles);
 push @{ $allowed{FeatureTerminal} }, 'GhosttyTerminal';

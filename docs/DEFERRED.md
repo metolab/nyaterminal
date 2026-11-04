@@ -26,12 +26,13 @@ The code is in place (`KeychainSecretStore`), and has never run inside the app.
 
 Needs an Apple Development identity and a keychain access group entitlement on both platforms.
 
-1. Add `keychain-access-groups` to both app targets, signed with a team and a provisioning profile.
+1. `keychain-access-groups` is in both apps' entitlements (`project.yml`), signed automatically with the owner's team.
+   Build once from Xcode, or with `-allowProvisioningUpdates`, so the profiles are made.
 2. Build Release, install, launch.
 3. Generate a key, add a host with a password, accept its host key.
 4. Quit and relaunch: the key, host and trusted key are all there, with no prompt.
 5. Rebuild and install over it: the same, with no prompt.
-6. In Keychain Access or with `security find-generic-password -s dev.nyaterminal.secrets`, confirm that items
+6. In Keychain Access or with `security find-generic-password -s moe.lyn.nyaterminal.secrets`, confirm that items
    are present, marked this-device-only, and not in iCloud.
 7. Delete the host and key in the app: their items are gone.
 8. iOS device: repeat 2 to 5, then lock the device and confirm a read fails with `.locked`, and the app says so.
@@ -173,7 +174,7 @@ Everything below the UI is tested on a real herdr, in an isolated home with sess
 5. Stop the server from a shell: the machine says the server is not running, and Start Server brings it back. Quit the app afterwards: **a server started by the app stays running**, by design, in its own session. Its shells have the app's small environment, not your shell's, until they read their own startup files.
 6. **Finding herdr from the Dock.** With herdr in `~/.local/bin` or Homebrew it is found. Move it somewhere else: it says herdr is missing. Name it in the machine's settings. Shell startup files are never read, on purpose. `XDG_CONFIG_HOME` set only in a shell's startup files is not seen by a Dock app, so the socket is looked for in `~/.config/herdr`: set it with `launchctl setenv` or accept this. Not run.
 7. **Files on this Mac raise TCC prompts in this app's name.** Open `~/Documents`, `~/Desktop`, `~/Downloads` in the browser: expect the system's prompt the first time, after a person's own click, and "permission denied" in the list on Don't Allow. Probing this was not allowed, so what it does is expected and not observed. A listing of `~` itself should raise none.
-8. A signed or sandboxed Release build: `posix_spawn` and a socket under `~/.config` need no sandbox. **An app in the App Sandbox could do neither**, so a sandboxed build has no Local machine as written. Distribution is out of scope, but this decides how it can be distributed.
+8. A signed or sandboxed Release build: `posix_spawn` and a socket under `~/.config` need no sandbox. **An app in the App Sandbox could do neither**, so a sandboxed build has no Local machine as written. Decided: the Mac is distributed with Developer ID and notarized, with no sandbox (see "Before TestFlight and a release").
 
 ## 10. Passwords with a real server (M5)
 
@@ -259,3 +260,61 @@ What the fixes after the independent review could not run here, and what a perso
 3. **iPad with two windows**: one in the background, the other still showing a pane: its stream stays (`SceneActivity`, unit-tested only).
 4. **A Mac whose main window was never opened**: open Settings first (⌘, from the Dock menu or a relaunch with only Settings), add a
    host: it is added to those already there.
+
+## 16. iCloud sync (needs a signed build, an account, and a first signing that may prompt)
+
+`CloudSyncTests` run the coordinator against an in-memory CloudKit with several devices. **The CloudKit transport, the
+key-value store and the pushes have never run**: they need a build signed with a provisioning profile that has iCloud, which
+the first signing makes and which may ask for the login keychain's password (`codesign` and the private key).
+
+Once, on the Mac with the account that owns team `69SRA4N9BH`:
+
+1. `xcodegen generate`, open `NyaTerminal.xcodeproj`, and build `NyaMac` and `NyaiOS` for a device. Automatic signing
+   registers `moe.lyn.nyaterminal` with iCloud (CloudKit), push and keychain sharing, and makes the container
+   `iCloud.moe.lyn.nyaterminal`. **A container cannot be deleted.** Allow `codesign` to use the key if asked.
+2. In the CloudKit Console, the container's Development environment has the record types `Machine`, `Key` and `KnownHost`
+   after the first save. Before a TestFlight or App Store build, deploy the schema to Production.
+
+Then, with a Mac and an iPhone on the same Apple ID, both signed in to iCloud. **A Debug build on your own Apple ID writes
+the account's passwords and keys into its unencrypted development file once step 8 turns secret sync on**: run step 8 with a
+test Apple ID, or in builds signed for development but configured Release.
+
+
+
+3. Settings › General › iCloud on both says "Up to date". Add a machine on the Mac: it is on the phone within seconds,
+   connecting, whatever the Mac's "Connect on this device" says.
+4. Turn "Connect on this device" off on the phone: the Mac's stays on.
+5. Edit the machine on the phone: the Mac has the edit. Edit it on both while one is offline: the later edit wins.
+6. Turn "Only on this device" on, on the Mac, and confirm: the machine goes from the phone, and stays on the Mac.
+7. Accept a host key on the Mac: a machine on the phone waiting on it connects.
+8. Turn on "Sync keys and passwords" on one: the other shows it on. A password machine and a key arrive on the other and
+   connect. Turn it off: in the CloudKit Console (Development data, the record's `secret` field present or not, as
+   encrypted fields show), it is gone, and both devices still connect.
+9. Change the sidebar style on one: the other follows.
+10. Quit the phone app, change something on the Mac, open the phone app: it is there on foreground.
+11. Sign out of iCloud on the phone: Settings says to sign in, and the machines stay.
+12. Unsigned Mac Debug build from `scripts/check.sh`: Settings says iCloud is not available in this build, and the app does
+    not stop when it starts.
+
+## 17. Before TestFlight and a release
+
+What the repository now carries: the version from `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` (`project.yml`, one place
+for both apps), `ITSAppUsesNonExemptEncryption` on iOS, a privacy manifest in both apps, the open source notices in Settings ›
+About, and the hardened runtime on the Mac. None of this has been through App Store Connect or the notary service. In order:
+
+1. Sections 1 and 16 first: the Keychain and iCloud have never run in a signed build.
+2. CloudKit Console: deploy the Development schema to Production. A TestFlight or App Store build talks to Production only, and
+   with no schema there every save fails.
+3. App Store Connect: create the app for `moe.lyn.nyaterminal`. Export compliance: the app uses standard encryption algorithms
+   (SSH through its own OpenSSL and libssh2), not only Apple's. App Privacy: no data collected, no tracking; what syncs goes to the
+   person's own iCloud.
+4. Raise `CURRENT_PROJECT_VERSION` for every upload, and `MARKETING_VERSION` for every release.
+5. iOS: Product › Archive, Distribute App › App Store Connect. Xcode turns `aps-environment` to production on export. In the
+   upload's email or the build's page, look for ITMS-91053 (a required-reason API missing from the privacy manifest) and add
+   what it names to `Apps/Shared/PrivacyInfo.xcprivacy`.
+6. Mac: Product › Archive, Distribute App › Direct Distribution (Developer ID, notarized). Check the exported app's
+   entitlements (`codesign -d --entitlements - nyaterminal.app`): `com.apple.developer.icloud-container-environment` should be
+   `Production` and `com.apple.developer.aps-environment` `production`. Run it on a Mac that has never seen a Debug build: it
+   opens with no Gatekeeper warning, the Local machine starts herdr under the hardened runtime, iCloud reaches the
+   Production container, and Keychain items survive an update to a newer build.
+7. Settings › About on both: the version line shows the release's version and build, and Open Source Licenses opens.

@@ -102,6 +102,20 @@ public struct KeyVault: Sendable {
         return pem
     }
 
+    /// A key exactly as another device has it, same id and all, from iCloud. Replaces a key with that id.
+    public func restore(_ metadata: KeyMetadata, pem: Data) async throws {
+        try await store.write(pem, account: Self.privatePrefix + metadata.id.uuidString)
+        try await store.write(try JSONEncoder().encode(metadata), account: Self.metadataPrefix + metadata.id.uuidString)
+    }
+
+    /// Which key an account of this vault belongs to, for following changes to the store underneath.
+    public static func keyID(ofAccount account: String) -> UUID? {
+        for prefix in [privatePrefix, metadataPrefix] where account.hasPrefix(prefix) {
+            return UUID(uuidString: String(account.dropFirst(prefix.count)))
+        }
+        return nil
+    }
+
     public func delete(id: UUID) async throws {
         try await store.delete(account: Self.privatePrefix + id.uuidString)
         try await store.delete(account: Self.metadataPrefix + id.uuidString)

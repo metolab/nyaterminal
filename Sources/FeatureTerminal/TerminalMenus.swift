@@ -34,7 +34,21 @@ public struct TerminalSettingsSection: View {
     }
 
     public var body: some View {
-        Section(L10n.text("settings.terminal")) {
+        Section {
+            Stepper(value: fontSize, in: TerminalPreferences.fontSizeRange, step: 1) {
+                LabeledContent {
+                    Text(verbatim: L10n.text("settings.fontSize.value \(points)"))
+                        .monospacedDigit()
+                        .accessibilityIdentifier("settings.fontSize.value")
+                } label: {
+                    Text(verbatim: L10n.text("settings.fontSize"))
+                }
+            }
+            .accessibilityIdentifier("settings.fontSize")
+            if preferences.fontSize != nil {
+                Button(L10n.text("settings.fontSize.reset")) { hub.resetFontSize() }
+                    .accessibilityIdentifier("settings.fontSize.reset")
+            }
             Picker(L10n.text("settings.optionKey"), selection: $preferences.optionKey) {
                 Text(verbatim: L10n.text("settings.optionKey.left")).tag(OptionKeyPolicy.left)
                 Text(verbatim: L10n.text("settings.optionKey.both")).tag(OptionKeyPolicy.both)
@@ -46,6 +60,17 @@ public struct TerminalSettingsSection: View {
                 Text(verbatim: L10n.text("settings.warnMultilinePaste"))
             }
             .accessibilityIdentifier("settings.warnMultilinePaste")
+        } header: {
+            Text(verbatim: L10n.text("settings.terminal"))
+        } footer: {
+            Text(verbatim: L10n.text("settings.terminal.footer"))
         }
+    }
+
+    private var points: String { String(Int(hub.fontSize.rounded())) }
+
+    /// Whole points, as the menu's steps make them.
+    private var fontSize: Binding<Float> {
+        Binding(get: { hub.fontSize.rounded() }, set: { hub.setFontSize($0.rounded()) })
     }
 }

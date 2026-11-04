@@ -46,6 +46,13 @@ struct NyaMacApp: App {
         Settings {
             SettingsRootView(graph: graph)
         }
+        // System Settings' toolbar: the title and any back button on one line of a fixed height. The Settings scene's own style
+        // centres items under the title, as tabs, so a page that had one, or a pushed page's back button, made the toolbar taller
+        // and moved the sidebar.
+        .windowToolbarStyle(.unified)
+        // A size a person sets, from the content's minimum, rather than the content's ideal: that differs from page to page, and the
+        // window grew and shrank under the sidebar as a person went through them.
+        .windowResizability(.contentMinSize)
     }
 
     private func runAutomationIfRequested() async {
@@ -69,6 +76,10 @@ struct MainWindow: View {
             .onChange(of: graph.commands.hasSelectedKey, initial: true) { menuState.hasSelectedKey = $1 }
             // Hosts and keys are kept in Settings, which is a window of its own here.
             .onChange(of: graph.settingsRequests) { openSettings() }
+            // CloudKit's pushes tell the sync engine that another device changed something. It handles them itself.
+            .onChange(of: graph.cloud.wantsPushes, initial: true) { _, wants in
+                if wants { NSApplication.shared.registerForRemoteNotifications() }
+            }
             .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
                 graph.connectivityMayHaveChanged()
             }

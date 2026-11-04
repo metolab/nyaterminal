@@ -12,29 +12,24 @@ public struct FileBrowserView: View {
     private let machine: MachineID
     private let machineName: String
     private let startPath: String?
-    private let onClose: () -> Void
     @Bindable private var model: FileBrowserModel
     @State private var showsUploadPicker = false
     @State private var showsDownloadPicker = false
     @State private var downloadSubject: [FileRow] = []
 
     public init(
-        hub: FilesHub, machine: MachineID, machineName: String, startPath: String?, onClose: @escaping () -> Void
+        hub: FilesHub, machine: MachineID, machineName: String, startPath: String?
     ) {
         self.hub = hub
         self.machine = machine
         self.machineName = machineName
         self.startPath = startPath
-        self.onClose = onClose
         model = hub.browser(for: machine)
     }
 
     public var body: some View {
         VStack(spacing: 0) {
-            FilesPanelHeader(title: machineName, model: model, upload: beginUpload) {
-                model.quickLook.end()
-                onClose()
-            }
+            FilesPanelHeader(title: machineName, model: model, upload: beginUpload)
             FilePathBar(model: model)
             Divider()
             content
@@ -107,9 +102,12 @@ public struct FileBrowserView: View {
                         .contextMenu { FileRowMenu(rows: [row], model: model, download: beginDownload) }
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) { swipeActions(for: row) }
                         .onDrag { FileDragOut.provider(for: row, model: model) }
+                        .listRowInsets(EdgeInsets(top: 5, leading: Spacing.large, bottom: 5, trailing: Spacing.large))
                 }
             }
             .listStyle(.plain)
+            // As dense as the Files app's list: a row is its two short lines, not the system's 44-point minimum and more.
+            .environment(\.defaultMinListRowHeight, 36)
         }
     }
 

@@ -5,6 +5,7 @@ import FeatureHosts
 import FeatureKeys
 import FeatureTerminal
 import FeatureWorkspace
+import CloudSync
 import Fleet
 import Foundation
 import HostCatalog
@@ -35,10 +36,13 @@ public final class AppGraph {
     public let terminals: TerminalHub
     public let files: FilesHub
     public let secrets: SecretsBackend
+    public let cloud: CloudSyncController
     public let dataDirectory: URL
     #if DEBUG
     /// Where the controls that report it are, for scripted runs to press them. See `FrameRecorder`.
     public let frameRecorder = FrameRecorder()
+    /// The page of Settings a scripted run asks for. Otherwise Settings keeps its page itself.
+    var automationSettingsPage: SettingsPage?
     #endif
 
     @ObservationIgnored private var startup: Task<Void, Never>?
@@ -88,6 +92,9 @@ public final class AppGraph {
         self.fleet = fleet
         workspace = WorkspaceModel(dependencies: WorkspaceDependencies(fleet: fleet, selection: selection))
         let preferences = TerminalPreferences(directory: launch.dataDirectory)
+        let cloud = CloudSyncController(catalog: catalog, secrets: backend.observed, directory: launch.dataDirectory)
+        cloud.preferences = SyncedPreferences.standard(terminal: preferences, cloud: cloud)
+        self.cloud = cloud
         terminals = TerminalHub(
             fleet: fleet, renderers: GhosttyRendererFactory(preferences: preferences), preferences: preferences
         )
@@ -163,6 +170,11 @@ public final class AppGraph {
                 await runTestHooks()
                 await keys.refresh()
                 await hosts.start()
+                // Not over a catalog that could not be read: what iCloud brings could not be written, and the engine would not
+                // bring it again.
+                if catalog.loadState == .loaded {
+                    await cloud.start { [weak self] event in await self?.cloudChanged(event) }
+                }
                 workspace.start()
                 terminals.start()
                 files.start()
@@ -182,8 +194,25 @@ public final class AppGraph {
         try? await catalog.upsert(host)
     }
 
-    /// Foreground, Mac wake: no need to sit out a backoff from before.
+    /// What iCloud brought in that a model keeps a copy of. Machines need nothing: the fleet and the lists follow the catalog.
+    private func cloudChanged(_ event: SyncEvent) async {
+        switch event {
+        case .keysChanged:
+            await keys.refresh()
+            await hosts.refreshKeys()
+        case .knownHostsChanged:
+            // A machine that stopped at an unknown host key may have had it accepted on another device.
+            for machine in await fleet.currentSnapshot().machines {
+                if case .attention = machine.connection { await fleet.retry(machine.machine) }
+            }
+        case .status:
+            break
+        }
+    }
+
+    /// Foreground, Mac wake: no need to sit out a backoff from before, and pushes may have been missed.
     public func connectivityMayHaveChanged() {
+        cloud.syncNow()
         let (fleet, transfers) = (fleet, transfers)
         Task {
             await fleet.retryBackingOff()

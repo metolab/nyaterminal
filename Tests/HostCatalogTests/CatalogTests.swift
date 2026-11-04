@@ -131,6 +131,22 @@ import Testing
         #expect(catalog.recovery == nil)
     }
 
+    /// A file edited by hand or merged can name a machine twice. Everything after the catalog keys by id, and the fleet once
+    /// stopped at launch on such a file, every launch.
+    @Test func aMachineNamedTwiceIsLoadedOnce() async throws {
+        let catalog = await loaded()
+        let first = host("first")
+        try await catalog.upsert(first)
+        var document = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: main)) as? [String: Any])
+        var entries = try #require(document["hosts"] as? [[String: Any]])
+        var copy = try #require(entries.first)
+        copy["name"] = "copy"
+        entries.append(copy)
+        document["hosts"] = entries
+        try JSONSerialization.data(withJSONObject: document).write(to: main)
+        #expect(await loaded().hosts == [first])
+    }
+
     @Test func oneBadEntryKeepsTheOthers() async throws {
         let catalog = await loaded()
         let good = host("good")

@@ -25,8 +25,15 @@ struct SidebarFooter: View {
             }
             .padding(.horizontal, Spacing.medium)
             .padding(.vertical, Spacing.small)
-            // Rows scroll under this: on a Mac in the sidebar's own colour, so that the column is one colour to its foot.
-            .background { if PlatformTraits.isMac { Palette.terminalBackground } else { Rectangle().fill(.bar) } }
+            // Rows scroll under this: on a Mac in the sidebar's own colour, so that the column is one colour to its foot. On iOS the
+            // bar goes on under the home indicator, as a toolbar's does; it stopped above it, and rows showed through a strip below.
+            .background {
+                if PlatformTraits.isMac {
+                    Palette.terminalBackground
+                } else {
+                    Rectangle().fill(.bar).ignoresSafeArea(.container, edges: .bottom)
+                }
+            }
         }
     }
 }
@@ -99,9 +106,7 @@ struct FilesPanel: View {
             hub: graph.files, machine: machine,
             machineName: graph.workspace.fleet.machine(machine)?.name ?? L10n.text("files.unknownMachine"),
             startPath: request?.path ?? paneDirectory
-        ) {
-            graph.selection.filesPanel.isOpen = false
-        }
+        )
         .id(machine)
         .onChange(of: request) { _, new in
             if let path = new?.path { graph.files.browser(for: machine).start(at: path) }

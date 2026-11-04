@@ -1,3 +1,4 @@
+import DesignSystem
 import Domain
 import Fleet
 import Foundation
@@ -85,9 +86,9 @@ public final class TerminalHub {
     }
 
     private func receive(_ snapshot: FleetSnapshot) {
-        machines = Dictionary(uniqueKeysWithValues: snapshot.machines.map {
+        machines = Dictionary(snapshot.machines.map {
             ($0.machine, MachineView(online: $0.connection == .online, epoch: $0.onlineEpoch))
-        })
+        }) { first, _ in first }
         for (key, session) in sessions {
             guard let machine = snapshot.machine(key.machine) else {
                 retire(key)
@@ -250,14 +251,22 @@ public final class TerminalHub {
 
     // MARK: Font size
 
-    private func setFontSize(_ points: Float) {
+    /// libghostty's own size when nothing is set: 13 points on a Mac, 12 elsewhere.
+    static let platformFontSize: Float = PlatformTraits.isMac ? 13 : 12
+
+    /// The size terminals are drawn at: the one set on this device, or else what a surface uses by default.
+    public var fontSize: Float {
+        preferences.fontSize ?? sessions.values.compactMap(\.currentFontSize).first ?? Self.platformFontSize
+    }
+
+    /// Sets the size on this device. It is kept in the app's data directory, which does not sync.
+    public func setFontSize(_ points: Float) {
         preferences.fontSize = points
         renderers.apply(preferences)
     }
 
     public func changeFontSize(by step: Float) {
-        let current = preferences.fontSize ?? sessions.values.compactMap(\.currentFontSize).first ?? 13
-        setFontSize(current + step)
+        setFontSize(fontSize + step)
     }
 
     public func resetFontSize() {

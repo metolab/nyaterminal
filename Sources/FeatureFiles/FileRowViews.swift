@@ -50,12 +50,13 @@ struct FileRowView: View {
     }
 
     var body: some View {
-        HStack(spacing: Spacing.medium + 4) {
+        HStack(spacing: Spacing.medium + 2) {
             FileIcon(name: row.name, kind: row.iconKind)
-                .frame(width: 30, height: 30)
-            VStack(alignment: .leading, spacing: Spacing.xSmall) {
-                Text(verbatim: row.displayName).lineLimit(1).truncationMode(.middle)
+                .frame(width: 22, height: 22)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(verbatim: row.displayName).font(.callout).lineLimit(1).truncationMode(.middle)
                 if !details.isEmpty {
+                    // Caption, not smaller: the audit measured caption 2's grey as too faint, and it stopped growing with the type.
                     Text(verbatim: details).font(Typeface.caption).foregroundStyle(.secondary).lineLimit(1...2)
                 }
             }
@@ -67,7 +68,6 @@ struct FileRowView: View {
                     .accessibilityHidden(true)
             }
         }
-        .padding(.vertical, Spacing.xSmall)
         .contentShape(Rectangle())
         .onTapGesture(perform: open)
         .accessibilityElement(children: .ignore)
@@ -92,7 +92,7 @@ struct FilePathBar: View {
             Button {
                 model.goUp()
             } label: {
-                Image(systemName: "chevron.up").font(Typeface.caption.weight(.semibold)).nyaTouchTarget()
+                Image(systemName: "chevron.up").font(Typeface.caption.weight(.semibold)).modifier(PathBarTarget())
             }
             .buttonStyle(.borderless)
             .disabled(isAtRoot)
@@ -103,7 +103,8 @@ struct FilePathBar: View {
             Button {
                 model.goHome()
             } label: {
-                Image(systemName: "house.fill").font(Typeface.caption).foregroundStyle(.secondary).nyaTouchTarget()
+                Image(systemName: "house.fill").font(Typeface.caption).foregroundStyle(.secondary)
+                    .modifier(PathBarTarget())
             }
             .buttonStyle(.borderless)
             .help(L10n.text("files.home"))
@@ -111,8 +112,8 @@ struct FilePathBar: View {
             .accessibilityIdentifier("files.home")
             crumbs
         }
-        .padding(.horizontal, Spacing.medium)
-        .padding(.vertical, Spacing.xSmall)
+        .padding(.horizontal, PlatformTraits.isMac ? Spacing.medium : Spacing.small)
+        .padding(.vertical, PlatformTraits.isMac ? Spacing.xSmall : 0)
         .background(RoundedRectangle(cornerRadius: Radius.medium, style: .continuous).fill(Palette.insetSurface))
         .padding(.horizontal, Spacing.medium)
         .padding(.bottom, Spacing.small)
@@ -153,13 +154,22 @@ struct FilePathBar: View {
                     .lineLimit(1)
             }
             .padding(.horizontal, Spacing.small)
-            .padding(.vertical, Spacing.xSmall)
-            .contentShape(Rectangle())
-            .nyaTouchTarget()
+            .padding(.vertical, PlatformTraits.isMac ? Spacing.xSmall : 0)
+            .modifier(PathBarTarget())
         }
         .buttonStyle(.borderless)
         .id(crumb.id)
         .accessibilityIdentifier("files.crumb.\(crumb.title)")
+    }
+}
+
+/// A press target in the path bar: a slim line rather than a toolbar, as the Files app's own path, so 32 points high on iOS rather than
+/// 44. The bar is one line of small text; at 44 it stood taller than the rows under it.
+private struct PathBarTarget: ViewModifier {
+    private var side: CGFloat? { PlatformTraits.isMac ? nil : 32 }
+
+    func body(content: Content) -> some View {
+        content.frame(minWidth: side, minHeight: side).contentShape(Rectangle())
     }
 }
 

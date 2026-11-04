@@ -64,6 +64,8 @@ extension NyaiOSUITests {
         waitGone("hostForm.name")
         openSettings()
         visit("settings")
+        openSettingsPage("machines")
+        visit("settings-machines")
         openHostSettings("fixture")
         visit("host-detail")
         tap("host.edit")
@@ -78,7 +80,8 @@ extension NyaiOSUITests {
         visit("key-install")
         element("keyInstall.close").tap()
         waitGone("keyInstall.confirm")
-        openSettings()
+        openSettingsPage("keys")
+        visit("settings-keys")
         chooseAddKey("keys.generate")
         require("keyGenerate.name")
         visit("key-generate")
@@ -89,10 +92,11 @@ extension NyaiOSUITests {
         visit("key-import")
         tap("keyImport.cancel")
         waitGone("keyImport.name")
-        openSettings()
-        reveal("settings.general").tap()
-        require("settings.window")
-        visit("settings-general")
+        for page in ["terminal", "sidebar", "cloud", "about"] {
+            openSettingsPage(page)
+            require("settings.\(page)")
+            visit("settings-\(page)")
+        }
         showList()
     }
 
@@ -185,16 +189,16 @@ extension NyaiOSUITests {
         visit("files-preview")
         element("files.preview.done").tap()
         waitGone("files.preview.text")
-        tap("files.newFolder")
+        filesAction("files.newFolder")
         require("files.name.field")
         visit("files-new-folder")
         element("files.name.cancel").tap()
         waitGone("files.name.field")
         try? FileManager.default.removeItem(at: fixtureHome.appendingPathComponent("upload me.txt"))
-        element("files.upload").tap()
+        filesAction("files.upload")
         waitForTransfer("upload me.txt", "finished")
         visit("files-transfers")
-        element("files.upload").tap()
+        filesAction("files.upload")
         require("transfer.conflict.skip", timeout: 30)
         visit("files-conflict")
         element("transfer.conflict.skip").tap()
@@ -217,7 +221,7 @@ extension NyaiOSUITests {
     /// A machine whose key was never accepted: `localhost` is another name for the same fixture. It stays for the next walk, as
     /// typing into a form this long at the largest type is a test of its own. `testP6BackgroundAndBack` removes it.
     private func walkHostKeyDecision(mayAdd: Bool) throws {
-        openSettings()
+        openSettingsPage("machines")
         if !reveal("hosts.row.polish-untrusted").exists {
             guard mayAdd else { return }
             beginAddMachine()
@@ -238,7 +242,7 @@ extension NyaiOSUITests {
     }
 
     private func removeUntrustedHost() {
-        openSettings()
+        openSettingsPage("machines")
         guard reveal("hosts.row.polish-untrusted").exists else { return }
         openHostSettings("polish-untrusted")
         tap("host.delete")
@@ -247,11 +251,13 @@ extension NyaiOSUITests {
         waitGone("hosts.row.polish-untrusted")
     }
 
-    /// Each way of looking is walked in two halves, each a test and a stage of its own: the whole walk took up to 480 seconds on an
-    /// iPad, which is a stage's bound.
+    /// Each way of looking is walked in three parts, each a test and a stage of its own: the whole walk took over 480 seconds on an
+    /// iPad, which is a stage's bound, and Settings with its forms alone came to it once Settings had a page for each thing.
     private enum Half {
-        /// Settings, the machine and key forms, and a host key to decide on.
+        /// Settings, each of its pages, and the machine and key forms.
         case settings
+        /// A host key to decide on, from a machine added for it.
+        case hostKey
         /// A machine, a workspace and its terminal, and the files.
         case workspace
     }
@@ -265,6 +271,7 @@ extension NyaiOSUITests {
         switch half {
         case .settings:
             walkHostsAndKeys()
+        case .hostKey:
             try walkHostKeyDecision(mayAdd: mayAddHost)
         case .workspace:
             walkTerminal()
@@ -287,6 +294,12 @@ extension NyaiOSUITests {
         try walk(.settings, tag: "light", arguments: english)
     }
 
+    func testP1LightHostKey() throws {
+        XCUIDevice.shared.appearance = .light
+        XCUIDevice.shared.orientation = .portrait
+        try walk(.hostKey, tag: "light", arguments: english)
+    }
+
     func testP1LightWorkspace() throws {
         XCUIDevice.shared.appearance = .light
         XCUIDevice.shared.orientation = .portrait
@@ -297,6 +310,12 @@ extension NyaiOSUITests {
         XCUIDevice.shared.appearance = .dark
         defer { XCUIDevice.shared.appearance = .light }
         try walk(.settings, tag: "dark", arguments: english)
+    }
+
+    func testP2DarkHostKey() throws {
+        XCUIDevice.shared.appearance = .dark
+        defer { XCUIDevice.shared.appearance = .light }
+        try walk(.hostKey, tag: "dark", arguments: english)
     }
 
     func testP2DarkWorkspace() throws {
@@ -311,6 +330,10 @@ extension NyaiOSUITests {
         try walk(.settings, tag: "zh", arguments: chinese)
     }
 
+    func testP3ChineseHostKey() throws {
+        try walk(.hostKey, tag: "zh", arguments: chinese)
+    }
+
     func testP3ChineseWorkspace() throws {
         try walk(.workspace, tag: "zh", arguments: chinese)
     }
@@ -319,6 +342,12 @@ extension NyaiOSUITests {
         XCUIDevice.shared.orientation = .landscapeLeft
         defer { XCUIDevice.shared.orientation = .portrait }
         try walk(.settings, tag: "landscape", arguments: english, landscape: true)
+    }
+
+    func testP4LandscapeHostKey() throws {
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        try walk(.hostKey, tag: "landscape", arguments: english, landscape: true)
     }
 
     func testP4LandscapeWorkspace() throws {
@@ -332,7 +361,11 @@ extension NyaiOSUITests {
     }
 
     func testP5LargestType() throws {
-        try walk(.settings, tag: "xxxl", arguments: largestType, mayAddHost: false)
+        try walk(.settings, tag: "xxxl", arguments: largestType)
+    }
+
+    func testP5LargestTypeHostKey() throws {
+        try walk(.hostKey, tag: "xxxl", arguments: largestType, mayAddHost: false)
     }
 
     func testP5LargestTypeWorkspace() throws {

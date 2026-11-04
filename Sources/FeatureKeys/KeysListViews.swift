@@ -3,8 +3,9 @@ import Navigation
 import SwiftUI
 import Vault
 
-/// The keys in iOS's Settings list. Rows are tagged with their `AppRoute`.
-public struct KeysSettingsSection: View {
+/// Settings › Keys: every key, each a link to its own page, and the menu that generates or imports one. The page it links to is
+/// pushed onto Settings' detail column, whose path is Settings' selection.
+public struct KeysSettingsPage: View {
     private let model: KeysModel
 
     public init(model: KeysModel) {
@@ -12,41 +13,63 @@ public struct KeysSettingsSection: View {
     }
 
     public var body: some View {
-        Section {
-            if model.keys.isEmpty {
-                Text(verbatim: L10n.text("list.empty"))
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("keys.empty")
-            }
-            ForEach(model.keys) { key in
-                KeyRow(key: key, model: model)
-                    .tag(AppRoute.key(key.id))
-            }
-        } header: {
-            SidebarHeader(title: L10n.text("list.title")) {
-                SidebarAddMenu(label: L10n.text("list.add"), identifier: "keys.add") {
-                    Button(L10n.text("list.generate")) { model.beginGenerate() }
-                        .accessibilityIdentifier("keys.generate")
-                    Button(L10n.text("list.import")) { model.beginImport() }
-                        .accessibilityIdentifier("keys.import")
+        // A grouped form on both: System Settings' list of things on a Mac, cards of rows on iOS.
+        Form {
+            Section {
+                if model.keys.isEmpty {
+                    Text(verbatim: L10n.text("list.empty"))
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("keys.empty")
+                }
+                ForEach(model.keys) { key in
+                    NavigationLink(value: AppRoute.key(key.id)) {
+                        KeyRow(key: key, model: model)
+                    }
+                    .modifier(KeyRowActions(key: key, model: model))
+                }
+            } footer: {
+                // Under the list on a Mac, as `HostsSettingsPage` explains.
+                if PlatformTraits.isMac {
+                    HStack {
+                        Spacer()
+                        addMenu { Text(verbatim: L10n.text("list.add")) }
+                            .fixedSize()
+                            .nyaRecordsFrame("keys.add")
+                    }
                 }
             }
         }
-    }
-}
-
-/// The keys as rows and nothing else, for a list that brings its own add and remove buttons, as a Mac's Settings does.
-public struct KeyRows: View {
-    private let model: KeysModel
-
-    public init(model: KeysModel) {
-        self.model = model
-    }
-
-    public var body: some View {
-        ForEach(model.keys) { key in
-            KeyRow(key: key, model: model).tag(AppRoute.key(key.id))
+        .nyaForm()
+        .accessibilityIdentifier("keys.list")
+        .navigationTitle(L10n.text("list.title"))
+        .nyaDetailTitle()
+        .toolbar {
+            if !PlatformTraits.isMac {
+                ToolbarItem(placement: .primaryAction) {
+                    addMenu {
+                        Label { Text(verbatim: L10n.text("list.add")) } icon: { Image(systemName: "plus") }
+                    }
+                    .help(L10n.text("list.add"))
+                }
+            }
         }
+        .navigationDestination(for: AppRoute.self) { route in
+            if case .key(let id) = route, let key = model.keys.first(where: { $0.id == id }) {
+                KeyDetailView(model: model, key: key).id(key.id)
+            }
+        }
+    }
+
+    private func addMenu(@ViewBuilder label: () -> some View) -> some View {
+        Menu {
+            Button(L10n.text("list.generate")) { model.beginGenerate() }
+                .accessibilityIdentifier("keys.generate")
+            Button(L10n.text("list.import")) { model.beginImport() }
+                .accessibilityIdentifier("keys.import")
+        } label: {
+            label()
+        }
+        .accessibilityIdentifier("keys.add")
     }
 }
 
@@ -64,24 +87,34 @@ struct KeyRow: View {
         .accessibilityValue(Text(verbatim: subtitle))
         .accessibilityAddTraits(.isButton)
         .accessibilityIdentifier("keys.row.\(key.name)")
-        .contextMenu {
-            Button(L10n.text("action.rename")) { model.beginRename(key) }
-                .accessibilityIdentifier("keys.menu.rename")
-            Button(L10n.text("action.install")) { model.beginInstall(key) }
-                .accessibilityIdentifier("keys.menu.install")
-            Divider()
-            Button(L10n.text("action.delete"), role: .destructive) { model.requestDelete(key) }
-                .accessibilityIdentifier("keys.menu.delete")
-        }
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            DestructiveSwipeButton(L10n.text("action.delete"), identifier: "keys.swipe.delete") {
-                model.requestDelete(key)
-            }
-        }
     }
 
     private var subtitle: String {
         "\(key.typeName) · \(key.fingerprint.prefix(16))…"
+    }
+}
+
+/// A key's row's menu and swipe, on the row itself: inside a link they would be on its label, where a swipe does nothing.
+struct KeyRowActions: ViewModifier {
+    let key: KeyMetadata
+    let model: KeysModel
+
+    func body(content: Content) -> some View {
+        content
+            .contextMenu {
+                Button(L10n.text("action.rename")) { model.beginRename(key) }
+                    .accessibilityIdentifier("keys.menu.rename")
+                Button(L10n.text("action.install")) { model.beginInstall(key) }
+                    .accessibilityIdentifier("keys.menu.install")
+                Divider()
+                Button(L10n.text("action.delete"), role: .destructive) { model.requestDelete(key) }
+                    .accessibilityIdentifier("keys.menu.delete")
+            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                DestructiveSwipeButton(L10n.text("action.delete"), identifier: "keys.swipe.delete") {
+                    model.requestDelete(key)
+                }
+            }
     }
 }
 
