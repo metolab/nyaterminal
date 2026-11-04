@@ -31,6 +31,8 @@ public final class CloudSyncController {
     /// `false` for a build that cannot use iCloud, which shows sync as unavailable rather than off.
     public let isAvailable: Bool
     public private(set) var status = CloudStatus.off
+    /// How many machines, keys and host keys are in iCloud as they are here, and how many wait. `nil` while sync is off.
+    public private(set) var summary: SyncSummary?
 
     public var isEnabled: Bool {
         didSet {
@@ -73,6 +75,11 @@ public final class CloudSyncController {
             for await event in events {
                 if case .status(let status) = event { self?.status = status }
                 await onEvent(event)
+                // Counts follow each step of a sync, and keys arriving or merging.
+                switch event {
+                case .status, .keysChanged: await self?.refreshSummary()
+                case .knownHostsChanged: break
+                }
             }
         }
         await coordinator.start()
@@ -100,6 +107,10 @@ public final class CloudSyncController {
         }
     }
 
+    func refreshSummary() async {
+        summary = isEnabled ? await coordinator.summary() : nil
+    }
+
     public var isSyncing: Bool {
         if case .syncing = status { return true }
         return false
@@ -118,5 +129,6 @@ public final class CloudSyncController {
             preferences?.stop()
             await coordinator.disconnect()
         }
+        await refreshSummary()
     }
 }

@@ -41,6 +41,9 @@ extension SyncCoordinator {
         if let id = KeyVault.keyID(ofAccount: account) {
             // A key is written private part first and deleted private part first: the metadata says whether it is there.
             let exists = (try? await vault.metadata(id: id)) != nil
+            // Let go of for its twin since the change was made, as when an import lands during a sync: not a deletion for the
+            // other devices, which may not have the kept one yet.
+            if !exists, keptKey(for: id) != nil { return }
             await enqueue(saves: exists ? [.key(id)] : [], deletions: exists ? [] : [.key(id)])
         } else if let target = KnownHostsStore.target(ofAccount: account) {
             let item = SyncItem.knownHost(target.host, target.port)

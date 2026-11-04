@@ -18,7 +18,9 @@ public struct HostDetailView: View {
         let test = model.connectionTest(for: host.id)
         Form {
             if model.isKeyMissing(host) {
-                InlineNotice(severity: .warning, title: L10n.text("detail.keyMissing"))
+                // A machine from iCloud whose key stays on the device it came from: nothing was deleted here.
+                let title = host.syncsToCloud ? L10n.text("detail.keyMissing.synced") : L10n.text("detail.keyMissing")
+                InlineNotice(severity: .warning, title: title)
                     .accessibilityIdentifier("host.keyMissing")
             }
             ConnectionTestSection(test: test, onStart: { test.start(host: host) })

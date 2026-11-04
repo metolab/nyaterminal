@@ -45,6 +45,21 @@ public protocol CloudTransport: AnyObject, Sendable {
     /// Fetches, then sends, now rather than when the transport would on its own.
     func syncNow() async
     func stop() async
+    /// Which records the server is known to have, and which wait to be sent.
+    func progress() async -> CloudProgress
+}
+
+/// What a transport knows of where each record is, by `SyncItem.recordName`.
+public struct CloudProgress: Equatable, Sendable {
+    /// The server has a version of these, saved from here or fetched.
+    public var confirmed: Set<String>
+    /// Saves and deletions not sent yet, or sent and not yet answered.
+    public var pending: Set<String>
+
+    public init(confirmed: Set<String> = [], pending: Set<String> = []) {
+        self.confirmed = confirmed
+        self.pending = pending
+    }
 }
 
 /// What a transport needs from the device: current content, and somewhere to put what arrives.

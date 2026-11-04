@@ -290,6 +290,23 @@
         }
       }
     },
+    "detail.keyMissing.synced" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This machine's key isn't on this device. If it is on another of your devices, turn on “Sync keys and passwords” in Settings › iCloud there, or choose a key on this device."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "本机上没有此机器使用的密钥。如果它在你的另一台设备上，请在那台设备的“设置 › iCloud”中打开“同步密钥和密码”，或选择本机上的密钥。"
+          }
+        }
+      }
+    },
     "detail.no" : {
       "extractionState" : "manual",
       "localizations" : {

@@ -27,7 +27,7 @@ public actor SyncCoordinator: CloudTransportDelegate {
     let secrets: ObservedSecretStore
     private let journalFile: SyncJournalFile
     var journal: SyncJournal
-    private var transport: (any CloudTransport)?
+    private(set) var transport: (any CloudTransport)?
     /// Whether records carry keys and passwords. Shared by the account's devices through their synced settings.
     private(set) var syncsSecrets = false
     private var followers: [Task<Void, Never>] = []
@@ -69,6 +69,8 @@ public actor SyncCoordinator: CloudTransportDelegate {
         await transport.start(delegate: self)
         // Turned off again while starting: that `disconnect` stopped this transport, and what waits must keep waiting.
         guard self.transport === transport else { return }
+        // Two copies of one key from before this was done: one stays, and machines are pointed at it.
+        await mergeDuplicateKeys()
         var saves = journal.waitingSaves.compactMap(SyncItem.init(recordName:))
         if journal.needsFullUpload { saves += await everything() }
         let deletions = journal.waitingDeletions.compactMap(SyncItem.init(recordName:))

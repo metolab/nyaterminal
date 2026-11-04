@@ -76,6 +76,17 @@ public actor CloudKitTransport: CloudTransport, CKSyncEngineDelegate {
         if let failure { await delegate?.statusChanged(Self.status(for: failure)) }
     }
 
+    public func progress() -> CloudProgress {
+        var pending = Set<String>()
+        for change in engine?.state.pendingRecordZoneChanges ?? [] {
+            switch change {
+            case .saveRecord(let id), .deleteRecord(let id): pending.insert(id.recordName)
+            @unknown default: break
+            }
+        }
+        return CloudProgress(confirmed: Set(state.systemFields.keys), pending: pending)
+    }
+
     public func stop() {
         pendingSend?.cancel()
         pendingSend = nil

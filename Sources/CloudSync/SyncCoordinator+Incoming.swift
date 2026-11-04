@@ -7,7 +7,7 @@ import Vault
 extension SyncCoordinator {
     public func received(_ records: [CloudRecord], deletions: [SyncItem]) async {
         var kinds = Set<SyncItem.Kind>()
-        for record in records where record.format <= CloudRecord.currentFormat {
+        for record in records where record.format <= CloudRecord.currentFormat && !wasLetGo(record.item) {
             let stamp = journal.stamps[record.item.recordName]
             if let stamp, stamp >= record.modifiedAt {
                 // Ours, coming back, or older than ours: ours goes again, over it.
@@ -24,12 +24,14 @@ extension SyncCoordinator {
                 kinds.insert(record.item.kind)
             }
         }
-        for item in deletions {
+        for item in deletions where !wasLetGo(item) {
             await applyDeletion(item)
             journal.stamps[item.recordName] = nil
             kinds.insert(item.kind)
         }
         saveJournal()
+        // A key may have arrived that this device has under another id, or a machine that names one let go of.
+        if !kinds.isDisjoint(with: [.key, .machine]) { await mergeDuplicateKeys() }
         if kinds.contains(.key) { emit(.keysChanged) }
         if kinds.contains(.knownHost) { emit(.knownHostsChanged) }
     }
@@ -101,14 +103,18 @@ extension SyncCoordinator {
         return true
     }
 
-    /// Without its private part, a key only renames one this device already has.
+    /// Without its private part, a key renames one this device already has, or is the same key as one here under another id, whose
+    /// private part it takes. Any other is not here to take: the device it is on does not send keys.
     private func applyKey(_ metadata: KeyMetadata, pem: Data?) async -> Bool {
         if let pem {
             return (try? await vault.restore(metadata, pem: pem)) != nil
         }
-        guard let local = try? await vault.metadata(id: metadata.id) else { return false }
-        guard local.name != metadata.name else { return true }
-        return (try? await vault.rename(id: metadata.id, to: metadata.name)) != nil
+        if let local = try? await vault.metadata(id: metadata.id) {
+            guard local.name != metadata.name else { return true }
+            return (try? await vault.rename(id: metadata.id, to: metadata.name)) != nil
+        }
+        guard let twin = await privateKeyOfTwin(metadata) else { return false }
+        return (try? await vault.restore(metadata, pem: twin)) != nil
     }
 
     private func applyDeletion(_ item: SyncItem) async {

@@ -18,6 +18,9 @@ struct CloudSettingsSection: View {
                 } label: {
                     Text(verbatim: L10n.text("cloud.status"))
                 }
+                if cloud.isEnabled, let summary = cloud.summary {
+                    SyncSummaryRows(summary: summary)
+                }
                 Button {
                     cloud.syncByHand()
                 } label: {
@@ -55,5 +58,50 @@ struct CloudSettingsSection: View {
         case .noAccount: return L10n.text("cloud.status.noAccount")
         case .failed(let reason): return L10n.text("cloud.status.failed \(reason)")
         }
+    }
+}
+
+/// What is in iCloud, under the status: machines, keys and trusted host keys, each as how many are there as they are here and how
+/// many wait to go, and the machines kept on this device.
+private struct SyncSummaryRows: View {
+    let summary: SyncSummary
+
+    var body: some View {
+        row(L10n.text("cloud.summary.machines"), summary.machines, id: "machines")
+        LabeledContent {
+            Text(verbatim: Self.text(summary.keys))
+        } label: {
+            Text(verbatim: L10n.text("cloud.summary.keys"))
+            // Without them a key on the other devices is its name, and a machine there that uses it says its key is missing.
+            if !summary.includesSecrets, summary.keys.synced + summary.keys.waiting > 0 {
+                Text(verbatim: L10n.text("cloud.summary.keys.namesOnly"))
+            }
+        }
+        .accessibilityIdentifier("settings.cloud.summary.keys")
+        row(L10n.text("cloud.summary.hostKeys"), summary.hostKeys, id: "hostKeys")
+        if summary.machinesOnlyHere > 0 {
+            LabeledContent {
+                Text(verbatim: "\(summary.machinesOnlyHere)").monospacedDigit()
+            } label: {
+                Text(verbatim: L10n.text("cloud.summary.onlyHere"))
+            }
+            .accessibilityIdentifier("settings.cloud.summary.onlyHere")
+        }
+    }
+
+    private func row(_ title: String, _ tally: SyncSummary.Tally, id: String) -> some View {
+        LabeledContent {
+            Text(verbatim: Self.text(tally))
+        } label: {
+            Text(verbatim: title)
+        }
+        .accessibilityIdentifier("settings.cloud.summary.\(id)")
+    }
+
+    private static func text(_ tally: SyncSummary.Tally) -> String {
+        let (synced, waiting) = (String(tally.synced), String(tally.waiting))
+        return tally.waiting == 0
+            ? L10n.text("cloud.summary.synced \(synced)")
+            : L10n.text("cloud.summary.syncedWaiting \(synced) \(waiting)")
     }
 }

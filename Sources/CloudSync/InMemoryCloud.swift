@@ -115,6 +115,10 @@ public actor InMemoryCloudTransport: CloudTransport {
         delegate = nil
     }
 
+    public func progress() -> CloudProgress {
+        CloudProgress(confirmed: Set(versions.keys), pending: Set((pendingSaves + pendingDeletions).map(\.recordName)))
+    }
+
     private func fetch(_ delegate: any CloudTransportDelegate) async {
         let changes = await server.changes(since: token)
         token = changes.token

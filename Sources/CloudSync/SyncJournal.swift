@@ -13,6 +13,9 @@ struct SyncJournal: Codable, Equatable {
     /// Whether records last went up with their secrets. Kept, so that a launch does not take the switch for a change and stamp
     /// everything again, which would make this device's old copies win over newer edits from the others.
     var syncsSecrets: Bool?
+    /// Keys this device let go of for another with the same fingerprint, by id, and the id of the one kept: a machine that still
+    /// names one is pointed at the other, and the record of one is not taken again. Optional, so a journal from before reads.
+    var keyAliases: [String: String]?
 
     func stamp(_ item: SyncItem) -> Date {
         stamps[item.recordName] ?? .distantPast
