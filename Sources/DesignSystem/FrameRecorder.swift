@@ -33,8 +33,14 @@ public final class FrameRecorder {
             return view.map { $0.convert($0.bounds, to: nil) }
         }
     }
+
+    /// The number of the window the view reported as `identifier` is in, for a press there.
+    public func windowNumber(of identifier: String) -> Int? {
+        views[identifier]?.reversed().compactMap(\.view?.window).first?.windowNumber
+    }
     #else
     public var frames: [String: CGRect] { [:] }
+    public func windowNumber(of identifier: String) -> Int? { nil }
     #endif
 
     public init() {}

@@ -158,13 +158,18 @@ extension AutomationRun {
     /// Half the machine's row and half the workspace's: 33.5 when a two-line row was 41 points, and 31 or less once it is flatter.
     static let workspaceRowPitch: CGFloat = 31.5
 
-    /// A drag in the sidebar, as the list hands it over: the last machine to the top, and back. The catalog and the sidebar follow,
-    /// and only the moved machine's position changes.
+    /// A machine dragged in the sidebar by the pointer: the last to the top, and back. The catalog and the sidebar follow, only the
+    /// moved machine's position changes, and a click on a row still chooses it.
     private func machinesMoveInTheSidebar() async throws {
+        let shown = graph.selection.route
         let before = graph.catalog.hosts
-        let last = try unwrap(before.last, "a machine to move")
-        await graph.workspace.moveMachines(fromOffsets: IndexSet(integer: before.count - 1), toOffset: 0)
-        try await waitFor("the moved machine is first in the sidebar") {
+        let (first, last) = (try unwrap(before.first, "a machine"), try unwrap(before.last, "a machine to move"))
+        try require(first.id != last.id, "two machines to move between")
+        try await drag(row: "machines.row.\(last.name)", levelWith: "machines.row.\(first.name)", aside: 300)
+        try await settle()
+        try require(graph.catalog.hosts.map(\.id) == before.map(\.id), "let go over the terminal, it stays put")
+        try await drag(row: "machines.row.\(last.name)", onto: "machines.row.\(first.name)", below: false)
+        try await waitFor("the dragged machine is first in the sidebar") {
             self.graph.workspace.fleet.machines.first?.machine == last.id
         }
         let after = graph.catalog.hosts
@@ -173,9 +178,18 @@ extension AutomationRun {
             zip(before.dropLast(), after.dropFirst()).allSatisfy { $0.position == $1.position },
             "only the moved machine's position changed"
         )
-        await graph.workspace.moveMachines(fromOffsets: IndexSet(integer: 0), toOffset: after.count)
-        try await waitFor("and back at the end") { self.graph.workspace.fleet.machines.last?.machine == last.id }
+        let end = try unwrap(after.last, "the last machine now")
+        try await settle()
+        try await drag(row: "machines.row.\(last.name)", onto: "machines.row.\(end.name)", below: true)
+        try await waitFor("and dragged back to the end") {
+            self.graph.workspace.fleet.machines.last?.machine == last.id
+        }
         try require(graph.catalog.hosts.map(\.id) == before.map(\.id), "the order is as it was")
+        try await settle()
+        try await click(row: "machines.row.\(first.name)")
+        try await waitFor("a click on a machine still chooses it") { self.graph.selection.route == .machine(first.id) }
+        graph.selection.route = shown
+        try await settle()
     }
 
     private func createAndName(on id: MachineID) async throws -> WorkspaceID {
@@ -192,6 +206,7 @@ extension AutomationRun {
         try require(workspace.label == "alpha", "the new workspace is selected")
         try await sidebarRowsAreCompact()
         try await machinesMoveInTheSidebar()
+        try await workspacesMoveInTheSidebar(on: id)
         try await oneLowHeaderAboveTheTerminal()
         try await press("Rename Tab…")
         try await wait("the rename sheet") { self.graph.workspace.nameEntry != nil }
@@ -241,6 +256,44 @@ extension AutomationRun {
         await graph.workspace.moveWorkspace(workspace, by: 1, on: id)
         await graph.workspace.moveWorkspace(workspace, by: -1, on: id)
         try require(true, "workspaces reorder")
+    }
+
+    /// A workspace dragged by the pointer under its machine: a second one, made for it, to the top, and back; then it is closed and
+    /// the first shown again.
+    private func workspacesMoveInTheSidebar(on id: MachineID) async throws {
+        let shown = graph.selection.route
+        graph.selection.route = .machine(id)
+        try await settle()
+        try await press("New Workspace…")
+        try await wait("the name sheet") { self.graph.workspace.nameEntry != nil }
+        graph.workspace.nameEntry?.text = "beta"
+        await graph.workspace.nameEntry?.confirm()
+        try await waitFor("the second workspace") { self.machine(id)?.session?.workspaces.count == 2 }
+        try await dragWorkspaces(on: id)
+        let snapshot = try unwrap(machine(id), "the machine")
+        let beta = try unwrap(snapshot.session?.workspaces.first { $0.label == "beta" }, "the second workspace")
+        await graph.workspace.confirmClose(.workspace(beta, on: snapshot))
+        try await waitFor("the second workspace closed") { self.machine(id)?.session?.workspaces.count == 1 }
+        graph.selection.route = shown
+        try await settle()
+    }
+
+    private func dragWorkspaces(on id: MachineID) async throws {
+        let before = try unwrap(machine(id)?.session?.workspaces, "the workspaces")
+        try require(before.count >= 2, "two workspaces to move between (\(before.map(\.label)))")
+        let (first, last) = (before[0], before[before.count - 1])
+        try await settle()
+        try await drag(row: "sidebar.workspace.\(last.label)", onto: "sidebar.workspace.\(first.label)", below: false)
+        try await waitFor("the dragged workspace is first") {
+            self.machine(id)?.session?.workspaces.first?.id == last.id
+        }
+        let moved = try unwrap(machine(id)?.session?.workspaces, "the workspaces")
+        try require(moved.map(\.id) == [last.id] + before.dropLast().map(\.id), "the other workspaces keep their order")
+        try await settle()
+        let end = try unwrap(moved.last, "the last workspace now")
+        try await drag(row: "sidebar.workspace.\(last.label)", onto: "sidebar.workspace.\(end.label)", below: true)
+        try await waitFor("and dragged back to the end") { self.machine(id)?.session?.workspaces.last?.id == last.id }
+        try require(machine(id)?.session?.workspaces.map(\.id) == before.map(\.id), "workspaces reorder by drag")
     }
 
     /// A status report, the way an agent's hook sends one, so that a row appears without running an agent.

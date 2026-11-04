@@ -32,8 +32,13 @@ public protocol AutomationSurface {
     func mouse(_ gesture: AutomationMouse, viewIdentifiedBy suffix: String, grid: AutomationGrid) throws
     /// Whether the system's Quick Look panel is up. Asked in the process, which needs no permission.
     func quickLookIsVisible() -> Bool
-    /// A press at this point of the main window, in AppKit's window coordinates, through the window's hit testing as a person's.
-    func press(atWindowPoint point: CGPoint)
+    /// A press at this point of the window numbered `window`, in AppKit's window coordinates, through the window's hit testing as a
+    /// person's. The window is named: with Settings restored at launch, the first window found was at times Settings.
+    func press(atWindowPoint point: CGPoint, inWindow window: Int)
+    /// A press at `from`, moved to `to` a few points at a time, and let go, in AppKit's coordinates of the window numbered `window`:
+    /// every event to the view the press found, as AppKit sends a drag to the view it began in.
+    /// `midway` is run before letting go.
+    func drag(from: CGPoint, to: CGPoint, inWindow window: Int, midway: @MainActor () async -> Void) async
     /// What is above the main window's terminals. `nil` with no terminal.
     func chromeAboveTerminals() -> AutomationChrome?
     /// Makes the app active with its window key, as a person working in it has it. False if macOS would not, as when a person is using

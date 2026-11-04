@@ -33,6 +33,9 @@ public struct WorkspaceSidebarSections: View {
                 } label: {
                     MachineRow(machine: machine, model: model, look: look, showsChevron: false)
                         .tag(AppRoute.machine(machine.machine))
+                        .nyaReorderRow(machine.machine, in: model.fleet.machines.map(\.machine)) { source, offset in
+                            Task { await model.moveMachines(fromOffsets: source, toOffset: offset) }
+                        }
                 }
             } else {
                 MachineRow(machine: machine, model: model, look: look, showsChevron: true)
@@ -41,12 +44,9 @@ public struct WorkspaceSidebarSections: View {
                 if model.isExpanded(machine.machine) { workspaceRows(of: machine) }
             }
         }
-        // A machine is dragged up or down by its row, as a Mac's source list moves a row, and the order goes to the other devices
-        // with the machine (`SortKey`). A Mac's only: on iOS a machine's workspaces are rows of the same list, which a move would
-        // take apart, and Settings' list has its own.
-        .onMove(perform: PlatformTraits.isMac ? { source, destination in
-            Task { await model.moveMachines(fromOffsets: source, toOffset: destination) }
-        } : nil)
+        // A machine is dragged up or down by its row (`nyaReorderRow`), and the order goes to the other devices with the machine
+        // (`SortKey`). A Mac's only: on iOS a machine's workspaces are rows of the same list, which a move would take apart, and
+        // Settings' list has its own.
     }
 
     private func expansion(of machine: MachineID) -> Binding<Bool> {
@@ -58,10 +58,17 @@ public struct WorkspaceSidebarSections: View {
             WorkspaceRow(workspace: workspace, machine: machine, model: model, line: line(of: machine), look: look)
                 .nyaTreeRow(gapAbove: false)
                 .tag(AppRoute.workspace(machine.machine, workspace.id))
+                // A Mac's: a row that chooses itself takes the press a list's own move needs.
+                .nyaReorderRow(
+                    workspace.id, in: (machine.session?.workspaces ?? []).map(\.id),
+                    under: AnyHashable(machine.machine), isEnabled: machine.acceptsCommands
+                ) { source, destination in
+                    Task { await model.moveWorkspaces(on: machine.machine, fromOffsets: source, toOffset: destination) }
+                }
         }
-        .onMove { source, destination in
+        .onMove(perform: PlatformTraits.isMac ? nil : { source, destination in
             Task { await model.moveWorkspaces(on: machine.machine, fromOffsets: source, toOffset: destination) }
-        }
+        })
         .moveDisabled(!machine.acceptsCommands)
         // Branches, while they are what the second line shows: asked again when the directories change, and every 15 seconds.
         .task(id: branchKey(of: machine)) {

@@ -34,8 +34,7 @@ extension AutomationRun {
         let more = try unwrap(frames["workspace.more"], "where More is")
         try require(chrome.windowWidth - more.maxX < 30,
             "Files and More sit at the end of the line (More ends at \(more.maxX) of \(chrome.windowWidth))")
-        let toggle = try unwrap(frames["sidebar.toggle"], "where the sidebar's button is")
-        surface.press(atWindowPoint: CGPoint(x: toggle.midX, y: toggle.midY))
+        try pressControl("sidebar.toggle")
         var buttonPlaces: Set<Int> = []
         for _ in 0..<25 {
             if let place = graph.frameRecorder.frames["sidebar.toggle"] {
@@ -49,8 +48,8 @@ extension AutomationRun {
         try await settle()
         // The toolbar once moved the tabs into its overflow on a toggle, and they came back only after a few more presses.
         try await wait("the tabs, with the sidebar hidden") { self.graph.frameRecorder.frames["tab.current"] != nil }
-        let again = try unwrap(graph.frameRecorder.frames["sidebar.toggle"], "the button, with the sidebar hidden")
-        surface.press(atWindowPoint: CGPoint(x: again.midX, y: again.midY))
+        _ = try unwrap(graph.frameRecorder.frames["sidebar.toggle"], "the button, with the sidebar hidden")
+        try pressControl("sidebar.toggle")
         try await wait("the sidebar back") { self.graph.sidebarShown }
         try await settle()
         try await wait("the tabs, with the sidebar back") { self.graph.frameRecorder.frames["tab.current"] != nil }
@@ -131,7 +130,8 @@ extension AutomationRun {
     /// The middle of a control that reports where it is (`nyaRecordsFrame`).
     func pressControl(_ identifier: String) throws {
         let frame = try unwrap(graph.frameRecorder.frames[identifier], "where \(identifier) is")
-        surface.press(atWindowPoint: CGPoint(x: frame.midX, y: frame.midY))
+        let window = try unwrap(graph.frameRecorder.windowNumber(of: identifier), "the window \(identifier) is in")
+        surface.press(atWindowPoint: CGPoint(x: frame.midX, y: frame.midY), inWindow: window)
     }
 
     func pressingTheHeader() async throws {

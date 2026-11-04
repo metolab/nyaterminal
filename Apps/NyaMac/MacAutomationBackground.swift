@@ -57,19 +57,30 @@ enum MacAutomationBackground {
         window.sendEvent(event)
     }
 
-    /// A press to the view the window's hit test finds, as `NSWindow.sendEvent` would deliver it to a key window. Not through
-    /// `sendEvent` here: a window that is not key takes a first click for itself, and asks to make the app active.
+    /// A mouse event through `NSWindow.sendEvent`, as AppKit delivers a person's: its hit testing, and SwiftUI's gestures, which
+    /// a view's `mouseDown` called directly never reaches, so a drag in the sidebar did nothing and the Files button stayed shut.
+    /// An app that is not active has no key window, and a window that is not key takes a first click for itself, to come forward,
+    /// unless the view under it accepts the click: in the background that is every click, so the view under a press is made to
+    /// accept it, which is what a person's click in the key window gets. Nothing is made active: a window that takes the click
+    /// does not ask, as a probe that blocked every activation found.
     static func send(_ event: NSEvent, in window: NSWindow) {
-        guard let root = window.contentView?.superview ?? window.contentView,
-              let hit = root.hitTest(event.locationInWindow) else { return }
-        switch event.type {
-        case .leftMouseDown: hit.mouseDown(with: event)
-        case .leftMouseUp: hit.mouseUp(with: event)
-        case .leftMouseDragged: hit.mouseDragged(with: event)
-        case .rightMouseDown: hit.rightMouseDown(with: event)
-        case .rightMouseUp: hit.rightMouseUp(with: event)
-        default: window.sendEvent(event)
+        let root = window.contentView?.superview ?? window.contentView
+        if [.leftMouseDown, .rightMouseDown].contains(event.type), let hit = root?.hitTest(event.locationInWindow) {
+            acceptsFirstMouse(hit)
         }
+        window.sendEvent(event)
+    }
+
+    /// Once for each class, for the rest of the run: a view that accepts the click already, as each after the first of its class
+    /// does, is left as it is.
+    private static func acceptsFirstMouse(_ view: NSView) {
+        guard !view.acceptsFirstMouse(for: nil) else { return }
+        let type: AnyClass = Swift.type(of: view)
+        let selector = #selector(NSView.acceptsFirstMouse(for:))
+        guard let method = class_getInstanceMethod(type, selector) else { return }
+        let accept: @convention(block) (NSView, NSEvent?) -> Bool = { _, _ in true }
+        let encoding = method_getTypeEncoding(method)
+        class_replaceMethod(type, selector, imp_implementationWithBlock(accept), encoding)
     }
 }
 #endif

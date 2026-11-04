@@ -32,10 +32,15 @@ public struct HostsSettingsPage: View {
                         HostRow(host: host, model: model)
                     }
                     .modifier(HostRowActions(host: host, model: model))
+                    // A Mac's: the link takes the press a list's own move needs.
+                    .nyaReorderRow(host.id, in: model.catalog.hosts.map(\.id)) { source, destination in
+                        Task { try? await model.catalog.move(fromOffsets: source, toOffset: destination) }
+                    }
+                    .nyaRecordsFrame("hosts.row.\(host.name)")
                 }
-                .onMove { source, destination in
+                .onMove(perform: PlatformTraits.isMac ? nil : { source, destination in
                     Task { try? await model.catalog.move(fromOffsets: source, toOffset: destination) }
-                }
+                })
             } footer: {
                 // A Mac's Settings window keeps its toolbar for the title: an item there made the toolbar taller on this page
                 // alone, so the sidebar moved from page to page, and squeezed the plus. Under the list, as System Settings has it.
@@ -49,6 +54,7 @@ public struct HostsSettingsPage: View {
                 }
             }
         }
+        .nyaReorderContainer()
         .nyaForm()
         .accessibilityIdentifier("hosts.list")
         .navigationTitle(L10n.text("list.title"))

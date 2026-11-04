@@ -19,10 +19,12 @@
   windows, Settings and Quick Look's panel included, are kept off every screen (`MacAutomationBackground`), so a person can go on
   working. An app that is not active has no key window, so the keys it posts are handed to the window by a local monitor, as
   `NSApplication` would: menus' key equivalents, the window's twice for a control key (libghostty's own replay), then the window.
-  Presses go to the view the window's hit test finds, since `sendEvent` to a window that is not key takes a first click for itself
-  and asks to activate the app. `NYA_UI_FOREGROUND=1` runs it the old way, active and on screen, with every press through
-  `NSWindow.sendEvent` and its gesture recognizers, which is the stricter path for clicks: run it so after changing how a pane takes the
-  mouse.
+  Presses and drags go through `NSWindow.sendEvent`, as a person's do: SwiftUI's gestures get nothing from a view's `mouseDown`
+  called directly, which let build 5's drag in the sidebar pass a test and do nothing for a person, and kept the Files button
+  shut. A window that is not key takes a first click for itself unless the view under it accepts one, so the view under each
+  press is made to (`acceptsFirstMouse`, swapped on its class for the run), which is what a click in the key window gets. The app
+  is still never made active: a probe that blocked every activation call found none asked for. `NYA_UI_FOREGROUND=1` runs it
+  active and on screen, for watching a run.
 - `scripts/ui-test-mac.sh [--screenshots]`: macOS end to end, about 6 minutes. The Debug app runs against a local
   fixture sshd through its real menus and models, and renders its own screenshots. Mouse events in the `terminal`
   scenario go through `NSWindow.sendEvent`, hit testing and gesture recognizers included, as a person's do: calling

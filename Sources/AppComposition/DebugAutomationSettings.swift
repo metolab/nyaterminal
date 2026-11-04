@@ -1,4 +1,5 @@
 #if DEBUG
+import Domain
 import Foundation
 
 /// Settings on a Mac, page by page, as a person goes through them.
@@ -39,6 +40,25 @@ extension AutomationRun {
         try require(Set(rowTops.values).count == 1, "the sidebar stays put from page to page (\(rowTops))")
         try require(Set(heights.values).count == 1, "the window keeps its size from page to page (\(heights))")
         graph.settings.route = nil
+        try await machinesMoveInSettings()
+    }
+
+    /// Settings › Machines: a machine dragged by the pointer to the top, and a click on a row still opens its page.
+    private func machinesMoveInSettings() async throws {
+        let main = try unwrap(graph.catalog.hosts.first, "a machine")
+        let spare = Domain.Host(name: "spare", address: "127.0.0.1", port: 9, user: main.user, auth: main.auth)
+        try await graph.catalog.upsert(spare)
+        graph.automationSettingsPage = .machines
+        try await wait("the spare machine's row") { self.graph.frameRecorder.frames["hosts.row.spare"] != nil }
+        try await settle()
+        try await drag(row: "hosts.row.spare", onto: "hosts.row.\(main.name)", below: false)
+        try await wait("the dragged machine is first in Settings") { self.graph.catalog.hosts.first?.id == spare.id }
+        try await settle()
+        try await click(row: "hosts.row.\(main.name)")
+        try await wait("a click on a machine still opens its page") { self.graph.settings.route == .host(main.id) }
+        graph.settings.route = nil
+        await graph.hosts.delete(spare)
+        try await wait("the spare machine gone") { self.graph.catalog.hosts.map(\.id) == [main.id] }
     }
 
     /// From the top of the window's content, which stays where it is when the window changes height: AppKit's window coordinates

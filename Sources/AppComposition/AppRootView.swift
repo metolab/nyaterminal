@@ -122,6 +122,8 @@ public struct AppRootView: View {
     private var sidebar: some View {
         sidebarList
         .nyaTreeList()
+        // Where a machine or a workspace dragged in it would go.
+        .nyaReorderContainer()
         // On the list itself. After the inset it landed on the label instead, over the label's own.
         .accessibilityIdentifier("sidebar")
         .safeAreaInset(edge: .bottom) { SidebarFooter(graph: graph) }
