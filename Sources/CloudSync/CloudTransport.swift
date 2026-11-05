@@ -11,8 +11,9 @@ public struct CloudRecord: Hashable, Sendable {
     public var modifiedAt: Date
     /// The item itself, as JSON.
     public var body: Data
-    /// Its secrets, only while keys and passwords are synced. Missing never means deleted: a device keeps what it has. A device
-    /// takes them whenever they come, and its own switch decides only what it sends.
+    /// Its secrets: a key's private part, a machine's passwords. Missing never means deleted: a device keeps what it has, and one
+    /// that has what a record lacks sends it again with it (`lacksWhatIsHere`). Only a record from a version with a switch that
+    /// kept them back, or from a device without the password, comes without.
     public var secret: Data?
 
     public init(item: SyncItem, format: Int = currentFormat, modifiedAt: Date, body: Data, secret: Data?) {
@@ -44,6 +45,9 @@ public protocol CloudTransport: AnyObject, Sendable {
     func enqueue(saves: [SyncItem], deletions: [SyncItem]) async
     /// Fetches, then sends, now rather than when the transport would on its own.
     func syncNow() async
+    /// Every record the server has, as it is now, to the delegate's `received`, as if none had been seen before: a check of all of
+    /// them, where a fetch brings only what changed. `false` if the server could not be read, to try again another time.
+    func fetchEverything() async -> Bool
     func stop() async
     /// Which records the server is known to have, and which wait to be sent.
     func progress() async -> CloudProgress

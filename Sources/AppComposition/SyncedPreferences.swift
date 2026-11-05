@@ -38,7 +38,7 @@ final class SyncedPreferences {
         self.store = store
     }
 
-    static func standard(terminal: TerminalPreferences, cloud: CloudSyncController) -> SyncedPreferences {
+    static func standard(terminal: TerminalPreferences) -> SyncedPreferences {
         let sidebar = [SidebarSettingKeys.detail, SidebarSettingKeys.status, SidebarSettingKeys.font]
             + [SidebarSettingKeys.connectionWords]
         let optionKey = SyncedValue(
@@ -54,14 +54,7 @@ final class SyncedPreferences {
             read: { terminal.warnsOnMultilinePaste },
             write: { value in if let warns = value as? Bool { terminal.warnsOnMultilinePaste = warns } }
         )
-        let secrets = SyncedValue(
-            key: CloudSettingKeys.syncsSecrets,
-            read: { cloud.syncsSecrets },
-            write: { value in
-                if let syncs = value as? Bool, syncs != cloud.syncsSecrets { cloud.syncsSecrets = syncs }
-            }
-        )
-        return SyncedPreferences(values: sidebar.map(SyncedValue.defaults) + [optionKey, paste, secrets])
+        return SyncedPreferences(values: sidebar.map(SyncedValue.defaults) + [optionKey, paste])
     }
 
     func start() {

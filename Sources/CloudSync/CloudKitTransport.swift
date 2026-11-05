@@ -94,6 +94,42 @@ public actor CloudKitTransport: CloudTransport, CKSyncEngineDelegate {
         delegate = nil
     }
 
+    /// Through the database rather than the engine, which fetches only what changed since its last fetch: the zone's changes from
+    /// its beginning, page by page. A zone not made yet has nothing to check.
+    public func fetchEverything() async -> Bool {
+        let database = container.privateCloudDatabase
+        var token: CKServerChangeToken?
+        var records: [CloudRecord] = []
+        do {
+            while true {
+                let page = try await database.recordZoneChanges(inZoneWith: CloudKitRecords.zoneID, since: token)
+                records += taken(page.modificationResultsByID.values)
+                token = page.changeToken
+                if !page.moreComing { break }
+            }
+        } catch let error as CKError where error.code == .zoneNotFound {
+            return true
+        } catch {
+            return false
+        }
+        saveState()
+        if !records.isEmpty { await delegate?.received(records, deletions: []) }
+        return true
+    }
+
+    /// A page of the zone's records, decoded, each record's version kept for the next save of it.
+    private func taken(
+        _ results: some Sequence<Result<CKDatabase.RecordZoneChange.Modification, any Error>>
+    ) -> [CloudRecord] {
+        var records: [CloudRecord] = []
+        for case .success(let modification) in results {
+            let record = modification.record
+            state.systemFields[record.recordID.recordName] = CloudKitRecords.systemFields(of: record)
+            if let decoded = CloudKitRecords.decode(record) { records.append(decoded) }
+        }
+        return records
+    }
+
     private func sendSoon() {
         pendingSend?.cancel()
         pendingSend = Task { [weak self] in

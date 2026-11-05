@@ -62,6 +62,15 @@ public actor InMemoryCloudServer {
         records[item.recordName]?.record
     }
 
+    public func version(of item: SyncItem) -> Int? {
+        records[item.recordName]?.version
+    }
+
+    /// Every record with its version.
+    public var everything: [(record: CloudRecord, version: Int)] {
+        records.values.sorted { $0.record.item.recordName < $1.record.item.recordName }
+    }
+
     public var allRecords: [CloudRecord] {
         records.values.map(\.record).sorted { $0.item.recordName < $1.item.recordName }
     }
@@ -113,6 +122,18 @@ public actor InMemoryCloudTransport: CloudTransport {
 
     public func stop() {
         delegate = nil
+    }
+
+    /// How many times everything was fetched, for tests.
+    public private(set) var fetchedEverything = 0
+
+    public func fetchEverything() async -> Bool {
+        guard let delegate else { return false }
+        fetchedEverything += 1
+        let everything = await server.everything
+        for (record, version) in everything { versions[record.item.recordName] = version }
+        if !everything.isEmpty { await delegate.received(everything.map(\.record), deletions: []) }
+        return true
     }
 
     public func progress() -> CloudProgress {

@@ -18,13 +18,13 @@ enum CloudGate {
     }
 }
 
-/// Where this device's own sync choices are kept. `syncsSecrets` is also mirrored to the account, see `SyncedPreferences`.
+/// Where this device's own sync choice is kept.
 enum CloudSettingKeys {
     static let enabled = "cloud.enabled"
-    static let syncsSecrets = "cloud.syncsSecrets"
 }
 
-/// iCloud sync as Settings shows it: on or off on this device, whether keys and passwords go too, and how it is doing.
+/// iCloud sync as Settings shows it: on or off on this device, and how it is doing. With it on, everything a synced machine needs
+/// goes, keys' private parts and passwords included: a switch for those once left a machine on another device without its key.
 @MainActor
 @Observable
 public final class CloudSyncController {
@@ -41,15 +41,6 @@ public final class CloudSyncController {
         }
     }
 
-    /// For the whole account: turning it on or off on one device does on the others too.
-    public var syncsSecrets: Bool {
-        didSet {
-            defaults.set(syncsSecrets, forKey: CloudSettingKeys.syncsSecrets)
-            let (coordinator, syncs) = (coordinator, syncsSecrets)
-            Task { await coordinator.setSyncsSecrets(syncs) }
-        }
-    }
-
     @ObservationIgnored let coordinator: SyncCoordinator
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let directory: URL
@@ -62,7 +53,6 @@ public final class CloudSyncController {
         self.defaults = defaults
         self.directory = directory
         isEnabled = defaults.object(forKey: CloudSettingKeys.enabled) as? Bool ?? true
-        syncsSecrets = defaults.bool(forKey: CloudSettingKeys.syncsSecrets)
         coordinator = SyncCoordinator(catalog: catalog, secrets: secrets, directory: directory)
     }
 
@@ -83,7 +73,6 @@ public final class CloudSyncController {
             }
         }
         await coordinator.start()
-        await coordinator.setSyncsSecrets(syncsSecrets)
         await applyEnabled()
     }
 

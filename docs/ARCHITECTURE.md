@@ -1400,17 +1400,19 @@ from a desktop). Running the TUI over a PTY to answer its questions would set ev
 ## Decisions from iCloud sync
 
 Asked for by the owner in November: near real time, CloudKit with `CKSyncEngine` (A), and keys and passwords end-to-end
-encrypted in the same records (S1). A machine can be kept on one device, and each device decides whether to connect.
+encrypted in the same records (S1). A machine can be kept on one device, and each device decides whether to connect. Keys and
+passwords first synced only behind a switch, off by default; it was removed at the owner's choice (November 5), so with iCloud on
+everything a synced machine needs goes with it. See "No half a machine" below.
 
 **What goes where.**
 
 | Data | Where | Shared |
 | --- | --- | --- |
 | Machines | CloudKit private database, zone `Machines`, one `Machine` record each | Yes, except whether a device connects (`enabled`) and `scope` |
-| Keys | One `Key` record each: the metadata, and the private part only while keys and passwords sync | Yes |
+| Keys | One `Key` record each: the metadata and the private part | Yes |
 | Accepted host keys | One `KnownHost` record per address and port that a synced machine connects to | Yes |
-| Machine passwords | In the machine's record, only while keys and passwords sync | Yes |
-| Sidebar style, Option key, paste warning, whether keys and passwords sync | `NSUbiquitousKeyValueStore` (`SyncedPreferences`) | Yes |
+| Machine passwords | In the machine's record | Yes |
+| Sidebar style, Option key, paste warning | `NSUbiquitousKeyValueStore` (`SyncedPreferences`) | Yes |
 | Font size, column widths, iCloud on or off | This device | No |
 | The Local machine, and machines only on this device | This device | No |
 
@@ -1429,11 +1431,19 @@ is what is current.
   devices: turning it on deletes the record, and a device that edited it meanwhile gets the deletion, or, if it saves
   first, `unknownItem`, which also deletes. A record arriving for a machine that is only on this device here is answered
   with a deletion again.
-- **A missing secret never deletes one.** With keys and passwords off, records go up without them, which takes them out
-  of iCloud. Every device keeps what it has. A key whose private part never arrived is not made up.
-- **The switch decides what a device sends, not what it takes.** A device takes secrets whenever a record has them, since
-  it may not have heard yet that the account turned them on. Turning them on sends again only the records this device has
-  secrets for, so a device without a password cannot send a newer version without it over the one with it.
+- **A missing secret never deletes one.** Every device keeps what it has. A key whose private part never arrived is not
+  made up, unless this device has the same key under another id (same fingerprint), whose private part it is.
+- **No half a machine.** The switch let a record go up without its secret, and one sent so stayed so: another device took
+  the key as a name, or dropped it, and its machine said the key was missing (the owner's `mb3` on the phone, which the Mac
+  had). Now: a record taken, or one's own coming back, that lacks a private part or password this device holds goes up again
+  with it (`lacksWhatIsHere`), so whichever device has a secret puts it back for the others, as after an edit from a device
+  without the password. And once on each device, on the first connection of the version without the switch, every record
+  in iCloud is read again (`fetchEverything`, through the database since the engine fetches only changes), which finds the
+  old ones no fetch would bring again; only those go up again, so an edit made elsewhere meanwhile is not overwritten by a
+  copy stamped anew. A device without a password never sends one it lacks, and the one that has it fills it in again.
+- **A deleted key takes its copies with it.** Copies let go of for a key with the same fingerprint stay in iCloud while it
+  is kept (see the keys' merge); deleting the kept key deletes them there too, or a device new to the account took one as a
+  key nobody had anymore.
 - **Settings go up only when a person changes one.** A new device has not downloaded the account's key-value store yet,
   and its defaults must not replace the account's.
 - **No echo.** What comes from iCloud is written to the catalog as `.remote` and to the store underneath the observed
@@ -1465,8 +1475,7 @@ or ad hoc. A Mac asks its own signature (`CodeSignature`, in `Vault` for its `#i
 that runs is signed. Which CloudKit environment a build reaches is its signature's, not its configuration's: anything Xcode signs
 for development, a local Release build too, uses Development, and only an exported TestFlight, App Store or Developer ID build uses
 Production. The key-value store has no environments at all. So a Debug build on the owner's own account sees that account's machines,
-and with "Sync keys and passwords" on it takes their secrets into its unencrypted development file. Try secret sync in a Debug build
-with a test Apple ID, or with the switch off.
+and takes their secrets into its unencrypted development file. Try sync in a Debug build with a test Apple ID.
 
 **Identifiers.** Both apps are `moe.lyn.nyaterminal`, the container `iCloud.moe.lyn.nyaterminal`, the key-value store
 the team's `moe.lyn.nyaterminal`, signed automatically with team `69SRA4N9BH`.

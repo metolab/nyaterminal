@@ -7,22 +7,11 @@ import Vault
 extension SyncCoordinator {
     public func received(_ records: [CloudRecord], deletions: [SyncItem]) async {
         var kinds = Set<SyncItem.Kind>()
+        var fillIns: [SyncItem] = []
         for record in records where record.format <= CloudRecord.currentFormat && !wasLetGo(record.item) {
-            let stamp = journal.stamps[record.item.recordName]
-            if let stamp, stamp >= record.modifiedAt {
-                // Ours, coming back, or older than ours: ours goes again, over it.
-                if stamp > record.modifiedAt { await sendAgain(record.item) }
-                continue
-            }
-            if case .machine(let id) = record.item, await catalog.host(id: id) == nil, stamp != nil {
-                // Deleted here, and the deletion has not reached the server yet: a deletion wins.
-                await send(saves: [], deletions: [record.item])
-                continue
-            }
-            if await apply(record) {
-                journal.stamps[record.item.recordName] = record.modifiedAt
-                kinds.insert(record.item.kind)
-            }
+            let outcome = await take(record)
+            if outcome.taken { kinds.insert(record.item.kind) }
+            if outcome.fillIn { fillIns.append(record.item) }
         }
         for item in deletions where !wasLetGo(item) {
             await applyDeletion(item)
@@ -30,10 +19,54 @@ extension SyncCoordinator {
             kinds.insert(item.kind)
         }
         saveJournal()
+        // A record without a private part or password that this device has goes up again with it, newer, for the others.
+        await enqueue(saves: fillIns, deletions: [])
         // A key may have arrived that this device has under another id, or a machine that names one let go of.
         if !kinds.isDisjoint(with: [.key, .machine]) { await mergeDuplicateKeys() }
         if kinds.contains(.key) { emit(.keysChanged) }
         if kinds.contains(.knownHost) { emit(.knownHostsChanged) }
+    }
+
+    /// One record: whether it was taken, and whether it goes up again with a secret it lacks that this device has.
+    private func take(_ record: CloudRecord) async -> (taken: Bool, fillIn: Bool) {
+        let stamp = journal.stamps[record.item.recordName]
+        if let stamp, stamp >= record.modifiedAt {
+            // Older than ours: ours goes again, over it. Ours coming back, or read again in a check of everything: as it is,
+            // unless it went without a secret this device has.
+            if stamp > record.modifiedAt {
+                await sendAgain(record.item)
+                return (false, false)
+            }
+            return (false, await lacksWhatIsHere(record))
+        }
+        if case .machine(let id) = record.item, await catalog.host(id: id) == nil, stamp != nil {
+            // Deleted here, and the deletion has not reached the server yet: a deletion wins.
+            await send(saves: [], deletions: [record.item])
+            return (false, false)
+        }
+        guard await apply(record) else { return (false, false) }
+        journal.stamps[record.item.recordName] = record.modifiedAt
+        return (true, await lacksWhatIsHere(record))
+    }
+
+    /// Whether a record just taken came without a secret that this device holds: a key's private part, or a machine's password,
+    /// from a device that lacked it or an older version that held it back. Taken as it is, it would stay that way in iCloud, and
+    /// a device that has nothing else would never have it.
+    private func lacksWhatIsHere(_ record: CloudRecord) async -> Bool {
+        switch record.item {
+        case .key(let id):
+            guard record.secret == nil else { return false }
+            return (try? await vault.privateKeyPEM(id: id)) != nil
+        case .machine(let id):
+            guard let host = await catalog.host(id: id), host.syncsToCloud else { return false }
+            let sent = record.secret.flatMap { try? JSONDecoder().decode([String: Data].self, from: $0) } ?? [:]
+            let notSent = host.secretAccounts.subtracting(sent.keys)
+            guard !notSent.isEmpty else { return false }
+            let missing = await missingSecrets(of: host)
+            return notSent.isDisjoint(with: missing)
+        case .knownHost:
+            return false
+        }
     }
 
     private func sendAgain(_ item: SyncItem) async {

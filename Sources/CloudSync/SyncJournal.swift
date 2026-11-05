@@ -10,9 +10,10 @@ struct SyncJournal: Codable, Equatable {
     var waitingDeletions: Set<String> = []
     /// Everything goes up once: on the first sync, and again after the account or the server's data changed underneath.
     var needsFullUpload = true
-    /// Whether records last went up with their secrets. Kept, so that a launch does not take the switch for a change and stamp
-    /// everything again, which would make this device's old copies win over newer edits from the others.
-    var syncsSecrets: Bool?
+    /// Whether this device has checked every record in iCloud since keys' private parts and passwords always go. Until then a
+    /// record there may be one sent while a switch kept them back, which another device could not use, and which no fetch would
+    /// bring again: it does not change. Optional, so a journal from before reads as not yet.
+    var checkedEverything: Bool?
     /// Keys this device let go of for another with the same fingerprint, by id, and the id of the one kept: a machine that still
     /// names one is pointed at the other, and the record of one is not taken again. Optional, so a journal from before reads.
     var keyAliases: [String: String]?

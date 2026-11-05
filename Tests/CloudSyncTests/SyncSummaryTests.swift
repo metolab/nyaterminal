@@ -24,7 +24,6 @@ import Testing
         #expect(before.keys == .init(synced: 0, waiting: 1))
         #expect(before.hostKeys == .init())
         #expect(before.machinesOnlyHere == 1)
-        #expect(!before.includesSecrets)
 
         await mac.syncNow()
         let after = try #require(await mac.sync.summary())
@@ -34,15 +33,14 @@ import Testing
 
     /// What came from another device is there as it is here.
     @Test func whatArrivedIsSynced() async throws {
-        let mac = await Device(server: server, syncsSecrets: true)
-        let phone = await Device(server: server, syncsSecrets: true)
+        let mac = await Device(server: server)
+        let phone = await Device(server: server)
         let key = try await mac.vault.generateEd25519(name: "lynkey")
         try await mac.stamped(.key(key.id))
         await mac.syncNow()
         await phone.syncNow()
         let summary = try #require(await phone.sync.summary())
         #expect(summary.keys == .init(synced: 1, waiting: 0))
-        #expect(summary.includesSecrets)
     }
 
     @Test func nothingWhileOff() async throws {

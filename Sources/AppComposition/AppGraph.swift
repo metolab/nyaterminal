@@ -96,7 +96,7 @@ public final class AppGraph {
         ))
         let preferences = TerminalPreferences(directory: launch.dataDirectory)
         let cloud = CloudSyncController(catalog: catalog, secrets: backend.observed, directory: launch.dataDirectory)
-        cloud.preferences = SyncedPreferences.standard(terminal: preferences, cloud: cloud)
+        cloud.preferences = SyncedPreferences.standard(terminal: preferences)
         self.cloud = cloud
         terminals = TerminalHub(
             fleet: fleet, renderers: GhosttyRendererFactory(preferences: preferences), preferences: preferences

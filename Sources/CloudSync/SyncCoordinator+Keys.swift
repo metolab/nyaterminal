@@ -18,6 +18,11 @@ extension SyncCoordinator {
         return keptKey(for: id) != nil
     }
 
+    /// The keys let go of for `kept`: copies of it, whose records stay in iCloud while it is kept.
+    func copies(of kept: UUID) -> [UUID] {
+        (journal.keyAliases ?? [:]).compactMap { $0.value == kept.uuidString ? UUID(uuidString: $0.key) : nil }
+    }
+
     /// Keeps one key of each fingerprint, and points machines that name another at it. `true` if a key or a machine changed.
     @discardableResult
     func mergeDuplicateKeys() async -> Bool {

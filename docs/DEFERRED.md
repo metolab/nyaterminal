@@ -287,9 +287,10 @@ test Apple ID, or in builds signed for development but configured Release.
 5. Edit the machine on the phone: the Mac has the edit. Edit it on both while one is offline: the later edit wins.
 6. Turn "Only on this device" on, on the Mac, and confirm: the machine goes from the phone, and stays on the Mac.
 7. Accept a host key on the Mac: a machine on the phone waiting on it connects.
-8. Turn on "Sync keys and passwords" on one: the other shows it on. A password machine and a key arrive on the other and
-   connect. Turn it off: in the CloudKit Console (Development data, the record's `secret` field present or not, as
-   encrypted fields show), it is gone, and both devices still connect.
+8. A password machine and a key made on one arrive on the other and connect. A key record sent by a build that still had
+   the "Sync keys and passwords" switch, without its private part, is filled in by the device that has the key on its first
+   connection with a later build: the phone's `mb3` for `nbdev` arrives (CloudKit Console, Production data, the record's
+   `secret` field present).
 9. Change the sidebar style on one: the other follows.
 10. Quit the phone app, change something on the Mac, open the phone app: it is there on foreground.
 11. Sign out of iCloud on the phone: Settings says to sign in, and the machines stay.

@@ -22,43 +22,20 @@ import Vault
         return try await device.secrets.read(account: account).map { String(decoding: $0, as: UTF8.self) }
     }
 
-    @Test func passwordsStayHomeUntilTurnedOn() async throws {
+    @Test func passwordsTravelWithTheirMachine() async throws {
         let mac = await Device(server: server)
         let phone = await Device(server: server)
         let host = sshHost("pw", password: true)
         try await save(host, password: "hunter2", on: mac)
         await mac.syncNow()
         await phone.syncNow()
-        #expect(phone.host(named: "pw") != nil)
-        #expect(try await password(of: host, on: phone) == nil)
-        #expect(await server.record(.machine(host.id))?.secret == nil)
-
-        await phone.sync.setSyncsSecrets(true)
-        await mac.sync.setSyncsSecrets(true)
-        await mac.syncNow()
-        await phone.syncNow()
-        #expect(try await password(of: host, on: phone) == "hunter2")
-    }
-
-    @Test func turningItOffTakesThemOutOfICloudButNotOffDevices() async throws {
-        let mac = await Device(server: server, syncsSecrets: true)
-        let phone = await Device(server: server, syncsSecrets: true)
-        let host = sshHost("pw", password: true)
-        try await save(host, password: "hunter2", on: mac)
-        await mac.syncNow()
-        await phone.syncNow()
         #expect(await server.record(.machine(host.id))?.secret != nil)
-        await mac.sync.setSyncsSecrets(false)
-        await phone.sync.setSyncsSecrets(false)
-        await mac.syncNow()
-        await phone.syncNow()
-        #expect(await server.record(.machine(host.id))?.secret == nil)
         #expect(try await password(of: host, on: phone) == "hunter2")
     }
 
     @Test func aChangedPasswordTravels() async throws {
-        let mac = await Device(server: server, syncsSecrets: true)
-        let phone = await Device(server: server, syncsSecrets: true)
+        let mac = await Device(server: server)
+        let phone = await Device(server: server)
         let host = sshHost("pw", password: true)
         try await save(host, password: "old", on: mac)
         await mac.syncNow()
@@ -72,36 +49,9 @@ import Vault
         #expect(try await password(of: host, on: phone) == "new")
     }
 
-    /// The phone hears that the account syncs passwords after the Mac sent its own. Sending a newer record without the password
-    /// would have taken it out of iCloud, and kept the phone from ever getting it.
-    @Test func aDeviceTurnedOnLaterDoesNotStripWhatItLacks() async throws {
+    @Test func keysTravelWithTheirPrivatePartAndGoWhenDeleted() async throws {
         let mac = await Device(server: server)
         let phone = await Device(server: server)
-        let host = sshHost("pw", password: true)
-        try await save(host, password: "hunter2", on: mac)
-        await mac.syncNow()
-        await phone.syncNow()
-        await mac.sync.setSyncsSecrets(true)
-        await mac.syncNow()
-        await phone.sync.setSyncsSecrets(true)
-        await phone.syncNow()
-        #expect(await server.record(.machine(host.id))?.secret != nil)
-        #expect(try await password(of: host, on: phone) == "hunter2")
-    }
-
-    @Test func secretsAreTakenEvenBeforeThisDeviceHeardTheyAreOn() async throws {
-        let mac = await Device(server: server, syncsSecrets: true)
-        let phone = await Device(server: server)
-        let host = sshHost("pw", password: true)
-        try await save(host, password: "hunter2", on: mac)
-        await mac.syncNow()
-        await phone.syncNow()
-        #expect(try await password(of: host, on: phone) == "hunter2")
-    }
-
-    @Test func keysTravelWithTheirPrivatePartAndGoWhenDeleted() async throws {
-        let mac = await Device(server: server, syncsSecrets: true)
-        let phone = await Device(server: server, syncsSecrets: true)
         let key = try await mac.vault.generateEd25519(name: "laptop")
         try await mac.stamped(.key(key.id))
         await mac.syncNow()
@@ -123,32 +73,96 @@ import Vault
         #expect(try await mac.vault.keys().isEmpty)
     }
 
-    /// The switch is kept with the journal. A launch used to take it for a change, stamp every machine with a password now, and send
-    /// the relaunched device's old copy over a newer edit from another device.
-    @Test func aRelaunchDoesNotSendOldCopiesOverNewerEdits() async throws {
-        let directory = TemporaryDirectory("nya-sync-journal")
-        let mac = await Device(server: server, syncsSecrets: true)
+    /// A key's record as a version with the switch left it: newer than the Mac's, and without the private part. The Mac has the
+    /// key, so it sends it again with it, and the phone, which had nothing to take, gets the key.
+    @Test func aKeyRecordWithoutItsPrivatePartIsFilledIn() async throws {
+        let mac = await Device(server: server)
+        let key = try await mac.vault.generateEd25519(name: "mb3")
+        try await mac.stamped(.key(key.id))
+        await mac.syncNow()
+        try await strip(.key(key.id), newer: true)
+        await mac.syncNow()
+        #expect(await server.record(.key(key.id))?.secret != nil)
+        let phone = await Device(server: server)
+        await phone.syncNow()
+        #expect(try await phone.vault.privateKeyPEM(id: key.id) == mac.vault.privateKeyPEM(id: key.id))
+    }
+
+    /// The same for a password: an edit from a device that has no password for the machine sends it without one. The device that
+    /// has it puts it back, for every device.
+    @Test func aMachineRecordWithoutItsPasswordIsFilledIn() async throws {
+        let mac = await Device(server: server)
         let host = sshHost("pw", password: true)
         try await save(host, password: "hunter2", on: mac)
         await mac.syncNow()
-
-        let first = SyncCoordinator(catalog: mac.catalog, secrets: mac.secrets, directory: directory.url)
-        await first.setSyncsSecrets(true)
-        let stamped = await first.stamp(of: .machine(host.id))
-        let relaunched = SyncCoordinator(catalog: mac.catalog, secrets: mac.secrets, directory: directory.url)
-        await relaunched.setSyncsSecrets(true)
-        #expect(await relaunched.stamp(of: .machine(host.id)) == stamped)
+        try await strip(.machine(host.id), newer: true)
+        await mac.syncNow()
+        #expect(await server.record(.machine(host.id))?.secret != nil)
+        let phone = await Device(server: server)
+        await phone.syncNow()
+        #expect(try await password(of: host, on: phone) == "hunter2")
     }
 
-    @Test func aKeyWithoutItsPrivatePartIsNotMadeUp() async throws {
-        let mac = await Device(server: server)
+    /// What a phone met: the Mac's own record of a key, sent while the switch kept the private part back, which the Mac had seen
+    /// and so would never be sent anything newer of. The phone dropped it, and a machine there said its key was missing. The first
+    /// connection of this version reads every record again and sends that one with its private part, and only that one: a record
+    /// that is whole keeps its stamp. A relaunch does not read everything again.
+    @Test func anOldRecordWithoutItsPrivatePartIsFoundAndFilledInOnce() async throws {
+        let mac = await Device(server: server, connected: false)
+        let stripped = try await mac.vault.generateEd25519(name: "mb3")
+        let whole = try await mac.vault.generateEd25519(name: "lynkey")
+        let host = Domain.Host(name: "nbdev", address: "nbdev.example", user: "me", auth: .privateKey(keyID: stripped.id))
+        try await mac.catalog.upsert(host)
+        let sentAt = Date(timeIntervalSinceReferenceDate: 815_475_427)
+        for (key, secret) in [(stripped, nil), (whole, try await mac.vault.privateKeyPEM(id: whole.id))] {
+            let body = try JSONEncoder().encode(try await mac.vault.metadata(id: key.id))
+            let record = CloudRecord(item: .key(key.id), modifiedAt: sentAt, body: body, secret: secret)
+            _ = await server.save(record, knownVersion: nil)
+        }
+        // The Mac's journal as the version with the switch left it: it sent both, and has seen nothing newer of either.
+        let directory = TemporaryDirectory("nya-sync-journal")
+        try FileManager.default.createDirectory(at: directory.url, withIntermediateDirectories: true)
+        let stamps = [stripped, whole].map { ("key-\($0.id.uuidString)", sentAt.timeIntervalSinceReferenceDate) }
+        let journal: [String: Any] = [
+            "stamps": Dictionary(uniqueKeysWithValues: stamps),
+            "waitingSaves": [], "waitingDeletions": [], "needsFullUpload": false, "syncsSecrets": true,
+        ]
+        try JSONSerialization.data(withJSONObject: journal)
+            .write(to: directory.url.appendingPathComponent("cloud-sync.json"))
         let phone = await Device(server: server)
-        let key = try await mac.vault.generateEd25519(name: "laptop")
-        try await mac.stamped(.key(key.id))
-        await mac.syncNow()
         await phone.syncNow()
-        #expect(await server.record(.key(key.id))?.secret == nil)
-        #expect(try await phone.vault.keys().isEmpty)
+        #expect(try await phone.vault.keys().map(\.name) == ["lynkey"])
+
+        let updated = SyncCoordinator(catalog: mac.catalog, secrets: mac.secrets, directory: directory.url)
+        let transport = InMemoryCloudTransport(server: server)
+        await updated.connect(transport)
+        await updated.syncNow()
+        #expect(await transport.fetchedEverything == 1)
+        #expect(await server.record(.key(stripped.id))?.secret != nil)
+        #expect(await updated.stamp(of: .key(whole.id)) == sentAt)
+        let filledAt = try #require(await updated.stamp(of: .key(stripped.id)))
+        #expect(filledAt > sentAt)
+
+        await phone.syncNow()
+        #expect(Set(try await phone.vault.keys().map(\.name)) == ["mb3", "lynkey"])
+        #expect(try await phone.vault.privateKeyPEM(id: stripped.id) == mac.vault.privateKeyPEM(id: stripped.id))
+
+        await updated.disconnect()
+        let relaunched = SyncCoordinator(catalog: mac.catalog, secrets: mac.secrets, directory: directory.url)
+        let again = InMemoryCloudTransport(server: server)
+        await relaunched.connect(again)
+        #expect(await again.fetchedEverything == 0)
+        #expect(await relaunched.stamp(of: .key(stripped.id)) == filledAt)
+    }
+
+    /// The server's copy of an item, as an older version or a device without its secrets would write it.
+    private func strip(_ item: SyncItem, newer: Bool) async throws {
+        let current = try #require(await server.record(item))
+        let version = try #require(await server.version(of: item))
+        var stripped = current
+        stripped.secret = nil
+        if newer { stripped.modifiedAt = current.modifiedAt.addingTimeInterval(1) }
+        _ = await server.save(stripped, knownVersion: version)
     }
 }
 

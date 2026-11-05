@@ -44,7 +44,10 @@ extension SyncCoordinator {
             // Let go of for its twin since the change was made, as when an import lands during a sync: not a deletion for the
             // other devices, which may not have the kept one yet.
             if !exists, keptKey(for: id) != nil { return }
-            await enqueue(saves: exists ? [.key(id)] : [], deletions: exists ? [] : [.key(id)])
+            // A key deleted here goes from iCloud with its copies let go of for it: they are the same key, and one left there would
+            // come back on a device new to the account.
+            let deletions = exists ? [] : [SyncItem.key(id)] + copies(of: id).map(SyncItem.key)
+            await enqueue(saves: exists ? [.key(id)] : [], deletions: deletions)
         } else if let target = KnownHostsStore.target(ofAccount: account) {
             let item = SyncItem.knownHost(target.host, target.port)
             if (try? await knownHosts.record(host: target.host, port: target.port)) == nil {
@@ -52,7 +55,7 @@ extension SyncCoordinator {
             } else if await isSynced(knownHost: item) {
                 await enqueue(saves: [item], deletions: [])
             }
-        } else if syncsSecrets {
+        } else {
             let hosts = await catalog.hosts.filter { $0.syncsToCloud && $0.secretAccounts.contains(account) }
             await enqueue(saves: hosts.map { .machine($0.id) }, deletions: [])
         }
@@ -103,7 +106,6 @@ extension SyncCoordinator {
     private func machineContent(_ id: MachineID, encoder: JSONEncoder) async -> (Data, Data?)? {
         guard let host = await catalog.host(id: id), host.syncsToCloud,
               let body = try? encoder.encode(Self.shared(host)) else { return nil }
-        guard syncsSecrets else { return (body, nil) }
         var secrets: [String: Data] = [:]
         for account in host.secretAccounts {
             if let secret = try? await self.secrets.unobserved.read(account: account) { secrets[account] = secret }
@@ -114,6 +116,6 @@ extension SyncCoordinator {
     private func keyContent(_ id: UUID, encoder: JSONEncoder) async -> (Data, Data?)? {
         guard let metadata = try? await vault.metadata(id: id),
               let body = try? encoder.encode(metadata) else { return nil }
-        return (body, syncsSecrets ? try? await vault.privateKeyPEM(id: id) : nil)
+        return (body, try? await vault.privateKeyPEM(id: id))
     }
 }

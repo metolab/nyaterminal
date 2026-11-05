@@ -21,8 +21,6 @@ public struct SyncSummary: Equatable, Sendable {
     public var hostKeys = Tally()
     /// Machines kept on this device only. The Local machine is not one of them: it never syncs.
     public var machinesOnlyHere = 0
-    /// Whether keys' private parts and passwords go too. Without, a key on the other devices is its name only.
-    public var includesSecrets = false
 
     public init() {}
 }
@@ -50,7 +48,6 @@ extension SyncCoordinator {
         summary.keys = tally(items.filter { $0.kind == .key })
         summary.hostKeys = tally(items.filter { $0.kind == .knownHost })
         summary.machinesOnlyHere = await catalog.hosts.filter { !$0.syncsToCloud && !$0.isLocal }.count
-        summary.includesSecrets = syncsSecrets
         return summary
     }
 }

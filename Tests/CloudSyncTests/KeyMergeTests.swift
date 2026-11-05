@@ -6,8 +6,7 @@ import Testing
 import Vault
 
 /// The same private key imported on two devices, each with a machine using it. Before keys were merged by fingerprint, a sync
-/// left both devices with two keys of one name, and a device that did not send keys left the other with a machine whose key was
-/// missing.
+/// left both devices with two keys of one name.
 @Suite(.timeLimit(.minutes(1))) @MainActor struct KeyMergeTests {
     private let server = InMemoryCloudServer()
 
@@ -36,9 +35,9 @@ import Vault
         }
     }
 
-    private func sameKeyOnBoth(macSecrets: Bool, phoneSecrets: Bool) async throws -> (Device, Device, String) {
-        let mac = await Device(server: server, syncsSecrets: macSecrets)
-        let phone = await Device(server: server, syncsSecrets: phoneSecrets)
+    private func sameKeyOnBoth() async throws -> (Device, Device, String) {
+        let mac = await Device(server: server)
+        let phone = await Device(server: server)
         let original = try await mac.vault.generateEd25519(name: "lynkey")
         try await mac.stamped(.key(original.id))
         let imported = try await phone.vault.importKey(name: "lynkey", pem: try await mac.vault.privateKeyPEM(id: original.id))
@@ -52,17 +51,16 @@ import Vault
         return (mac, phone, original.fingerprint)
     }
 
-    @Test(arguments: [(true, true), (true, false), (false, true), (false, false)])
-    func theSameKeyImportedTwiceIsOneKey(macSecrets: Bool, phoneSecrets: Bool) async throws {
-        let (mac, phone, fingerprint) = try await sameKeyOnBoth(macSecrets: macSecrets, phoneSecrets: phoneSecrets)
+    @Test func theSameKeyImportedTwiceIsOneKey() async throws {
+        let (mac, phone, fingerprint) = try await sameKeyOnBoth()
         try await expectOneKey(on: [mac, phone], fingerprint: fingerprint)
     }
 
     /// A copy in iCloud stays there, whichever is kept: deleting it there could reach a device before the kept one did. The phone's
     /// goes up before the Mac has seen it, and the Mac's import of the same key lands while it syncs.
     @Test func aCopyInICloudIsNotDeletedThere() async throws {
-        let mac = await Device(server: server, syncsSecrets: true)
-        let phone = await Device(server: server, syncsSecrets: true)
+        let mac = await Device(server: server)
+        let phone = await Device(server: server)
         let original = try await phone.vault.generateEd25519(name: "lynkey")
         try await phone.stamped(.key(original.id))
         await phone.syncNow()
@@ -79,8 +77,8 @@ import Vault
     /// An import writes the private part and then the metadata, and the sync hears of each on its own task: the second could be
     /// heard after the key was let go of for its twin, which once read as a deletion and took the copy out of iCloud.
     @Test func aChangeHeardAfterTheKeyWasLetGoIsNotADeletion() async throws {
-        let mac = await Device(server: server, syncsSecrets: true)
-        let phone = await Device(server: server, syncsSecrets: true)
+        let mac = await Device(server: server)
+        let phone = await Device(server: server)
         let first = try await mac.vault.generateEd25519(name: "lynkey")
         let second = try await mac.vault.importKey(name: "lynkey", pem: try await mac.vault.privateKeyPEM(id: first.id))
         try await mac.stamped(.key(first.id))
@@ -104,15 +102,15 @@ import Vault
 
     /// A third device, new to the account, sees both records and keeps the same one.
     @Test func aNewDeviceKeepsTheSameOne() async throws {
-        let (mac, phone, fingerprint) = try await sameKeyOnBoth(macSecrets: true, phoneSecrets: true)
-        let pad = await Device(server: server, syncsSecrets: true)
+        let (mac, phone, fingerprint) = try await sameKeyOnBoth()
+        let pad = await Device(server: server)
         await pad.syncNow()
         try await expectOneKey(on: [mac, phone, pad], fingerprint: fingerprint)
     }
 
     /// Two copies on one device from before merging: the next connection keeps one.
     @Test func copiesFromBeforeAreMergedOnConnecting() async throws {
-        let mac = await Device(server: server, syncsSecrets: true, connected: false)
+        let mac = await Device(server: server, connected: false)
         let first = try await mac.vault.generateEd25519(name: "lynkey")
         let second = try await mac.vault.importKey(name: "lynkey", pem: try await mac.vault.privateKeyPEM(id: first.id))
         _ = try await machine("aya1", key: first.id, on: mac)
@@ -122,17 +120,39 @@ import Vault
         try await expectOneKey(on: [mac], fingerprint: first.fingerprint)
     }
 
-    /// A different key, from a device that does not send keys, is still not made up: its machine says its key is missing.
-    @Test func anotherKeyWithoutItsPrivatePartStaysAway() async throws {
-        let mac = await Device(server: server, syncsSecrets: false)
-        let phone = await Device(server: server, syncsSecrets: true)
-        let macKey = try await mac.vault.generateEd25519(name: "mackey")
-        try await mac.stamped(.key(macKey.id))
-        _ = try await phone.vault.generateEd25519(name: "phonekey")
-        _ = try await machine("aya1", key: macKey.id, on: mac)
+    /// A key deleted on purpose goes from iCloud with the copy let go of for it: left there, the copy came back on a device new to
+    /// the account, as a key nobody had anymore.
+    @Test func deletingAKeyTakesItsCopiesOutOfICloud() async throws {
+        let mac = await Device(server: server)
+        let phone = await Device(server: server)
+        let original = try await mac.vault.generateEd25519(name: "lynkey")
+        try await mac.stamped(.key(original.id))
+        await mac.syncNow()
+        // The same key under another id, as a version before merging put it in iCloud.
+        let copy = KeyMetadata(
+            id: UUID(), name: original.name, type: original.type, fingerprint: original.fingerprint,
+            publicKeyLine: original.publicKeyLine, createdAt: original.createdAt
+        )
+        let record = CloudRecord(
+            item: .key(copy.id), modifiedAt: Date(), body: try JSONEncoder().encode(copy),
+            secret: try await mac.vault.privateKeyPEM(id: original.id)
+        )
+        _ = await server.save(record, knownVersion: nil)
+        for _ in 0..<2 {
+            await mac.syncNow()
+            await phone.syncNow()
+        }
+        try await eventually("one key on the Mac") { (try? await mac.vault.keys().count) == 1 }
+        #expect(await server.allRecords.filter { $0.item.kind == .key }.count == 2)
+        let kept = try #require(try await mac.vault.keys().first?.id)
+        try await mac.vault.delete(id: kept)
+        try await eventually("both deletions queued") { await mac.transport.pending.deletions.count == 2 }
         await mac.syncNow()
         await phone.syncNow()
-        #expect(try await phone.vault.keys().map(\.name) == ["phonekey"])
-        #expect(keyID(of: "aya1", on: phone) == macKey.id)
+        #expect(await server.allRecords.filter { $0.item.kind == .key }.isEmpty)
+        #expect(try await phone.vault.keys().isEmpty)
+        let pad = await Device(server: server)
+        await pad.syncNow()
+        #expect(try await pad.vault.keys().isEmpty)
     }
 }

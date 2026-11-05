@@ -16,13 +16,12 @@ import Vault
     var vault: KeyVault { KeyVault(store: secrets) }
     var knownHosts: KnownHostsStore { KnownHostsStore(store: secrets) }
 
-    init(server: InMemoryCloudServer, syncsSecrets: Bool = false, connected: Bool = true) async {
+    init(server: InMemoryCloudServer, connected: Bool = true) async {
         catalog = HostCatalog(directory: temporary.url)
         await catalog.load()
         sync = SyncCoordinator(catalog: catalog, secrets: secrets, directory: nil)
         transport = InMemoryCloudTransport(server: server)
         await sync.start()
-        await sync.setSyncsSecrets(syncsSecrets)
         if connected { await sync.connect(transport) }
     }
 

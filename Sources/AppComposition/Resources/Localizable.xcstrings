@@ -75,30 +75,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Machines, accepted host keys and these settings go to your other devices. Machines only on this device, and whether each device connects, stay here. Keys and passwords are end-to-end encrypted; turning their sync off takes them out of iCloud on every device, and each keeps its own copy."
+            "value" : "Machines with their keys and passwords, accepted host keys and these settings go to your other devices. Keys and passwords are end-to-end encrypted. Machines only on this device, and whether each device connects, stay here."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "机器、已信任的主机密钥和这些设置会同步到你的其他设备。仅限本机的机器，以及每台设备是否连接，都留在本机。密钥和密码端到端加密；关闭它们的同步会在所有设备上把它们移出 iCloud，各设备保留自己的副本。"
-          }
-        }
-      }
-    },
-    "cloud.secrets" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Sync keys and passwords"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "同步密钥和密码"
+            "value" : "机器及其密钥和密码、已信任的主机密钥和这些设置会同步到你的其他设备。密钥和密码端到端加密。仅限本机的机器，以及每台设备是否连接，都留在本机。"
           }
         }
       }
@@ -269,23 +252,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "密钥"
-          }
-        }
-      }
-    },
-    "cloud.summary.keys.namesOnly" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Names only. Turn on “Sync keys and passwords” to send the keys themselves."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "仅同步名称。打开“同步密钥和密码”才会同步密钥本身。"
           }
         }
       }

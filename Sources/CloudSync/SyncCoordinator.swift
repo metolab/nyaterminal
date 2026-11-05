@@ -28,8 +28,6 @@ public actor SyncCoordinator: CloudTransportDelegate {
     private let journalFile: SyncJournalFile
     var journal: SyncJournal
     private(set) var transport: (any CloudTransport)?
-    /// Whether records carry keys and passwords. Shared by the account's devices through their synced settings.
-    private(set) var syncsSecrets = false
     private var followers: [Task<Void, Never>] = []
     private let eventContinuation: AsyncStream<SyncEvent>.Continuation
     public nonisolated let events: AsyncStream<SyncEvent>
@@ -44,7 +42,6 @@ public actor SyncCoordinator: CloudTransportDelegate {
         self.secrets = secrets
         journalFile = SyncJournalFile(directory: directory)
         journal = journalFile.load()
-        syncsSecrets = journal.syncsSecrets ?? false
         (events, eventContinuation) = AsyncStream.makeStream(of: SyncEvent.self)
     }
 
@@ -86,6 +83,28 @@ public actor SyncCoordinator: CloudTransportDelegate {
         journal.needsFullUpload = false
         saveJournal()
         await transport.syncNow()
+        await checkEverythingOnce(transport)
+    }
+
+    /// Once on each device, after what changed was fetched: every record in iCloud, read again. One that lacks a key's private
+    /// part or a password this device holds goes up again with it (`received`), and only that one: stamping everything again would
+    /// let this device's copies win over an edit made elsewhere meanwhile. A switch once kept those secrets back, and a record sent
+    /// then stayed so; another device took it as a name, or dropped it, and a machine there said its key was missing. Tried again
+    /// on the next connection if the server could not be read.
+    private func checkEverythingOnce(_ transport: any CloudTransport) async {
+        guard journal.checkedEverything != true, self.transport === transport else { return }
+        guard await transport.fetchEverything() else { return }
+        journal.checkedEverything = true
+        saveJournal()
+    }
+
+    /// The machine's secret accounts this device has no value for.
+    func missingSecrets(of host: Domain.Host) async -> Set<String> {
+        var missing = Set<String>()
+        for account in host.secretAccounts where (try? await secrets.unobserved.read(account: account)) == nil {
+            missing.insert(account)
+        }
+        return missing
     }
 
     /// Sync is off. Local changes are still stamped, and wait.
@@ -94,33 +113,6 @@ public actor SyncCoordinator: CloudTransportDelegate {
         self.transport = nil
         await transport.stop()
         emit(.status(.off))
-    }
-
-    /// Turned off, every record is written again without its secrets, which takes them out of iCloud. Turned on, only those this
-    /// device has secrets for are: a device that has no password for a machine yet must not send a newer version without one,
-    /// over the one that has it. Either way they are stamped now, so this device's version wins. What the server has is fetched
-    /// first, so that what is stamped is the latest version and not an old copy: the switch can arrive from another device before
-    /// that device's edits do.
-    public func setSyncsSecrets(_ syncs: Bool) async {
-        guard syncs != syncsSecrets else { return }
-        syncsSecrets = syncs
-        journal.syncsSecrets = syncs
-        saveJournal()
-        await transport?.syncNow()
-        var machines: [SyncItem] = []
-        for host in await catalog.hosts where host.syncsToCloud {
-            let hasSecret = syncs ? await hasSecret(of: host) : false
-            if !syncs || hasSecret { machines.append(.machine(host.id)) }
-        }
-        let keys = ((try? await vault.keys()) ?? []).map { SyncItem.key($0.id) }
-        await enqueue(saves: machines + keys, deletions: [])
-    }
-
-    private func hasSecret(of host: Domain.Host) async -> Bool {
-        for account in host.secretAccounts where (try? await secrets.unobserved.read(account: account)) != nil {
-            return true
-        }
-        return false
     }
 
     /// When this device's version of an item was made, if it has one.

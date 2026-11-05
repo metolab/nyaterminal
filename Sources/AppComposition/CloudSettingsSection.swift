@@ -10,9 +10,6 @@ struct CloudSettingsSection: View {
             if cloud.isAvailable {
                 Toggle(isOn: $cloud.isEnabled) { Text(verbatim: L10n.text("cloud.enabled")) }
                     .accessibilityIdentifier("settings.cloud.enabled")
-                Toggle(isOn: $cloud.syncsSecrets) { Text(verbatim: L10n.text("cloud.secrets")) }
-                    .disabled(!cloud.isEnabled)
-                    .accessibilityIdentifier("settings.cloud.secrets")
                 LabeledContent {
                     Text(verbatim: statusText).accessibilityIdentifier("settings.cloud.status")
                 } label: {
@@ -68,16 +65,7 @@ private struct SyncSummaryRows: View {
 
     var body: some View {
         row(L10n.text("cloud.summary.machines"), summary.machines, id: "machines")
-        LabeledContent {
-            Text(verbatim: Self.text(summary.keys))
-        } label: {
-            Text(verbatim: L10n.text("cloud.summary.keys"))
-            // Without them a key on the other devices is its name, and a machine there that uses it says its key is missing.
-            if !summary.includesSecrets, summary.keys.synced + summary.keys.waiting > 0 {
-                Text(verbatim: L10n.text("cloud.summary.keys.namesOnly"))
-            }
-        }
-        .accessibilityIdentifier("settings.cloud.summary.keys")
+        row(L10n.text("cloud.summary.keys"), summary.keys, id: "keys")
         row(L10n.text("cloud.summary.hostKeys"), summary.hostKeys, id: "hostKeys")
         if summary.machinesOnlyHere > 0 {
             LabeledContent {
