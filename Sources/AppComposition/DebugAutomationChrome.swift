@@ -20,6 +20,10 @@ extension AutomationRun {
         let frames = graph.frameRecorder.frames
         try require(frames["tab.current"] == nil && frames["workspace.newTab"] == nil, "and there is no line of tabs")
         let more = try unwrap(frames["workspace.more"], "where More is")
+        // On glass, each is a toolbar button with room around its symbol: drawn borderless in one item, the glass hugged the symbols.
+        let files = try unwrap(frames["files.toggle"], "where Files is")
+        try require([files, more].allSatisfy { $0.width >= 28 && $0.height >= 22 },
+            "Files and More are the system's toolbar buttons, with room in their glass (\(files.size), \(more.size))")
         try require(chrome.windowWidth - more.maxX < 30 && more.minY > chrome.windowHeight - 44,
             "Files and More float at the top's end (More at \(more))")
         try await shoot("mac-24-one-tab")

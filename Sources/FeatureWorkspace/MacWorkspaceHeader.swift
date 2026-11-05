@@ -45,12 +45,12 @@ struct WorkspaceHeaderToolbar: ToolbarContent {
         .frame(width: max(tabsWidth + leadingRoom, 1), alignment: .leading)
     }
 
-    var actions: some View {
+    var actions: WorkspaceActions {
         WorkspaceActions(machine: machine, workspace: workspace, tab: tab, pane: pane, model: model)
     }
 }
 
-/// Files and More.
+/// Files and More, flat beside the tabs.
 struct WorkspaceActions: View {
     let machine: MachineSnapshot
     let workspace: Workspace
@@ -60,15 +60,23 @@ struct WorkspaceActions: View {
 
     var body: some View {
         HStack(spacing: Spacing.small) {
-            FilesToggleButton(selection: model.selection)
-                .nyaRecordsFrame("files.toggle")
-            WorkspaceMoreMenu(machine: machine, workspace: workspace, tab: tab, pane: pane, model: model)
-                .equatable()
-                .menuIndicator(.hidden)
-                .nyaRecordsFrame("workspace.more")
+            files
+            more
         }
         .buttonStyle(.borderless)
         .labelStyle(.iconOnly)
+    }
+
+    var files: some View {
+        FilesToggleButton(selection: model.selection)
+            .nyaRecordsFrame("files.toggle")
+    }
+
+    var more: some View {
+        WorkspaceMoreMenu(machine: machine, workspace: workspace, tab: tab, pane: pane, model: model)
+            .equatable()
+            .menuIndicator(.hidden)
+            .nyaRecordsFrame("workspace.more")
     }
 }
 
@@ -86,9 +94,18 @@ struct FlatWorkspaceHeaderToolbar: ToolbarContent {
         }
         // The toolbar puts items side by side from the start: this pushes Files and More to the end of the line, whatever the tabs take.
         ToolbarSpacer(.flexible)
-        // Over a terminal's text, with no line under them, the buttons keep the system's glass, to be seen.
-        ToolbarItem(placement: .primaryAction) { header.actions }
-            .sharedBackgroundVisibility(header.showsTabs ? .hidden : .automatic)
+        if header.showsTabs {
+            ToolbarItem(placement: .primaryAction) { header.actions }
+                .sharedBackgroundVisibility(.hidden)
+        } else {
+            // Over a terminal's text, with no line under them, the buttons keep the system's glass, to be seen: each its own item in the
+            // system's style, which sizes them and their glass with room around the symbol. One item holding both, borderless, had its
+            // glass drawn tight around the two symbols.
+            ToolbarItemGroup(placement: .primaryAction) {
+                header.actions.files.labelStyle(.iconOnly)
+                header.actions.more.labelStyle(.iconOnly)
+            }
+        }
     }
 }
 
