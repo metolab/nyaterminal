@@ -56,7 +56,8 @@ public struct TrailingPanel<Content: View, Panel: View>: View {
             .allowsHitTesting(isIn)
             .accessibilityHidden(!isIn)
         }
-        .clipped()
+        // Not clipped: out past the trailing edge the panel is past the window's, which shows none of it. Clipped, the detail
+        // was cut below the toolbar, and a terminal that goes up under a clear toolbar lost its top 40 points to the window.
         .onChange(of: isShown, initial: true) { _, shown in move(shown) }
         .onChange(of: isReady) { _, ready in
             if ready, waiting != nil { comeOut() }

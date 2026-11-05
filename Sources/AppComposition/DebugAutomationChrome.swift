@@ -10,9 +10,9 @@ extension AutomationRun {
     /// lights, and Files and More at its end, float over it and take presses. Hiding the window's toolbar once took the traffic
     /// lights with it, and a header drawn in a hidden title bar's band could not be pressed.
     func oneTabHasNoLine() async throws {
-        try await wait("a terminal on screen") { self.surface.chromeAboveTerminals() != nil }
+        try await wait("a terminal on screen") { self.shownChrome() != nil }
         try await settle()
-        let chrome = try unwrap(surface.chromeAboveTerminals(), "the terminal")
+        let chrome = try unwrap(shownChrome(), "the terminal")
         try require(chrome.hasToolbar && chrome.gap < 1,
             "with one tab, the terminal goes up to the window's top (gap \(chrome.gap), toolbar \(chrome.hasToolbar))")
         try require(chrome.trafficLights, "the traffic lights can be seen")
@@ -32,7 +32,7 @@ extension AutomationRun {
     func twoTabsHaveALine() async throws {
         try await wait("the line of tabs") { self.graph.frameRecorder.frames["tab.current"] != nil }
         try await settle()
-        let chrome = try unwrap(surface.chromeAboveTerminals(), "the terminal")
+        let chrome = try unwrap(shownChrome(), "the terminal")
         try require(chrome.hasToolbar && chrome.gap > 20 && chrome.gap <= 44,
             "with two tabs, one compact line of tabs above the terminal (gap \(chrome.gap))")
         try require(!chrome.titlebarIsClear, "the line is in the terminal's colour")
@@ -78,7 +78,7 @@ extension AutomationRun {
         try require(graph.workspace.pendingClose?.id == asked.id, "⌘W closes the current tab, not the window")
         graph.workspace.pendingClose = nil
         try await settle()
-        try require(graph.workspace.position?.tab?.id == current.id && surface.chromeAboveTerminals() != nil,
+        try require(graph.workspace.position?.tab?.id == current.id && surface.chromeAboveTerminals(pane: nil) != nil,
             "and the window and its tab are still there")
     }
 
@@ -103,6 +103,7 @@ extension AutomationRun {
                 "going to \(label), the tabs keep their width (\(Int(settled)) points,"
                     + " frame by frame \(Set(widths).sorted()))")
         }
+        try await backToOneTabReachesTheTop(sameMachine, on: id)
         for (machineID, workspace) in [(id, sameMachine), (elsewhere, otherMachine)] {
             let snapshot = try unwrap(graph.workspace.fleet.machine(machineID), "the machine")
             await graph.workspace.confirmClose(.workspace(workspace, on: snapshot))
@@ -113,6 +114,50 @@ extension AutomationRun {
         graph.selection.route = .workspace(id, first)
         try await settle()
         try require(graph.workspace.position?.tab?.label == "second tab", "back on the first workspace's second tab")
+    }
+
+    /// The owner's window, on 2026-11-05: a workspace down to one tab kept a band the toolbar's height over its terminal, which
+    /// stopped under it. Both ways there: its second tab closed while shown, and coming to it from a workspace with two.
+    private func backToOneTabReachesTheTop(_ workspace: Workspace, on id: MachineID) async throws {
+        try await click(row: "sidebar.workspace.\(workspace.label)")
+        let snapshot = try unwrap(graph.workspace.fleet.machine(id), "the machine")
+        let second = try unwrap(snapshot.session?.tabs(in: workspace.id).last, "its second tab")
+        await graph.workspace.confirmClose(.tab(second, on: snapshot))
+        try await wait("down to one tab") {
+            self.graph.workspace.fleet.machine(id)?.session?.tabs(in: workspace.id).count == 1
+        }
+        try await reachesTheTop("with its second tab closed")
+        let others = graph.workspace.fleet.machine(id)?.session?.workspaces.filter {
+            (self.graph.workspace.fleet.machine(id)?.session?.tabs(in: $0.id).count ?? 0) > 1
+        }
+        let twoTabs = try unwrap(others?.first, "a workspace with two tabs")
+        try await click(row: "sidebar.workspace.\(twoTabs.label)")
+        try await wait("its line of tabs") { (self.shownChrome()?.gap ?? 0) > 20 }
+        try await click(row: "sidebar.workspace.\(workspace.label)")
+        try await reachesTheTop("coming from a workspace with two tabs")
+        try await click(row: "machines.row.\(snapshot.name)")
+        try await wait("the machine's page") { self.graph.workspace.position?.workspace == nil }
+        try await settle()
+        try await click(row: "sidebar.workspace.\(workspace.label)")
+        try await reachesTheTop("coming from the machine's page")
+    }
+
+    private func reachesTheTop(_ how: String) async throws {
+        do {
+            try await wait("the terminal at the top, \(how)") {
+                guard let chrome = self.shownChrome() else { return false }
+                return chrome.gap < 1 && chrome.titlebarIsClear
+            }
+        } catch {
+            let chrome = shownChrome().map { "\($0.gap) points under the top, title bar clear \($0.titlebarIsClear)" }
+            throw AutomationFailure("\(error): \(chrome ?? "no terminal")")
+        }
+        try require(true, "one tab, \(how): the terminal goes up to the window's top")
+    }
+
+    /// What is above the shown pane's terminal.
+    func shownChrome() -> AutomationChrome? {
+        surface.chromeAboveTerminals(pane: graph.workspace.position?.pane?.id.rawValue)
     }
 
     /// The current tab's width on each frame for a while, as the window draws it.
@@ -220,7 +265,7 @@ extension AutomationRun {
         var places: [Int] = []
         var widths: Set<Int> = []
         var withoutList = 0
-        let windowWidth = surface.chromeAboveTerminals()?.windowWidth ?? 0
+        let windowWidth = surface.chromeAboveTerminals(pane: nil)?.windowWidth ?? 0
         for _ in 0..<60 {
             let frames = graph.frameRecorder.frames
             if let bar = frames["files.pathbar"], let column = frames["panel.column"], column.minX < windowWidth - 1 {
@@ -246,13 +291,13 @@ extension AutomationRun {
 
     func panelIsIn() -> Bool {
         guard let column = graph.frameRecorder.frames["panel.column"],
-              let width = surface.chromeAboveTerminals()?.windowWidth else { return false }
+              let width = surface.chromeAboveTerminals(pane: nil)?.windowWidth else { return false }
         return abs(column.maxX - width) < 1
     }
 
     func panelIsOut() -> Bool {
         guard let column = graph.frameRecorder.frames["panel.column"],
-              let width = surface.chromeAboveTerminals()?.windowWidth else { return true }
+              let width = surface.chromeAboveTerminals(pane: nil)?.windowWidth else { return true }
         return column.minX >= width - 1
     }
 

@@ -42,8 +42,9 @@ public protocol AutomationSurface {
     /// The pointer moved from `previous` (nil: from outside) to `point` of the window numbered `window`, with no button down, for
     /// what shows under the pointer.
     func hover(from previous: CGPoint?, to point: CGPoint, inWindow window: Int)
-    /// What is above the main window's terminals. `nil` with no terminal.
-    func chromeAboveTerminals() -> AutomationChrome?
+    /// What is above the main window's terminals, or with `pane` that pane's alone. `nil` with no terminal. The highest of them
+    /// all was a surface kept for another tab, and a shown one stopping under the toolbar passed.
+    func chromeAboveTerminals(pane: String?) -> AutomationChrome?
     /// Makes the app active with its window key, as a person working in it has it. False if macOS would not, as when a person is using
     /// another app: Quick Look's panel then shows and cannot be put away.
     func activate() -> Bool

@@ -73,15 +73,18 @@ struct MacAutomationSurface: AutomationSurface {
         return (panel.dataSource?.numberOfPreviewItems(in: panel) ?? 0) > 0
     }
 
-    /// Points between the top of the main window and the highest terminal surface in it, and whether the window has a toolbar.
-    func chromeAboveTerminals() -> AutomationChrome? {
+    /// Points between the top of the main window and the highest terminal surface in it, or `pane`'s, as far as it can be seen,
+    /// and whether the window has a toolbar. As seen: a surface laid out from the window's top was cut 40 points down by a
+    /// container that clips, and the window showed through above it, while its frame said it reached the top.
+    func chromeAboveTerminals(pane: String?) -> AutomationChrome? {
         guard let window = NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain }),
               let root = window.contentView?.superview else { return nil }
         var tops: [CGFloat] = []
         func walk(_ view: NSView) {
             // The surface draws into a sublayer of its own, so it is found by its kind.
-            if String(describing: type(of: view)) == "TerminalSurfaceView", view.window != nil {
-                tops.append(view.convert(view.bounds, to: nil).maxY)
+            if String(describing: type(of: view)) == "TerminalSurfaceView", view.window != nil,
+               pane.map({ view.identifier?.rawValue == $0 }) ?? true {
+                tops.append(Self.visibleFrame(of: view, under: root).maxY)
             }
             view.subviews.forEach(walk)
         }
@@ -110,6 +113,19 @@ struct MacAutomationSurface: AutomationSurface {
             titlebarIsClear: clear,
             windowWidth: Double(window.frame.width), windowHeight: Double(window.frame.height)
         )
+    }
+
+    /// A view's frame in its window, cut by every view above it that clips what it holds.
+    private static func visibleFrame(of view: NSView, under root: NSView) -> CGRect {
+        var visible = view.convert(view.bounds, to: nil)
+        var ancestor = view.superview
+        while let current = ancestor, current !== root {
+            if current.clipsToBounds || current.layer?.masksToBounds == true {
+                visible = visible.intersection(current.convert(current.bounds, to: nil))
+            }
+            ancestor = current.superview
+        }
+        return visible
     }
 
     func quit(status: Int32) {
