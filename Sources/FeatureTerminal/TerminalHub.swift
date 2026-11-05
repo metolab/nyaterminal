@@ -65,7 +65,7 @@ public final class TerminalHub {
     /// applied where it is set, see `setFontSize`.
     private func followPreferences() {
         withObservationTracking {
-            _ = (preferences.font, preferences.cjkFont, preferences.optionKey)
+            _ = (preferences.font, preferences.cjkFont, preferences.optionKey, preferences.copiesOnSelect)
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self else { return }

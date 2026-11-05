@@ -26,6 +26,7 @@ public final class TerminalPreferences {
         var fontSize: Float?
         var optionKey: OptionKeyPolicy?
         var warnsOnMultilinePaste: Bool?
+        var copiesOnSelect: Bool?
         /// Raw values, so that a font a later version added does not make the whole file unreadable here.
         var font: String?
         var cjkFont: String?
@@ -52,6 +53,16 @@ public final class TerminalPreferences {
         didSet { save() }
     }
 
+    /// Text selected in a terminal goes to the clipboard at once, as in iTerm2 and Ghostty, with no ⌘C. Off unless chosen: every
+    /// selection, a double-click's word included, then takes the place of what was copied before.
+    public var copiesOnSelect: Bool {
+        didSet { save() }
+    }
+
+    /// As libghostty's `copy-on-select` reads it. `clipboard` writes the system's pasteboard as well as a selection clipboard, which
+    /// the package sends nowhere: its default, `true`, is that one alone, so a selection copied nothing.
+    var copyOnSelect: String { copiesOnSelect ? "clipboard" : "false" }
+
     /// Latin text, code and symbols.
     public var font: TerminalFont {
         didSet { save() }
@@ -72,6 +83,7 @@ public final class TerminalPreferences {
         fontSize = stored?.fontSize
         optionKey = stored?.optionKey ?? .left
         warnsOnMultilinePaste = stored?.warnsOnMultilinePaste ?? true
+        copiesOnSelect = stored?.copiesOnSelect ?? false
         font = stored?.font.flatMap(TerminalFont.init(rawValue:)) ?? .default
         cjkFont = stored?.cjkFont.flatMap(TerminalCJKFont.init(rawValue:)) ?? .default
     }
@@ -80,7 +92,7 @@ public final class TerminalPreferences {
         guard let file else { return }
         let stored = Stored(
             fontSize: fontSize, optionKey: optionKey, warnsOnMultilinePaste: warnsOnMultilinePaste,
-            font: font.rawValue, cjkFont: cjkFont.rawValue
+            copiesOnSelect: copiesOnSelect, font: font.rawValue, cjkFont: cjkFont.rawValue
         )
         guard let data = try? JSONEncoder().encode(stored) else { return }
         // A preference that fails to save is not worth bothering anyone about.

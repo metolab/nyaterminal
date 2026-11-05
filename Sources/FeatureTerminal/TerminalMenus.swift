@@ -75,6 +75,10 @@ public struct TerminalSettingsSection: View {
                 Text(verbatim: L10n.text("settings.warnMultilinePaste"))
             }
             .accessibilityIdentifier("settings.warnMultilinePaste")
+            Toggle(isOn: $preferences.copiesOnSelect) {
+                Text(verbatim: L10n.text("settings.copyOnSelect"))
+            }
+            .accessibilityIdentifier("settings.copyOnSelect")
         } header: {
             Text(verbatim: L10n.text("settings.terminal"))
         } footer: {

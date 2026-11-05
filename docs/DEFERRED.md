@@ -99,6 +99,10 @@ The `terminal` scenario sends real key and mouse events through `NSApp.sendEvent
 4. **Dragging the window's real edge** for the size of a live resize. `setContentSize` was used.
 5. **Hover on a link, and a plain URL.** An OSC 8 link ⌘-clicked was run, and one to `file:` refused, with events sent to the view. By hand: move a real mouse over a plain URL with ⌘ held, see it underlined, click it.
 6. **Selection by dragging.** The press and release were sent, not a drag. Also Shift-drag in `vim` with `:set mouse=a`.
+7. **Copy on select** (Settings, Terminal, 2026-11-05), for the same reason as 1: libghostty writes the general pasteboard
+   itself. By hand: with it off, drag over text and ⌘V elsewhere: what was copied before. Turn it on, with a terminal open: drag
+   over text, ⌘V elsewhere: the selection, with no ⌘C. A double-click's word too. Turn it off again: a drag leaves the clipboard
+   alone. On a second Mac on the same iCloud account, the switch follows.
 
 ### Terminals on iOS (M3)
 
@@ -167,7 +171,7 @@ Real pasteboards were not touched. On the Mac a private named pasteboard stood i
 
 Everything below the UI is tested on a real herdr, in an isolated home with session `nyatest`, and the app was run that way through its own models (`scripts/ui-test-mac.sh`, scenario `local`). **It has never been run against a real default session, on purpose**, and no automated run may. So, by hand, in a Debug build started from the Dock or Finder, not from a shell:
 
-1. First launch with no data directory: "This Mac" is in the list, and online if your herdr runs. Nothing on the server changes: a TUI attached to it shows no focus jump.
+1. First launch with no data directory: "This Mac" is in the list, and online if your herdr runs. Nothing on the server changes until a tab is chosen: a TUI attached to it then goes to that tab and its workspace (see "Selecting is local, but for tabs" in `docs/ARCHITECTURE.md`).
 2. Delete it, quit, relaunch: it stays deleted. Add it again from the host form's Machine picker. The picker is not on iOS.
 3. Open a pane: this attaches with `--takeover`, as any pane does. If a herdr TUI holds that pane, see what it does. Type, resize, split.
 4. Quit the app with panes open: the server and its panes stay. `ps` shows no leftover `herdr terminal session control` from the app.

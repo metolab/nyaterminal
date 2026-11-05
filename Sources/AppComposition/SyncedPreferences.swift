@@ -54,6 +54,11 @@ final class SyncedPreferences {
             read: { terminal.warnsOnMultilinePaste },
             write: { value in if let warns = value as? Bool { terminal.warnsOnMultilinePaste = warns } }
         )
+        let copy = SyncedValue(
+            key: "terminal.copiesOnSelect",
+            read: { terminal.copiesOnSelect },
+            write: { value in if let copies = value as? Bool { terminal.copiesOnSelect = copies } }
+        )
         let font = SyncedValue(
             key: "terminal.font",
             read: { terminal.font.rawValue },
@@ -70,7 +75,7 @@ final class SyncedPreferences {
                 terminal.cjkFont = font
             }
         )
-        return SyncedPreferences(values: sidebar.map(SyncedValue.defaults) + [optionKey, paste, font, cjkFont])
+        return SyncedPreferences(values: sidebar.map(SyncedValue.defaults) + [optionKey, paste, copy, font, cjkFont])
     }
 
     func start() {

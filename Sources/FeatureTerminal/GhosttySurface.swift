@@ -72,6 +72,7 @@ public final class GhosttyRendererFactory: TerminalRendererMaking {
     private static func overrides(for preferences: TerminalPreferences) -> TerminalConfiguration {
         TerminalConfiguration { builder in
             builder.withCustom("macos-option-as-alt", preferences.optionKey.optionAsAlt)
+            builder.withCustom("copy-on-select", preferences.copyOnSelect)
             // A list: the first family for every character it has, the next for the rest, then the system's own fallback.
             for family in [preferences.font.family, preferences.cjkFont.family] { builder.withFontFamily(family) }
         }
@@ -140,7 +141,6 @@ final class GhosttyRenderer: TerminalRendering, TerminalSurfaceOpenURLDelegate, 
     }
 
     func viewportText() -> String? { session.readViewportText() }
-
     func waitUntilParsed() { session.waitForPendingOutput() }
 
     @discardableResult

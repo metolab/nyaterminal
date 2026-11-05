@@ -348,11 +348,14 @@ import Testing
         let first = TerminalPreferences(directory: directory)
         #expect(first.fontSize == nil)
         #expect(first.optionKey == .left)
+        #expect(!first.copiesOnSelect, "a selection copies only once someone asks for it")
         first.fontSize = 500
         first.optionKey = .both
+        first.copiesOnSelect = true
         let second = TerminalPreferences(directory: directory)
         #expect(second.fontSize == TerminalPreferences.fontSizeRange.upperBound)
         #expect(second.optionKey == .both)
+        #expect(second.copiesOnSelect)
     }
 
     @MainActor @Test func fontsSurviveAndAnUnknownOneFallsBackAlone() throws {
