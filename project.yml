@@ -14,7 +14,7 @@ settings:
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
     GENERATE_INFOPLIST_FILE: YES
-    CURRENT_PROJECT_VERSION: 10
+    CURRENT_PROJECT_VERSION: 11
     MARKETING_VERSION: 0.1.0
     # Automatic signing with the owner's team. The check and UI test scripts override this and build unsigned or ad hoc, and an
     # unsigned build never starts CloudKit: see `CloudGate` in AppComposition.
