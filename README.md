@@ -37,7 +37,8 @@ never raises a system prompt. A Release build uses the Keychain, needs signing w
 ## Test
 
 ```
-scripts/check.sh               # what must pass: lint, boundaries, build, unit and fixture tests, all app targets
+scripts/verify.sh              # before a commit: only what the change can affect, chosen from the diff
+scripts/check.sh               # everything: lint, boundaries, build, unit and fixture tests, all app targets. Before a release
 scripts/run-tests.sh [--filter X]   # the tests under a watchdog. Not bare `swift test`
 scripts/ui-test-mac.sh         # the Mac app through its own menus and models, including walkthroughs. Opens windows
 scripts/ui-test-ios.sh [--ipad]     # XCUITest on the simulator

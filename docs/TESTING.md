@@ -1,10 +1,41 @@
 # Testing
 
+## Which tests to run
+
+Run what can fail because of the change, and nothing that cannot. A suite that passed on the same tree is not run again.
+
+| When | What | Time |
+|---|---|---|
+| While editing | `scripts/run-tests.sh --filter <suite or test>` for what is being worked on | seconds |
+| Before each commit | `scripts/verify.sh`, which reads the change and runs only what it can affect (below) | 10 s to 3 min |
+| A person would see the change | one Mac scenario: `NYA_UI_ONLY=<name> scripts/ui-test-mac.sh`, from the list `verify.sh` prints | the first run's setup and that scenario, not the 6 minutes of all |
+| iOS-only UI, or an iOS UI test changed | that stage on one device: `NYA_UI_ONLY=<stage> scripts/ui-test-ios.sh`, or `--part core` | a stage, or 17 of the 39 minutes |
+| Before a release, a change to the build, or a refactor across modules | `scripts/check.sh`, and for a UI change the full UI scripts (`docs/RELEASING.md`) | 3 min, UI 6 min to over an hour |
+
+**`scripts/verify.sh`** compares the working tree with `HEAD` (`--base REF` for several commits, `--plan` to see the plan
+and run nothing). From the paths that changed and the package's own graph (`scripts/verify-plan.py`):
+
+- Only docs: nothing.
+- Swift: lint, boundary rules and `swift build`. Then the test targets that depend, however far down, on a changed module, plus
+  any changed test target. `LocalizationTests` for a catalog. All of them if every target is affected.
+- `Package.swift`, `Package.resolved`, `Vendor/`, `Tests/Fixtures/` or the check scripts themselves: what `check.sh` runs.
+- Transfers, `HostLink`, `LocalHostLink`, `SSHHostLink`, `SSHKit` changed: the two memory bounds, each alone.
+- Sources, `Apps/` or `project.yml`: both Debug app builds, 15 s each when incremental.
+- `project.yml`, `Apps/`, or app code whose changed lines mention `#if DEBUG`, `NYA_`, `DevelopmentFileSecretStore` or
+  `LocalRunGuard`: the Release builds and the check that development code stays out of them.
+- It never runs a UI suite. It names the Mac scenarios over the changed modules, for when a person would see the change.
+
+**UI suites are for what a person sees or does.** A change to a model, a request or a rule is proven by its unit or E2E test, and a
+background UI run would not show it anyway: the app is never active there. Pointer paths are the exception that always needs its
+scenario, see `scripts/ui-test-mac.sh` below and the drag of build 5. The whole iOS run (39 minutes a device) and both devices at once
+(`--all`) are for a release with UI changes, not for a commit.
+
 ## Commands
 
 - `scripts/build-native.sh [--clean]`: native XCFrameworks. `scripts/check.sh` runs it if they are missing.
+- `scripts/verify.sh [--base REF] [--plan]`: the part of `check.sh` a change can affect, see above. Before each commit.
 - `scripts/check.sh [--no-apps]`: boundary self-test, lint, boundary rules, build, unit tests, both app
-  targets. Must pass before any phase is done.
+  targets in Debug and Release. Must pass before a release and after a change to the build.
 - `scripts/run-tests.sh [swift test arguments]`: `swift test` under a watchdog. Use this, not bare `swift
   test`. Past the bound (15 minutes, 10 when filtered, or `NYA_TEST_BOUND` seconds) it writes a `sample` to
   `.build/check-logs/hang-*.txt`, kills the run's own process tree and exits 124.
