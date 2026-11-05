@@ -48,6 +48,7 @@ public final class TerminalHub {
     private struct MachineView {
         var online: Bool
         var epoch: UInt64
+        var isLocal: Bool
     }
 
     public init(
@@ -102,7 +103,7 @@ public final class TerminalHub {
 
     private func receive(_ snapshot: FleetSnapshot) {
         machines = Dictionary(snapshot.machines.map {
-            ($0.machine, MachineView(online: $0.connection == .online, epoch: $0.onlineEpoch))
+            ($0.machine, MachineView(online: $0.connection == .online, epoch: $0.onlineEpoch, isLocal: $0.isLocal))
         }) { first, _ in first }
         for (key, session) in sessions {
             guard let machine = snapshot.machine(key.machine) else {
@@ -110,6 +111,7 @@ public final class TerminalHub {
                 continue
             }
             session.machineChanged(online: machine.connection == .online, epoch: machine.onlineEpoch)
+            session.machineIsLocal = machine.isLocal
             // While the machine is stale, a missing pane proves nothing.
             let isCurrent = machine.connection == .online && !machine.isStale
             if let pane = machine.session?.pane(key.pane) {
@@ -140,7 +142,10 @@ public final class TerminalHub {
         let session = TerminalPaneSession(key: key, dependencies: makeDependencies())
         sessions[key] = session
         claims[key] = ClaimState()
-        if let machine = machines[key.machine] { session.machineChanged(online: machine.online, epoch: machine.epoch) }
+        if let machine = machines[key.machine] {
+            session.machineChanged(online: machine.online, epoch: machine.epoch)
+            session.machineIsLocal = machine.isLocal
+        }
         return session
     }
 

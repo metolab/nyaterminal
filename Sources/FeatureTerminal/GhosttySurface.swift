@@ -256,15 +256,9 @@ final class TerminalSurfaceView: TerminalView {
     }
 
     private func linkUnder(_ point: CGPoint) -> URL? {
-        guard let cell = viewportCell(at: point), let session = surfaceText else { return nil }
-        let lines = session.components(separatedBy: "\n")
-        guard lines.indices.contains(cell.row) else { return nil }
-        return TerminalLinks.link(inRow: lines[cell.row], atColumn: cell.column)
-    }
-
-    private var surfaceText: String? {
-        if case .inMemory(let session) = configuration.backend { return session.readViewportText() }
-        return nil
+        guard let cell = viewportCell(at: point) else { return nil }
+        guard case .inMemory(let session) = configuration.backend else { return nil }
+        return TerminalLinks.link(inScreen: session.readViewportText(), row: cell.row, column: cell.column)
     }
 
     private func scrolled(by delta: Double) {
@@ -286,7 +280,7 @@ final class TerminalSurfaceView: TerminalView {
 import AppKit
 
 /// Over AppKit: the wheel goes to the server's scrollback, presses also go to the server for applications that track the
-/// mouse, and pasting and drops go through the seam. Keys, selection and the input method stay libghostty's.
+/// mouse, and pasting and drops go through the seam. Keys, selection and the input method stay libghostty's, but see `TerminalLeftPress`.
 final class TerminalSurfaceView: TerminalView {
     var events = TerminalRendererEvents()
     var rows: Double = 0
@@ -294,6 +288,7 @@ final class TerminalSurfaceView: TerminalView {
     private var accumulator = ScrollAccumulator()
     private var lastDragCell: TerminalCell?
     private var rightPressIsLocal = false
+    private var leftPress = TerminalLeftPress()
 
     func takeFocus() -> Bool {
         guard window != nil else {
@@ -328,18 +323,22 @@ final class TerminalSurfaceView: TerminalView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        super.mouseDown(with: event)
+        switch leftPress.begin(event, cell: cell(for: event), hasSelection: selectionRegion != nil, events: events) {
+        case .libghostty: super.mouseDown(with: event)
+        case .program: window?.makeFirstResponder(self)
+        case .programAfterClearing: super.mouseDown(with: event); super.mouseUp(with: event)
+        }
         forward(.press, .left, event)
     }
 
     override func mouseUp(with event: NSEvent) {
-        super.mouseUp(with: event)
+        if leftPress.isLibghostty { super.mouseUp(with: event) }
         lastDragCell = nil
         forward(.release, .left, event)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        super.mouseDragged(with: event)
+        if leftPress.isLibghostty { super.mouseDragged(with: event) }
         guard let cell = cell(for: event), cell != lastDragCell else { return }
         lastDragCell = cell
         forward(.drag, .left, event)

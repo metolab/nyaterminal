@@ -49,6 +49,7 @@ extension AutomationRun {
         try await settle(.seconds(1))
         try await pastingIntoAShell(ref.key.pane, machine: host.id)
         try require(true, "a paste")
+        try await draggingOverClaudeCode(ref, on: host)
         try await agentSaysSomething(ref.key.pane, machine: host.id)
         try require(true, "an agent's state on its workspace, and a link to its pane")
         try await reattachAfterServerStop(ref, on: host.id)
@@ -58,6 +59,32 @@ extension AutomationRun {
         try require(true, "a reconnect after the server stopped, and the terminal works")
         try await reloadFromTheMenu(ref, on: host.id)
         try await restartFromThePage(ref, on: host.id)
+    }
+
+    /// A drag over Claude Code reaches it, through the window as a person's, on this Mac where the surface no longer sees it as well as
+    /// over SSH where it does. `cat -v` stands in, under the name herdr knows Claude Code by: herdr reads `argv[0]`, and a copy of a
+    /// system binary under another name is killed. Whether the surface selected is not asked: in these runs the app is never active,
+    /// and a drag over plain text selects nothing there either. The route itself is `TerminalLeftPressTests`.
+    private func draggingOverClaudeCode(_ ref: TerminalRef, on host: Domain.Host) async throws {
+        let session = try unwrap(graph.terminals.existingSession(for: ref.key), "the session")
+        let grid = try unwrap(session.currentGrid, "a grid")
+        let cells = AutomationGrid(columns: Int(grid.columns), rows: Int(grid.rows))
+        let pane = ref.key.pane.rawValue
+        surface.typeKeys("clear; printf '\\033[?1002h\\033[?1006h'; bash -c 'exec -a claude cat -v'\r")
+        try await wait("herdr to name the agent") {
+            self.graph.workspace.fleet.machine(host.id)?.session?.pane(ref.key.pane)?.agent == "claude"
+        }
+        try await settle()
+        try surface.mouse(.drag(column: 1, fromRow: 1, toRow: 3), viewIdentifiedBy: pane, grid: cells)
+        surface.typeKeys("\r")
+        try await waitForText(ref, "^[[<32;")
+        try require(true, host.isLocal ? "a drag reaches Claude Code here, past the surface" : "a drag reaches it")
+        surface.sendSpecialKey(.controlC)
+        try await wait("herdr to let the agent go") {
+            self.graph.workspace.fleet.machine(host.id)?.session?.pane(ref.key.pane)?.agent == nil
+        }
+        surface.typeKeys("printf '\\033[?1002l\\033[?1006l'; clear\r")
+        try await settle()
     }
 
     private func filesBothWays(_ machine: MachineID) async throws {

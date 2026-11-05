@@ -35,6 +35,8 @@ public struct TerminalRendererEvents: Sendable {
     public var onGrid: @Sendable (TerminalGrid) -> Void = { _ in }
     public var onScroll: @MainActor @Sendable (TerminalScrollDirection, UInt16, TerminalCell?) -> Void = { _, _, _ in }
     public var onPointer: @MainActor @Sendable (TerminalPointerEvent) -> Void = { _ in }
+    /// Asked at each left press: whether one with no Shift or Command makes no selection here, and goes to the program alone.
+    public var programTakesPlainDrags: @MainActor @Sendable () -> Bool = { false }
     public var onPaste: @MainActor @Sendable (String) -> Void = { _ in }
     /// Files or an image were pasted, not text. They go to the machine first, see `TerminalPasteRouter`.
     public var onPasteAttachments: @MainActor @Sendable ([PasteAttachment]) -> Void = { _ in }

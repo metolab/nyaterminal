@@ -233,6 +233,7 @@ public actor Fleet: FleetControlling {
                 ?? MachineSnapshot(machine: host.id, name: host.name, session: host.herdrSession)
             machine.name = host.name
             machine.sidebarDetail = host.sidebarDetail
+            machine.isLocal = host.isLocal
             return machine
         }
         guard machines != current.machines else { return }

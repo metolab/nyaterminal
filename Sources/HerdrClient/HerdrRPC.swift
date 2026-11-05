@@ -33,8 +33,12 @@ public struct HerdrClient: Sendable {
         try await send(.getPane(id), as: WirePaneResult.self).pane.domain
     }
 
-    public func createWorkspace(label: String?, cwd: String? = nil) async throws -> CreatedWorkspace {
-        let reply = try await send(.createWorkspace(label: label, cwd: cwd), as: WireWorkspaceCreated.self)
+    public func createWorkspace(
+        label: String?, cwd: String? = nil, environment: [String: String] = [:]
+    ) async throws -> CreatedWorkspace {
+        let reply = try await send(
+            .createWorkspace(label: label, cwd: cwd, environment: environment), as: WireWorkspaceCreated.self
+        )
         return CreatedWorkspace(
             workspace: reply.workspace.domain, tab: reply.tab.domain, rootPane: reply.rootPane.domain
         )
@@ -52,8 +56,12 @@ public struct HerdrClient: Sendable {
         _ = try await send(.closeWorkspace(id), as: WireAnyResult.self)
     }
 
-    public func createTab(in workspace: WorkspaceID, label: String?, cwd: String? = nil) async throws -> CreatedTab {
-        let reply = try await send(.createTab(in: workspace, label: label, cwd: cwd), as: WireTabCreated.self)
+    public func createTab(
+        in workspace: WorkspaceID, label: String?, cwd: String? = nil, environment: [String: String] = [:]
+    ) async throws -> CreatedTab {
+        let reply = try await send(
+            .createTab(in: workspace, label: label, cwd: cwd, environment: environment), as: WireTabCreated.self
+        )
         return CreatedTab(tab: reply.tab.domain, rootPane: reply.rootPane.domain)
     }
 
@@ -73,8 +81,11 @@ public struct HerdrClient: Sendable {
         _ = try await send(.focusTab(id), as: WireAnyResult.self)
     }
 
-    public func splitPane(_ id: PaneID, direction: SplitDirection, cwd: String? = nil) async throws -> Pane {
-        try await send(.splitPane(id, direction: direction, cwd: cwd), as: WirePaneResult.self).pane.domain
+    public func splitPane(
+        _ id: PaneID, direction: SplitDirection, cwd: String? = nil, environment: [String: String] = [:]
+    ) async throws -> Pane {
+        let request = HerdrRequest.splitPane(id, direction: direction, cwd: cwd, environment: environment)
+        return try await send(request, as: WirePaneResult.self).pane.domain
     }
 
     public func closePane(_ id: PaneID) async throws {

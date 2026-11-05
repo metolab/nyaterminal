@@ -20,8 +20,12 @@ import Testing
         .splitPane(paneID, direction: .right, cwd: "/tmp"), .splitPane(paneID, direction: .down),
         .closePane(paneID), .getPane(paneID), .renamePane(paneID, label: "a"), .renamePane(paneID, label: nil),
         .swapPanes(paneID, with: PaneID("w1:p2")), .subscribe(HerdrSubscription.scroll(of: paneID)),
-        .subscribe(HerdrSubscription.lifecycle + HerdrSubscription.agentStatus(of: [paneID]))
+        .subscribe(HerdrSubscription.lifecycle + HerdrSubscription.agentStatus(of: [paneID])),
+        .createWorkspace(label: nil, cwd: nil, environment: environment),
+        .createTab(in: workspaceID, label: nil, cwd: nil, environment: environment),
+        .splitPane(paneID, direction: .down, environment: environment)
     ]
+    private static let environment = ["COLORFGBG": "0;15"]
 
     private func schema() throws -> [String: Any] {
         let object = try JSONSerialization.jsonObject(with: fixture("api-schema-0.9.0.request.json")) as? [String: Any]
@@ -73,6 +77,14 @@ import Testing
         for method in ["agent.start", "agent.prompt", "agent.send_keys", "pane.send_text", "pane.send_keys", "pane.send_input"] {
             #expect(!text.contains(method), "\(method)")
         }
+    }
+
+    /// `env` is a map of strings, and left out when there is nothing in it.
+    @Test func anEnvironmentIsSentOnlyWhenThereIsOne() {
+        let given = HerdrRequest.splitPane(Self.paneID, direction: .down, environment: Self.environment)
+        #expect(given.params["env"] == .object(["COLORFGBG": .string("0;15")]))
+        #expect(HerdrRequest.createWorkspace(label: nil, cwd: nil).params["env"] == nil)
+        #expect(HerdrRequest.createTab(in: Self.workspaceID, label: nil, cwd: nil).params["env"] == nil)
     }
 
     @Test func splitTargetsThePaneByTheRightName() {

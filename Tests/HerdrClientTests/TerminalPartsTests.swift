@@ -416,3 +416,59 @@ actor Recorder<Item: Sendable> {
         #expect(!state.holdsTap(at: now + .milliseconds(100)))
     }
 }
+
+/// What a new pane's shell is told of its terminal's colors, read the way Claude Code reads it: the last field, 0 to 6 or 8 dark.
+@Suite struct LaunchEnvironmentTests {
+    private func readsAsDark(_ environment: [String: String]) throws -> Bool {
+        let last = try #require(environment["COLORFGBG"]?.split(separator: ";").last.flatMap { Int($0) })
+        return last <= 6 || last == 8
+    }
+
+    @Test func eachPaletteSaysWhatItIs() throws {
+        #expect(try readsAsDark(TerminalLaunchEnvironment.forNewPane(dark: true)))
+        #expect(try !readsAsDark(TerminalLaunchEnvironment.forNewPane(dark: false)))
+        #expect(TerminalLaunchEnvironment.forNewPane(dark: false) == ["COLORFGBG": "0;15"])
+    }
+}
+
+#if canImport(AppKit) && !canImport(UIKit)
+import AppKit
+
+/// Where a left press on a Mac goes. The view does what the route says; see "Selection over Claude Code on this Mac".
+@Suite @MainActor struct TerminalLeftPressTests {
+    private let cell = TerminalCell(column: 1, row: 1)
+
+    private func press(_ flags: NSEvent.ModifierFlags = []) throws -> NSEvent {
+        try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
+            eventNumber: 0, clickCount: 1, pressure: 1
+        ))
+    }
+
+    private func events(takes: Bool) -> TerminalRendererEvents {
+        var events = TerminalRendererEvents()
+        events.programTakesPlainDrags = { takes }
+        return events
+    }
+
+    @Test func aPlainPressIsTheProgramsWhereItTakesThem() throws {
+        var route = TerminalLeftPress()
+        #expect(route.begin(try press(), cell: cell, hasSelection: false, events: events(takes: true)) == .program)
+        #expect(!route.isLibghostty, "its drag and release skip libghostty too")
+        #expect(route.begin(try press(), cell: cell, hasSelection: true, events: events(takes: true)) == .programAfterClearing)
+        #expect(route.begin(try press(), cell: cell, hasSelection: false, events: events(takes: false)) == .libghostty)
+        #expect(route.isLibghostty)
+    }
+
+    /// Shift selects and Command opens links, as anywhere; Option is the program's, as in Ghostty. Off the grid is libghostty's.
+    @Test func modifiersAndNoCellKeepThePressLocal() throws {
+        var route = TerminalLeftPress()
+        let takes = events(takes: true)
+        #expect(route.begin(try press(.shift), cell: cell, hasSelection: false, events: takes) == .libghostty)
+        #expect(route.begin(try press(.command), cell: cell, hasSelection: false, events: takes) == .libghostty)
+        #expect(route.begin(try press([.shift, .option]), cell: cell, hasSelection: false, events: takes) == .libghostty)
+        #expect(route.begin(try press(.option), cell: cell, hasSelection: false, events: takes) == .program)
+        #expect(route.begin(try press(), cell: nil, hasSelection: false, events: takes) == .libghostty)
+    }
+}
+#endif

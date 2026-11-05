@@ -128,9 +128,12 @@ private struct Harness {
     let selection = SelectionStore()
     let model: WorkspaceModel
 
-    init(seenRetryDelay: Duration = .milliseconds(20)) {
+    init(
+        seenRetryDelay: Duration = .milliseconds(20),
+        newPaneEnvironment: @escaping @MainActor @Sendable () -> [String: String] = { [:] }
+    ) {
         model = WorkspaceModel(dependencies: WorkspaceDependencies(
-            fleet: fleet, selection: selection, seenRetryDelay: seenRetryDelay
+            fleet: fleet, selection: selection, seenRetryDelay: seenRetryDelay, newPaneEnvironment: newPaneEnvironment
         ))
     }
 
@@ -398,6 +401,39 @@ extension StubFleet {
         #expect(harness.selection.route == .workspace(machineID, w2))
         let sent = try #require(await harness.fleet.operations.first)
         #expect(sent.0 == .createWorkspace(label: "fresh"))
+    }
+
+    /// What makes a pane tells its shell this device's environment, asked as it is made. Nothing else carries one.
+    @Test func panesAreMadeWithThisDevicesEnvironment() async throws {
+        let light = ["COLORFGBG": "0;15"]
+        let harness = Harness(newPaneEnvironment: { light })
+        try await harness.receive(machine())
+        await harness.fleet.set(outcome: WorkspaceOperationOutcome(workspace: w2, tab: TabID("w2:t1"), pane: PaneID("w2:p1")))
+        harness.model.beginCreateWorkspace(on: machineID)
+        await harness.model.nameEntry?.confirm()
+        harness.model.beginCreateTab(in: w2, on: machineID)
+        await harness.model.nameEntry?.confirm()
+        await harness.model.split(PaneID("w2:p1"), .right, on: machineID)
+        harness.model.beginRename(WorkspaceTab(id: TabID("w2:t1"), workspaceID: w2, label: "a"), on: machineID)
+        harness.model.nameEntry?.text = "b"
+        await harness.model.nameEntry?.confirm()
+        let sent = await harness.fleet.operations.map(\.0)
+        #expect(sent == [
+            .createWorkspace(label: nil, environment: light), .createTab(w2, label: nil, environment: light),
+            .splitPane(PaneID("w2:p1"), .right, environment: light), .renameTab(TabID("w2:t1"), label: "b")
+        ])
+    }
+
+    /// The environment goes under what an operation already says: its own wins.
+    @Test func anOperationsOwnEnvironmentWins() {
+        let own = WorkspaceOperation.splitPane(PaneID("w1:p1"), .down, environment: ["A": "own", "B": "b"])
+        #expect(own.launching { ["A": "device", "C": "c"] }
+            == .splitPane(PaneID("w1:p1"), .down, environment: ["A": "own", "B": "b", "C": "c"]))
+        var asked = false
+        #expect(WorkspaceOperation.closePane(PaneID("w1:p1")).launching { asked = true; return ["C": "c"] }
+            == .closePane(PaneID("w1:p1")))
+        #expect(!asked, "only what makes a pane asks")
+        #expect(WorkspaceOperation.createWorkspace(label: "a").launching { [:] } == .createWorkspace(label: "a"))
     }
 
     /// The stream can be behind what an operation did. What was created must stay selected even so.

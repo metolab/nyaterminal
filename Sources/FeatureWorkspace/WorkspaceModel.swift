@@ -15,16 +15,20 @@ public struct WorkspaceDependencies: Sendable {
     /// How long a failed `markTabSeen` waits before the next change may send it again, so that a server refusing it is not asked on
     /// every snapshot.
     public let seenRetryDelay: Duration
+    /// What this device tells the shell of a pane it makes, asked when it is made. See `TerminalLaunchEnvironment`.
+    public let newPaneEnvironment: @MainActor @Sendable () -> [String: String]
 
     public init(
         fleet: any FleetControlling, selection: SelectionStore,
         moveMachines: @escaping @MainActor @Sendable ([MachineID], MachineID?) async -> Void = { _, _ in },
-        seenRetryDelay: Duration = .seconds(10)
+        seenRetryDelay: Duration = .seconds(10),
+        newPaneEnvironment: @escaping @MainActor @Sendable () -> [String: String] = { [:] }
     ) {
         self.fleet = fleet
         self.selection = selection
         self.moveMachines = moveMachines
         self.seenRetryDelay = seenRetryDelay
+        self.newPaneEnvironment = newPaneEnvironment
     }
 }
 
@@ -280,6 +284,7 @@ public final class WorkspaceModel {
     @discardableResult
     func run(_ operation: WorkspaceOperation, on machine: MachineID) async -> WorkspaceOperationOutcome? {
         do {
+            let operation = operation.launching(with: dependencies.newPaneEnvironment)
             let outcome = try await dependencies.fleet.perform(operation, on: machine)
             receive(await dependencies.fleet.currentSnapshot())
             return outcome

@@ -39,6 +39,8 @@ public final class TerminalPaneSession {
     @ObservationIgnored private var isVisible = false
     @ObservationIgnored private var machineOnline = false
     @ObservationIgnored private var machineEpoch: UInt64 = 0
+    /// Whether the pane is on this Mac's own herdr, from the hub. See `programTakesPlainDrags`.
+    @ObservationIgnored var machineIsLocal = false
     @ObservationIgnored private var waitingForEpochAfter: UInt64?
     /// The online count when the current attach started. What it ended by belongs to that connection.
     @ObservationIgnored private var attachEpoch: UInt64?
@@ -314,6 +316,7 @@ private extension TerminalPaneSession {
             self?.send(.scroll(direction, lines: lines, cell: cell))
         }
         events.onPointer = { [weak self] event in self?.forward(event) }
+        events.programTakesPlainDrags = { [weak self] in self?.programTakesPlainDrags ?? false }
         events.onPaste = { [weak self] text in self?.paste(text) }
         events.onPasteAttachments = { [weak self] items in self?.pasteAttachments(items) }
         let dependencies = dependencies

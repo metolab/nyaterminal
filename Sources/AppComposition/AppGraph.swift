@@ -92,7 +92,8 @@ public final class AppGraph {
         self.fleet = fleet
         workspace = WorkspaceModel(dependencies: WorkspaceDependencies(
             fleet: fleet, selection: selection,
-            moveMachines: { ids, target in try? await catalog.move(ids, before: target) }
+            moveMachines: { ids, target in try? await catalog.move(ids, before: target) },
+            newPaneEnvironment: { TerminalLaunchEnvironment.forNewPane(dark: SystemAppearance.isDark()) }
         ))
         let preferences = TerminalPreferences(directory: launch.dataDirectory)
         let cloud = CloudSyncController(catalog: catalog, secrets: backend.observed, directory: launch.dataDirectory)

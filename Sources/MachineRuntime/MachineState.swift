@@ -100,6 +100,8 @@ public struct MachineSnapshot: Hashable, Sendable, Identifiable {
     /// The host's own choice of a workspace's second line in the sidebar, `nil` for the default. Not the runtime's: the fleet sets it
     /// from the host, as it does the name, so that changing it reconnects nothing.
     public var sidebarDetail: WorkspaceDetailLine?
+    /// This Mac's own herdr, from the host, as the name is. A program there runs on this Mac and reaches its clipboard itself.
+    public var isLocal = false
     public var location: HerdrLocation?
     public var lastSynced: Date?
     /// Connected, and the last refresh did not work.

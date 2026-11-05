@@ -263,4 +263,34 @@ extension TerminalPointerEvent {
         self.init(action: action, button: button, cell: cell, modifiers: modifiers)
     }
 }
+
+/// Where one left press on a Mac goes, decided as it starts, so that its drag and release follow it whatever the keys or the pane
+/// do meanwhile. One that `TerminalPointerEvent` would send, with no Shift or Command, is the program's alone where
+/// `programTakesPlainDrags`: libghostty, which would start a selection, or a word's or a line's on a second or third click, does not
+/// see it, and Option is the program's too, as in Ghostty over a program that tracks the mouse: Shift-Option still makes a block.
+/// The view then takes the focus itself, as libghostty's press would. A selection left from before is cleared by giving libghostty
+/// the press as a click, since libghostty has no action that clears one. Only then, so that a double click to the program is not
+/// libghostty's too; one within libghostty's interval of a Shift press there could still be, and select a word. See "Selection over Claude Code on this Mac" in docs/ARCHITECTURE.md.
+struct TerminalLeftPress {
+    enum Route: Equatable {
+        case libghostty, program, programAfterClearing
+    }
+
+    private(set) var route = Route.libghostty
+
+    /// Whether libghostty sees the press under way, and so its drag and release.
+    var isLibghostty: Bool { route == .libghostty }
+
+    @MainActor
+    mutating func begin(
+        _ event: NSEvent, cell: TerminalCell?, hasSelection: Bool, events: TerminalRendererEvents
+    ) -> Route {
+        route = if TerminalPointerEvent(.press, .left, event, cell: cell) == nil || !events.programTakesPlainDrags() {
+            .libghostty
+        } else {
+            hasSelection ? .programAfterClearing : .program
+        }
+        return route
+    }
+}
 #endif

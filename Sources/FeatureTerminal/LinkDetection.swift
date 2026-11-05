@@ -13,6 +13,12 @@ public enum TerminalLinks {
         return url
     }
 
+    /// The link at a cell of a screen's text, one line per row as a surface gives it.
+    static func link(inScreen screen: String?, row: Int, column: Int) -> URL? {
+        guard let lines = screen?.components(separatedBy: "\n"), lines.indices.contains(row) else { return nil }
+        return link(inRow: lines[row], atColumn: column)
+    }
+
     /// The link at a column of one row, counting wide characters as two columns as the grid does.
     static func link(inRow row: String, atColumn column: Int) -> URL? {
         let types = NSTextCheckingResult.CheckingType.link.rawValue

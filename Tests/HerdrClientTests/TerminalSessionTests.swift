@@ -589,6 +589,47 @@ struct TerminalRig {
         await rig.hub.stop()
     }
 
+    /// Claude Code on this Mac selects and copies by itself, so a plain drag there is its alone. On another machine, or for another
+    /// program, the surface keeps its own selection.
+    @Test func onlyClaudeCodeOnThisMacTakesPlainDrags() async throws {
+        let rig = try await TerminalRig()
+        let renderer = try #require(rig.show())
+        try await rig.waitForStatus(.live)
+        let takes = renderer.events.programTakesPlainDrags
+        #expect(!takes(), "a shell on another machine")
+        await rig.fleet.change { $0.isLocal = true }
+        try await eventually("the hub to see this Mac") { await MainActor.run { rig.session().machineIsLocal } }
+        #expect(!takes(), "a shell on this Mac")
+        let claude = Self.claude(rig.panes[0])
+        await rig.fleet.change { $0.session = FakeTerminalFleet.session([claude]) }
+        try await eventually("Claude Code on this Mac") { await MainActor.run { takes() } }
+        await rig.fleet.change { $0.isLocal = false }
+        try await eventually("Claude Code on another machine") { await MainActor.run { !takes() } }
+        await rig.hub.stop()
+    }
+
+    /// Where a press cannot reach the program, a drag that skipped the surface would do nothing at all.
+    @Test func noPlainDragsForAProgramThePressCannotReach() async throws {
+        let rig = try await TerminalRig()
+        await rig.fleet.useOldServer()
+        let claude = Self.claude(rig.panes[0])
+        await rig.fleet.change {
+            $0.isLocal = true
+            $0.session = FakeTerminalFleet.session([claude])
+        }
+        let renderer = try #require(rig.show())
+        try await rig.waitForStatus(.live)
+        #expect(rig.session().machineIsLocal && rig.session().pane?.agent == "claude")
+        #expect(!renderer.events.programTakesPlainDrags())
+        await rig.hub.stop()
+    }
+
+    private static func claude(_ pane: Pane) -> Pane {
+        var pane = pane
+        pane.agent = "claude"
+        return pane
+    }
+
     /// A server with the mouse never shows the notice.
     @Test func aServerWithTheMouseSaysNothing() async throws {
         let rig = try await TerminalRig()

@@ -6,6 +6,21 @@ import AppKit
 import UIKit
 #endif
 
+/// Light or dark, as the app's windows are drawn now. A view knows its own better: this is for something with no view yet, such
+/// as a pane about to be made.
+public enum SystemAppearance {
+    @MainActor public static func isDark() -> Bool {
+        #if os(macOS)
+        return NSApp?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        #else
+        // The scene in front, which is the one a person is making a pane in.
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        return (scene?.traitCollection ?? UITraitCollection.current).userInterfaceStyle == .dark
+        #endif
+    }
+}
+
 /// The system pasteboard.
 public enum Clipboard {
     public static func copy(_ text: String) {

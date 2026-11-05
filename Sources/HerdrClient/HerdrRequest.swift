@@ -44,8 +44,13 @@ public struct HerdrRequest: Hashable, Sendable {
         HerdrRequest(method: "layout.export", params: ["tab_id": .string(tab.rawValue)])
     }
 
-    public static func createWorkspace(label: String?, cwd: String?) -> HerdrRequest {
-        HerdrRequest(method: "workspace.create", params: optionalFields(label: label, cwd: cwd))
+    /// `environment` is added to the new shell's, see `optionalFields`.
+    public static func createWorkspace(
+        label: String?, cwd: String?, environment: [String: String] = [:]
+    ) -> HerdrRequest {
+        HerdrRequest(
+            method: "workspace.create", params: optionalFields(label: label, cwd: cwd, environment: environment)
+        )
     }
 
     public static func renameWorkspace(_ id: WorkspaceID, label: String) -> HerdrRequest {
@@ -64,8 +69,10 @@ public struct HerdrRequest: Hashable, Sendable {
         HerdrRequest(method: "workspace.close", params: ["workspace_id": .string(id.rawValue)])
     }
 
-    public static func createTab(in workspace: WorkspaceID, label: String?, cwd: String?) -> HerdrRequest {
-        var params = optionalFields(label: label, cwd: cwd)
+    public static func createTab(
+        in workspace: WorkspaceID, label: String?, cwd: String?, environment: [String: String] = [:]
+    ) -> HerdrRequest {
+        var params = optionalFields(label: label, cwd: cwd, environment: environment)
         params["workspace_id"] = .string(workspace.rawValue)
         return HerdrRequest(method: "tab.create", params: params)
     }
@@ -90,8 +97,10 @@ public struct HerdrRequest: Hashable, Sendable {
 
     /// `target_pane_id`, not `pane_id`: see the type's comment. `focus` stays false, because what this
     /// client looks at is its own business, and a person at a herdr TUI should not see focus jump.
-    public static func splitPane(_ id: PaneID, direction: SplitDirection, cwd: String? = nil) -> HerdrRequest {
-        var params = optionalFields(label: nil, cwd: cwd)
+    public static func splitPane(
+        _ id: PaneID, direction: SplitDirection, cwd: String? = nil, environment: [String: String] = [:]
+    ) -> HerdrRequest {
+        var params = optionalFields(label: nil, cwd: cwd, environment: environment)
         params["target_pane_id"] = .string(id.rawValue)
         params["direction"] = .string(direction.rawValue)
         return HerdrRequest(method: "pane.split", params: params)
@@ -124,10 +133,15 @@ public struct HerdrRequest: Hashable, Sendable {
         HerdrRequest(method: "events.subscribe", params: ["subscriptions": .array(subscriptions.map(\.param))])
     }
 
-    private static func optionalFields(label: String?, cwd: String?) -> [String: HerdrParam] {
+    /// `env` is on top of the server's own environment, for the new pane's shell only, in every version since 0.9.0. An empty one
+    /// is left out.
+    private static func optionalFields(
+        label: String?, cwd: String?, environment: [String: String] = [:]
+    ) -> [String: HerdrParam] {
         var params: [String: HerdrParam] = ["focus": .bool(false)]
         if let label { params["label"] = .string(label) }
         if let cwd { params["cwd"] = .string(cwd) }
+        if !environment.isEmpty { params["env"] = .object(environment.mapValues { .string($0) }) }
         return params
     }
 }

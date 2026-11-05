@@ -771,6 +771,15 @@ this view's own size changes.
 - **Mouse:** sent where `supportsTerminalMouse`, at the same time as libghostty's local selection, since the client cannot know if the application wants it. Shift keeps a press
   local, as in any terminal, and Command is for links. Motion with no button is not sent. Where the server has no `terminal.mouse`, the first press of an attach says so in
   the pane, and the machine's page says so before, see the UI restructure. A right press is libghostty's only when it lands on the selection, for its Copy menu.
+- **Selection over Claude Code on this Mac** (2026-11-05). Claude Code's fullscreen view selects text itself and copies it unwrapped, with `pbcopy` when it is not over SSH
+  and OSC 52 always. A selection of the screen cannot be unwrapped: herdr's frames address every row with `ESC[r;1H`, so libghostty never learns a row was soft-wrapped, and
+  Claude Code breaks and indents its own lines anyway. So a left press with no Shift or Command, in a pane whose `agent` is `claude` on the Local machine of a server with
+  `terminal.mouse`, goes to the program alone and skips libghostty (`TerminalPaneSession.programTakesPlainDrags`), as Ghostty does over a program that tracks the mouse.
+  libghostty has no action that clears a selection (`clear_selection` is not in it), so a selection left from before is cleared by giving libghostty that one press as a
+  click. Shift-drag still selects on the surface; Option goes to the program, as in Ghostty, and Shift-Option still makes a block. The agent's name stands in for the mouse mode, which frames do not carry: Claude Code's classic view does not track the
+  mouse, and there a plain drag selects nothing. Over SSH the drag stays the surface's too, since Claude Code then only has OSC 52, which herdr gives to its own TUI
+  client alone (`ClipboardWrite` in `src/server/headless/notifications.rs` goes to the foreground client, never a `terminal session control` one). That, and keeping
+  soft wraps in frames, need herdr. The `local` and `walkthrough` UI scenarios drag over `cat -v` started as `exec -a claude`.
 - **Paste is `TerminalPaneSession.pasteText`.** One `terminal.input` holding one `ESC[200~...ESC[201~`, and line ends as `\r`. Over 1 MiB is refused rather than split. The text
   is `TerminalPaste.sanitized` first: every control character but tab, line feed and carriage return goes (C0, DEL, C1). Removing the brackets alone was not enough, as the pieces
   around a removed one could join into a new one (`x ESC[20 ESC[201~ 1~` read `x ESC[201~`); with no escape left nothing can end the paste, and nothing a line editor binds
@@ -800,6 +809,13 @@ change what the application sends, so the fix is on this side: `minimum-contrast
 any application with such an assumption, and apps that use ANSI white on a light theme.
 
 The default palette's light side also had ANSI 7 and 15 equal to its background, so the palettes are this app's own (`TerminalPalette`). Light and dark follow the system through `TerminalController.setColorScheme`, which the views call themselves.
+
+**`COLORFGBG` for a new pane** (2026-11-05). A program asks the background with OSC 11, and herdr's server answers from the colors a herdr TUI client reported
+(`ClientShellHostTheme`, which only that kind of client may send). With no TUI ever attached it does not answer OSC 10, OSC 11 or `?996n` at all, measured on 0.9.5, and
+Claude Code's "auto" theme then reads `COLORFGBG` and otherwise takes dark. So `workspace.create`, `tab.create` and `pane.split` from this client carry `env` with
+`COLORFGBG` for the palette the pane will be drawn in (`TerminalLaunchEnvironment`, `0;15` light and `15;0` dark, rxvt's form), from the system's light or dark
+(`SystemAppearance` in `DesignSystem`, which `AppGraph` hands to `WorkspaceDependencies.newPaneEnvironment`). It is fixed when the pane is made, panes made
+elsewhere do not have it, and a TUI's answer to OSC 11, when there is one, comes first. Following the appearance live needs herdr to take this client's colors.
 
 #### Links
 

@@ -19,6 +19,20 @@ extension TerminalPaneSession {
         send(.mouse(event.action, button: event.button, cell: event.cell, modifiers: event.modifiers))
     }
 
+    /// Whether a left drag with no Shift or Command is the program's alone, with no selection of the surface's own, as in Ghostty
+    /// over a program that tracks the mouse. Only for Claude Code on this Mac: its fullscreen view selects text itself and copies it
+    /// with `pbcopy` when it is not over SSH, unwrapped, which a selection of the screen cannot be. Over SSH it can only send OSC 52,
+    /// which herdr keeps from this client, so there a drag stays the surface's, or nothing would be copied at all.
+    ///
+    /// herdr's frames do not say whether the program tracks the mouse, so its name stands in. Claude Code's classic view does
+    /// not track it, and there a plain drag selects nothing: Shift-drag still does. See "Selection over Claude Code on this Mac" in docs/ARCHITECTURE.md.
+    var programTakesPlainDrags: Bool {
+        machineIsLocal && mouse.isSupported && pane?.agent == Self.selectingAgent
+    }
+
+    /// herdr's name for Claude Code, in `pane.agent`.
+    static let selectingAgent = "claude"
+
     /// Whether a paste would get anywhere now: keys and pastes go only to a live pane.
     var acceptsPaste: Bool { isLive && status.acceptsInput }
 

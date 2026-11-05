@@ -76,6 +76,19 @@ private struct FleetHarness {
         await harness.stop()
     }
 
+    /// A Local machine's snapshot says so, from the host, as its name: the terminal gives Claude Code its drags only there.
+    @Test func aLocalHostsMachineSaysItIsLocal() async throws {
+        let harness = FleetHarness()
+        await harness.fleet.start()
+        let local = Domain.Host.local(name: "this Mac", herdrSession: "nyatest")
+        let remote = testHost(name: "b")
+        harness.hostInput.yield([local, remote])
+        try await harness.until("both listed") { $0.machines.count == 2 }
+        let machines = await harness.fleet.snapshot.machines
+        #expect(machines.map(\.isLocal) == [true, false])
+        await harness.stop()
+    }
+
     @Test func aDisabledHostIsListedOfflineAndNotConnected() async throws {
         let harness = FleetHarness()
         await harness.fleet.start()
