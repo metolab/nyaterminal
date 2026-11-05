@@ -10,8 +10,9 @@ DMG="${1:?the disk image}"
 APP="/Applications/Nya Terminal.app"
 # Builds before 9 were called nyaterminal.app. The same app, so it is replaced as well.
 OLD="/Applications/nyaterminal.app"
-if pgrep -f "^($APP|$OLD)/Contents/MacOS/" > /dev/null; then
-    echo "error: Nya Terminal is running from /Applications: quit it, then install again" >&2
+RUNNING="$(pgrep -fl "^($APP|$OLD)/Contents/MacOS/" | sed -E 's|^[0-9]+ (.*\.app)/Contents/MacOS/.*|\1|' | head -1 || true)"
+if [[ -n "$RUNNING" ]]; then
+    echo "error: $RUNNING is running: quit it, then install again" >&2
     exit 1
 fi
 xcrun stapler validate -q "$DMG" || { echo "error: the disk image is not notarized" >&2; exit 1; }
