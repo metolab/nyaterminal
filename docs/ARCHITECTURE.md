@@ -1441,6 +1441,12 @@ is what is current.
   in iCloud is read again (`fetchEverything`, through the database since the engine fetches only changes), which finds the
   old ones no fetch would bring again; only those go up again, so an edit made elsewhere meanwhile is not overwritten by a
   copy stamped anew. A device without a password never sends one it lacks, and the one that has it fills it in again.
+- **A record that could not be written is read again.** A phone's keychain (`WhenUnlockedThisDeviceOnly`) refuses reads and
+  writes while it is locked, and a sync in the background after a push came then: a key's restore threw, which was taken as
+  nothing to take, and the record, unchanged, never came again. This, more than the switch, is what kept `mb3` from the
+  owner's phone: the Mac's check found the record in iCloud whole. Now a write that fails (`Applied.failed`, as opposed to
+  `.notTaken`) leaves the record unstamped, a machine whose password could not be written untaken, and marks everything for
+  reading again on the next connection or sync (`checkEverythingIfNeeded`), which the app does on foreground, unlocked.
 - **A deleted key takes its copies with it.** Copies let go of for a key with the same fingerprint stay in iCloud while it
   is kept (see the keys' merge); deleting the kept key deletes them there too, or a device new to the account took one as a
   key nobody had anymore.

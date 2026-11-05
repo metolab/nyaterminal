@@ -10,7 +10,10 @@ extension SyncCoordinator {
         var fillIns: [SyncItem] = []
         for record in records where record.format <= CloudRecord.currentFormat && !wasLetGo(record.item) {
             let outcome = await take(record)
-            if outcome.taken { kinds.insert(record.item.kind) }
+            if outcome.applied == .taken { kinds.insert(record.item.kind) }
+            // Not written here, as a phone's keychain refuses while it is locked: nothing would bring the record again, as it
+            // does not change. Every record is read again on a later connection or sync (`checkEverythingIfNeeded`).
+            if outcome.applied == .failed { journal.checkedEverything = false }
             if outcome.fillIn { fillIns.append(record.item) }
         }
         for item in deletions where !wasLetGo(item) {
@@ -27,26 +30,41 @@ extension SyncCoordinator {
         if kinds.contains(.knownHost) { emit(.knownHostsChanged) }
     }
 
-    /// One record: whether it was taken, and whether it goes up again with a secret it lacks that this device has.
-    private func take(_ record: CloudRecord) async -> (taken: Bool, fillIn: Bool) {
+    /// What became of a record's content here.
+    enum Applied: Equatable {
+        case taken
+        /// Not for this device, or not to be taken as it is: a newer edit here, a machine only on this device, a key without
+        /// its private part.
+        case notTaken
+        /// Writing it failed, and it may not another time.
+        case failed
+
+        init(_ done: Void?) {
+            self = done == nil ? .failed : .taken
+        }
+    }
+
+    /// One record: what became of it, and whether it goes up again with a secret it lacks that this device has.
+    private func take(_ record: CloudRecord) async -> (applied: Applied, fillIn: Bool) {
         let stamp = journal.stamps[record.item.recordName]
         if let stamp, stamp >= record.modifiedAt {
             // Older than ours: ours goes again, over it. Ours coming back, or read again in a check of everything: as it is,
             // unless it went without a secret this device has.
             if stamp > record.modifiedAt {
                 await sendAgain(record.item)
-                return (false, false)
+                return (.notTaken, false)
             }
-            return (false, await lacksWhatIsHere(record))
+            return (.notTaken, await lacksWhatIsHere(record))
         }
         if case .machine(let id) = record.item, await catalog.host(id: id) == nil, stamp != nil {
             // Deleted here, and the deletion has not reached the server yet: a deletion wins.
             await send(saves: [], deletions: [record.item])
-            return (false, false)
+            return (.notTaken, false)
         }
-        guard await apply(record) else { return (false, false) }
+        let applied = await apply(record)
+        guard applied == .taken else { return (applied, false) }
         journal.stamps[record.item.recordName] = record.modifiedAt
-        return (true, await lacksWhatIsHere(record))
+        return (.taken, await lacksWhatIsHere(record))
     }
 
     /// Whether a record just taken came without a secret that this device holds: a key's private part, or a machine's password,
@@ -77,37 +95,33 @@ extension SyncCoordinator {
         }
     }
 
-    /// Writes a record's content. `false` if it was not taken, and its stamp stays as it was.
-    private func apply(_ record: CloudRecord) async -> Bool {
+    /// Writes a record's content. Unless it was taken, its stamp stays as it was.
+    private func apply(_ record: CloudRecord) async -> Applied {
         let decoder = JSONDecoder()
         switch record.item {
         case .machine:
-            guard let host = try? decoder.decode(Domain.Host.self, from: record.body) else { return false }
+            guard let host = try? decoder.decode(Domain.Host.self, from: record.body) else { return .notTaken }
             return await applyMachine(host, secret: record.secret)
         case .key:
-            guard let metadata = try? decoder.decode(KeyMetadata.self, from: record.body) else { return false }
+            guard let metadata = try? decoder.decode(KeyMetadata.self, from: record.body) else { return .notTaken }
             return await applyKey(metadata, pem: record.secret)
         case .knownHost:
-            guard let known = try? decoder.decode(KnownHost.self, from: record.body) else { return false }
-            return (try? await knownHosts.trust(known)) != nil
+            guard let known = try? decoder.decode(KnownHost.self, from: record.body) else { return .notTaken }
+            return Applied(try? await knownHosts.trust(known))
         }
     }
 
-    private func applyMachine(_ remote: Domain.Host, secret: Data?) async -> Bool {
-        guard !remote.isLocal else { return false }
+    private func applyMachine(_ remote: Domain.Host, secret: Data?) async -> Applied {
+        guard !remote.isLocal else { return .notTaken }
         let previous = await catalog.host(id: remote.id)
         if let previous, !previous.syncsToCloud {
             // Only on this device here, which takes it out of iCloud.
             await send(saves: [], deletions: [.machine(remote.id)])
-            return false
+            return .notTaken
         }
-        // Secrets first, so a machine never refers to one that is not there yet. Taken whatever this device's switch says: a
-        // record has them only while the account syncs them, and this device may not have heard yet.
-        if let secret, let accounts = try? JSONDecoder().decode([String: Data].self, from: secret) {
-            for (account, value) in accounts where remote.secretAccounts.contains(account) {
-                try? await secrets.unobserved.write(value, account: account)
-            }
-        }
+        // Secrets first, so a machine never refers to one that is not there yet. One that cannot be written leaves the machine as
+        // it was, to be taken whole another time: taken without it, it was stamped, and the password never came again.
+        guard await writeSecrets(secret, of: remote) else { return .failed }
         var merged = remote
         merged.scope = .synced
         // A record from a version before positions has none: the machine stays where it is here, or the catalog puts a new one at
@@ -128,11 +142,22 @@ extension SyncCoordinator {
                 }
             }
         } catch {
-            return false
+            return .failed
         }
-        guard await wasTaken(merged) else { return false }
+        guard await wasTaken(merged) else { return .notTaken }
         for account in previous?.secretAccounts.subtracting(remote.secretAccounts) ?? [] {
             try? await secrets.unobserved.delete(account: account)
+        }
+        return .taken
+    }
+
+    /// A machine record's passwords, written underneath the observed store. `false` if one could not be.
+    private func writeSecrets(_ secret: Data?, of remote: Domain.Host) async -> Bool {
+        guard let secret, let accounts = try? JSONDecoder().decode([String: Data].self, from: secret) else {
+            return true
+        }
+        for (account, value) in accounts where remote.secretAccounts.contains(account) {
+            guard (try? await secrets.unobserved.write(value, account: account)) != nil else { return false }
         }
         return true
     }
@@ -146,17 +171,20 @@ extension SyncCoordinator {
     }
 
     /// Without its private part, a key renames one this device already has, or is the same key as one here under another id, whose
-    /// private part it takes. Any other is not here to take: the device it is on does not send keys.
-    private func applyKey(_ metadata: KeyMetadata, pem: Data?) async -> Bool {
+    /// private part it takes. Any other is not here to take, until the device it is on fills it in. A keychain that cannot be
+    /// read or written, as a phone's while it is locked, is a failure, not a key that is not here.
+    private func applyKey(_ metadata: KeyMetadata, pem: Data?) async -> Applied {
         if let pem {
-            return (try? await vault.restore(metadata, pem: pem)) != nil
+            return Applied(try? await vault.restore(metadata, pem: pem))
         }
-        if let local = try? await vault.metadata(id: metadata.id) {
-            guard local.name != metadata.name else { return true }
-            return (try? await vault.rename(id: metadata.id, to: metadata.name)) != nil
+        guard let keys = try? await vault.keys() else { return .failed }
+        if let local = keys.first(where: { $0.id == metadata.id }) {
+            guard local.name != metadata.name else { return .taken }
+            return Applied(try? await vault.rename(id: metadata.id, to: metadata.name))
         }
-        guard let twin = await privateKeyOfTwin(metadata) else { return false }
-        return (try? await vault.restore(metadata, pem: twin)) != nil
+        guard keys.contains(where: { $0.fingerprint == metadata.fingerprint }) else { return .notTaken }
+        guard let twin = await privateKeyOfTwin(metadata) else { return .failed }
+        return Applied(try? await vault.restore(metadata, pem: twin))
     }
 
     private func applyDeletion(_ item: SyncItem) async {

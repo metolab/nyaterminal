@@ -83,18 +83,22 @@ public actor SyncCoordinator: CloudTransportDelegate {
         journal.needsFullUpload = false
         saveJournal()
         await transport.syncNow()
-        await checkEverythingOnce(transport)
+        await checkEverythingIfNeeded(transport)
     }
 
-    /// Once on each device, after what changed was fetched: every record in iCloud, read again. One that lacks a key's private
-    /// part or a password this device holds goes up again with it (`received`), and only that one: stamping everything again would
-    /// let this device's copies win over an edit made elsewhere meanwhile. A switch once kept those secrets back, and a record sent
-    /// then stayed so; another device took it as a name, or dropped it, and a machine there said its key was missing. Tried again
-    /// on the next connection if the server could not be read.
-    private func checkEverythingOnce(_ transport: any CloudTransport) async {
+    /// After what changed was fetched: every record in iCloud, read again, once on each device and again after one could not be
+    /// written. One that lacks a key's private part or a password this device holds goes up again with it (`received`), and only
+    /// that one: stamping everything again would let this device's copies win over an edit made elsewhere meanwhile.
+    ///
+    /// Two ways a record stayed half there, which no fetch of changes would repair, as the record did not change: a switch once
+    /// kept secrets back, and a record sent then had none; and a phone's keychain refuses writes while it is locked, so a key that
+    /// arrived in a sync in the background was dropped. The owner's `mb3` was one of them, and `nbdev` on the phone had no key.
+    /// Tried again on the next connection or sync if the server could not be read or a record could not be written.
+    func checkEverythingIfNeeded(_ transport: any CloudTransport) async {
         guard journal.checkedEverything != true, self.transport === transport else { return }
-        guard await transport.fetchEverything() else { return }
+        // Set first: a record that cannot be written during the check clears it again.
         journal.checkedEverything = true
+        if await !transport.fetchEverything() { journal.checkedEverything = false }
         saveJournal()
     }
 
@@ -120,8 +124,11 @@ public actor SyncCoordinator: CloudTransportDelegate {
         journal.stamps[item.recordName]
     }
 
+    /// On foreground and wake, and from Settings: the keychain is open again, for anything that could not be written.
     public func syncNow() async {
-        await transport?.syncNow()
+        guard let transport else { return }
+        await transport.syncNow()
+        await checkEverythingIfNeeded(transport)
     }
 
     /// Stamps each item now and passes it on, or keeps it until there is a transport.

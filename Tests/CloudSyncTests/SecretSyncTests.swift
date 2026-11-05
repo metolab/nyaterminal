@@ -155,6 +155,41 @@ import Vault
         #expect(await relaunched.stamp(of: .key(stripped.id)) == filledAt)
     }
 
+    /// What most likely kept `mb3` from the owner's phone: the record arrived in a sync in the background, while the phone was
+    /// locked and its keychain refused it. It was dropped as if there were nothing to take, and never came again. Now it is read
+    /// again on the next sync with the phone unlocked, and so is a password, which the machine waits for.
+    @Test func whatALockedPhoneCouldNotWriteArrivesOnceItIsUnlocked() async throws {
+        let mac = await Device(server: server)
+        let key = try await mac.vault.generateEd25519(name: "mb3")
+        try await mac.stamped(.key(key.id))
+        let nbdev = Domain.Host(name: "nbdev", address: "nbdev.example", user: "me", auth: .privateKey(keyID: key.id))
+        try await mac.catalog.upsert(nbdev)
+        try await mac.stamped(.machine(nbdev.id))
+        let host = sshHost("pw", password: true)
+        try await save(host, password: "hunter2", on: mac)
+        await mac.syncNow()
+
+        // A sync in the background: the records come with the phone locked, the check of everything with them.
+        let keychain = LockableSecretStore()
+        let phone = await Device(server: server, connected: false, store: keychain)
+        await keychain.lock(true)
+        await phone.sync.connect(phone.transport)
+        let fetchesBefore = await phone.transport.fetchedEverything
+        await keychain.lock(false)
+        #expect(try await phone.vault.keys().isEmpty)
+        #expect(try await password(of: host, on: phone) == nil)
+
+        // Opened: the app's foreground sync.
+        await phone.syncNow()
+        #expect(await phone.transport.fetchedEverything > fetchesBefore)
+        #expect(try await phone.vault.privateKeyPEM(id: key.id) == mac.vault.privateKeyPEM(id: key.id))
+        #expect(phone.host(named: "nbdev") != nil)
+        #expect(try await password(of: host, on: phone) == "hunter2")
+        let checks = await phone.transport.fetchedEverything
+        await phone.syncNow()
+        #expect(await phone.transport.fetchedEverything == checks)
+    }
+
     /// The server's copy of an item, as an older version or a device without its secrets would write it.
     private func strip(_ item: SyncItem, newer: Bool) async throws {
         let current = try #require(await server.record(item))

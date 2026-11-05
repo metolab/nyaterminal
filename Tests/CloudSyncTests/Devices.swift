@@ -9,14 +9,15 @@ import Vault
 @MainActor final class Device {
     let temporary = TemporaryDirectory("nya-sync")
     let catalog: HostCatalog
-    let secrets = ObservedSecretStore(InMemorySecretStore())
+    let secrets: ObservedSecretStore
     let sync: SyncCoordinator
     let transport: InMemoryCloudTransport
 
     var vault: KeyVault { KeyVault(store: secrets) }
     var knownHosts: KnownHostsStore { KnownHostsStore(store: secrets) }
 
-    init(server: InMemoryCloudServer, connected: Bool = true) async {
+    init(server: InMemoryCloudServer, connected: Bool = true, store: any SecretStore = InMemorySecretStore()) async {
+        secrets = ObservedSecretStore(store)
         catalog = HostCatalog(directory: temporary.url)
         await catalog.load()
         sync = SyncCoordinator(catalog: catalog, secrets: secrets, directory: nil)
@@ -39,6 +40,35 @@ import Vault
 
     func syncNow() async {
         await sync.syncNow()
+    }
+}
+
+/// A phone's keychain: while locked, nothing can be read or written, as `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` has it.
+actor LockableSecretStore: SecretStore {
+    private let base = InMemorySecretStore()
+    var isLocked = false
+
+    func lock(_ locked: Bool) {
+        isLocked = locked
+    }
+
+    func read(account: String) async throws -> Data? {
+        if isLocked { throw SecretStoreError.locked }
+        return await base.read(account: account)
+    }
+
+    func write(_ secret: Data, account: String) async throws {
+        if isLocked { throw SecretStoreError.locked }
+        await base.write(secret, account: account)
+    }
+
+    func delete(account: String) async throws {
+        if isLocked { throw SecretStoreError.locked }
+        await base.delete(account: account)
+    }
+
+    func accounts(withPrefix prefix: String) async throws -> [String] {
+        await base.accounts(withPrefix: prefix)
     }
 }
 
