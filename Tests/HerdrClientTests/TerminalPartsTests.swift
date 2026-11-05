@@ -1,3 +1,4 @@
+import CoreText
 import Domain
 @testable import FeatureTerminal
 import Foundation
@@ -352,6 +353,40 @@ import Testing
         let second = TerminalPreferences(directory: directory)
         #expect(second.fontSize == TerminalPreferences.fontSizeRange.upperBound)
         #expect(second.optionKey == .both)
+    }
+
+    @MainActor @Test func fontsSurviveAndAnUnknownOneFallsBackAlone() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = TerminalPreferences(directory: directory)
+        #expect(first.font == .jetBrainsMono)
+        #expect(first.cjkFont == .pingFang)
+        first.font = .hack
+        first.cjkFont = .notoSansMonoCJK
+        let second = TerminalPreferences(directory: directory)
+        #expect(second.font == .hack)
+        #expect(second.cjkFont == .notoSansMonoCJK)
+        // A font a later version added, as that version would have written it: the rest of the file still reads.
+        let file = directory.appendingPathComponent("terminal-preferences.json")
+        let later = #"{"font":"someLaterFont","cjkFont":"notoSansMonoCJK","optionKey":"both","fontSize":15}"#
+        try Data(later.utf8).write(to: file)
+        let third = TerminalPreferences(directory: directory)
+        #expect(third.font == .default)
+        #expect(third.cjkFont == .notoSansMonoCJK)
+        #expect(third.optionKey == .both)
+        #expect(third.fontSize == 15)
+    }
+
+    @Test func everyFontShipsInTheBundle() {
+        let families = Set(BundledFonts.files.flatMap { url in
+            (CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor] ?? []).compactMap {
+                CTFontDescriptorCopyAttribute($0, kCTFontFamilyNameAttribute) as? String
+            }
+        })
+        for font in TerminalFont.allCases {
+            #expect(families.contains(font.family), "\(font.family) is not in the bundle")
+        }
+        #expect(families.contains(TerminalCJKFont.notoSansMonoCJK.family))
     }
 }
 

@@ -7,6 +7,15 @@ public enum OptionKeyPolicy: String, Codable, CaseIterable, Sendable {
     case left
     case both
     case none
+
+    /// As libghostty's `macos-option-as-alt` reads it.
+    var optionAsAlt: String {
+        switch self {
+        case .left: "left"
+        case .both: "true"
+        case .none: "false"
+        }
+    }
 }
 
 /// What a person sets about terminals, kept in a small file in the app's data directory.
@@ -17,6 +26,9 @@ public final class TerminalPreferences {
         var fontSize: Float?
         var optionKey: OptionKeyPolicy?
         var warnsOnMultilinePaste: Bool?
+        /// Raw values, so that a font a later version added does not make the whole file unreadable here.
+        var font: String?
+        var cjkFont: String?
     }
 
     public static let fontSizeRange: ClosedRange<Float> = 7...36
@@ -40,6 +52,16 @@ public final class TerminalPreferences {
         didSet { save() }
     }
 
+    /// Latin text, code and symbols.
+    public var font: TerminalFont {
+        didSet { save() }
+    }
+
+    /// Chinese, Japanese and Korean, which `font` does not have.
+    public var cjkFont: TerminalCJKFont {
+        didSet { save() }
+    }
+
     @ObservationIgnored private let file: URL?
 
     /// - Parameter directory: `nil` keeps it in memory, for tests.
@@ -50,11 +72,16 @@ public final class TerminalPreferences {
         fontSize = stored?.fontSize
         optionKey = stored?.optionKey ?? .left
         warnsOnMultilinePaste = stored?.warnsOnMultilinePaste ?? true
+        font = stored?.font.flatMap(TerminalFont.init(rawValue:)) ?? .default
+        cjkFont = stored?.cjkFont.flatMap(TerminalCJKFont.init(rawValue:)) ?? .default
     }
 
     private func save() {
         guard let file else { return }
-        let stored = Stored(fontSize: fontSize, optionKey: optionKey, warnsOnMultilinePaste: warnsOnMultilinePaste)
+        let stored = Stored(
+            fontSize: fontSize, optionKey: optionKey, warnsOnMultilinePaste: warnsOnMultilinePaste,
+            font: font.rawValue, cjkFont: cjkFont.rawValue
+        )
         guard let data = try? JSONEncoder().encode(stored) else { return }
         // A preference that fails to save is not worth bothering anyone about.
         try? FileManager.default.createDirectory(

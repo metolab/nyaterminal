@@ -28,8 +28,12 @@ struct NyaMacApp: App {
     @State private var graph = AppGraph()
     @StateObject private var menuState = MenuState()
 
+    init() {
+        SettingsWindow.forgetFramesOffEveryScreen()
+    }
+
     var body: some Scene {
-        Window("nyaterminal", id: "main") {
+        Window(Text(verbatim: "Nya Terminal"), id: "main") {
             MainWindow(graph: graph, menuState: menuState)
                 .task { await runAutomationIfRequested() }
         }
@@ -59,6 +63,9 @@ struct NyaMacApp: App {
         }
         // System Settings' toolbar: the traffic lights over the sidebar, and the page's title with any back button on one line beside.
         .windowToolbarStyle(.unified)
+        // In the middle of the screen the first time, as a Mac app's Settings opens. Where a person moves it is then kept by the
+        // system, under `NSWindow Frame settings`.
+        .defaultPosition(.center)
         // A size a person sets, from the content's minimum, rather than the content's ideal: that differs from page to page, and the
         // window grew and shrank under the sidebar as a person went through them.
         .windowResizability(.contentMinSize)
@@ -175,6 +182,27 @@ private struct MainWindowReader: NSViewRepresentable {
 
 enum SettingsWindow {
     static let id = "settings"
+
+    /// Forgets a window's saved frame that no screen shows, so that `defaultPosition` places it again. AppKit would open it at the
+    /// nearest screen's edge instead, which put Settings in a corner: a scripted run before build 9 saved its windows' frames from far
+    /// off screen (see `MacAutomationBackground`), and a display that has been unplugged leaves one too.
+    static func forgetFramesOffEveryScreen() {
+        let defaults = UserDefaults.standard
+        // The `Settings` scene's, from before Settings was a window of its own. Nothing reads it now.
+        defaults.removeObject(forKey: "NSWindow Frame com_apple_SwiftUI_Settings_window")
+        let screens = NSScreen.screens.map(\.visibleFrame)
+        guard !screens.isEmpty else { return }
+        for name in [id, "main"] {
+            let key = "NSWindow Frame \(name)"
+            guard let saved = defaults.string(forKey: key) else { continue }
+            // "x y width height", then the screen's frame when it was saved.
+            let numbers = saved.split(separator: " ").compactMap { Double($0) }
+            guard numbers.count >= 4 else { continue }
+            let frame = NSRect(x: numbers[0], y: numbers[1], width: numbers[2], height: numbers[3])
+            let middle = NSPoint(x: frame.midX, y: frame.midY)
+            if !screens.contains(where: { $0.contains(middle) }) { defaults.removeObject(forKey: key) }
+        }
+    }
 }
 
 /// The app menu's Settings… (⌘,), which the `Settings` scene would add itself, for Settings' own window.

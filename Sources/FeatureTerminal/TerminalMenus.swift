@@ -1,3 +1,4 @@
+import DesignSystem
 import SwiftUI
 
 /// The keyboard's way to what is about terminals as a whole, on a Mac and an iPad with a keyboard.
@@ -35,6 +36,21 @@ public struct TerminalSettingsSection: View {
 
     public var body: some View {
         Section {
+            Picker(L10n.text("settings.font"), selection: $preferences.font) {
+                ForEach(TerminalFont.allCases, id: \.self) { font in
+                    Text(verbatim: font.family).tag(font)
+                }
+            }
+            .accessibilityIdentifier("settings.font")
+            Picker(L10n.text("settings.cjkFont"), selection: $preferences.cjkFont) {
+                ForEach(TerminalCJKFont.allCases, id: \.self) { font in
+                    Text(verbatim: Self.name(of: font)).tag(font)
+                }
+            }
+            .accessibilityIdentifier("settings.cjkFont")
+            TerminalFontPreview(
+                font: preferences.font, cjkFont: preferences.cjkFont, size: CGFloat(hub.fontSize.rounded())
+            )
             Stepper(value: fontSize, in: TerminalPreferences.fontSizeRange, step: 1) {
                 LabeledContent {
                     Text(verbatim: L10n.text("settings.fontSize.value \(points)"))
@@ -55,7 +71,6 @@ public struct TerminalSettingsSection: View {
                 Text(verbatim: L10n.text("settings.optionKey.none")).tag(OptionKeyPolicy.none)
             }
             .accessibilityIdentifier("settings.optionKey")
-            .onChange(of: preferences.optionKey) { hub.applyPreferences() }
             Toggle(isOn: $preferences.warnsOnMultilinePaste) {
                 Text(verbatim: L10n.text("settings.warnMultilinePaste"))
             }
@@ -69,8 +84,43 @@ public struct TerminalSettingsSection: View {
 
     private var points: String { String(Int(hub.fontSize.rounded())) }
 
+    private static func name(of font: TerminalCJKFont) -> String {
+        switch font {
+        case .pingFang: L10n.text("settings.cjkFont.pingFang")
+        case .notoSansMonoCJK: font.family
+        }
+    }
+
     /// Whole points, as the menu's steps make them.
     private var fontSize: Binding<Float> {
         Binding(get: { hub.fontSize.rounded() }, set: { hub.setFontSize($0.rounded()) })
+    }
+}
+
+/// A line of a prompt in the fonts chosen, at the size terminals are drawn at, on the terminal's own background: a menu of
+/// family names says little about how a font looks.
+struct TerminalFontPreview: View {
+    let font: TerminalFont
+    let cjkFont: TerminalCJKFont
+    let size: CGFloat
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: size * 0.3) {
+            Text(verbatim: "~/code ❯ git log --oneline  0O 1lI {}")
+                .font(.custom(font.family, fixedSize: size))
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                Text(verbatim: "❯ echo ").font(.custom(font.family, fixedSize: size))
+                Text(verbatim: "你好，世界。こんにちは").font(.custom(cjkFont.family, fixedSize: size))
+            }
+        }
+        .lineLimit(1)
+        .foregroundStyle(.primary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, Spacing.medium)
+        .padding(.vertical, Spacing.small + 2)
+        .background(Palette.terminalBackground, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: L10n.text("settings.font.preview")))
+        .accessibilityIdentifier("settings.font.preview")
     }
 }

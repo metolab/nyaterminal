@@ -24,6 +24,7 @@ extension AutomationRun {
         let second = try await splitting(first, on: host.id)
         try await resizing(first)
         try await shootTerminals(first)
+        try await fonts(first)
         try await realPrograms(second)
         try await takeover(first, on: host.id)
         try await reattachAfterServerStop(first, on: host.id)
@@ -243,6 +244,22 @@ extension AutomationRun {
         surface.typeKeys("clear; ls -la /; printf '\(colors) \(wide)\\n'\r")
         try await waitForText(ref, "red green blue")
         try await shoot("mac-30-terminal-split")
+    }
+
+    /// Fonts chosen in Settings reach a pane that is open, from the bundled files. A family Ghostty could not find would leave its
+    /// own JetBrains Mono, and the grid as it was: Cascadia Code's cells are narrower.
+    private func fonts(_ ref: TerminalRef) async throws {
+        let session = try session(ref)
+        let before = try unwrap(session.currentGrid, "a grid")
+        let preferences = graph.terminals.preferences
+        preferences.font = .cascadiaCode
+        preferences.cjkFont = .notoSansMonoCJK
+        try await wait("a new grid in Cascadia Code") { (session.currentGrid?.columns ?? 0) > before.columns }
+        try await settle()
+        try await shoot("mac-33-terminal-fonts")
+        preferences.font = .default
+        preferences.cjkFont = .default
+        try await wait("the grid back in JetBrains Mono") { session.currentGrid == before }
     }
 
     private func realPrograms(_ ref: TerminalRef) async throws {

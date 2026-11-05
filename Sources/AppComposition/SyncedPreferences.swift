@@ -20,7 +20,7 @@ struct SyncedValue {
 }
 
 /// Settings that follow the account, through iCloud key-value storage: how the sidebar looks, what Option does and whether to ask
-/// before a paste, and whether keys and passwords sync. What only fits one screen, a font size or a column's width, stays.
+/// before a paste, the terminal's fonts, and whether keys and passwords sync. What only fits one screen, a font size or a column's width, stays.
 ///
 /// The latest change wins, wherever it was made. On starting, what the account has wins over this device's. Nothing goes up
 /// until a person changes it: a new device has not downloaded the account's values yet, and its defaults must not replace them.
@@ -54,7 +54,23 @@ final class SyncedPreferences {
             read: { terminal.warnsOnMultilinePaste },
             write: { value in if let warns = value as? Bool { terminal.warnsOnMultilinePaste = warns } }
         )
-        return SyncedPreferences(values: sidebar.map(SyncedValue.defaults) + [optionKey, paste])
+        let font = SyncedValue(
+            key: "terminal.font",
+            read: { terminal.font.rawValue },
+            write: { value in
+                guard let font = (value as? String).flatMap(TerminalFont.init(rawValue:)) else { return }
+                terminal.font = font
+            }
+        )
+        let cjkFont = SyncedValue(
+            key: "terminal.cjkFont",
+            read: { terminal.cjkFont.rawValue },
+            write: { value in
+                guard let font = (value as? String).flatMap(TerminalCJKFont.init(rawValue:)) else { return }
+                terminal.cjkFont = font
+            }
+        )
+        return SyncedPreferences(values: sidebar.map(SyncedValue.defaults) + [optionKey, paste, font, cjkFont])
     }
 
     func start() {

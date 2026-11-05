@@ -104,9 +104,9 @@ if [[ "$APPS" -eq 1 ]]; then
     # Debug builds keep their code in a dylib beside a stub executable. `-a` searches every section.
     # Output is captured, not piped into `grep -q` or `head`: under pipefail, their early exit would make
     # the pipeline fail whatever it found.
-    found="$(strings -a "$PRODUCTS"/Debug/nyaterminal.app/Contents/MacOS/* | grep -E "$DEV_MARKERS" || true)"
+    found="$(strings -a "$PRODUCTS"/Debug/"Nya Terminal.app"/Contents/MacOS/* | grep -E "$DEV_MARKERS" || true)"
     [[ -n "$found" ]] || { echo "error: control failed, the markers are not in the Debug binary" >&2; exit 1; }
-    for binary in "$PRODUCTS/Release/nyaterminal.app/Contents/MacOS/nyaterminal" \
+    for binary in "$PRODUCTS/Release/Nya Terminal.app/Contents/MacOS/Nya Terminal" \
         "$PRODUCTS/Release-iphonesimulator/nyaterminal.app/nyaterminal"; do
         [[ -f "$binary" ]] || { echo "error: missing $binary" >&2; exit 1; }
         found="$(strings -a "$binary" | grep -E "$DEV_MARKERS" || true)"

@@ -58,6 +58,21 @@ public final class TerminalHub {
         self.renderers = renderers
         self.preferences = preferences
         self.limits = limits
+        followPreferences()
+    }
+
+    /// What Settings or iCloud changes about every surface reaches the surfaces there are, wherever it was changed. The size is
+    /// applied where it is set, see `setFontSize`.
+    private func followPreferences() {
+        withObservationTracking {
+            _ = (preferences.font, preferences.cjkFont, preferences.optionKey)
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.renderers.apply(self.preferences)
+                self.followPreferences()
+            }
+        }
     }
 
     // MARK: Following the fleet

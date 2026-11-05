@@ -51,10 +51,10 @@ What a new user meets, and where a sync engine starts from nothing. On the Mac, 
 ```
 F="$HOME/Library/Application Support/nyaterminal/cloud-engine.json"
 cp "$F" /tmp/cloud-engine.backup.json && rm "$F"
-open -g -a /Applications/nyaterminal.app       # in the background: it does not take focus
+open -g -a "/Applications/Nya Terminal.app"    # in the background: it does not take focus
 ```
 
-A minute later: the process is still there (`pgrep -fl nyaterminal`), no new `nyaterminal-*.ips` in
+A minute later: the process is still there (`pgrep -fl "Nya Terminal"`), no new `Nya Terminal-*.ips` in
 `~/Library/Logs/DiagnosticReports`, and the state file names the records the server took:
 
 ```
@@ -67,7 +67,7 @@ Settings › iCloud says up to date only when nothing waits to be sent, and fail
 
 | Seen | Meaning, and what to do |
 | --- | --- |
-| A crash report | `~/Library/Logs/DiagnosticReports/nyaterminal-*.ips`. Symbolicate the app's frames with the kept archive: `xcrun atos -o <archive>/dSYMs/nyaterminal.app.dSYM/Contents/Resources/DWARF/nyaterminal -arch arm64 -l <load address> <addresses>`. An assertion inside a system framework says what it wants in its message, in the framework's strings near the crashing address. iOS crashes from TestFlight are in App Store Connect › TestFlight › Crashes, symbolicated with the uploaded symbols. |
+| A crash report | `~/Library/Logs/DiagnosticReports/Nya Terminal-*.ips` on a Mac. Symbolicate the app's frames with the kept archive: `xcrun atos -o "<archive>/dSYMs/Nya Terminal.app.dSYM/Contents/Resources/DWARF/Nya Terminal" -arch arm64 -l <load address> <addresses>`. An assertion inside a system framework says what it wants in its message, in the framework's strings near the crashing address. iOS crashes from TestFlight are in App Store Connect › TestFlight › Crashes, symbolicated with the uploaded symbols. |
 | `missingApp(bundleId:)` on upload | No app record. **Account Holder:** App Store Connect › Apps › + (the API cannot make one). |
 | ITMS-90592, export compliance code | The Info.plist says YES to non-exempt encryption without a code. It says NO, the Account Holder's answer; see `project.yml`. |
 | `Cloud signing permission error` | An API key may not use the cloud-managed Developer ID certificate. The Mac signs with the local one; check the environment is sourced. |

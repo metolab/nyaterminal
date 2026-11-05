@@ -30,10 +30,6 @@ public struct SettingsRootView: View {
 struct AboutSettingsSection: View {
     private var info: [String: Any] { Bundle.main.infoDictionary ?? [:] }
 
-    private var name: String {
-        info["CFBundleDisplayName"] as? String ?? info["CFBundleName"] as? String ?? "nyaterminal"
-    }
-
     private var version: String {
         let short = info["CFBundleShortVersionString"] as? String ?? "–"
         let build = info["CFBundleVersion"] as? String
@@ -54,7 +50,7 @@ struct AboutSettingsSection: View {
             VStack(spacing: Spacing.medium + Spacing.small) {
                 BrandIcon(size: 80)
                     .nyaRecordsFrame("about.icon")
-                Text(verbatim: name)
+                Text(verbatim: Brand.name)
                     .font(.title2.weight(.semibold))
                     .foregroundStyle(.primary)
                     .accessibilityIdentifier("about.name")

@@ -17,6 +17,7 @@ public final class GhosttyRendererFactory: TerminalRendererMaking {
     private var isApplying = false
 
     public init(preferences: TerminalPreferences) {
+        BundledFonts.register()
         controller = TerminalController(configuration: Self.configuration, theme: Self.theme)
         fontSize = preferences.fontSize
         controller.setTerminalConfiguration(Self.overrides(for: preferences))
@@ -69,12 +70,11 @@ public final class GhosttyRendererFactory: TerminalRendererMaking {
     }
 
     private static func overrides(for preferences: TerminalPreferences) -> TerminalConfiguration {
-        let option = switch preferences.optionKey {
-        case .left: "left"
-        case .both: "true"
-        case .none: "false"
+        TerminalConfiguration { builder in
+            builder.withCustom("macos-option-as-alt", preferences.optionKey.optionAsAlt)
+            // A list: the first family for every character it has, the next for the rest, then the system's own fallback.
+            for family in [preferences.font.family, preferences.cjkFont.family] { builder.withFontFamily(family) }
         }
-        return TerminalConfiguration { $0.withCustom("macos-option-as-alt", option) }
     }
 }
 

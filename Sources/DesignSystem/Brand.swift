@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The app's name as a logo, drawn from the same path data as `Design/AppIcon/nya-wordmark.svg`, so that it stays sharp at any size
+/// The app's logo, drawn from the same path data as `Design/AppIcon/nya-wordmark.svg`, so that it stays sharp at any size
 /// and takes the design's dark colours, each lifted 18% toward white. See `Design/README.md`.
 enum BrandPalette {
     static let pink = Color.adaptive(light: RGB(hex: 0xF29BB2), dark: RGB(hex: 0xF29BB2).lifted)
@@ -13,44 +13,52 @@ enum BrandPalette {
     static let text = Color.adaptive(light: RGB(hex: 0x3B2F42), dark: RGB(hex: 0xF2EBF4))
 }
 
-/// The full logo: the "nya" wordmark and "terminal" beside it, as the design's lockup has them. Without the mark, which is the app's
-/// icon and is shown as one already.
+/// The full logo, as the design's lockup has it: the mark, the "nya" wordmark, and "terminal" beside them, in colour.
 public struct BrandLockup: View {
     private let height: CGFloat
+    private let showsProduct: Bool
 
-    /// - Parameter height: the wordmark's box. "terminal" is sized from it, as in the design.
-    public init(height: CGFloat = 50) {
+    /// - Parameters:
+    ///   - height: the wordmark's box. The mark and "terminal" are sized from it, as in the design: 64 and 30 to its 50.
+    ///   - showsProduct: "terminal" after the wordmark. Without it, for where there is no room: the mark and "nya" still say whose.
+    public init(height: CGFloat = 50, showsProduct: Bool = true) {
         self.height = height
+        self.showsProduct = showsProduct
     }
 
     public var body: some View {
         HStack(alignment: .center, spacing: height * 10 / 50) {
+            BrandMark().frame(width: height * 64 / 50, height: height * 64 / 50)
             BrandWordmark().frame(width: height * 196 / 128, height: height)
-            Text(verbatim: "terminal")
-                .font(.system(size: height * 30 / 50, weight: .regular, design: .rounded))
-                .foregroundStyle(BrandPalette.text)
-                .padding(.top, -height * 4 / 50)
-                .fixedSize()
+            if showsProduct {
+                Text(verbatim: "terminal")
+                    .font(.system(size: height * 30 / 50, weight: .regular, design: .rounded))
+                    .foregroundStyle(BrandPalette.text)
+                    .padding(.top, -height * 4 / 50)
+                    .fixedSize()
+            }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: "nyaterminal"))
+        .accessibilityLabel(Text(verbatim: Brand.name))
         .accessibilityAddTraits(.isImage)
     }
 }
 
-/// The app's icon as the app draws it, for an About page: the mark, a cat-eared `~` over a `❯` and a cursor, on the icon's tile.
-/// The geometry is `Design/AppIcon/make_icon.py`'s, in its 200-unit box, so it is sharp at any size and follows the appearance.
-public struct BrandIcon: View {
-    private let size: CGFloat
+/// What the app is called wherever a person reads it. The bundle's name says the same, see `project.yml`.
+public enum Brand {
+    public static let name = "Nya Terminal"
+}
 
-    public init(size: CGFloat = 64) {
-        self.size = size
-    }
+/// The mark on its own, with no tile: a cat-eared `~` over a `❯` and a cursor. The geometry is `Design/AppIcon/make_icon.py`'s, in its
+/// 200-unit box, as `Design/AppIcon/nyaterminal-mark.svg` has it.
+public struct BrandMark: View {
+    public init() {}
 
     public var body: some View {
-        let tile = RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
         Canvas { context, canvas in
-            let unit = canvas.width / 200
+            let side = min(canvas.width, canvas.height)
+            context.translateBy(x: (canvas.width - side) / 2, y: (canvas.height - side) / 2)
+            let unit = side / 200
             context.scaleBy(x: unit, y: unit)
             context.translateBy(x: 4, y: 3)
             var cat = context
@@ -61,10 +69,6 @@ public struct BrandIcon: View {
             context.stroke(Self.prompt, with: .color(BrandPalette.mint), style: BrandWordmark.line(7))
             context.stroke(Self.cursor, with: .color(BrandPalette.lavender), style: BrandWordmark.line(7))
         }
-        .frame(width: size, height: size)
-        .background(BrandPalette.tile, in: tile)
-        .overlay(tile.strokeBorder(.primary.opacity(0.08), lineWidth: 1))
-        .shadow(color: .black.opacity(0.12), radius: size * 0.04, y: size * 0.02)
         .accessibilityHidden(true)
     }
 
@@ -75,6 +79,26 @@ public struct BrandIcon: View {
     private static let eyes = SVGPath.parse("M-33 3h.01M-19 3h.01")
     private static let prompt = SVGPath.parse("M36 116L62 138L36 160")
     private static let cursor = SVGPath.parse("M80 160H124")
+}
+
+/// The app's icon as the app draws it, for an About page: `BrandMark` on the icon's tile, sharp at any size and following the
+/// appearance.
+public struct BrandIcon: View {
+    private let size: CGFloat
+
+    public init(size: CGFloat = 64) {
+        self.size = size
+    }
+
+    public var body: some View {
+        let tile = RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
+        BrandMark()
+            .frame(width: size, height: size)
+            .background(BrandPalette.tile, in: tile)
+            .overlay(tile.strokeBorder(.primary.opacity(0.08), lineWidth: 1))
+            .shadow(color: .black.opacity(0.12), radius: size * 0.04, y: size * 0.02)
+            .accessibilityHidden(true)
+    }
 }
 
 /// The "nya" wordmark that every Nya app shares: the n has cat ears, the y ends in a tail. Its box is the design's 196 by 128.

@@ -13,7 +13,7 @@ cd "$ROOT"
 # NYA_UI_SHOTS=DIR keeps the screenshots somewhere other than the repository's, for looking at a change.
 SHOTS="${NYA_UI_SHOTS:-}"
 [[ "${1:-}" == "--screenshots" ]] && SHOTS="$ROOT/docs/screenshots"
-APP=".build/xcode/Build/Products/Debug/nyaterminal.app/Contents/MacOS/nyaterminal"
+APP=".build/xcode/Build/Products/Debug/Nya Terminal.app/Contents/MacOS/Nya Terminal"
 LOG_DIR=".build/check-logs"
 mkdir -p "$LOG_DIR"
 

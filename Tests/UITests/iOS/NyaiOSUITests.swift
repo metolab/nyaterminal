@@ -90,7 +90,7 @@ final class NyaiOSUITests: XCTestCase {
             let search = element("workspace.openSwitcher")
             if search.exists, search.isHittable { return true }
             // Between those two, in a long list. The list's own title, as its identifier lands on the label below it.
-            let title = app.navigationBars["nyaterminal"]
+            let title = app.navigationBars["Nya Terminal"]
             if title.exists, title.isHittable { return true }
             Thread.sleep(forTimeInterval: 0.2)
         } while Date() < deadline
@@ -310,6 +310,10 @@ final class NyaiOSUITests: XCTestCase {
         XCTAssertTrue(reveal("test.result.passed").waitForExistence(timeout: 40))
         XCTAssertFalse(element("hostKey.accept").exists, "a trusted key must not be asked for again")
         XCTAssertTrue(reveal("host.knownFingerprint").exists, "the trusted key is gone")
+        // The fonts, with their preview in them. Last: `isSettingsOpen` does not know this page.
+        openSettingsPage("terminal")
+        require("settings.font.preview")
+        shootOnce("settings-terminal")
     }
 
     func test3OtherScreensAndChinese() {

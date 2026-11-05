@@ -494,6 +494,74 @@
         }
       }
     },
+    "settings.cjkFont" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CJK font"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "中日韩字体"
+          }
+        }
+      }
+    },
+    "settings.cjkFont.pingFang" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PingFang (System)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "苹方（系统）"
+          }
+        }
+      }
+    },
+    "settings.font" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Font"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "字体"
+          }
+        }
+      }
+    },
+    "settings.font.preview" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A preview of the terminal's fonts"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "终端字体预览"
+          }
+        }
+      }
+    },
     "settings.fontSize" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -636,13 +704,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The font size is kept on this device only and does not sync through iCloud. ⌘+ and ⌘− change it too, as does pinching a terminal."
+            "value" : "The font is for letters, digits and symbols, and the CJK font for Chinese, Japanese and Korean, which it does not have. Both follow your iCloud account. The size is kept on this device only: ⌘+ and ⌘− change it too, as does pinching a terminal."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "字号只保存在这台设备上，不会通过 iCloud 同步。也可以用 ⌘+、⌘− 或在终端里双指缩放来调整。"
+            "value" : "“字体”用于字母、数字和符号，“中日韩字体”用于它没有的中文、日文和韩文。两者都会随 iCloud 账户同步。字号只保存在这台设备上，也可以用 ⌘+、⌘− 或在终端里双指缩放来调整。"
           }
         }
       }

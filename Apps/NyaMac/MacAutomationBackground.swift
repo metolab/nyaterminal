@@ -16,7 +16,7 @@ enum MacAutomationBackground {
 
     static func prepare(_ window: NSWindow?) {
         NSApp.setActivationPolicy(.accessory)
-        window?.setFrameOrigin(offscreen)
+        window.map(park)
         window?.orderFrontRegardless()
         window?.setFrameOrigin(offscreen)
         _ = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { event in
@@ -41,11 +41,18 @@ enum MacAutomationBackground {
                         panel.alphaValue = 0
                         panel.ignoresMouseEvents = true
                     } else {
-                        window.setFrameOrigin(offscreen)
+                        park(window)
                     }
                 }
             }
         }
+    }
+
+    /// Off screen, without saving that frame: the run shares the app's defaults with the person's own copy, which would then open
+    /// its windows from there, at a screen's edge.
+    private static func park(_ window: NSWindow) {
+        window.setFrameAutosaveName("")
+        window.setFrameOrigin(offscreen)
     }
 
     private static func deliver(_ event: NSEvent, to window: NSWindow) {

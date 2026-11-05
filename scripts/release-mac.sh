@@ -88,7 +88,7 @@ EOF
 xcodebuild -exportArchive -archivePath "$OUT/NyaMac.xcarchive" -exportOptionsPlist "$OUT/ExportOptions.plist" \
     -exportPath "$OUT/export" > "$OUT/export.log" 2>&1 \
     || { grep -E "error:" -A3 "$OUT/export.log" | head -20; fail "export failed: $OUT/export.log"; }
-APP="$OUT/export/nyaterminal.app"
+APP="$OUT/export/Nya Terminal.app"
 [[ -d "$APP" ]] || fail "no app in $OUT/export"
 
 plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$APP/Contents/Info.plist"; }
@@ -117,7 +117,7 @@ entitlement com.apple.developer.icloud-container-identifiers | grep "iCloud.moe.
 security cms -D -i "$APP/Contents/embedded.provisionprofile" > "$OUT/profile.plist"
 /usr/libexec/PlistBuddy -c "Print :Entitlements:com.apple.developer.icloud-container-environment" "$OUT/profile.plist" \
     | grep Production > /dev/null || fail "the provisioning profile does not allow iCloud Production"
-if grep -a -q -E "DevelopmentFileSecretStore|NYA_UI_|NYA_AUTOMATION" "$APP/Contents/MacOS/nyaterminal"; then
+if grep -a -q -E "DevelopmentFileSecretStore|NYA_UI_|NYA_AUTOMATION" "$APP/Contents/MacOS/Nya Terminal"; then
     fail "debug code in the Release binary"
 fi
 
@@ -144,9 +144,9 @@ ditto -c -k --keepParent "$APP" "$OUT/$NAME.zip"
 
 STAGE="$OUT/dmg"
 mkdir -p "$STAGE"
-ditto "$APP" "$STAGE/nyaterminal.app"
+ditto "$APP" "$STAGE/Nya Terminal.app"
 ln -s /Applications "$STAGE/Applications"
-hdiutil create -quiet -volname "nyaterminal $VERSION" -srcfolder "$STAGE" -fs HFS+ -format UDZO "$OUT/$NAME.dmg"
+hdiutil create -quiet -volname "Nya Terminal $VERSION" -srcfolder "$STAGE" -fs HFS+ -format UDZO "$OUT/$NAME.dmg"
 rm -rf "$STAGE"
 # Gatekeeper takes a disk image only with a signature of its own, besides the app's inside it.
 codesign --sign "Developer ID Application" --keychain "$MAC_SIGNING_KEYCHAIN" --timestamp "$OUT/$NAME.dmg"

@@ -45,12 +45,15 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSApplicationCategoryType: public.app-category.developer-tools
+        CFBundleDisplayName: Nya Terminal
         CFBundleURLTypes:
           - CFBundleURLName: moe.lyn.nyaterminal.link
             CFBundleURLSchemes: [nyaterminal]
     settings:
       base:
-        PRODUCT_NAME: nyaterminal
+        # The name in the menu bar, the About window, the Dock and Finder: they read the bundle's name, which is this. Builds
+        # before 9 were nyaterminal.app; the bundle identifier, and with it the data, the Keychain and iCloud, did not change.
+        PRODUCT_NAME: Nya Terminal
         PRODUCT_BUNDLE_IDENTIFIER: moe.lyn.nyaterminal
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connects to your machines over SSH.
         # Distributed with Developer ID and notarized, not through the Mac App Store: the Local machine starts herdr and reaches
@@ -91,6 +94,8 @@ targets:
         # App Store Connect stops asking for each build. YES would need a compliance code, which App Store Connect gives only for
         # proprietary algorithms or the French store; YES without one is refused at upload (ITMS-90592).
         ITSAppUsesNonExemptEncryption: false
+        # The name under the icon. The bundle keeps its file name, which nobody sees on iOS.
+        CFBundleDisplayName: Nya Terminal
         CFBundleURLTypes:
           - CFBundleURLName: moe.lyn.nyaterminal.link
             CFBundleURLSchemes: [nyaterminal]
