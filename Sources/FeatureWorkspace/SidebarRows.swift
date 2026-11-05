@@ -141,7 +141,9 @@ struct MachineRow: View {
             .accessibilityIdentifier("machines.row.\(machine.name)")
             .nyaRecordsFrame("machines.row.\(machine.name)")
         }
-        .nyaSidebarRow(isSelected: isSelected) { model.open(machine: machine.machine) }
+        .nyaSidebarRow(AppRoute.machine(machine.machine), isSelected: isSelected) {
+            model.open(machine: machine.machine)
+        }
         .contextMenu { MachineMenuItems(machine: machine, model: model) }
     }
 
@@ -208,7 +210,9 @@ struct WorkspaceRow: View {
         .padding(.vertical, SidebarSpacing.workspace)
         .padding(.leading, SidebarIndent.child)
         .opacity(machine.isStale ? 0.55 : 1)
-        .nyaSidebarRow(isSelected: isShown) { model.open(workspace: workspace.id, on: machine.machine) }
+        .nyaSidebarRow(AppRoute.workspace(machine.machine, workspace.id), isSelected: isShown) {
+            model.open(workspace: workspace.id, on: machine.machine)
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: workspace.label))
         .accessibilityValue(Text(verbatim: [workspace.agentStatus.title, detail, machine.name].compactMap { $0 }

@@ -51,7 +51,7 @@ public extension View {
     /// without cards or lines, as dense as a finger allows. See `nyaTreeRow`.
     func nyaTreeList() -> some View {
         #if os(macOS)
-        self.nyaSidebarList()
+        self.nyaSidebarList().nyaSidebarHoverScope()
         #else
         self.listStyle(.plain).environment(\.defaultMinListRowHeight, 40)
         #endif
@@ -229,16 +229,36 @@ public struct NyaEditButton: View {
 /// lays it out, in the shape and place of the list's own selection (`SidebarSelection`), so that hovering and choosing light up the
 /// same thing. On iOS the list selects, by the row's tag, and the pointer has the system's highlight.
 private struct NyaSidebarRow: ViewModifier {
+    let id: AnyHashable
     let isSelected: Bool
     let select: (() -> Void)?
     #if os(macOS)
-    @State private var isHovering = false
+    /// The list's, which says which one row is under the pointer (`SidebarHover`). A row outside a scope keeps its own.
+    @Environment(\.nyaSidebarHover) private var listHover
+    @Environment(\.nyaRowReorder) private var reorder
+    @State private var ownHover = false
+
+    /// Not while a row is dragged: the pointer is over the rows it passes, and Finder lights none of them.
+    private var isHovering: Bool {
+        guard reorder?.dragged == nil else { return false }
+        return listHover.map { $0.row == id } ?? ownHover
+    }
 
     func body(content: Content) -> some View {
         content
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
-            .onHover { isHovering = $0 }
+            .onHover { inside in
+                if let listHover, inside {
+                    listHover.enter(id)
+                } else if let listHover {
+                    listHover.leave(id)
+                } else {
+                    ownHover = inside
+                }
+            }
+            // A row folded away or gone under the pointer says nothing more.
+            .onDisappear { listHover?.leave(id) }
             .onTapGesture { select?() }
             .listRowBackground(
                 RoundedRectangle(cornerRadius: SidebarSelection.radius, style: .continuous)
@@ -264,9 +284,10 @@ enum SidebarSelection {
 }
 
 public extension View {
-    /// A sidebar row, selected or not, chosen by `select` on a Mac. See `NyaSidebarRow`.
-    func nyaSidebarRow(isSelected: Bool, select: (() -> Void)? = nil) -> some View {
-        modifier(NyaSidebarRow(isSelected: isSelected, select: select))
+    /// A sidebar row `id`, selected or not, chosen by `select` on a Mac. See `NyaSidebarRow`; in a `nyaSidebarHoverScope`, `id` says
+    /// which row the pointer is over.
+    func nyaSidebarRow<ID: Hashable>(_ id: ID, isSelected: Bool, select: (() -> Void)? = nil) -> some View {
+        modifier(NyaSidebarRow(id: AnyHashable(id), isSelected: isSelected, select: select))
     }
 }
 
