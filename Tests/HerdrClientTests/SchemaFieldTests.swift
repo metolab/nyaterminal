@@ -16,7 +16,7 @@ import Testing
         .createWorkspace(label: "a", cwd: "/tmp"), .renameWorkspace(workspaceID, label: "a"),
         .moveWorkspace(workspaceID, toIndex: 1), .closeWorkspace(workspaceID),
         .createTab(in: workspaceID, label: "a", cwd: "/tmp"), .renameTab(tabID, label: "a"),
-        .moveTab(tabID, toIndex: 1), .closeTab(tabID),
+        .moveTab(tabID, toIndex: 1), .closeTab(tabID), .focusTab(tabID),
         .splitPane(paneID, direction: .right, cwd: "/tmp"), .splitPane(paneID, direction: .down),
         .closePane(paneID), .getPane(paneID), .renamePane(paneID, label: "a"), .renamePane(paneID, label: nil),
         .swapPanes(paneID, with: PaneID("w1:p2")), .subscribe(HerdrSubscription.scroll(of: paneID)),

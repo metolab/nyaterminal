@@ -136,7 +136,14 @@ public final class AppGraph {
     public func scene(_ scene: UUID, changedTo phase: ScenePhase?) {
         scenes.set(scene, phase)
         terminals.setSceneActive(scenes.anyVisible)
+        workspace.isLookedAt = scenes.anyDetailInFront
         backgroundKeeper.sceneChanged(inBackground: scenes.allInBackground)
+    }
+
+    /// A sheet over one window's detail, or none. What is under it is not being seen.
+    public func scene(_ scene: UUID, covered: Bool) {
+        scenes.set(scene, covered: covered)
+        workspace.isLookedAt = scenes.anyDetailInFront
     }
 
     private func followTransfers() {

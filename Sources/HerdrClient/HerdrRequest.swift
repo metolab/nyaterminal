@@ -82,6 +82,12 @@ public struct HerdrRequest: Hashable, Sendable {
         HerdrRequest(method: "tab.close", params: ["tab_id": .string(id.rawValue)])
     }
 
+    /// Makes the tab the server's active one, which is how herdr learns its `done` panes were seen: they become `idle`. A herdr TUI
+    /// on that server follows it there, so this is sent only for a tab someone is looking at with something unseen in it.
+    public static func focusTab(_ id: TabID) -> HerdrRequest {
+        HerdrRequest(method: "tab.focus", params: ["tab_id": .string(id.rawValue)])
+    }
+
     /// `target_pane_id`, not `pane_id`: see the type's comment. `focus` stays false, because what this
     /// client looks at is its own business, and a person at a herdr TUI should not see focus jump.
     public static func splitPane(_ id: PaneID, direction: SplitDirection, cwd: String? = nil) -> HerdrRequest {

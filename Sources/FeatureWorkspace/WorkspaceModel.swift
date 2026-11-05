@@ -12,14 +12,19 @@ public struct WorkspaceDependencies: Sendable {
     public let selection: SelectionStore
     /// Puts machines before another, or at the end: the host list's order, which the fleet follows. See `HostCatalog.move`.
     public let moveMachines: @MainActor @Sendable ([MachineID], MachineID?) async -> Void
+    /// How long a failed `markTabSeen` waits before the next change may send it again, so that a server refusing it is not asked on
+    /// every snapshot.
+    public let seenRetryDelay: Duration
 
     public init(
         fleet: any FleetControlling, selection: SelectionStore,
-        moveMachines: @escaping @MainActor @Sendable ([MachineID], MachineID?) async -> Void = { _, _ in }
+        moveMachines: @escaping @MainActor @Sendable ([MachineID], MachineID?) async -> Void = { _, _ in },
+        seenRetryDelay: Duration = .seconds(10)
     ) {
         self.fleet = fleet
         self.selection = selection
         self.moveMachines = moveMachines
+        self.seenRetryDelay = seenRetryDelay
     }
 }
 
@@ -41,7 +46,8 @@ public struct WorkspaceAlert: Hashable, Identifiable, Sendable {
 /// Machine, workspace, tab, pane: the fleet as seen in one window, and what can be done to it.
 ///
 /// Looking around is local. Selecting something never tells the server, since a person at a herdr TUI on
-/// that server should not see their focus jump because of it.
+/// that server should not see their focus jump because of it. The one exception is a tab shown in a window in front with a `done`
+/// pane in it: herdr is told it was seen (`markTabSeen`), or the workspace would stay `done` for as long as no herdr TUI went there.
 @MainActor
 @Observable
 public final class WorkspaceModel {
@@ -66,6 +72,13 @@ public final class WorkspaceModel {
     @ObservationIgnored private var follower: Task<Void, Never>?
     private var selectedTabs: [WorkspaceReference: TabID] = [:]
     private var selectedPanes: [TabID: PaneID] = [:]
+    /// Some window is in front with nothing over its detail, set by the app. What is shown counts as seen only then.
+    public var isLookedAt = false
+    /// `done` panes herdr was told were seen, until they are not `done`, so that each finish is told once. The value says which
+    /// request told it, so that a late failure clears only its own.
+    @ObservationIgnored var markedSeen: [PaneReference: UInt64] = [:]
+    @ObservationIgnored var seenRequests: UInt64 = 0
+    @ObservationIgnored var followsShownTab = false
 
     public init(dependencies: WorkspaceDependencies) {
         self.dependencies = dependencies
@@ -77,6 +90,7 @@ public final class WorkspaceModel {
     /// Starts following the fleet. Does nothing if already started.
     public func start() {
         guard follower == nil else { return }
+        followShownTab()
         let fleet = dependencies.fleet
         follower = Task { [weak self] in
             for await snapshot in await fleet.updates() {
@@ -88,6 +102,7 @@ public final class WorkspaceModel {
     public func stop() {
         follower?.cancel()
         follower = nil
+        followsShownTab = false
     }
 
     func receive(_ snapshot: FleetSnapshot) {

@@ -110,14 +110,23 @@ private func machine(_ connection: MachineConnectionState = .online, session val
     return snapshot
 }
 
+/// The usual machine with some panes' statuses set, by their index in `session()`.
+private func withStatus(_ statuses: [Int: AgentStatus]) -> MachineSnapshot {
+    var value = session()
+    for (index, status) in statuses { value.panes[index].agentStatus = status }
+    return machine(session: value)
+}
+
 @MainActor
 private struct Harness {
     let fleet = StubFleet()
     let selection = SelectionStore()
     let model: WorkspaceModel
 
-    init() {
-        model = WorkspaceModel(dependencies: WorkspaceDependencies(fleet: fleet, selection: selection))
+    init(seenRetryDelay: Duration = .milliseconds(20)) {
+        model = WorkspaceModel(dependencies: WorkspaceDependencies(
+            fleet: fleet, selection: selection, seenRetryDelay: seenRetryDelay
+        ))
     }
 
     func receive(_ snapshot: MachineSnapshot) async throws {
@@ -130,6 +139,9 @@ private struct Harness {
 
 extension StubFleet {
     fileprivate var hasSubscriber: Bool { continuation != nil }
+    fileprivate var marks: [WorkspaceOperation] {
+        operations.map(\.0).filter { if case .markTabSeen = $0 { true } else { false } }
+    }
 }
 
 @Suite(.serialized, .timeLimit(.minutes(1))) @MainActor struct WorkspaceModelTests {
@@ -163,6 +175,74 @@ extension StubFleet {
         harness.model.selectTab(offset: 1)
         harness.model.selectWorkspace(offset: 1)
         #expect(await harness.fleet.operations.isEmpty, "looking around must not move a TUI's focus")
+    }
+
+    /// The owner's infra-maintain: `done` in a tab that was not the active one, and looking at it here never cleared it.
+    @Test func aShownTabWithADonePaneIsMarkedSeenOncePerFinish() async throws {
+        let harness = Harness()
+        try await harness.receive(withStatus([2: .done]))
+        harness.selection.route = .workspace(machineID, w1)
+        harness.model.isLookedAt = true
+        // Tab t1 is shown, and its panes are not done. Then t2 is shown, but with no window in front.
+        harness.model.isLookedAt = false
+        harness.model.select(tab: WorkspaceTab(id: t2, workspaceID: w1, label: "b"), on: machineID)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await harness.fleet.marks.isEmpty, "what is not in front is not seen")
+
+        harness.model.isLookedAt = true
+        try await eventually("the shown tab to be marked seen") { await harness.fleet.marks == [.markTabSeen(t2)] }
+        await harness.fleet.send(FleetSnapshot(machines: [withStatus([2: .done])]))
+        harness.selection.route = .workspace(machineID, w1)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await harness.fleet.marks.count == 1, "once, while the server has not answered")
+
+        // Seen, then finished again: a new finish is told again.
+        await harness.fleet.send(FleetSnapshot(machines: [withStatus([2: .idle])]))
+        try await eventually("idle to arrive") { @MainActor in harness.model.position?.pane?.agentStatus == .idle }
+        await harness.fleet.send(FleetSnapshot(machines: [withStatus([2: .done])]))
+        try await eventually("the second finish to be marked") { await harness.fleet.marks.count == 2 }
+        #expect(harness.model.alert == nil)
+    }
+
+    /// A second agent in the tab finishing before the first one's mark was answered is a finish of its own.
+    @Test func eachFinishInATabIsTold() async throws {
+        let harness = Harness()
+        try await harness.receive(withStatus([0: .done, 1: .working]))
+        harness.selection.route = .workspace(machineID, w1)
+        harness.model.beginCreateTab(in: w1, on: machineID)
+        harness.model.isLookedAt = true
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await harness.fleet.marks.isEmpty, "a sheet over the tab hides it")
+        harness.model.nameEntry = nil
+        try await eventually("the first finish to be marked") { await harness.fleet.marks == [.markTabSeen(t1)] }
+        await harness.fleet.send(FleetSnapshot(machines: [withStatus([0: .done, 1: .done])]))
+        try await eventually("the second finish to be marked") { await harness.fleet.marks.count == 2 }
+        await harness.fleet.send(FleetSnapshot(machines: [withStatus([0: .idle, 1: .done])]))
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await harness.fleet.marks.count == 2, "a pane already told is not told again")
+    }
+
+    /// A server refusing the mark is not asked again on every snapshot.
+    @Test func aFailedMarkWaitsBeforeTryingAgain() async throws {
+        let harness = Harness(seenRetryDelay: .milliseconds(400))
+        await harness.fleet.set(error: MachineCommandError.notConnected)
+        try await harness.receive(withStatus([2: .done]))
+        harness.model.open(pane: p3, on: machineID)
+        harness.model.isLookedAt = true
+        try await eventually("the first try") { await harness.fleet.marks.count == 1 }
+        for title in ["a", "b", "c"] {
+            var snapshot = withStatus([2: .done])
+            snapshot.session?.panes[0].title = title
+            await harness.fleet.send(FleetSnapshot(machines: [snapshot]))
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(await harness.fleet.marks.count == 1, "snapshots within the delay send nothing")
+        await harness.fleet.set(error: nil)
+        try await Task.sleep(for: .milliseconds(500))
+        harness.model.isLookedAt = false
+        harness.model.isLookedAt = true
+        try await eventually("a try after the delay") { await harness.fleet.marks.count == 2 }
+        #expect(harness.model.alert == nil, "a person did nothing, so nothing is shown")
     }
 
     @Test func aRouteToSomethingGoneFallsBackOnlyOnFreshData() async throws {

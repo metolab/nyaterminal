@@ -69,6 +69,10 @@ public struct HerdrClient: Sendable {
         _ = try await send(.closeTab(id), as: WireAnyResult.self)
     }
 
+    public func focusTab(_ id: TabID) async throws {
+        _ = try await send(.focusTab(id), as: WireAnyResult.self)
+    }
+
     public func splitPane(_ id: PaneID, direction: SplitDirection, cwd: String? = nil) async throws -> Pane {
         try await send(.splitPane(id, direction: direction, cwd: cwd), as: WirePaneResult.self).pane.domain
     }

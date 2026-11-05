@@ -299,7 +299,8 @@ struct LocalHerdrE2ETests {
         await scenario.runtime.stop()
     }
 
-    /// An agent's status report reaches the client by the pane-scoped subscription, in seconds.
+    /// An agent's status report reaches the client by the pane-scoped subscription, in seconds. One that finishes in a tab that is not
+    /// the active one is `done`, and `markTabSeen` makes it `idle`, which is what looking at it here does.
     @Test func agentReportsArriveByEvent() async throws {
         let machine = try await LocalHerdrMachine(name: "reports")
         defer { machine.stopServer() }
@@ -312,26 +313,46 @@ struct LocalHerdrE2ETests {
         let outcome = try await scenario.runtime.perform(.createWorkspace(label: "reports"))
         let pane = try #require(outcome.pane)
         let path = try #require(await scenario.snapshot.location?.herdrPath)
-        // A report on a pane at a shell prompt does not stand, so give it something in the foreground.
-        let hold = try await scenario.outside.exec(HerdrEndpoint.command(
-            herdrPath: path, session: "nyatest", ["pane", "run", pane.rawValue, "sleep 600"]
-        ))
-        _ = try await hold.readToEnd()
-        await hold.close()
-        try await Task.sleep(for: .seconds(1))
-        for (state, expected) in [("blocked", AgentStatus.blocked), ("working", .working), ("idle", .idle)] {
-            let report = HerdrEndpoint.command(herdrPath: path, session: "nyatest", [
-                "pane", "report-agent", pane.rawValue, "--source", "e2e", "--agent", "fixture-agent", "--state", state
-            ])
-            let stream = try await scenario.outside.exec(report)
+        let run = { (arguments: [String]) in
+            let stream = try await scenario.outside.exec(HerdrEndpoint.command(
+                herdrPath: path, session: "nyatest", arguments
+            ))
             _ = try await stream.readToEnd()
             await stream.close()
+        }
+        let report = { (pane: PaneID, state: String) in
+            try await run(["pane", "report-agent", pane.rawValue, "--source", "e2e", "--agent", "fixture-agent", "--state", state])
+        }
+        // A report on a pane at a shell prompt does not stand, so give it something in the foreground.
+        try await run(["pane", "run", pane.rawValue, "sleep 600"])
+        try await Task.sleep(for: .seconds(1))
+        for (state, expected) in [("blocked", AgentStatus.blocked), ("working", .working), ("idle", .idle)] {
+            try await report(pane, state)
             let start = ContinuousClock.now
             try await scenario.until("the pane to be \(state)", within: .seconds(25)) {
                 $0.session?.pane(pane)?.agentStatus == expected
                     && $0.session?.agent(onPane: pane)?.status == expected
             }
             print("report \(state) took \(ContinuousClock.now - start)")
+        }
+
+        let workspace = try #require(outcome.workspace)
+        let created = try await scenario.runtime.perform(.createTab(workspace, label: "behind"))
+        let (behindTab, behind) = (try #require(created.tab), try #require(created.pane))
+        #expect(await scenario.snapshot.session?.tab(behindTab)?.isFocused == false, "created without focus")
+        try await run(["pane", "run", behind.rawValue, "sleep 600"])
+        try await Task.sleep(for: .seconds(1))
+        try await report(behind, "working")
+        try await scenario.until("the agent behind to work", within: .seconds(25)) {
+            $0.session?.pane(behind)?.agentStatus == .working
+        }
+        try await report(behind, "idle")
+        try await scenario.until("an unseen finish to be done", within: .seconds(25)) {
+            $0.session?.pane(behind)?.agentStatus == .done && $0.session?.workspace(workspace)?.agentStatus == .done
+        }
+        try await scenario.runtime.perform(.markTabSeen(behindTab))
+        try await scenario.until("a seen one to be idle", within: .seconds(25)) {
+            $0.session?.pane(behind)?.agentStatus == .idle && $0.session?.workspace(workspace)?.agentStatus != .done
         }
         await scenario.runtime.stop()
         await scenario.outside.close()

@@ -12,6 +12,8 @@ public enum WorkspaceOperation: Hashable, Sendable {
     case renameTab(TabID, label: String)
     case moveTab(TabID, toIndex: Int)
     case closeTab(TabID)
+    /// Tells herdr the tab was seen, see `HerdrRequest.focusTab`.
+    case markTabSeen(TabID)
     case splitPane(PaneID, SplitDirection)
     case closePane(PaneID)
     case renamePane(PaneID, label: String?)
@@ -45,6 +47,9 @@ extension WorkspaceOperation {
         case .splitPane(let pane, let direction):
             let created = try await client.splitPane(pane, direction: direction)
             return WorkspaceOperationOutcome(workspace: created.workspaceID, tab: created.tabID, pane: created.id)
+        case .markTabSeen(let id):
+            try await client.focusTab(id)
+            return WorkspaceOperationOutcome()
         default:
             try await runWithoutOutcome(on: client)
             return WorkspaceOperationOutcome()
@@ -62,7 +67,7 @@ extension WorkspaceOperation {
         case .closePane(let id): try await client.closePane(id)
         case .renamePane(let id, let label): try await client.renamePane(id, label: label)
         case .swapPanes(let source, let target): try await client.swapPanes(source, with: target)
-        case .createWorkspace, .createTab, .splitPane: return
+        case .createWorkspace, .createTab, .splitPane, .markTabSeen: return
         }
     }
 }

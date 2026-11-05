@@ -53,6 +53,9 @@ public struct AppRootView: View {
             graph.scene(sceneID, changedTo: phase)
         }
         .onDisappear { graph.scene(sceneID, changedTo: nil) }
+        .onChange(of: showsSettings || (isCompact && isFilesOpen), initial: true) { _, covered in
+            graph.scene(sceneID, covered: covered)
+        }
         // A route that lives elsewhere now, set directly: files go to the panel, hosts and keys to Settings.
         .onChange(of: graph.selection.route) { old, route in
             guard let route, route.livesElsewhere else { return }

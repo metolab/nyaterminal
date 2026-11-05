@@ -606,7 +606,17 @@ just created looked like a route to something gone, and fell back.
 ### `FeatureWorkspace`
 
 **Selecting is local.** Nothing the user looks at is sent to the server, and creates pass `focus: false`, so that a person at a
-herdr TUI on that server does not see focus jump. So `workspace.focus`, `tab.focus` and `pane.focus` are not used.
+herdr TUI on that server does not see focus jump. So `workspace.focus` and `pane.focus` are not used, and `tab.focus` only as follows.
+
+**Except what was seen.** herdr shows an agent that finished in a tab no TUI had active as `done` until a TUI goes to that tab
+(`switch_tab` sets `seen` on each of its panes), and a workspace with one is `done` too. Nothing here could clear it: the owner's
+infra-maintain stayed `done` however long it was looked at. So a tab with a `done` pane, shown while some window is in front with no
+sheet over its detail (`SceneActivity.anyDetailInFront`, and no name entry or switcher), is sent `tab.focus`
+(`WorkspaceOperation.markTabSeen`) once for each finish: each pane is remembered until it is not `done`, so a second pane that
+finishes before the first one's answer is told too. A TUI on that server follows to the tab: the price, chosen by the owner on
+2026-11-05. herdr has no call that marks seen without moving, and no way to ask whether a TUI is attached. A failure shows nothing,
+as the person did nothing, and is tried on a change after `seenRetryDelay`, 10 seconds, not on every snapshot.
+`agentReportsArriveByEvent` checks `done` and its clearing on a real server.
 
 **The route alone picks the detail.** `AppRoute` gained `.machine`, `.workspace` and `.pane`, with links. An earlier version used
 `NavigationStack(path:)`, whose binding wrote an empty path back during a sheet's dismissal, and dropped the selection. On a phone
