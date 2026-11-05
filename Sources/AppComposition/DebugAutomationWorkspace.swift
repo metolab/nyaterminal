@@ -253,7 +253,12 @@ extension AutomationRun {
         try await shoot("mac-26-close-confirm")
         let target = try unwrap(graph.workspace.pendingClose, "what to close")
         await graph.workspace.confirmClose(target)
-        try require(machine(id)?.session?.panes(in: tab.id).count == 2, "the pane closed")
+        let left = machine(id)?.session?.panes(in: tab.id).count
+        let tabs = (machine(id)?.session?.tabs(in: workspace) ?? []).map(\.label)
+        let active = machine(id)?.session?.workspace(workspace)?.activeTabID
+        let shown = graph.workspace.position?.tab?.label ?? "none"
+        try require(left == 2, "the pane closed (\(left.map(String.init) ?? "no") left in \(tab.label), tabs \(tabs),"
+            + " herdr's active \(active?.rawValue ?? "none"), shown \(shown))")
         graph.selection.route = .machine(id)
         await graph.workspace.moveWorkspace(workspace, by: 1, on: id)
         await graph.workspace.moveWorkspace(workspace, by: -1, on: id)

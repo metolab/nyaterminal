@@ -14,6 +14,9 @@ public enum WorkspaceOperation: Hashable, Sendable {
     case closeTab(TabID)
     /// Tells herdr the tab was seen, see `HerdrRequest.focusTab`.
     case markTabSeen(TabID)
+    /// Makes it herdr's active tab, and its workspace herdr's active one, as a person choosing it here did: so that every device
+    /// opens the workspace on it. A TUI on that server follows.
+    case focusTab(TabID)
     case splitPane(PaneID, SplitDirection)
     case closePane(PaneID)
     case renamePane(PaneID, label: String?)
@@ -47,7 +50,7 @@ extension WorkspaceOperation {
         case .splitPane(let pane, let direction):
             let created = try await client.splitPane(pane, direction: direction)
             return WorkspaceOperationOutcome(workspace: created.workspaceID, tab: created.tabID, pane: created.id)
-        case .markTabSeen(let id):
+        case .markTabSeen(let id), .focusTab(let id):
             try await client.focusTab(id)
             return WorkspaceOperationOutcome()
         default:
@@ -67,7 +70,7 @@ extension WorkspaceOperation {
         case .closePane(let id): try await client.closePane(id)
         case .renamePane(let id, let label): try await client.renamePane(id, label: label)
         case .swapPanes(let source, let target): try await client.swapPanes(source, with: target)
-        case .createWorkspace, .createTab, .splitPane, .markTabSeen: return
+        case .createWorkspace, .createTab, .splitPane, .markTabSeen, .focusTab: return
         }
     }
 }

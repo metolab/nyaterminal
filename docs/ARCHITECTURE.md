@@ -605,8 +605,15 @@ just created looked like a route to something gone, and fell back.
 
 ### `FeatureWorkspace`
 
-**Selecting is local.** Nothing the user looks at is sent to the server, and creates pass `focus: false`, so that a person at a
-herdr TUI on that server does not see focus jump. So `workspace.focus` and `pane.focus` are not used, and `tab.focus` only as follows.
+**Selecting is local, but for tabs.** Workspaces and panes chosen here are not sent to the server, and creates pass `focus: false`,
+so `workspace.focus` and `pane.focus` are not used. A tab chosen here is: `WorkspaceModel.show(tab:in:on:)` sends `tab.focus`
+(`WorkspaceOperation.focusTab`) when the shown tab changes, so that every device opens a workspace on the same tab. herdr's
+`tab.focus` makes the tab's workspace its active one too, so a TUI on that server follows to both: the owner's choice on 2026-11-05,
+after a workspace never opened here, or one whose shown tab was closed, kept opening on herdr's active tab, usually the last made.
+The choice is kept here (`selectedTabs`) until a snapshot has it as the workspace's `active_tab_id`, then herdr's is followed, so
+a switch on another device or in a TUI shows here. The sends go one after another (`tabFocus`), and a failure shows nothing. A
+shown tab that goes gives way to its neighbour, the one after it, else the one before, and that is sent too
+(`keepNeighbourTabs`).
 
 **Except what was seen.** herdr shows an agent that finished in a tab no TUI had active as `done` until a TUI goes to that tab
 (`switch_tab` sets `seen` on each of its panes), and a workspace with one is `done` too. Nothing here could clear it: the owner's

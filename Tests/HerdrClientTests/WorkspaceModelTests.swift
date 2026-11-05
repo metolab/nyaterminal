@@ -1,5 +1,5 @@
 import Domain
-import FeatureWorkspace
+@testable import FeatureWorkspace
 import Fleet
 import Foundation
 import HerdrClient
@@ -36,8 +36,13 @@ private actor StubFleet: FleetControlling {
     func retry(_ machine: MachineID) { retried.append(machine) }
     func retryBackingOff() {}
 
-    func perform(_ operation: WorkspaceOperation, on machine: MachineID) throws -> WorkspaceOperationOutcome {
+    /// How long a `focusTab` takes to answer, for answers that come while others are on their way.
+    var focusDelay: Duration?
+    func set(focusDelay: Duration?) { self.focusDelay = focusDelay }
+
+    func perform(_ operation: WorkspaceOperation, on machine: MachineID) async throws -> WorkspaceOperationOutcome {
         operations.append((operation, machine))
+        if case .focusTab = operation, let focusDelay { try await Task.sleep(for: focusDelay) }
         if let nextError { throw nextError }
         return nextOutcome
     }
@@ -139,6 +144,9 @@ private struct Harness {
 
 extension StubFleet {
     fileprivate var hasSubscriber: Bool { continuation != nil }
+    fileprivate var focuses: [TabID] {
+        operations.map(\.0).compactMap { if case .focusTab(let id) = $0 { id } else { nil } }
+    }
     fileprivate var marks: [WorkspaceOperation] {
         operations.map(\.0).filter { if case .markTabSeen = $0 { true } else { false } }
     }
@@ -166,15 +174,90 @@ extension StubFleet {
         #expect(harness.model.position?.tab?.id == t2, "and it stays chosen")
     }
 
-    @Test func selectionIsLocalAndSendsNothing() async throws {
+    /// The owner's choice on 2026-11-05: a tab chosen here is herdr's active tab, so that every device opens the workspace on it.
+    /// Panes and workspaces stay local.
+    @Test func choosingATabTellsHerdrAndNothingElseDoes() async throws {
         let harness = Harness()
         try await harness.receive(machine())
-        let tab = WorkspaceTab(id: t2, workspaceID: w1, label: "b")
-        harness.model.select(tab: tab, on: machineID)
+        harness.selection.route = .workspace(machineID, w1)
+        harness.model.select(tab: WorkspaceTab(id: t2, workspaceID: w1, label: "b"), on: machineID)
+        harness.model.select(tab: WorkspaceTab(id: t2, workspaceID: w1, label: "b"), on: machineID)
         harness.model.selectPane(offset: 1)
         harness.model.selectTab(offset: 1)
         harness.model.selectWorkspace(offset: 1)
-        #expect(await harness.fleet.operations.isEmpty, "looking around must not move a TUI's focus")
+        try await eventually("both choices sent") { await harness.fleet.focuses.count == 2 }
+        #expect(await harness.fleet.focuses == [t2, t1], "each change of tab once, in order, back to herdr's old one too")
+    }
+
+    /// Once herdr has the tab chosen here as its active one, herdr's is followed: a switch on another device shows here.
+    @Test func aConfirmedChoiceFollowsHerdrAfter() async throws {
+        func active(_ tab: TabID) -> SessionSnapshot {
+            var value = session()
+            value.workspaces[0].activeTabID = tab
+            return value
+        }
+        let harness = Harness()
+        try await harness.receive(machine())
+        harness.selection.route = .workspace(machineID, w1)
+        harness.model.select(tab: WorkspaceTab(id: t2, workspaceID: w1, label: "b"), on: machineID)
+        try await harness.receive(machine(session: active(t1)))
+        #expect(harness.model.position?.tab?.id == t2, "a snapshot from before herdr had it does not take the choice away")
+        try await harness.receive(machine(session: active(t2)))
+        try await harness.receive(machine(session: active(t1)))
+        #expect(harness.model.position?.tab?.id == t1, "after herdr had it, a switch elsewhere shows here")
+    }
+
+    /// The workspace scenario chose a new tab, the old one and the new one again, quickly: the answer to the first said herdr had
+    /// the new one, that was taken as the last choice done, and the answer to the second then showed the old one.
+    @Test func answersToEarlierChoicesDoNotUndoTheLast() async throws {
+        func active(_ tab: TabID) -> SessionSnapshot {
+            var value = session()
+            value.workspaces[0].activeTabID = tab
+            return value
+        }
+        let harness = Harness()
+        try await harness.receive(machine())
+        await harness.fleet.set(focusDelay: .milliseconds(300))
+        harness.selection.route = .workspace(machineID, w1)
+        for id in [t2, t1, t2] {
+            harness.model.select(tab: WorkspaceTab(id: id, workspaceID: w1, label: ""), on: machineID)
+        }
+        try await harness.receive(machine(session: active(t2)))
+        try await harness.receive(machine(session: active(t1)))
+        #expect(harness.model.position?.tab?.id == t2, "the last choice stands while herdr has not had it")
+        try await eventually("all three answered") { @MainActor in harness.model.tabFocusesOnTheirWay == 0 }
+        #expect(await harness.fleet.focuses == [t2, t1, t2])
+        try await harness.receive(machine(session: active(t2)))
+        try await harness.receive(machine(session: active(t1)))
+        #expect(harness.model.position?.tab?.id == t1, "once all are answered, herdr's is followed")
+    }
+
+    /// Closing the tab on show went to herdr's active tab, the last one made, rather than the one beside it.
+    @Test func aClosedTabGivesWayToItsNeighbour() async throws {
+        let t3 = TabID("w1:t3")
+        func three(without gone: Set<TabID> = []) -> SessionSnapshot {
+            var value = session()
+            value.workspaces[0].activeTabID = t3
+            value.tabs.insert(WorkspaceTab(id: t3, workspaceID: w1, label: "c"), at: 2)
+            value.tabs.removeAll { gone.contains($0.id) }
+            return value
+        }
+        let harness = Harness()
+        try await harness.receive(machine(session: three()))
+        harness.selection.route = .workspace(machineID, w1)
+        harness.model.select(tab: WorkspaceTab(id: t1, workspaceID: w1, label: "a"), on: machineID)
+
+        let down = BackoffInfo(failure: .network("x"), attempt: 1, retryAt: Date())
+        try await harness.receive(machine(.backoff(down), session: three(without: [t1])))
+        try await harness.receive(machine(session: three()))
+        #expect(harness.model.position?.tab?.id == t1, "a snapshot from a machine that is down proves nothing gone")
+
+        try await harness.receive(machine(session: three(without: [t1])))
+        #expect(harness.model.position?.tab?.id == t2, "the one after it, not the server's active one")
+
+        harness.model.select(tab: WorkspaceTab(id: t3, workspaceID: w1, label: "c"), on: machineID)
+        try await harness.receive(machine(session: three(without: [t1, t3])))
+        #expect(harness.model.position?.tab?.id == t2, "the last one gives way to the one before it")
     }
 
     /// The owner's infra-maintain: `done` in a tab that was not the active one, and looking at it here never cleared it.

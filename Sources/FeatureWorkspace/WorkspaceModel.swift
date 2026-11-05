@@ -45,9 +45,10 @@ public struct WorkspaceAlert: Hashable, Identifiable, Sendable {
 
 /// Machine, workspace, tab, pane: the fleet as seen in one window, and what can be done to it.
 ///
-/// Looking around is local. Selecting something never tells the server, since a person at a herdr TUI on
-/// that server should not see their focus jump because of it. The one exception is a tab shown in a window in front with a `done`
-/// pane in it: herdr is told it was seen (`markTabSeen`), or the workspace would stay `done` for as long as no herdr TUI went there.
+/// Looking around is local, but for tabs: choosing a tab makes it herdr's active one (`show(tab:in:on:)`), so that every device
+/// opens a workspace on the same tab, and a TUI on that server follows, the owner's choice of 2026-11-05. Workspaces and panes
+/// chosen here tell the server nothing. A tab shown in a window in front with a `done` pane in it is also told it was seen
+/// (`markTabSeen`), or the workspace would stay `done` for as long as no herdr TUI went there.
 @MainActor
 @Observable
 public final class WorkspaceModel {
@@ -70,7 +71,13 @@ public final class WorkspaceModel {
 
     @ObservationIgnored let dependencies: WorkspaceDependencies
     @ObservationIgnored private var follower: Task<Void, Never>?
-    private var selectedTabs: [WorkspaceReference: TabID] = [:]
+    /// A tab chosen here that herdr has not yet said is its active one. Once it has, herdr's is followed, so that a tab chosen on
+    /// another device or in a TUI shows here too.
+    var selectedTabs: [WorkspaceReference: TabID] = [:]
+    /// The last `focusTab` sent, so that the next waits for it: two choices in a row must reach herdr in order. While any is on
+    /// its way, a snapshot's active tab may be from before the last, so no choice is taken as confirmed.
+    @ObservationIgnored var tabFocus: Task<Void, Never>?
+    @ObservationIgnored var tabFocusesOnTheirWay = 0
     private var selectedPanes: [TabID: PaneID] = [:]
     /// Some window is in front with nothing over its detail, set by the app. What is shown counts as seen only then.
     public var isLookedAt = false
@@ -109,6 +116,8 @@ public final class WorkspaceModel {
         guard snapshot.generation >= fleet.generation else { return }
         let previous = fleet
         fleet = snapshot
+        keepNeighbourTabs(previous: previous)
+        forgetConfirmedTabs()
         settleRoute(previous: previous)
     }
 
@@ -199,20 +208,20 @@ public final class WorkspaceModel {
     /// Attach navigation: goes to the pane, whichever workspace and tab it is in.
     public func open(pane: PaneID, on machine: MachineID) {
         if let session = fleet.machine(machine)?.session, let target = session.pane(pane) {
-            selectedTabs[WorkspaceReference(machine: machine, workspace: target.workspaceID)] = target.tabID
+            show(tab: target.tabID, in: target.workspaceID, on: machine)
             selectedPanes[target.tabID] = pane
         }
         selection.route = .pane(machine, pane)
     }
 
     public func select(tab: WorkspaceTab, on machine: MachineID) {
-        selectedTabs[WorkspaceReference(machine: machine, workspace: tab.workspaceID)] = tab.id
+        show(tab: tab.id, in: tab.workspaceID, on: machine)
         selection.route = .workspace(machine, tab.workspaceID)
     }
 
     /// Stays on the workspace, so that the sidebar's row stays lit.
     public func select(pane: Pane, on machine: MachineID) {
-        selectedTabs[WorkspaceReference(machine: machine, workspace: pane.workspaceID)] = pane.tabID
+        show(tab: pane.tabID, in: pane.workspaceID, on: machine)
         selectedPanes[pane.tabID] = pane.id
         selection.route = .workspace(machine, pane.workspaceID)
     }
@@ -300,7 +309,7 @@ public final class WorkspaceModel {
 
     func didCreate(_ outcome: WorkspaceOperationOutcome, on machine: MachineID) {
         guard let workspace = outcome.workspace else { return }
-        if let tab = outcome.tab { selectedTabs[WorkspaceReference(machine: machine, workspace: workspace)] = tab }
+        if let tab = outcome.tab { show(tab: tab, in: workspace, on: machine) }
         if let tab = outcome.tab, let pane = outcome.pane { selectedPanes[tab] = pane }
         selection.route = .workspace(machine, workspace)
     }
