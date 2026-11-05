@@ -39,6 +39,9 @@ public protocol AutomationSurface {
     /// every event to the view the press found, as AppKit sends a drag to the view it began in.
     /// `midway` is run before letting go.
     func drag(from: CGPoint, to: CGPoint, inWindow window: Int, midway: @MainActor () async -> Void) async
+    /// The pointer moved from `previous` (nil: from outside) to `point` of the window numbered `window`, with no button down, for
+    /// what shows under the pointer.
+    func hover(from previous: CGPoint?, to point: CGPoint, inWindow window: Int)
     /// What is above the main window's terminals. `nil` with no terminal.
     func chromeAboveTerminals() -> AutomationChrome?
     /// Makes the app active with its window key, as a person working in it has it. False if macOS would not, as when a person is using
@@ -52,13 +55,19 @@ public struct AutomationChrome: Sendable {
     public let gap: Double
     public let hasToolbar: Bool
     public let trafficLights: Bool
+    /// Whether the title bar draws nothing behind its controls, for what is under it to show.
+    public let titlebarIsClear: Bool
     public let windowWidth: Double
     public let windowHeight: Double
 
-    public init(gap: Double, hasToolbar: Bool, trafficLights: Bool, windowWidth: Double, windowHeight: Double) {
+    public init(
+        gap: Double, hasToolbar: Bool, trafficLights: Bool, titlebarIsClear: Bool,
+        windowWidth: Double, windowHeight: Double
+    ) {
         self.gap = gap
         self.hasToolbar = hasToolbar
         self.trafficLights = trafficLights
+        self.titlebarIsClear = titlebarIsClear
         self.windowWidth = windowWidth
         self.windowHeight = windowHeight
     }
@@ -66,7 +75,7 @@ public struct AutomationChrome: Sendable {
 
 /// The keys whose encoding the scenarios check. Debug builds only.
 public enum AutomationKey: Sendable {
-    case leftOptionB, functionFive, arrowUp, controlA, controlC, commandD
+    case leftOptionB, functionFive, arrowUp, controlA, controlC, commandD, commandW
 }
 
 /// A pane's grid, for placing a pointer on a cell. Debug builds only.

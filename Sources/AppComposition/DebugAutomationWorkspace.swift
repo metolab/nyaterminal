@@ -17,6 +17,7 @@ extension AutomationRun {
         try await startServerAndConnect(main)
         try await otherMachinesAreIndependent(others)
         let workspace = try await createAndName(on: main.id)
+        try await tabsKeepTheirWidthAcrossWorkspaces(on: main.id, back: workspace, elsewhere: others.second.id)
         try await splitAndNavigate(on: main.id, workspace: workspace)
         try await reorderAndClose(on: main.id, workspace: workspace)
         try await agentRowAttaches(on: main.id)
@@ -207,7 +208,7 @@ extension AutomationRun {
         try await sidebarRowsAreCompact()
         try await machinesMoveInTheSidebar()
         try await workspacesMoveInTheSidebar(on: id)
-        try await oneLowHeaderAboveTheTerminal()
+        try await oneTabHasNoLine()
         try await press("Rename Tab…")
         try await wait("the rename sheet") { self.graph.workspace.nameEntry != nil }
         graph.workspace.nameEntry?.text = "main"
@@ -218,6 +219,7 @@ extension AutomationRun {
         graph.workspace.nameEntry?.text = "second tab"
         await graph.workspace.nameEntry?.confirm()
         try require(graph.workspace.position?.tab?.label == "second tab", "the new tab is selected")
+        try await twoTabsHaveALine()
         return workspace.id
     }
 

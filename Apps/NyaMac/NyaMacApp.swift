@@ -16,6 +16,11 @@ enum L10n {
 final class MenuState: ObservableObject {
     @Published var hasSelectedHost = false
     @Published var hasSelectedKey = false
+    /// Whether the main window is in front, for what ⌘W closes: a tab in it, or else the window in front.
+    @Published var mainWindowIsKey = true
+    @Published var canCloseTab = false
+    /// The main window, as `MainWindowReader` finds it.
+    weak var mainWindow: NSWindow?
 }
 
 @main
@@ -39,6 +44,7 @@ struct NyaMacApp: App {
                     .keyboardShortcut("s", modifiers: [.control, .command])
             }
             SettingsCommand()
+            CloseCommands(model: graph.workspace, state: menuState)
             NyaCommands(actions: graph.commands, state: menuState)
             WorkspaceMenus(model: graph.workspace, state: graph.workspaceMenuState)
             TerminalMenus(hub: graph.terminals)
@@ -77,6 +83,8 @@ struct MainWindow: View {
             .frame(minWidth: 760, minHeight: 480)
             .onChange(of: graph.commands.hasSelectedHost, initial: true) { menuState.hasSelectedHost = $1 }
             .onChange(of: graph.commands.hasSelectedKey, initial: true) { menuState.hasSelectedKey = $1 }
+            .onChange(of: graph.workspace.canActOnWorkspace, initial: true) { menuState.canCloseTab = $1 }
+            .background(MainWindowReader(state: menuState))
             // Hosts and keys are kept in Settings, which is a window of its own here.
             .onChange(of: graph.settingsRequests) { openWindow(id: SettingsWindow.id) }
             // CloudKit's pushes tell the sync engine that another device changed something. It handles them itself.
@@ -86,6 +94,82 @@ struct MainWindow: View {
             .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
                 graph.connectivityMayHaveChanged()
             }
+    }
+}
+
+/// File › Close Tab (⌘W), in place of the system's Close: in the main window ⌘W closes the current tab, as a terminal's and a
+/// browser's do, rather than the window and with it the app's whole view. In any other window, such as Settings, it closes that
+/// window. Close Window (⇧⌘W) closes whichever window is in front.
+struct CloseCommands: Commands {
+    let model: WorkspaceModel
+    @ObservedObject var state: MenuState
+
+    var body: some Commands {
+        CommandGroup(replacing: .saveItem) {
+            if state.mainWindowIsKey {
+                Button(L10n.text("menu.closeTab")) { closeTabOrWindow() }
+                    .keyboardShortcut("w")
+                    .disabled(!state.canCloseTab)
+            } else {
+                Button(L10n.text("menu.close")) { closeTabOrWindow() }
+                    .keyboardShortcut("w")
+            }
+            Button(L10n.text("menu.closeWindow")) { NSApp.keyWindow?.performClose(nil) }
+                .keyboardShortcut("w", modifiers: [.command, .shift])
+        }
+    }
+
+    private func closeTabOrWindow() {
+        let key = NSApp.keyWindow
+        // With nothing key, as in a scripted run in the background, the main window is the one meant.
+        if key == nil || key === state.mainWindow {
+            model.closeCurrentTab()
+        } else if key?.sheetParent == nil {
+            key?.performClose(nil)
+        }
+    }
+}
+
+/// Finds the window the main view is in, and follows whether it is key.
+private struct MainWindowReader: NSViewRepresentable {
+    let state: MenuState
+
+    func makeNSView(context: Context) -> NSView { Reader(state: state) }
+    func updateNSView(_ view: NSView, context: Context) {}
+
+    private final class Reader: NSView {
+        let state: MenuState
+        private var observers: [NSObjectProtocol] = []
+
+        init(state: MenuState) {
+            self.state = state
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            observers.forEach(NotificationCenter.default.removeObserver)
+            observers = []
+            guard let window else { return }
+            state.mainWindow = window
+            // Any window's turn as key: the main window's sheet takes it from the main window, and leaves ⌘W with the tab.
+            let center = NotificationCenter.default
+            for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+                observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.follow() }
+                })
+            }
+            follow()
+        }
+
+        private func follow() {
+            guard let window else { return }
+            let key = NSApp.keyWindow
+            let isKey = key == nil || key === window || key?.sheetParent === window
+            if state.mainWindowIsKey != isKey { state.mainWindowIsKey = isKey }
+        }
     }
 }
 

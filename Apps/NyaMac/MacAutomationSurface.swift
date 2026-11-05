@@ -88,6 +88,15 @@ struct MacAutomationSurface: AutomationSurface {
         walk(root)
         guard let highest = tops.max() else { return nil }
         let gap = window.frame.height - highest
+        // A clear title bar: AppKit's own background in it hidden, and none of SwiftUI's (`toolbarBackground`) put in its place.
+        let titlebar = root.subviews.first { String(describing: type(of: $0)).contains("TitlebarContainer") }
+        func paints(_ view: NSView) -> Bool {
+            guard !view.isHidden else { return false }
+            let kind = String(describing: type(of: view))
+            if kind.contains("TitlebarBackground") || kind.contains("BarBackground") { return true }
+            return view.subviews.contains(where: paints)
+        }
+        let clear = titlebar.map { !paints($0) } ?? false
         // The traffic lights are in the title bar's view, which hiding the window's toolbar made transparent, buttons and all.
         let close = window.standardWindowButton(.closeButton)
         var shown = close.map { !$0.isHidden && $0.alphaValue > 0 } ?? false
@@ -98,6 +107,7 @@ struct MacAutomationSurface: AutomationSurface {
         }
         return AutomationChrome(
             gap: Double(gap), hasToolbar: window.toolbar?.isVisible ?? false, trafficLights: shown,
+            titlebarIsClear: clear,
             windowWidth: Double(window.frame.width), windowHeight: Double(window.frame.height)
         )
     }

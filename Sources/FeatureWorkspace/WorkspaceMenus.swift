@@ -1,3 +1,4 @@
+import DesignSystem
 import Domain
 import SwiftUI
 
@@ -72,9 +73,12 @@ public struct WorkspaceMenus: Commands {
         Button(L10n.text("menu.renameWorkspace")) { model.renameCurrentWorkspace() }
             .keyboardShortcut("r", modifiers: [.command, .shift])
             .disabled(!state.canActOnWorkspace)
-        Button(L10n.text("menu.closeTab")) { model.closeCurrentTab() }
-            .keyboardShortcut("w", modifiers: [.command, .option])
-            .disabled(!state.canActOnWorkspace)
+        // A Mac has it in its File menu, as ⌘W, in place of the system's Close: see the app's `CloseCommands`.
+        if !PlatformTraits.isMac {
+            Button(L10n.text("menu.closeTab")) { model.closeCurrentTab() }
+                .keyboardShortcut("w", modifiers: [.command, .option])
+                .disabled(!state.canActOnWorkspace)
+        }
         Button(L10n.text("menu.closeWorkspace")) { model.closeCurrentWorkspace() }
             .disabled(!state.canActOnWorkspace)
     }

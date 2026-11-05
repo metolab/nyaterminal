@@ -17,9 +17,14 @@ struct WorkspaceHeaderToolbar: ToolbarContent {
     let tabsWidth: CGFloat
     /// Room before the tabs, so that they start where the terminals do, past the sidebar's edge.
     let leadingRoom: CGFloat
+    /// Whether there is a line of tabs at all. A workspace with one tab, or none, has no line: its terminal goes up to the window's
+    /// top, with Files and More floating over it, and New Tab is in More.
+    let showsTabs: Bool
 
     var body: some ToolbarContent {
-        ToolbarItem(placement: .navigation) { tabs }
+        if showsTabs {
+            ToolbarItem(placement: .navigation) { tabs }
+        }
         ToolbarItem(placement: .primaryAction) { actions }
     }
 
@@ -73,12 +78,15 @@ struct FlatWorkspaceHeaderToolbar: ToolbarContent {
     let header: WorkspaceHeaderToolbar
 
     var body: some ToolbarContent {
-        ToolbarItem(placement: .navigation) { header.tabs }
-            .sharedBackgroundVisibility(.hidden)
+        if header.showsTabs {
+            ToolbarItem(placement: .navigation) { header.tabs }
+                .sharedBackgroundVisibility(.hidden)
+        }
         // The toolbar puts items side by side from the start: this pushes Files and More to the end of the line, whatever the tabs take.
         ToolbarSpacer(.flexible)
+        // Over a terminal's text, with no line under them, the buttons keep the system's glass, to be seen.
         ToolbarItem(placement: .primaryAction) { header.actions }
-            .sharedBackgroundVisibility(.hidden)
+            .sharedBackgroundVisibility(header.showsTabs ? .hidden : .automatic)
     }
 }
 
@@ -110,9 +118,12 @@ struct HeaderTabs: View {
     var body: some View {
         HStack(spacing: Spacing.xSmall) {
             ForEach(tabs) { tab in
-                HeaderTab(title: model.title(of: tab, on: machine), isCurrent: tab.id == current?.id, width: tabWidth) {
-                    model.select(tab: tab, on: machine.machine)
-                }
+                HeaderTab(
+                    title: model.title(of: tab, on: machine), isCurrent: tab.id == current?.id, width: tabWidth,
+                    canClose: machine.acceptsCommands,
+                    select: { model.select(tab: tab, on: machine.machine) },
+                    close: { model.requestClose(.tab(tab, on: model.latest(machine))) }
+                )
                 .contextMenu { TabMenuItems(tab: tab, machine: machine, model: model) }
                 .nyaRecordsFrame(tab.id == current?.id ? "tab.current" : "tab.other")
                 .accessibilityIdentifier("tab.\(tab.label)")
@@ -131,11 +142,14 @@ struct HeaderTabs: View {
 
 }
 
+/// A tab: its name, and under the pointer a tile and the button that closes it, at its start as Safari's and iTerm2's have it.
 private struct HeaderTab: View {
     let title: String
     let isCurrent: Bool
     let width: CGFloat
+    let canClose: Bool
     let select: () -> Void
+    let close: () -> Void
     @State private var isHovering = false
 
     var body: some View {
@@ -145,7 +159,8 @@ private struct HeaderTab: View {
                 .foregroundStyle(isCurrent ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .padding(.horizontal, Spacing.medium + 2)
+                // Room for the close button at either side, so that the name stays centred and never runs under it.
+                .padding(.horizontal, Self.closeRoom)
                 .frame(width: width, height: 24)
                 .background {
                     RoundedRectangle(cornerRadius: Radius.small + 2, style: .continuous)
@@ -154,7 +169,54 @@ private struct HeaderTab: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .overlay(alignment: .leading) {
+            if isHovering && canClose { closeButton }
+        }
         .onHover { isHovering = $0 }
         .accessibilityAddTraits(isCurrent ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction(named: Text(verbatim: L10n.text("action.closeTab"))) { if canClose { close() } }
+    }
+
+    private var closeButton: some View {
+        Button(action: close) {
+            Image(systemName: "xmark")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(.secondary)
+                .frame(width: 16, height: 16)
+                .background(Circle().fill(Color.primary.opacity(0.08)))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, 4)
+        .help(L10n.text("action.closeTab"))
+        .accessibilityLabel(Text(verbatim: L10n.text("action.closeTab")))
+        .nyaRecordsFrame(isCurrent ? "tab.current.close" : "tab.other.close")
+        .accessibilityIdentifier("tab.closeButton")
+    }
+
+    private static let closeRoom: CGFloat = 22
+}
+
+/// How far a Mac's tabs spread, kept for the whole window rather than by each workspace's view: one made anew, on going to another
+/// workspace or machine, started from nothing, and its tabs were squeezed for a moment before they spread out again.
+@MainActor @Observable
+final class HeaderTabsRoom {
+    private(set) var width: CGFloat = 80
+    @ObservationIgnored private var growing: Task<Void, Never>?
+
+    /// Narrower at once, wider only once the window has settled. A toolbar whose items ask for more room than it has moves one into its
+    /// overflow and was slow to bring it back: showing the sidebar takes room from the line before the column is narrower, and the tabs
+    /// went missing for a few presses.
+    func settle(_ room: CGFloat) {
+        growing?.cancel()
+        if room <= width {
+            width = room
+            return
+        }
+        growing = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            self.width = room
+        }
     }
 }

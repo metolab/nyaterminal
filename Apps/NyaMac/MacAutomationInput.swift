@@ -46,6 +46,8 @@ extension MacAutomationSurface {
             post(characters: "\u{3}", ignoringModifiers: "c", keyCode: 8, flags: [.control])
         case .commandD:
             post(characters: "d", keyCode: 2, flags: [.command])
+        case .commandW:
+            post(characters: "w", keyCode: 13, flags: [.command])
         }
     }
 

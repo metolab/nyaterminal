@@ -68,11 +68,12 @@ public extension View {
         #endif
     }
 
-    /// A Mac's window toolbar in the terminal's colour, as one line with what is under it.
-    func nyaTerminalToolbarBackground() -> some View {
+    /// A Mac's window toolbar in the terminal's colour, as one line with what is under it, or with `shown` false clear, for what is
+    /// under it to go up to the window's top.
+    func nyaTerminalToolbarBackground(shown: Bool = true) -> some View {
         #if os(macOS)
         self.toolbarBackground(Palette.terminalBackground, for: .windowToolbar)
-            .toolbarBackground(.visible, for: .windowToolbar)
+            .toolbarBackground(shown ? .visible : .hidden, for: .windowToolbar)
         #else
         self
         #endif

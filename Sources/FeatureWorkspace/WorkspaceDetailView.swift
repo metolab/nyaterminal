@@ -11,6 +11,8 @@ public struct WorkspaceDetailRoot: View {
     private let model: WorkspaceModel
     private let surface: PaneSurfaceBuilder
     private let machine: MachineID
+    /// Here, above the views made anew for each workspace and machine, so that the tabs keep their width from one to the next.
+    @State private var headerRoom = HeaderTabsRoom()
 
     public init(model: WorkspaceModel, machine: MachineID, surface: PaneSurfaceBuilder) {
         self.model = model
@@ -62,7 +64,10 @@ public struct WorkspaceDetailRoot: View {
     }
 
     private func workspace(_ id: WorkspaceID, isCompact: Bool) -> some View {
-        WorkspaceDetailView(machineID: machine, workspaceID: id, isCompact: isCompact, model: model, surface: surface)
+        WorkspaceDetailView(
+            machineID: machine, workspaceID: id, isCompact: isCompact, model: model, surface: surface,
+            headerRoom: headerRoom
+        )
     }
 
     private var gone: some View {
@@ -84,17 +89,17 @@ public struct WorkspaceDetailRoot: View {
 
 /// One workspace: the current tab's panes. On a Mac the tabs, the Files toggle and the More menu are in the compact toolbar beside
 /// the traffic lights (`WorkspaceHeaderToolbar`); on iOS they are in the navigation bar. Nothing is stacked above the terminals but a notice for a machine
-/// that is not well.
+/// that is not well. A Mac's workspace with one tab, or none, has no line of tabs: the terminal goes up to the window's top, under a
+/// clear toolbar whose buttons float over it.
 struct WorkspaceDetailView: View {
     let machineID: MachineID
     let workspaceID: WorkspaceID
     let isCompact: Bool
     let model: WorkspaceModel
     let surface: PaneSurfaceBuilder
+    /// What the tabs in the toolbar spread over.
+    let headerRoom: HeaderTabsRoom
     @Environment(\.nyaSidebarShown) private var sidebarShown
-    /// What the tabs in the toolbar spread over. See `settleTabsWidth`.
-    @State private var tabsWidth: CGFloat = 80
-    @State private var growing: Task<Void, Never>?
     @Environment(\.nyaSidebarWidth) private var sidebarWidth
 
     var body: some View {
@@ -109,8 +114,12 @@ struct WorkspaceDetailView: View {
     private func content(machine: MachineSnapshot, workspace: Workspace) -> some View {
         let tab = model.currentTab(in: workspace, machine: machine)
         let pane = tab.flatMap { model.currentPane(in: $0, machine: machine) }
+        let showsTabs = (machine.session?.tabs(in: workspace.id).count ?? 0) > 1
+        let hasNotice = machine.connection != .online || machine.refreshIsFailing
+        // Up under the clear toolbar, but not with a notice above them, which stays below the buttons.
+        let reachesTop = isMac && !showsTabs && !hasNotice
         return VStack(spacing: 0) {
-            if machine.connection != .online || machine.refreshIsFailing {
+            if hasNotice {
                 MachineStateNotice(machine: machine, model: model).padding(Spacing.medium)
             }
             panes(machine: machine, tab: tab)
@@ -118,7 +127,7 @@ struct WorkspaceDetailView: View {
                 .allowsHitTesting(!machine.isStale)
                 // An iPad's terminals go down to the screen's edge, under the home indicator, as the sidebar's bar does: stopping
                 // above it left a strip of nothing the height of a line. The keyboard still pushes them up.
-                .ignoresSafeArea(.container, edges: .bottom)
+                .ignoresSafeArea(.container, edges: reachesTop ? [.top, .bottom] : .bottom)
         }
         .background {
             // A Mac's header only: iOS has no tabs to spread.
@@ -126,20 +135,23 @@ struct WorkspaceDetailView: View {
         }
         .navigationTitle(workspace.label)
         .nyaChromelessTitle()
-        .modifier(WorkspaceChrome(header: header(machine: machine, workspace: workspace, tab: tab, pane: pane)) {
+        .modifier(WorkspaceChrome(
+            header: header(machine: machine, workspace: workspace, tab: tab, pane: pane, showsTabs: showsTabs)
+        ) {
             toolbar(machine: machine, workspace: workspace, tab: tab)
         })
-        .nyaTerminalToolbarBackground()
+        .nyaTerminalToolbarBackground(shown: !isMac || showsTabs)
     }
 
     /// A Mac's header, or iOS's navigation bar.
     private func header(
-        machine: MachineSnapshot, workspace: Workspace, tab: WorkspaceTab?, pane: Pane?
+        machine: MachineSnapshot, workspace: Workspace, tab: WorkspaceTab?, pane: Pane?, showsTabs: Bool
     ) -> WorkspaceChromeMode {
         guard isMac else { return .navigationBar }
         return .header(WorkspaceHeaderToolbar(
             machine: machine, workspace: workspace, tab: tab, pane: pane, model: model,
-            tabsWidth: tabsWidth, leadingRoom: sidebarShown ? max(0, sidebarWidth - Self.beforeTabs) : 0
+            tabsWidth: headerRoom.width, leadingRoom: sidebarShown ? max(0, sidebarWidth - Self.beforeTabs) : 0,
+            showsTabs: showsTabs
         ))
     }
 
@@ -147,28 +159,12 @@ struct WorkspaceDetailView: View {
     private var tabsRoom: some View {
         GeometryReader { proxy in
             let room = proxy.size.width - Self.reserve(sidebarShown: sidebarShown)
-            Color.clear.onChange(of: room, initial: true) { _, room in settleTabsWidth(max(80, room)) }
+            Color.clear.onChange(of: room, initial: true) { _, room in headerRoom.settle(max(80, room)) }
                 // The sidebar's room in the header comes at once, the column narrows after: the tabs give it up at once.
                 .onChange(of: sidebarShown) { _, shown in
                     guard shown else { return }
-                    settleTabsWidth(max(80, proxy.size.width - sidebarWidth - Self.reserve(sidebarShown: true)))
+                    headerRoom.settle(max(80, proxy.size.width - sidebarWidth - Self.reserve(sidebarShown: true)))
                 }
-        }
-    }
-
-    /// Narrower at once, wider only once the window has settled. A toolbar whose items ask for more room than it has moves one into its
-    /// overflow and was slow to bring it back: showing the sidebar takes room from the line before the column is narrower, and the tabs
-    /// went missing for a few presses.
-    private func settleTabsWidth(_ room: CGFloat) {
-        growing?.cancel()
-        if room <= tabsWidth {
-            tabsWidth = room
-            return
-        }
-        growing = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(350))
-            guard !Task.isCancelled else { return }
-            tabsWidth = room
         }
     }
 

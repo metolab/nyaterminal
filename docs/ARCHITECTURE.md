@@ -623,7 +623,7 @@ Test Connection from ⌘T to ⌥⌘T.
 | ⌘⇧N, ⌘T | New workspace, new tab |
 | ⌘R, ⌘⇧R | Rename tab, rename workspace |
 | ⌘D, ⌘⇧D, ⌘⇧W | Split right, split down, close pane |
-| ⌥⌘W | Close tab |
+| ⌥⌘W (a Mac: ⌘W, in the File menu) | Close tab |
 | ⌃⇧→, ⌃⇧← | Next, previous pane |
 | ⌘⇧], ⌘⇧[ | Next, previous tab |
 | ⌥⌘↓, ⌥⌘↑, ⌘1 to ⌘9 | Next, previous, nth workspace |
@@ -1106,7 +1106,7 @@ asserts the notice on a server without the mouse, run on a real 0.9.1 (`NYA_HERD
 | | Mac | iPad | iPhone |
 | --- | --- | --- | --- |
 | Main window | Sidebar, detail, and the Files panel, the app's own columns (`SidebarSplit`, `TrailingPanel`) | A split view, with the Files panel as an inspector column | A stack: list, then a machine or a workspace's pane |
-| Above a terminal | One toolbar line: the tabs where a title would be, Files, More | The same | The navigation bar: the title's menu chooses the tab and pane, one "…" menu acts |
+| Above a terminal | One toolbar line: the tabs where a title would be, Files, More; with one tab, no line, Files and More floating over the terminal | One toolbar line | The navigation bar: the title's menu chooses the tab and pane, one "…" menu acts |
 | Files | A trailing column that slides in, ⌥⌘F or the folder button | Inspector column, an overlay in portrait | A sheet, medium or large |
 | Hosts and keys | The Settings window (⌘,) | A Settings sheet | A Settings sheet |
 
@@ -1176,7 +1176,20 @@ terminal's colour, the list's own grey turned off.
 **The tabs do not ask the toolbar for more room than it has.** Their width shrinks at once and grows only once the window has settled,
 and gives way the moment the sidebar is shown, whose room in the header comes before the column narrows: asked for too much, the toolbar
 moved the tabs into its overflow, and after a sidebar toggle they were gone until a few more presses. The `workspace` scenario toggles the
-sidebar with its button and checks the tabs are on screen each way.
+sidebar with its button and checks the tabs are on screen each way. The width is kept by `WorkspaceDetailRoot` (`HeaderTabsRoom`), not by
+each workspace's view: one made anew on going to another workspace or machine started at 80 points and waited out the delay to grow, so
+the tabs were squeezed for a moment on every switch. The scenario goes between two workspaces with tabs by their rows and checks the
+tabs' width frame by frame.
+
+**A workspace with one tab has no line of tabs on a Mac.** The toolbar is clear (`nyaTerminalToolbarBackground(shown: false)`) and
+the terminal goes up under it to the window's top (`ignoresSafeArea(.top)`), with the traffic lights, the sidebar's button, and Files
+and More over it, these two on the system's glass to be seen over text. New Tab is in More, and ⌘T. A notice for a machine that is not
+well keeps the panes below the toolbar. The top band of the terminal belongs to the title bar, as the band of a hidden title bar does
+(below): a press there moves the window rather than reaching the terminal.
+
+**Closing a tab on a Mac.** A tab shows its close button at its start under the pointer, and the File menu's ⌘W closes the current tab
+(`CloseCommands`, in place of the system's Close), both through the same confirmation as the More menu's. In any other window, as
+Settings, ⌘W closes that window; ⇧⌘W closes the window in front.
 
 **One line of chrome on a Mac: the compact toolbar, as iTerm2's Minimal theme.** The window's toolbar is `.unifiedCompact` without a
 title, 40 points with the traffic lights in it, the lowest a toolbar goes. A workspace's header is in it (`WorkspaceHeaderToolbar`):
@@ -1193,7 +1206,7 @@ own (`SidebarToggle`), at a fixed place beside the traffic lights, and the View 
 - **An availability check inside a toolbar's builder does not link in Release** for macOS 14 (`buildLimitedAvailability` of
   `ToolbarContent` has no opaque type descriptor there). The macOS 26 variant is a type of its own, chosen in a view builder.
 
-The Mac `workspace` scenario holds it: one line of chrome of at most 44 points, the traffic lights visible up their whole view hierarchy,
+The Mac `workspace` scenario holds it: with two tabs one line of chrome of at most 44 points, with one tab none, the traffic lights visible up their whole view hierarchy,
 and the header's Files button and plus **pressed** where a person would press them, through the window's hit testing. Controls are found
 by `nyaRecordsFrame` (Debug only: a measuring view that refuses every hit, in window coordinates, so toolbar items are found too), since
 SwiftUI builds no accessibility tree in the app without an accessibility client. A control tracks a press until its release comes from

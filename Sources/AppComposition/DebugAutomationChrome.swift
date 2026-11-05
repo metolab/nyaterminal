@@ -1,21 +1,148 @@
 #if DEBUG
+import Domain
+import FeatureWorkspace
 import Foundation
 
 /// The window's chrome on a Mac, as a person meets it: one header line with the traffic lights, a flat sidebar, the Files panel, and its
 /// controls pressed where a person would press them.
 extension AutomationRun {
-    /// One line of chrome above the terminals, the compact toolbar with the traffic lights in it, and nothing between it and a pane
-    /// alone in its tab. Hiding the window's toolbar once took the traffic lights with it, and a header drawn in a hidden title bar's
-    /// band could not be pressed.
-    func oneLowHeaderAboveTheTerminal() async throws {
+    /// A workspace with one tab has no line of tabs: its terminal goes up to the window's top, under the clear toolbar, whose traffic
+    /// lights, and Files and More at its end, float over it and take presses. Hiding the window's toolbar once took the traffic
+    /// lights with it, and a header drawn in a hidden title bar's band could not be pressed.
+    func oneTabHasNoLine() async throws {
         try await wait("a terminal on screen") { self.surface.chromeAboveTerminals() != nil }
         try await settle()
         let chrome = try unwrap(surface.chromeAboveTerminals(), "the terminal")
-        try require(chrome.hasToolbar && chrome.gap <= 44,
-            "one compact line of chrome above the terminal (gap \(chrome.gap), toolbar \(chrome.hasToolbar))")
+        try require(chrome.hasToolbar && chrome.gap < 1,
+            "with one tab, the terminal goes up to the window's top (gap \(chrome.gap), toolbar \(chrome.hasToolbar))")
         try require(chrome.trafficLights, "the traffic lights can be seen")
-        try await pressingTheHeader()
+        try require(chrome.titlebarIsClear, "the title bar is clear over it")
+        let frames = graph.frameRecorder.frames
+        try require(frames["tab.current"] == nil && frames["workspace.newTab"] == nil, "and there is no line of tabs")
+        let more = try unwrap(frames["workspace.more"], "where More is")
+        try require(chrome.windowWidth - more.maxX < 30 && more.minY > chrome.windowHeight - 44,
+            "Files and More float at the top's end (More at \(more))")
+        try await shoot("mac-24-one-tab")
+        // The first opening first: it is the one that is built, and its folder loaded, as it comes out.
+        try await panelComesOutWhole()
+        try await filesInAndOutSmoothly()
+    }
+
+    /// Two tabs or more: one line of chrome above the terminals, the compact toolbar with the traffic lights and the tabs in it.
+    func twoTabsHaveALine() async throws {
+        try await wait("the line of tabs") { self.graph.frameRecorder.frames["tab.current"] != nil }
+        try await settle()
+        let chrome = try unwrap(surface.chromeAboveTerminals(), "the terminal")
+        try require(chrome.hasToolbar && chrome.gap > 20 && chrome.gap <= 44,
+            "with two tabs, one compact line of tabs above the terminal (gap \(chrome.gap))")
+        try require(!chrome.titlebarIsClear, "the line is in the terminal's colour")
+        try pressControl("workspace.newTab")
+        try await wait("the header's plus asks for a tab's name") { self.graph.workspace.nameEntry != nil }
+        graph.workspace.nameEntry = nil
+        try await settle()
+        try require(true, "the header's buttons take a press")
         try await oneHeaderOverAFlatSidebar(chrome)
+        try await tabsCloseFromThePointerAndTheKeyboard()
+    }
+
+    /// A tab's close button shows under the pointer, and asks before closing, as ⌘W does, which closes the tab and not the window.
+    func tabsCloseFromThePointerAndTheKeyboard() async throws {
+        let current = try unwrap(graph.workspace.position?.tab, "the current tab")
+        let machine = try unwrap(graph.workspace.position?.machine, "its machine")
+        let asked = PendingClose.tab(current, on: machine)
+        let tab = try unwrap(graph.frameRecorder.frames["tab.current"], "where the tab is")
+        let window = try unwrap(graph.frameRecorder.windowNumber(of: "tab.current"), "the tab's window")
+        let over = CGPoint(x: tab.midX, y: tab.midY)
+        let away = CGPoint(x: tab.midX, y: tab.minY - 200)
+        func closeShown() -> Bool { graph.frameRecorder.frames["tab.current.close"] != nil }
+        try require(!closeShown(), "a tab's close button is hidden with no pointer over it")
+        surface.hover(from: nil, to: over, inWindow: window)
+        try await wait("the close button under the pointer") { closeShown() }
+        surface.hover(from: over, to: away, inWindow: window)
+        try await wait("the close button away with the pointer") { !closeShown() }
+        try require(true, "the close button shows under the pointer, and goes with it")
+        surface.hover(from: away, to: over, inWindow: window)
+        try await wait("the close button under the pointer again") { closeShown() }
+        try await shoot("mac-24-tab-close")
+        let close = try unwrap(graph.frameRecorder.frames["tab.current.close"], "the close button")
+        try require(close.minX >= tab.minX && close.maxX < tab.midX, "at the tab's start (\(close) in \(tab))")
+        try pressControl("tab.current.close")
+        try await wait("the close button asks first") { self.graph.workspace.pendingClose != nil }
+        try require(graph.workspace.pendingClose?.id == asked.id, "the close button asks to close that tab")
+        graph.workspace.pendingClose = nil
+        surface.hover(from: over, to: away, inWindow: window)
+        try await wait("the close button away with the pointer") { !closeShown() }
+        try await settle()
+        surface.sendSpecialKey(.commandW)
+        try await wait("⌘W asks to close the tab") { self.graph.workspace.pendingClose != nil }
+        try require(graph.workspace.pendingClose?.id == asked.id, "⌘W closes the current tab, not the window")
+        graph.workspace.pendingClose = nil
+        try await settle()
+        try require(graph.workspace.position?.tab?.id == current.id && surface.chromeAboveTerminals() != nil,
+            "and the window and its tab are still there")
+    }
+
+    /// Going from one workspace with tabs to another, by its row, on the same machine and on another, the tabs keep their width,
+    /// frame by frame: the view made anew for another machine's workspace started from a narrow width of its own, and the tabs were
+    /// squeezed for a moment before they spread out again.
+    func tabsKeepTheirWidthAcrossWorkspaces(
+        on id: MachineID, back first: WorkspaceID, elsewhere: MachineID
+    ) async throws {
+        let firstLabel = try unwrap(
+            graph.workspace.fleet.machine(id)?.session?.workspace(first)?.label, "the first workspace"
+        )
+        let sameMachine = try await workspaceWithTwoTabs("gamma", on: id)
+        let otherMachine = try await workspaceWithTwoTabs("delta", on: elsewhere)
+        try await settle(.seconds(1))
+        let settled = try unwrap(graph.frameRecorder.frames["tab.current"], "where the tab is").width
+        for label in [firstLabel, "gamma", firstLabel, "delta", firstLabel] {
+            try await click(row: "sidebar.workspace.\(label)")
+            let widths = try await currentTabWidths()
+            try require(graph.workspace.position?.workspace?.label == label, "the row goes to \(label)")
+            try require(!widths.isEmpty && widths.allSatisfy { abs(CGFloat($0) - settled) <= 1 },
+                "going to \(label), the tabs keep their width (\(Int(settled)) points,"
+                    + " frame by frame \(Set(widths).sorted()))")
+        }
+        for (machineID, workspace) in [(id, sameMachine), (elsewhere, otherMachine)] {
+            let snapshot = try unwrap(graph.workspace.fleet.machine(machineID), "the machine")
+            await graph.workspace.confirmClose(.workspace(workspace, on: snapshot))
+            try await wait("\(workspace.label) closed") {
+                self.graph.workspace.fleet.machine(machineID)?.session?.workspace(workspace.id) == nil
+            }
+        }
+        graph.selection.route = .workspace(id, first)
+        try await settle()
+        try require(graph.workspace.position?.tab?.label == "second tab", "back on the first workspace's second tab")
+    }
+
+    /// The current tab's width on each frame for a while, as the window draws it.
+    private func currentTabWidths() async throws -> [Int] {
+        var widths: [Int] = []
+        for _ in 0..<40 {
+            if let tab = graph.frameRecorder.frames["tab.current"] { widths.append(Int(tab.width.rounded())) }
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        return widths
+    }
+
+    private func workspaceWithTwoTabs(_ label: String, on id: MachineID) async throws -> Workspace {
+        graph.selection.route = .machine(id)
+        try await settle()
+        try await press("New Workspace…")
+        try await wait("the name sheet") { self.graph.workspace.nameEntry != nil }
+        graph.workspace.nameEntry?.text = label
+        await graph.workspace.nameEntry?.confirm()
+        try await wait("the workspace \(label)") { self.graph.workspace.position?.workspace?.label == label }
+        try await press("New Tab…")
+        try await wait("the tab sheet") { self.graph.workspace.nameEntry != nil }
+        graph.workspace.nameEntry?.text = "\(label) two"
+        await graph.workspace.nameEntry?.confirm()
+        let workspace = try unwrap(graph.workspace.position?.workspace, "the workspace \(label)")
+        try await wait("its second tab") {
+            self.graph.workspace.fleet.machine(id)?.session?.tabs(in: workspace.id).count == 2
+        }
+        try await wait("its tabs") { self.graph.frameRecorder.frames["tab.current"] != nil }
+        return workspace
     }
 
     /// The sidebar flat against the window: from its leading edge, from right under the header to the bottom, with the tabs starting
@@ -24,7 +151,9 @@ extension AutomationRun {
     func oneHeaderOverAFlatSidebar(_ chrome: AutomationChrome) async throws {
         let frames = graph.frameRecorder.frames
         let column = try unwrap(frames["sidebar.column"], "where the sidebar is")
-        let tab = try unwrap(frames["tab.current"], "where the tab is")
+        let current = try unwrap(frames["tab.current"], "where the tab is")
+        // The first tab, current or not.
+        let tab = [current, frames["tab.other"]].compactMap { $0 }.min { $0.minX < $1.minX } ?? current
         let top = chrome.windowHeight - chrome.gap
         try require(column.minX < 1 && column.minY < 1 && abs(column.maxY - top) < 1.5,
             "the sidebar is flat against the window, from the header down (\(column))")
@@ -134,16 +263,6 @@ extension AutomationRun {
         surface.press(atWindowPoint: CGPoint(x: frame.midX, y: frame.midY), inWindow: window)
     }
 
-    func pressingTheHeader() async throws {
-        // The first opening first: it is the one that is built, and its folder loaded, as it comes out.
-        try await panelComesOutWhole()
-        try await filesInAndOutSmoothly()
-        try pressControl("workspace.newTab")
-        try await wait("the header's plus asks for a tab's name") { self.graph.workspace.nameEntry != nil }
-        graph.workspace.nameEntry = nil
-        try await settle()
-        try require(true, "the header's buttons take a press")
-    }
 }
 
 /// The longest the main thread went without running, over a while: what a person sees as the window stalling.
