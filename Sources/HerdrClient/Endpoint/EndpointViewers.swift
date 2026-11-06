@@ -41,6 +41,7 @@ actor EndpointViewers: PaneTerminalOpening {
     private let link: any HostLink
     private let transport: EndpointTransport
     private let whereabouts: @Sendable (PaneID) async -> EndpointPaneWhereabouts
+    private let layout: @Sendable (TabID) async -> TabLayout?
     private let handshakeTimeout: Duration
     /// Where terminals go if this server's endpoint cannot be reached at all: its control streams.
     private let fallback: (any PaneTerminalOpening)?
@@ -52,8 +53,10 @@ actor EndpointViewers: PaneTerminalOpening {
     init(
         link: any HostLink, transport: EndpointTransport, handshakeTimeout: Duration = .seconds(15),
         fallback: (any PaneTerminalOpening)? = nil,
+        layout: @escaping @Sendable (TabID) async -> TabLayout? = { _ in nil },
         whereabouts: @escaping @Sendable (PaneID) async -> EndpointPaneWhereabouts
     ) {
+        self.layout = layout
         self.link = link
         self.transport = transport
         self.handshakeTimeout = handshakeTimeout
@@ -116,6 +119,7 @@ actor EndpointViewers: PaneTerminalOpening {
                 return try await EndpointSession.open(stream: stream, hello: hello, timeout: timeout)
             },
             whereabouts: whereabouts,
+            layout: layout,
             ended: { [weak self] viewer in await self?.forget(viewer) }
         )
         let viewer = EndpointTabViewer(tab: tab, context: context)

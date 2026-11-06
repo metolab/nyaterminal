@@ -20,6 +20,11 @@ import Testing
         #expect(size == EndpointGrid(cols: 50, rows: 30))
     }
 
+    @Test func aPaneAloneInItsTabHasOnlyTheScrollBar() {
+        let size = EndpointSizing.surface(for: ["p1": EndpointGrid(cols: 104, rows: 30)], current: nil, aloneInTab: true)
+        #expect(size == EndpointGrid(cols: 105, rows: 30))
+    }
+
     @Test func onePaneUsesTheBorderHerdrDrew() {
         let current = (size: EndpointGrid(cols: 60, rows: 30), panes: ["p1": pane("p1", x: 0, width: 60, height: 30, chrome: (2, 2))])
         let size = EndpointSizing.surface(for: ["p1": EndpointGrid(cols: 70, rows: 20)], current: current)
@@ -33,6 +38,18 @@ import Testing
         ])
         let wants = ["a": EndpointGrid(cols: 77, rows: 43), "b": EndpointGrid(cols: 77, rows: 43)]
         #expect(EndpointSizing.surface(for: wants, current: current) == EndpointGrid(cols: 160, rows: 45))
+    }
+
+    @Test func onePaneOfALayoutKeepsItsShareWhileTheOtherIsAway() {
+        let current = (size: EndpointGrid(cols: 126, rows: 19), panes: [
+            "a": pane("a", x: 0, width: 63, height: 19), "b": pane("b", x: 63, width: 63, height: 19),
+        ])
+        let wants = ["a": EndpointGrid(cols: 60, rows: 17)]
+        #expect(EndpointSizing.surface(for: wants, current: current) == EndpointGrid(cols: 126, rows: 19))
+        #expect(
+            EndpointSizing.surface(for: wants, current: current, inLayout: false) == EndpointGrid(cols: 63, rows: 19),
+            "shown alone, which herdr zooms, it gets its view's size"
+        )
     }
 
     @Test func theSmallestShareDecidesSoNoPaneGetsMoreThanItsView() {

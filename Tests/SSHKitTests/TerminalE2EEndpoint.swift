@@ -93,6 +93,89 @@ extension TerminalScenario {
         try await lab.fleet.perform(.closeWorkspace(workspace), on: lab.machine)
     }
 
+    /// Switching between tabs that are laid out differently, in views that do not change, changes no program's size: a program
+    /// would redraw for nothing, as Claude Code losing a row and getting it back.
+    func endpointTabSwitchKeepsSizes() async throws {
+        let small = CGSize(width: 520, height: 320)
+        let left = try await openPane(label: "ep-sizes", size: small)
+        let start = try #require(await lab.snapshot()?.session?.pane(left.key.pane))
+        let split = try await lab.fleet.perform(.splitPane(left.key.pane, .right), on: lab.machine)
+        let rightID = try #require(split.pane)
+        let rightPane = try #require(await lab.snapshot()?.session?.pane(rightID))
+        var shownA = [left, lab.show(rightPane, size: small, offset: 40)]
+        try await shownA[1].waitForPrompt()
+        let created = try await lab.fleet.perform(.createTab(start.workspaceID, label: "big"), on: lab.machine)
+        let bigID = try #require(created.pane)
+        let bigPane = try #require(await lab.snapshot()?.session?.pane(bigID))
+        let log = "/tmp/nyatest/winch-\(UUID().uuidString.prefix(6))"
+        var big = lab.show(bigPane, size: CGSize(width: 900, height: 560), offset: 80)
+        try await big.waitForPrompt()
+        big.type("mkdir -p /tmp/nyatest; trap 'echo w >> \(log)' WINCH; while :; do sleep 0.1; done\r")
+        try await Task.sleep(for: .seconds(1))
+        let settled = try await winches(log)
+        for round in 0..<4 {
+            // To the split tab, and back to the big one, as a person choosing tabs in one window.
+            _ = try await lab.fleet.perform(.focusTab(start.tabID), on: lab.machine)
+            try await Task.sleep(for: .milliseconds(150))
+            lab.hide(big)
+            shownA = [lab.show(start, size: small), lab.show(rightPane, size: small, offset: 40)]
+            for pane in shownA { try await pane.waitForStatus("live, round \(round)") { $0 == .live } }
+            try await Task.sleep(for: .milliseconds(700))
+            // herdr is told first, as a click on a tab does before the views have changed.
+            _ = try await lab.fleet.perform(.focusTab(bigPane.tabID), on: lab.machine)
+            try await Task.sleep(for: .milliseconds(150))
+            for pane in shownA { lab.hide(pane) }
+            big = lab.show(bigPane, size: CGSize(width: 900, height: 560), offset: 80)
+            try await big.waitForStatus("live, round \(round)") { $0 == .live }
+            try await Task.sleep(for: .milliseconds(700))
+        }
+        let after = try await winches(log)
+        #expect(after == settled, "the big tab's program was resized \(after - settled) times while only tabs changed")
+        print("[terminal-e2e] endpoint tab switches: \(after - settled) resizes of a tab whose view never changed")
+        big.type("\u{3}")
+        lab.hide(big)
+        try await lab.fleet.perform(.closeWorkspace(start.workspaceID), on: lab.machine)
+    }
+
+    /// A split tab shown again after its viewer went, in views of the same size: its programs keep their size. The first hello
+    /// is at the size herdr's layout says, not one pane's.
+    func endpointSplitTabComesBackAtItsSize() async throws {
+        let small = CGSize(width: 520, height: 320)
+        let left = try await openPane(label: "ep-again", size: small)
+        let leftPane = try #require(await lab.snapshot()?.session?.pane(left.key.pane))
+        let split = try await lab.fleet.perform(.splitPane(left.key.pane, .right), on: lab.machine)
+        let rightID = try #require(split.pane)
+        let rightPane = try #require(await lab.snapshot()?.session?.pane(rightID))
+        var right = lab.show(rightPane, size: small, offset: 40)
+        try await right.waitForPrompt()
+        let log = "/tmp/nyatest/winch-\(UUID().uuidString.prefix(6))"
+        left.type("mkdir -p /tmp/nyatest; trap 'echo w >> \(log)' WINCH; while :; do sleep 0.1; done\r")
+        try await Task.sleep(for: .seconds(1.5))
+        let settled = try await winches(log)
+        var shown = [left, right]
+        for round in 0..<2 {
+            for pane in shown { lab.hide(pane) }
+            // Past the hidden grace and the viewer's linger: it is gone, and the next is new.
+            try await Task.sleep(for: .seconds(5))
+            shown = [lab.show(leftPane, size: small), lab.show(rightPane, size: small, offset: 40)]
+            right = shown[1]
+            for pane in shown { try await pane.waitForStatus("live, round \(round)") { $0 == .live } }
+            try await Task.sleep(for: .seconds(1))
+        }
+        let after = try await winches(log)
+        #expect(after == settled, "a split tab shown again resized its programs \(after - settled) times")
+        shown[0].type("\u{3}")
+        for pane in shown { lab.hide(pane) }
+        try await lab.fleet.perform(.closeWorkspace(leftPane.workspaceID), on: lab.machine)
+    }
+
+    private func winches(_ log: String) async throws -> Int {
+        let stream = try await lab.outside.exec(RemoteCommand(loginShellLine: "cat '\(log)' 2>/dev/null; true"))
+        let text = String(decoding: try await stream.readToEnd(), as: UTF8.self)
+        await stream.close()
+        return text.split(separator: "\n").count
+    }
+
     /// OSC 52 from a program reaches this device, which herdr gives only to its own kind of client.
     func endpointClipboard() async throws {
         let copied = CopiedText()
@@ -320,6 +403,7 @@ struct LocalEndpointE2ETests {
         try await withLocalLab(terminals: .endpointWhereAvailable) { scenario, _ in
             try await scenario.endpointSplits()
             try await scenario.endpointAlone()
+            try await scenario.endpointSplitTabComesBackAtItsSize()
             try await scenario.scrollback()
         }
     }
@@ -328,6 +412,7 @@ struct LocalEndpointE2ETests {
     @Test func switchingTabs() async throws {
         try await withLocalLab(terminals: .endpointWhereAvailable, grace: .seconds(20)) { scenario, _ in
             try await scenario.endpointTabSwitchStays()
+            try await scenario.endpointTabSwitchKeepsSizes()
         }
     }
 

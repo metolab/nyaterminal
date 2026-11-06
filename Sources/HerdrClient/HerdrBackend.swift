@@ -98,6 +98,11 @@ actor HerdrMachine: BackendMachine, EventPumpSink {
         raw?.panes.map(\.id) ?? []
     }
 
+    /// A tab's split tree, as herdr last said.
+    func layout(of tab: TabID) -> TabLayout? {
+        raw?.layout(of: tab)
+    }
+
     /// Which tab a pane is in, as herdr last said.
     func whereabouts(of pane: PaneID) -> EndpointPaneWhereabouts {
         guard let session = raw, let found = session.pane(pane) else { return .gone }

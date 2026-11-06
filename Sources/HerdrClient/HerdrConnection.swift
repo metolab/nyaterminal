@@ -31,6 +31,7 @@ struct HerdrConnection: BackendConnection {
             ? EndpointViewers(
                 link: client.link, transport: EndpointTransport(api: client.endpoint),
                 fallback: herdrPath.map { HerdrTerminalOpener(link: client.link, herdrPath: $0, session: session) },
+                layout: { [machine] in await machine.layout(of: $0) },
                 whereabouts: { [machine] in await machine.whereabouts(of: $0) }
             )
             : nil

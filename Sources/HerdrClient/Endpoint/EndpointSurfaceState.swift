@@ -1,3 +1,4 @@
+import Domain
 import Foundation
 
 /// The surface as this client last had it whole: a full surface, with the patches since written over it. Says which panes each
@@ -73,18 +74,28 @@ struct EndpointGrid: Sendable, Hashable {
 /// layout allows. herdr lays the tab out in the surface and draws a border round each pane; a pane's terminal is its inner rect.
 /// A pure function of what the panes want and what the last surface gave them, for the tests.
 enum EndpointSizing {
-    /// A pane's border and scroll bar, as herdr 0.9.5 draws them: a column each side and one more, a row above and below.
+    /// A pane's border and scroll bar, as herdr 0.9.5 draws them beside others: a column each side and one more, a row above
+    /// and below.
     static let defaultChrome = EndpointGrid(cols: 3, rows: 2)
+    /// A pane alone in its tab has no border, only the scroll bar's column.
+    static let aloneChrome = EndpointGrid(cols: 1, rows: 0)
 
     /// - Parameters:
     ///   - wants: each pane shown, and the grid its view has.
     ///   - current: the size the last surface was laid out at, and its panes.
+    ///   - aloneInTab: whether the one pane shown is its tab's only one, for its border before any surface says.
+    ///   - inLayout: whether the panes are shown with their tab's layout. Then one pane shown is one of several whose others are
+    ///     on their way in or out, as when a tab is chosen, and keeps its share of the surface: sized as if alone, herdr would lay
+    ///     every pane of the tab out again for that moment. Not when a pane is shown alone, which herdr zooms.
     static func surface(
-        for wants: [String: EndpointGrid], current: (size: EndpointGrid, panes: [String: EndpointPane])?
+        for wants: [String: EndpointGrid], current: (size: EndpointGrid, panes: [String: EndpointPane])?,
+        aloneInTab: Bool = false, inLayout: Bool = true
     ) -> EndpointGrid? {
         guard !wants.isEmpty else { return nil }
-        if wants.count == 1, let (id, grid) = wants.first {
-            let chrome = current.flatMap { chromeOf($0.panes[id]) } ?? defaultChrome
+        if wants.count == 1, let (id, grid) = wants.first,
+           !inLayout || aloneInTab || (current?.panes.count ?? 0) <= 1 || current?.panes[id] == nil {
+            let laidOutAlone = current.flatMap { $0.panes.count == 1 ? chromeOf($0.panes[id]) : nil }
+            let chrome = laidOutAlone ?? (aloneInTab ? aloneChrome : defaultChrome)
             return EndpointGrid(cols: grid.cols &+ chrome.cols, rows: grid.rows &+ chrome.rows)
         }
         guard let current, wants.keys.allSatisfy({ current.panes[$0] != nil }) else {
@@ -104,6 +115,33 @@ enum EndpointSizing {
         }
         guard cols != .max, rows != .max else { return current.size }
         return EndpointGrid(cols: UInt16(clamping: max(cols, 2)), rows: UInt16(clamping: max(rows, 2)))
+    }
+
+    /// The first size to ask for, before any surface: from herdr's layout of the tab as the API said it, when several panes are
+    /// shown, so that a split tab is laid out at the right size from its first surface.
+    static func initial(for wants: [String: EndpointGrid], layout: TabLayout?) -> EndpointGrid? {
+        guard wants.count > 1, let layout, layout.area.width > 0, layout.area.height > 0 else {
+            return surface(for: wants, current: nil, aloneInTab: (layout?.panes.count ?? 0) <= 1)
+        }
+        var panes: [String: EndpointPane] = [:]
+        for frame in layout.panes where frame.rect.width > Int(defaultChrome.cols) && frame.rect.height > 2 {
+            let rect = EndpointRect(
+                x: UInt16(clamping: frame.rect.column - layout.area.column),
+                y: UInt16(clamping: frame.rect.row - layout.area.row),
+                width: UInt16(clamping: frame.rect.width), height: UInt16(clamping: frame.rect.height)
+            )
+            let inner = EndpointRect(
+                x: rect.x + 1, y: rect.y + 1, width: rect.width - defaultChrome.cols,
+                height: rect.height - defaultChrome.rows
+            )
+            panes[frame.pane.rawValue] = EndpointPane(
+                paneID: frame.pane.rawValue, contentRevision: 0, rect: rect, innerRect: inner, scrollbarRect: nil,
+                scroll: nil, focused: false, mouseReporting: false, sgrPixelMouse: false, alternateScreenActive: false,
+                pixelWidth: 0, pixelHeight: 0
+            )
+        }
+        let size = EndpointGrid(cols: UInt16(clamping: layout.area.width), rows: UInt16(clamping: layout.area.height))
+        return surface(for: wants, current: (size: size, panes: panes))
     }
 
     /// Whether a pane got more cells than its view has: then its program draws past what can be seen.

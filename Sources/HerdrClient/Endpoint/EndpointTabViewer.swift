@@ -8,10 +8,15 @@ struct EndpointViewerContext: Sendable {
     /// Opens a client connection and says hello with it.
     let open: @Sendable (EndpointHello) async throws -> EndpointSession
     let whereabouts: @Sendable (PaneID) async -> EndpointPaneWhereabouts
+    /// herdr's layout of a tab as the API last said, for the first size to ask for before any surface came.
+    var layout: @Sendable (TabID) async -> TabLayout? = { _ in nil }
     /// After the last pane left, or the connection ended: the registry forgets this viewer.
     let ended: @Sendable (EndpointTabViewer) async -> Void
     /// How long a viewer with no pane left stays connected, for the one that comes right back.
     var linger: Duration = .seconds(2)
+    /// How long the first pane waits before connecting, for the others of its tab that attach with it: a hello at one pane's size
+    /// would have herdr lay a split tab out at that size first, and every program in it redraw twice.
+    var gathering: Duration = .milliseconds(80)
 }
 
 /// One tab of one machine, through one client connection to herdr's endpoint: herdr lays the tab out at this client's size, and
@@ -28,7 +33,11 @@ actor EndpointTabViewer {
     var hasSnapshot = false
     var snapshotWaiters: [CheckedContinuation<Void, Never>] = []
     var running: Task<Void, Never>?
+    /// The connection being made, which every pane that subscribes meanwhile waits for.
+    var connecting: Task<EndpointSession, any Error>?
     var lingering: Task<Void, Never>?
+    /// The size and panes of the last surface that showed this tab.
+    var ownLayout: (size: EndpointGrid, panes: [String: EndpointPane])?
     /// What was last asked of the server, so that one change is not asked twice while it is on its way.
     var asked = EndpointAsked()
     /// Closed for having no pane left, not for anything wrong.
@@ -61,19 +70,23 @@ actor EndpointTabViewer {
     private func connected(grid: EndpointGrid) async throws -> EndpointSession {
         if let session { return session }
         if let failure { throw failure }
+        if let connecting { return try await connecting.value }
+        let task = Task { try await self.connect(grid: grid) }
+        connecting = task
+        defer { connecting = nil }
+        return try await task.value
+    }
+
+    private func connect(grid: EndpointGrid) async throws -> EndpointSession {
+        try? await Task.sleep(for: context.gathering)
         var hello = EndpointHello()
-        let size = EndpointSizing.surface(for: wants(), current: nil) ?? grid
+        let size = EndpointSizing.initial(for: wants(), layout: await context.layout(tab)) ?? grid
         hello.surfaceSize = EndpointHelloSize(cols: size.cols, rows: size.rows)
         let session = try await context.open(hello)
         if let failure {
             // Ended while the handshake was on its way: nothing is left to hold this connection.
             await session.close()
             throw failure
-        }
-        if let existing = self.session {
-            // Another subscriber connected while this one waited. One connection is enough.
-            await session.close()
-            return existing
         }
         self.session = session
         asked.size = size
@@ -121,6 +134,11 @@ actor EndpointTabViewer {
             if subscriber.dirty {
                 subscriber.dirty = false
                 let frame = state.content(of: subscriber.pane).flatMap { subscriber.draw($0) }
+                if let frame, frame.full {
+                    EndpointLog.log.debug(
+                        "pane \(subscriber.pane, privacy: .public): drawn at \(frame.width)x\(frame.height)"
+                    )
+                }
                 subscribers[id] = subscriber
                 if let frame { return .frame(frame) }
                 continue
@@ -161,14 +179,16 @@ actor EndpointTabViewer {
     }
 
     func setGrid(_ id: UUID, _ grid: EndpointGrid) {
-        guard subscribers[id]?.grid != grid else { return }
+        guard let pane = subscribers[id]?.pane, subscribers[id]?.grid != grid else { return }
+        EndpointLog.log.debug("pane \(pane, privacy: .public): view \(grid.cols)x\(grid.rows)")
         subscribers[id]?.grid = grid
         reconsider()
     }
 
     func setPresence(_ id: UUID, _ presence: TerminalPresence) {
-        guard subscribers[id]?.presence != presence else { return }
+        guard subscribers[id]?.presence != presence || subscribers[id]?.toldPresence == false else { return }
         subscribers[id]?.presence = presence
+        subscribers[id]?.toldPresence = true
         reconsider()
     }
 
@@ -221,6 +241,8 @@ struct EndpointSubscriber: Sendable {
     let pane: String
     var grid: EndpointGrid
     var presence = TerminalPresence.hidden
+    /// Before the hub has said, a pane that is attaching counts as shown: it is attached because it is.
+    var toldPresence = false
     var encoder = EndpointVTEncoder()
     var shown: EndpointFrame?
     var sequence: UInt64 = 0
@@ -229,6 +251,8 @@ struct EndpointSubscriber: Sendable {
     var saidClosed = false
     var clipboard: [Data] = []
     var waiter: CheckedContinuation<Void, Never>?
+
+    var isShown: Bool { toldPresence ? presence.isVisible : true }
 
     /// The bytes that bring the pane's terminal from what it was shown to `content`. `nil` when nothing changed.
     mutating func draw(_ content: EndpointFrame) -> TerminalFrame? {

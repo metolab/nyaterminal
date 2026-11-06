@@ -21,6 +21,9 @@ public final class TerminalMouseGate {
 
     @ObservationIgnored private let duration: Duration
     @ObservationIgnored private var server: BackendInfo?
+    /// The server of the latest attach, kept across the gap before the next: where a press goes must not depend on whether a
+    /// reattach happens to be under way, or one drag would be the surface's selection and, once attached, the program's too.
+    @ObservationIgnored private var lastServer: BackendInfo?
     @ObservationIgnored private var saidSoThisAttach = false
     @ObservationIgnored private var hide: Task<Void, Never>?
 
@@ -30,11 +33,14 @@ public final class TerminalMouseGate {
 
     /// Whether this attach can send pointer events. False while nothing is attached.
     var isSupported: Bool { server?.supportsTerminalMouse ?? false }
-    /// Whether this attach hands on what a program copies with OSC 52.
-    var deliversProgramCopies: Bool { server?.deliversProgramCopies ?? false }
+    /// Whether the latest attach handed on what a program copies with OSC 52.
+    var deliversProgramCopies: Bool { lastServer?.deliversProgramCopies ?? false }
+    /// Whether a press reached the program on the latest attach, between attaches too.
+    var reachedProgramLastAttach: Bool { lastServer?.supportsTerminalMouse ?? false }
 
     func attached(to server: BackendInfo) {
         self.server = server
+        lastServer = server
         saidSoThisAttach = false
     }
 

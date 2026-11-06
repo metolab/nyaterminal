@@ -28,7 +28,8 @@ extension TerminalPaneSession {
     /// herdr's frames do not say whether the program tracks the mouse, so its name stands in. Claude Code's classic view does
     /// not track it, and there a plain drag selects nothing: Shift-drag still does. See "Selection over Claude Code on this Mac" in docs/ARCHITECTURE.md.
     var programTakesPlainDrags: Bool {
-        (machineIsLocal || mouse.deliversProgramCopies) && mouse.isSupported && pane?.agent == Self.selectingAgent
+        (machineIsLocal || mouse.deliversProgramCopies) && mouse.reachedProgramLastAttach
+            && pane?.agent == Self.selectingAgent
     }
 
     /// herdr's name for Claude Code, in `pane.agent`.

@@ -11,6 +11,9 @@ extension EndpointTabViewer {
             took(control: kind, data: data)
         case .surface(let surface):
             markDirty(state.take(surface))
+            if surface.panes.contains(where: { pane in subscribers.values.contains { $0.pane == pane.paneID } }) {
+                ownLayout = (EndpointGrid(cols: surface.frame.width, rows: surface.frame.height), state.panes)
+            }
             await closeMissingPanes()
             reconsider()
         case .patch(let patch):
@@ -50,10 +53,16 @@ extension EndpointTabViewer {
         reconsider()
     }
 
+    private func isAloneInTab() async -> Bool {
+        guard let pane = subscribers.values.first?.pane,
+              case .inTab(_, let count) = await context.whereabouts(PaneID(pane)) else { return false }
+        return count <= 1
+    }
+
     /// The panes shown, and the grid each one's view has.
     func wants() -> [String: EndpointGrid] {
         var wants: [String: EndpointGrid] = [:]
-        for subscriber in subscribers.values where subscriber.presence.isVisible || subscribers.count == 1 {
+        for subscriber in subscribers.values where subscriber.isShown {
             wants[subscriber.pane] = subscriber.grid
         }
         return wants
@@ -157,13 +166,22 @@ extension EndpointTabViewer {
     }
 
     private func askForSize(_ session: EndpointSession) async {
-        let current = state.frame.map { (size: EndpointGrid(cols: $0.width, rows: $0.height), panes: state.panes) }
-        guard let target = EndpointSizing.surface(for: wants(), current: current), target != asked.size else { return }
+        // From the last surface that showed this tab: one of another tab, which herdr may have shown this client meanwhile, says
+        // nothing of how this one is laid out.
+        let alone = await isAloneInTab()
+        let inLayout = subscribers.values.contains { $0.isShown && $0.presence.showsWholeTab }
+        guard let target = EndpointSizing.surface(
+            for: wants(), current: ownLayout, aloneInTab: alone, inLayout: inLayout
+        ), target != asked.size else { return }
         let now = ContinuousClock.now
         asked.resizes = asked.resizes.filter { now - $0 < .seconds(2) }
         // Rounding in herdr's layout could make two sizes chase each other. A few tries, then the closest one stays.
         guard asked.resizes.count < 8 else { return }
         asked.resizes.append(now)
+        let count = wants().count
+        EndpointLog.log.debug(
+            "tab \(self.tab.rawValue, privacy: .public): size \(target.cols)x\(target.rows) for \(count) panes"
+        )
         asked.size = target
         try? await session.send(.resize(cols: target.cols, rows: target.rows, cellWidth: 0, cellHeight: 0))
     }
