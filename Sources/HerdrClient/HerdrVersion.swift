@@ -1,34 +1,12 @@
 import Foundation
+import TerminalBackend
 
-/// A herdr version number. Anything after the third number, such as a preview suffix, is ignored.
-public struct HerdrVersion: Hashable, Sendable, Comparable, CustomStringConvertible {
-    public let major: Int
-    public let minor: Int
-    public let patch: Int
+/// A herdr version number: see `BackendVersion`.
+public typealias HerdrVersion = BackendVersion
 
-    public init(major: Int, minor: Int, patch: Int) {
-        self.major = major
-        self.minor = minor
-        self.patch = patch
-    }
-
-    /// Reads `0.9.0`, `herdr 0.9.0` or `0.9.0-preview.1`.
-    public init?(_ text: String) {
-        let word = text.split(whereSeparator: \.isWhitespace).last.map(String.init) ?? text
-        let core = word.drop { !$0.isNumber }.prefix { $0.isNumber || $0 == "." }
-        let parts = core.split(separator: ".").compactMap { Int($0) }
-        guard parts.count >= 2 else { return nil }
-        self.init(major: parts[0], minor: parts[1], patch: parts.count > 2 ? parts[2] : 0)
-    }
-
-    public var description: String { "\(major).\(minor).\(patch)" }
-
-    public static func < (lhs: HerdrVersion, rhs: HerdrVersion) -> Bool {
-        (lhs.major, lhs.minor, lhs.patch) < (rhs.major, rhs.minor, rhs.patch)
-    }
-
-    /// The oldest server this client was tested against.
-    public static let minimumSupported = HerdrVersion(major: 0, minor: 9, patch: 0)
+extension BackendVersion {
+    /// The oldest herdr server this client was tested against.
+    public static let minimumSupported = BackendVersion(major: 0, minor: 9, patch: 0)
 }
 
 /// What `ping` says about a server, and what follows from it.
@@ -59,4 +37,12 @@ public struct HerdrServerInfo: Hashable, Sendable {
     }
 
     public static let terminalMouseMinimum = HerdrVersion(major: 0, minor: 9, patch: 2)
+
+    /// What the app shows and decides with, from what herdr said.
+    public var backendInfo: BackendInfo {
+        BackendInfo(
+            kind: .herdr, versionText: versionText, protocolVersion: protocolVersion, capabilities: capabilities,
+            supportsTerminalMouse: supportsTerminalMouse, terminalMouseMinimum: Self.terminalMouseMinimum
+        )
+    }
 }

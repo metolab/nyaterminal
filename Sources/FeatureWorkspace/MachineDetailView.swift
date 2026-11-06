@@ -1,9 +1,9 @@
 import DesignSystem
 import Domain
-import HerdrClient
 import MachineRuntime
 import Navigation
 import SwiftUI
+import TerminalBackend
 
 /// Says what state a connection is in and what can be done about it. Everything that shows a machine has this
 /// at its top. It is empty for a healthy machine.
@@ -181,14 +181,14 @@ struct MachineDetailView: View {
         Button(L10n.text("action.restartServer")) { model.requestRestart(machine.machine) }
             .disabled(!machine.acceptsCommands)
             .accessibilityIdentifier("machine.restartServer")
-        UpdateHerdrButton(machine: machine, model: model)
+        UpdateBackendButton(machine: machine, model: model)
         Button(L10n.text("action.hostSettings")) { model.openHostSettings(machine.machine) }
             .accessibilityIdentifier("machine.openSettings")
     }
 
     /// herdr was updated on the machine, and its server still runs the old one: what happened to the owner's Mac, whose mouse did not
     /// work for it.
-    private func serverBehindNotice(_ installed: HerdrVersion, running: HerdrServerInfo) -> some View {
+    private func serverBehindNotice(_ installed: BackendVersion, running: BackendInfo) -> some View {
         let newer = installed.description
         let older = running.versionText
         return InlineNotice(
@@ -203,8 +203,8 @@ struct MachineDetailView: View {
 
     /// Whether a click in a terminal can reach a program here. A server without `terminal.mouse` ignores it, and the panes say so
     /// when it happens. This says it before.
-    private func mouseRow(_ server: HerdrServerInfo) -> some View {
-        let minimum = HerdrServerInfo.terminalMouseMinimum.description
+    private func mouseRow(_ server: BackendInfo) -> some View {
+        let minimum = server.terminalMouseMinimum?.description ?? ""
         let style = server.supportsTerminalMouse ? AnyShapeStyle(.secondary) : AnyShapeStyle(Palette.warning)
         return LabeledContent {
             Text(verbatim: server.supportsTerminalMouse
@@ -285,15 +285,15 @@ struct MachineDetailView: View {
 }
 
 /// `herdr update` on the machine, asked first, with a spinner while it runs. A machine whose binary was not found has nothing to update.
-struct UpdateHerdrButton: View {
+struct UpdateBackendButton: View {
     let machine: MachineSnapshot
     let model: WorkspaceModel
 
     var body: some View {
-        let isUpdating = model.updatingHerdr.contains(machine.machine)
+        let isUpdating = model.updatingBackend.contains(machine.machine)
         HStack(spacing: Spacing.small) {
             Button(L10n.text("action.updateHerdr")) { model.requestUpdate(machine.machine) }
-                .disabled(isUpdating || machine.location?.herdrPath == nil)
+                .disabled(isUpdating || machine.location?.binaryPath == nil)
                 .accessibilityIdentifier("machine.updateHerdr")
             if isUpdating {
                 ProgressView().controlSize(.small)

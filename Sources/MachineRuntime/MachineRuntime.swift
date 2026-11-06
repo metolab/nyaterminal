@@ -1,7 +1,7 @@
 import Domain
 import Foundation
-import HerdrClient
 import HostLink
+import TerminalBackend
 
 /// One machine: its connection state machine, and its snapshot kept current by events.
 ///
@@ -10,15 +10,19 @@ import HostLink
 public actor MachineRuntime {
     public let machine: MachineID
     let host: Domain.Host
+    /// The machine's backend, across its connections.
+    let backend: any BackendMachine
     private let links: any MachineLinkFactory
     let configuration: RuntimeConfiguration
 
     private(set) var current: MachineSnapshot
+    /// The newest session the backend handed over, so that one that arrives late cannot replace it.
+    private var sessionGeneration: UInt64 = 0
     private var observers: [UUID: AsyncStream<MachineSnapshot>.Continuation] = [:]
     private var supervisor: Task<Void, Never>?
     private var wait = RetryWait()
     /// Set while connected, for commands and for the terminals.
-    private var live: LiveSession?
+    private var live: (any BackendConnection)?
     private(set) var linkHandle: MachineLinkHandle?
     /// One server command at a time: a second Restart or Start Server while one runs would start a second handoff or server.
     var serverCommandRunning = false
@@ -27,14 +31,16 @@ public actor MachineRuntime {
     /// - Parameter previous: what the runtime this one replaces last said, for a reload. Its session stays on screen, stale, until the
     ///   first snapshot, and the online count goes on from it, so that a pane waiting for "back online" cannot miss it.
     public init(
-        host: Domain.Host, links: any MachineLinkFactory, configuration: RuntimeConfiguration = .standard,
-        continuing previous: MachineSnapshot? = nil
+        host: Domain.Host, backend: any TerminalBackend, links: any MachineLinkFactory,
+        configuration: RuntimeConfiguration = .standard, continuing previous: MachineSnapshot? = nil
     ) {
         machine = host.id
         self.host = host
         self.links = links
         self.configuration = configuration
-        current = Self.startingSnapshot(of: host, continuing: previous)
+        let starting = Self.startingSnapshot(of: host, continuing: previous)
+        current = starting
+        self.backend = backend.machine(for: host, timing: configuration.session, continuing: starting.session)
     }
 
     /// What a runtime says before its first update: the previous one's session, stale, and its online count, for a reload. The fleet
@@ -132,33 +138,16 @@ public actor MachineRuntime {
     @discardableResult
     public func perform(_ operation: WorkspaceOperation) async throws -> WorkspaceOperationOutcome {
         guard let live, current.connection == .online else { throw MachineCommandError.notConnected }
-        let outcome = try await operation.run(on: live.client)
-        await refreshAfterCommand(live)
-        return outcome
+        return try await live.perform(operation)
     }
 
-    private func refreshAfterCommand(_ live: LiveSession) async {
-        do {
-            let snapshot = try await live.client.snapshot()
-            install(snapshot)
-        } catch {
-            // The change is done, and the session's events will say so. It only looks old for now.
-            await live.refresh.raise()
-        }
-        await live.paneSet.raise()
-    }
-
-    /// What `FeatureTerminal` needs to open control streams on this machine. Valid while it stays online:
-    /// on a reconnect the link is the same, but ask again in case the machine's herdr changed.
+    /// What `FeatureTerminal` needs to open its terminals on this machine. Valid while it stays online: on a reconnect the link is
+    /// the same, but ask again in case the machine's backend changed.
     public func terminalAccess() throws -> TerminalAccess {
-        guard let live, current.connection == .online, let server = current.server else {
+        guard let live, current.connection == .online, current.server != nil else {
             throw MachineCommandError.notConnected
         }
-        guard let path = current.location?.herdrPath else { throw MachineCommandError.herdrBinaryMissing }
-        return TerminalAccess(
-            machine: machine, link: live.client.link, herdrPath: path, session: host.herdrSession, server: server,
-            client: live.client
-        )
+        return try live.terminalAccess(machine: machine)
     }
 
     /// The machine's file system, for as long as the link can log in. This does not need herdr, or a session: a machine with no
@@ -193,39 +182,27 @@ public actor MachineRuntime {
         setConnection(.connecting(attempt: attempt))
         update { $0.lastConnectWasOnline = false }
         do {
-            let connector = MachineConnector(host: host, link: link, configuration: configuration)
-            let connected = try await connector.connect(
-                onLocated: { [weak self] location in await self?.update { $0.location = location } },
-                onReady: { [weak self] server in
-                    await self?.update {
-                        $0.server = server
-                        $0.connection = .syncing
-                    }
-                }
-            )
-            return try await run(connected)
+            let connection = try await backend.connect(over: link, sink: RuntimeSink(self))
+            return try await run(connection)
         } catch {
-            return FailureClassifier.classify(error)
+            return backend.classify(error)
         }
     }
 
-    private func run(_ connected: ConnectedMachine) async throws -> MachineFailure {
-        let session = LiveSession(client: connected.client)
+    private func run(_ connection: any BackendConnection) async throws -> MachineFailure {
         do {
-            let snapshot = try await connected.client.snapshot()
-            install(snapshot, resetRevisions: true)
-            live = session
+            try await connection.start()
+            live = connection
             update {
                 $0.connection = .online
                 $0.onlineEpoch += 1
                 $0.lastConnectWasOnline = true
             }
-            let pump = EventPump(session: session, events: connected.events, configuration: configuration, sink: self)
-            try await pump.run()
-            await connected.events.close()
+            try await connection.follow()
+            await connection.close()
             return .disconnected("the server closed the connection")
         } catch {
-            await connected.events.close()
+            await connection.close()
             throw error
         }
     }
@@ -284,33 +261,58 @@ public actor MachineRuntime {
     }
 }
 
-extension MachineRuntime: EventPumpSink {
-    func ingest(_ event: HerdrEvent) -> SessionEffect {
-        guard var session = current.session else { return [.needsResync] }
-        let effect = SessionReconciler.apply(event, to: &session)
-        if effect.contains(.changed) { update { $0.session = session } }
-        return effect
+// MARK: What the backend says
+
+extension MachineRuntime {
+    func located(_ location: BackendLocation) {
+        update { $0.location = location }
     }
 
-    func paneIDs() -> [PaneID] {
-        current.session?.panes.map(\.id) ?? []
+    func reached(_ info: BackendInfo) {
+        update {
+            $0.server = info
+            $0.connection = .syncing
+        }
     }
 
-    func install(_ snapshot: SessionSnapshot) {
-        install(snapshot, resetRevisions: false)
+    func sessionChanged(_ session: SessionSnapshot, synced: Bool, generation: UInt64) {
+        guard generation > sessionGeneration else { return }
+        sessionGeneration = generation
+        update {
+            $0.session = session
+            if synced {
+                $0.lastSynced = Date()
+                $0.refreshIsFailing = false
+            }
+        }
     }
 
-    func markRefreshFailing(_ isFailing: Bool) {
+    func refreshFailing(_ isFailing: Bool) {
         update { $0.refreshIsFailing = isFailing }
     }
+}
 
-    /// `resetRevisions` is for a new connection, where the server may have restarted and counts from 0.
-    private func install(_ snapshot: SessionSnapshot, resetRevisions: Bool) {
-        let merged = resetRevisions ? snapshot : SessionReconciler.merge(snapshot, over: current.session)
-        update {
-            $0.session = merged
-            $0.lastSynced = Date()
-            $0.refreshIsFailing = false
-        }
+/// The runtime as its backend's sink. Weak, so that a backend keeping it does not keep the runtime.
+private final class RuntimeSink: BackendSink {
+    weak let runtime: MachineRuntime?
+
+    init(_ runtime: MachineRuntime) {
+        self.runtime = runtime
+    }
+
+    func located(_ location: BackendLocation) async {
+        await runtime?.located(location)
+    }
+
+    func reached(_ info: BackendInfo) async {
+        await runtime?.reached(info)
+    }
+
+    func sessionChanged(_ session: SessionSnapshot, synced: Bool, generation: UInt64) async {
+        await runtime?.sessionChanged(session, synced: synced, generation: generation)
+    }
+
+    func refreshFailing(_ isFailing: Bool) async {
+        await runtime?.refreshFailing(isFailing)
     }
 }

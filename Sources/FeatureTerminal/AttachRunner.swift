@@ -1,5 +1,5 @@
 import Foundation
-import HerdrClient
+import TerminalBackend
 
 /// The task of the current attach, and the ways to end it: politely with `terminal.release`, which gets a bounded time to
 /// be answered, or at once. There is at most one, and whoever owns this hears exactly once how it ended.

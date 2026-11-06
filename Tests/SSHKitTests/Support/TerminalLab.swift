@@ -247,7 +247,7 @@ final class TerminalLab {
         configuration.backoffPolicy = BackoffPolicy(base: .milliseconds(500), maximum: .seconds(3))
         let (hosts, continuation) = AsyncStream.makeStream(of: [Domain.Host].self)
         continuation.yield([host])
-        fleet = Fleet(hosts: hosts, links: links, configuration: configuration)
+        fleet = Fleet(hosts: hosts, backend: HerdrBackend(), links: links, configuration: configuration)
         let preferences = TerminalPreferences(directory: nil)
         hub = TerminalHub(
             fleet: fleet, renderers: GhosttyRendererFactory(preferences: preferences), preferences: preferences,
@@ -290,7 +290,7 @@ final class TerminalLab {
 
     /// The fixture's socket, if this machine is a fixture. A local `--takeover` anywhere else could be a person's live pane.
     func confirmSafeToControl() async throws {
-        let socket = await snapshot()?.location?.socketPath.description ?? ""
+        let socket = await snapshot()?.location?.serverAddress ?? ""
         #expect(socket.contains("/herdr/sessions/nyatest/"), "socket \(socket)")
         if let socketPrefix { try #require(socket.hasPrefix(socketPrefix), "socket \(socket) is outside the fixture") }
     }

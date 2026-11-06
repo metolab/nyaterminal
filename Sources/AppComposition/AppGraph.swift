@@ -1,3 +1,4 @@
+import CloudSync
 import DesignSystem
 import Domain
 import FeatureFiles
@@ -5,9 +6,9 @@ import FeatureHosts
 import FeatureKeys
 import FeatureTerminal
 import FeatureWorkspace
-import CloudSync
 import Fleet
 import Foundation
+import HerdrClient
 import HostCatalog
 import Navigation
 import Observation
@@ -86,7 +87,7 @@ public final class AppGraph {
         ))
         keys.onKeysChanged = { [hosts] in await hosts.refreshKeys() }
         let fleet = Fleet(
-            hosts: catalog.updates(),
+            hosts: catalog.updates(), backend: HerdrBackend(),
             links: AppMachineLinkFactory(keys: vault, secrets: backend.store, knownHosts: knownHosts)
         )
         self.fleet = fleet

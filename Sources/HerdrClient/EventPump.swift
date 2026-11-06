@@ -1,6 +1,6 @@
 import Domain
 import Foundation
-import HerdrClient
+import TerminalBackend
 
 /// A level that stays raised until someone waits on it. Raising it twice before that is the same as once,
 /// which is what coalesces refreshes.
@@ -50,10 +50,10 @@ struct LiveSession: Sendable {
 
 /// What the pump changes in the runtime.
 protocol EventPumpSink: Actor {
-    func ingest(_ event: HerdrEvent) -> SessionEffect
+    func ingest(_ event: HerdrEvent) async -> SessionEffect
     func paneIDs() -> [PaneID]
-    func install(_ snapshot: SessionSnapshot)
-    func markRefreshFailing(_ isFailing: Bool)
+    func install(_ snapshot: SessionSnapshot) async
+    func markRefreshFailing(_ isFailing: Bool) async
 }
 
 /// Runs for as long as a machine is connected. Returning means the server ended the event stream, and
@@ -61,7 +61,7 @@ protocol EventPumpSink: Actor {
 struct EventPump {
     let session: LiveSession
     let events: HerdrEventSubscription
-    let configuration: RuntimeConfiguration
+    let configuration: SessionTiming
     let sink: any EventPumpSink
 
     func run() async throws {

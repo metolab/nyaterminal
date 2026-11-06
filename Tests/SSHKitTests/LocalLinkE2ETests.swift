@@ -162,7 +162,7 @@ struct LocalLinkE2ETests {
         let (hosts, continuation) = AsyncStream.makeStream(of: [Domain.Host].self)
         let host = Domain.Host.local(name: "local", herdrSession: "nyatest")
         continuation.yield([host])
-        let fleet = Fleet(hosts: hosts, links: GuardedLocalLinks(fixture: fixture, log: log))
+        let fleet = Fleet(hosts: hosts, backend: HerdrBackend(), links: GuardedLocalLinks(fixture: fixture, log: log))
         await fleet.start()
         var state: MachineConnectionState?
         for _ in 0..<200 {
@@ -174,7 +174,7 @@ struct LocalLinkE2ETests {
         let found = FileManager.default.isExecutableFile(atPath: "/usr/local/bin/herdr")
             || FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/herdr")
         if !found {
-            guard case .attention(.herdrMissing)? = state else {
+            guard case .attention(.backendMissing)? = state else {
                 Issue.record("expected herdr missing, got \(String(describing: state))")
                 await fleet.stop()
                 return

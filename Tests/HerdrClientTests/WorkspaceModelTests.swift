@@ -5,6 +5,7 @@ import Foundation
 import HerdrClient
 import MachineRuntime
 import Navigation
+import TerminalBackend
 import Testing
 
 /// Stands in for the fleet: the model only ever sees this protocol.
@@ -54,9 +55,9 @@ private actor StubFleet: FleetControlling {
 
     func terminalAccess(for machine: MachineID) throws -> TerminalAccess { throw MachineCommandError.notConnected }
 
-    var updateOutcome = HerdrUpdateOutcome(version: nil, output: "")
+    var updateOutcome = BackendUpdateOutcome(version: nil, output: "")
     private(set) var updated: [MachineID] = []
-    func set(updateOutcome: HerdrUpdateOutcome) { self.updateOutcome = updateOutcome }
+    func set(updateOutcome: BackendUpdateOutcome) { self.updateOutcome = updateOutcome }
 
     var branchesByDirectory: [String: String] = [:]
     private(set) var askedDirectories: [[String]] = []
@@ -67,7 +68,7 @@ private actor StubFleet: FleetControlling {
         return branchesByDirectory.filter { directories.contains($0.key) }
     }
 
-    func updateHerdr(on machine: MachineID) throws -> HerdrUpdateOutcome {
+    func updateBackend(on machine: MachineID) throws -> BackendUpdateOutcome {
         updated.append(machine)
         if let nextError { throw nextError }
         return updateOutcome
@@ -627,21 +628,21 @@ extension StubFleet {
     @Test func anUpdateAsksFirstThenOffersTheRestartItNeeds() async throws {
         let harness = Harness()
         var snapshot = machine()
-        snapshot.server = HerdrServerInfo(versionText: "0.9.3", protocolVersion: 1)
+        snapshot.server = HerdrServerInfo(versionText: "0.9.3", protocolVersion: 1).backendInfo
         try await harness.receive(snapshot)
         harness.model.requestUpdate(machineID)
         #expect(harness.model.pendingUpdate == machineID)
         #expect(await harness.fleet.updated.isEmpty, "nothing runs before a yes")
 
-        await harness.fleet.set(updateOutcome: HerdrUpdateOutcome(version: "0.9.5", output: "done"))
+        await harness.fleet.set(updateOutcome: BackendUpdateOutcome(version: "0.9.5", output: "done"))
         await harness.model.confirmUpdate(machineID)
         #expect(await harness.fleet.updated == [machineID])
         #expect(harness.model.pendingUpdate == nil)
-        #expect(harness.model.updatingHerdr.isEmpty)
+        #expect(harness.model.updatingBackend.isEmpty)
         #expect(harness.model.pendingRestart == machineID, "a newer binary than the server is offered the restart")
 
         harness.model.pendingRestart = nil
-        await harness.fleet.set(updateOutcome: HerdrUpdateOutcome(version: "0.9.3", output: "up to date"))
+        await harness.fleet.set(updateOutcome: BackendUpdateOutcome(version: "0.9.3", output: "up to date"))
         await harness.model.confirmUpdate(machineID)
         #expect(harness.model.pendingRestart == nil)
         #expect(harness.model.alert?.title.contains("0.9.3") == true, "no restart to offer, and the version said")

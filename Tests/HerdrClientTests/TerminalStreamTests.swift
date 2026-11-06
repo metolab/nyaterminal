@@ -2,6 +2,7 @@ import Domain
 import Foundation
 @testable import HerdrClient
 import HostLink
+import TerminalBackend
 import Testing
 
 @Suite(.timeLimit(.minutes(1))) struct TerminalStreamTests {

@@ -1,7 +1,7 @@
 import DesignSystem
 import Domain
-import HerdrClient
 import SwiftUI
+import TerminalBackend
 
 /// A pane's terminal, for `PaneSurfaceBuilder`: the surface, and on top of it what it has to say.
 public struct TerminalPaneView: View {

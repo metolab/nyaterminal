@@ -239,14 +239,16 @@ my %allowed = (
     Domain => [], Vault => ['COpenSSL', 'CLibSSH2'], DesignSystem => [],
     HostLink => [], SSHKit => ['CLibSSH2', 'COpenSSL'],
     SSHHostLink => ['HostLink', 'SSHKit', 'Domain', 'Vault'], LocalHostLink => ['HostLink', 'Domain'],
-    HerdrClient => ['Domain', 'HostLink'],
-    MachineRuntime => ['Domain', 'HostLink', 'HerdrClient', 'Vault'],
-    Fleet => ['Domain', 'HostLink', 'MachineRuntime'],
+    TerminalBackend => ['Domain', 'HostLink'],
+    HerdrClient => ['Domain', 'HostLink', 'TerminalBackend'],
+    MachineRuntime => ['Domain', 'HostLink', 'TerminalBackend', 'Vault'],
+    Fleet => ['Domain', 'HostLink', 'MachineRuntime', 'TerminalBackend'],
     Transfers => ['Domain', 'HostLink'], Navigation => ['Domain'], HostCatalog => ['Domain'],
     CloudSync => ['Domain', 'Vault', 'HostCatalog'],
 );
 my @runtime = qw(MachineRuntime Fleet Transfers Navigation HostCatalog CloudSync);
-my @base = qw(Domain Vault DesignSystem HostLink HerdrClient);
+# Features see backends only through TerminalBackend: which one runs is the composition's choice. See docs/BACKENDS.md.
+my @base = qw(Domain Vault DesignSystem HostLink TerminalBackend);
 $allowed{$_} = [@base, @runtime] for qw(FeatureHosts FeatureKeys FeatureWorkspace FeatureTerminal FeatureFiles);
 push @{ $allowed{FeatureTerminal} }, 'GhosttyTerminal';
 

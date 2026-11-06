@@ -35,12 +35,13 @@ let package = Package(
         .target(name: "SSHHostLink", dependencies: ["Domain", "Vault", "HostLink", "SSHKit"]),
         .target(name: "LocalHostLink", dependencies: ["HostLink"]),
 
-        // Protocol
-        .target(name: "HerdrClient", dependencies: ["Domain", "HostLink"]),
+        // Protocol. TerminalBackend is what a backend is, and all the runtime sees of one; HerdrClient is herdr's.
+        .target(name: "TerminalBackend", dependencies: ["Domain", "HostLink"]),
+        .target(name: "HerdrClient", dependencies: ["Domain", "HostLink", "TerminalBackend"]),
 
         // Runtime
-        .target(name: "MachineRuntime", dependencies: ["Domain", "HostLink", "HerdrClient"]),
-        .target(name: "Fleet", dependencies: ["Domain", "HostLink", "MachineRuntime"]),
+        .target(name: "MachineRuntime", dependencies: ["Domain", "HostLink", "TerminalBackend"]),
+        .target(name: "Fleet", dependencies: ["Domain", "HostLink", "MachineRuntime", "TerminalBackend"]),
         .target(name: "Transfers", dependencies: ["Domain", "HostLink"]),
         .target(name: "Navigation", dependencies: ["Domain"]),
         .target(name: "HostCatalog", dependencies: ["Domain"]),
@@ -60,13 +61,15 @@ let package = Package(
         ),
         .target(
             name: "FeatureWorkspace",
-            dependencies: ["Domain", "DesignSystem", "Fleet", "MachineRuntime", "HerdrClient", "HostLink", "Navigation"],
+            dependencies: [
+                "Domain", "DesignSystem", "Fleet", "MachineRuntime", "HostLink", "Navigation", "TerminalBackend",
+            ],
             resources: [.process("Resources")]
         ),
         .target(
             name: "FeatureTerminal",
             dependencies: [
-                "Domain", "DesignSystem", "HerdrClient", "HostLink", "MachineRuntime", "Fleet", "Navigation", "Transfers",
+                "Domain", "DesignSystem", "HostLink", "MachineRuntime", "Fleet", "Navigation", "Transfers", "TerminalBackend",
                 ghosttyTerminal,
             ],
             resources: [.process("Resources")]
@@ -83,7 +86,7 @@ let package = Package(
             dependencies: [
                 "Domain", "Vault", "DesignSystem", "HostLink", "SSHHostLink",
                 .target(name: "LocalHostLink", condition: .when(platforms: [.macOS])),
-                "HerdrClient", "MachineRuntime", "Fleet", "Transfers", "Navigation", "HostCatalog", "CloudSync",
+                "HerdrClient", "TerminalBackend", "MachineRuntime", "Fleet", "Transfers", "Navigation", "HostCatalog", "CloudSync",
                 "FeatureHosts", "FeatureKeys", "FeatureWorkspace", "FeatureTerminal", "FeatureFiles",
             ],
             resources: [.process("Resources")]
@@ -99,6 +102,7 @@ let package = Package(
             name: "SSHKitTests",
             dependencies: [
                 "SSHKit", "SSHHostLink", "HostLink", "Vault", "Domain", "COpenSSL", "HerdrClient", "MachineRuntime", "Fleet",
+                "TerminalBackend",
                 "FeatureTerminal", "Transfers", "FeatureFiles", "Navigation", "LocalHostLink",
             ],
             linkerSettings: [.linkedLibrary("z")]
@@ -126,7 +130,7 @@ let package = Package(
             name: "HerdrClientTests",
             dependencies: [
                 "HerdrClient", "MachineRuntime", "Fleet", "FeatureWorkspace", "FeatureTerminal", "HostLink", "Domain",
-                "Navigation", "Transfers",
+                "Navigation", "Transfers", "TerminalBackend",
             ],
             path: "Tests",
             exclude: [

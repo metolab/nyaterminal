@@ -79,7 +79,7 @@ struct MachineMenuItems: View {
             .disabled(!machine.acceptsCommands)
             .accessibilityIdentifier("machines.menu.restartServer")
         Button(L10n.text("action.updateHerdr")) { model.requestUpdate(machine.machine) }
-            .disabled(machine.location?.herdrPath == nil || model.updatingHerdr.contains(machine.machine))
+            .disabled(machine.location?.binaryPath == nil || model.updatingBackend.contains(machine.machine))
             .accessibilityIdentifier("machines.menu.updateHerdr")
         Divider()
         Button(L10n.text("action.hostSettings")) { model.openHostSettings(machine.machine) }

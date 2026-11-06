@@ -1,6 +1,6 @@
 import Foundation
-import HerdrClient
 import os
+import TerminalBackend
 
 /// What waits to be written: ordered, coalesced where order allows, and bounded. A plain value for the tests.
 struct OutboxQueue {

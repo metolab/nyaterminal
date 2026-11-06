@@ -7,6 +7,7 @@ import HerdrClient
 import HostLink
 import MachineRuntime
 import os
+import TerminalBackend
 import Testing
 
 // `TerminalHub` and sessions with a fake stream and a fake renderer: frames in, commands out, and what happens at each kind of
@@ -121,13 +122,13 @@ actor FakeTerminalFleet: FleetControlling {
 
     func terminalAccess(for machine: MachineID) async throws -> TerminalAccess {
         if let accessFailure { throw accessFailure }
-        return TerminalAccess(
-            machine: machine, link: link, herdrPath: "/bin/herdr", session: "nyatest",
-            server: HerdrServerInfo(versionText: serverVersion, protocolVersion: 22),
-            client: HerdrClient(
-                link: link,
-                endpoint: HerdrEndpoint(transport: .socket(RemotePath("/h/.config/herdr/sessions/nyatest/herdr.sock")), session: "nyatest")
-            )
+        let client = HerdrClient(
+            link: link,
+            endpoint: HerdrEndpoint(transport: .socket(RemotePath("/h/.config/herdr/sessions/nyatest/herdr.sock")), session: "nyatest")
+        )
+        return client.terminalAccess(
+            machine: machine, server: HerdrServerInfo(versionText: serverVersion, protocolVersion: 22),
+            herdrPath: "/bin/herdr", session: "nyatest"
         )
     }
 }
@@ -462,7 +463,7 @@ struct TerminalRig {
 
     @Test func aMissingBinaryIsSaidOnceAndNotRetried() async throws {
         let rig = try await TerminalRig()
-        await rig.fleet.setAccessFailure(MachineCommandError.herdrBinaryMissing)
+        await rig.fleet.setAccessFailure(MachineCommandError.backendBinaryMissing)
         _ = rig.show()
         try await eventually("the failure") {
             await MainActor.run {

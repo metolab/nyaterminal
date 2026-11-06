@@ -1,5 +1,6 @@
 import Foundation
 import HostLink
+import TerminalBackend
 
 /// The git branch of directories on the machine, for the sidebar's second line. herdr's API has no branch, so the machine is asked
 /// with one exec for every directory at once.
@@ -10,7 +11,7 @@ extension MachineRuntime {
         let unique = Array(Set(directories)).sorted()
         guard current.connection == .online, let link = linkHandle?.link, !unique.isEmpty else { return [:] }
         let command = RemoteCommand.script(Self.branchScript, name: "nya-git-branch", arguments: unique)
-        guard let output = try? await HerdrServerControl.output(
+        guard let output = try? await LinkCommand.output(
             of: command, on: link, limit: configuration.gitTimeout, label: "git branch"
         ), let text = String(bytes: output, encoding: .utf8) else { return [:] }
         return Self.branches(from: text, asked: Set(unique))

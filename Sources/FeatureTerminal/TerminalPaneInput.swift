@@ -1,7 +1,7 @@
 import DesignSystem
 import Foundation
-import HerdrClient
 import HostLink
+import TerminalBackend
 import Transfers
 
 /// What a pane's session can be asked to send. Everything here goes nowhere unless the pane is live.

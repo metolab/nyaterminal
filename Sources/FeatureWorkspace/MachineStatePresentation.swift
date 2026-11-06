@@ -4,6 +4,7 @@ import Foundation
 import HostLink
 import MachineRuntime
 import SwiftUI
+import TerminalBackend
 
 /// What a failure means, in the user's language. The machine's own words stay as a detail.
 struct MachineFailureText: Hashable {
@@ -15,7 +16,7 @@ struct MachineFailureText: Hashable {
         switch failure {
         case .hostKeyUnknown, .hostKeyChanged, .authenticationFailed, .configuration:
             self = Self.identity(failure)
-        case .herdrMissing, .herdrTooOld, .incompatible, .serverNotRunning, .socketUnavailable:
+        case .backendMissing, .backendTooOld, .incompatible, .serverNotRunning, .socketUnavailable:
             self = Self.herdr(failure)
         default:
             self = Self.transient(failure)
@@ -53,11 +54,11 @@ struct MachineFailureText: Hashable {
 
     private static func herdr(_ failure: MachineFailure) -> MachineFailureText {
         switch failure {
-        case .herdrMissing:
+        case .backendMissing:
             return MachineFailureText(
                 L10n.text("failure.herdrMissing"), advice: L10n.text("failure.herdrMissing.advice")
             )
-        case .herdrTooOld(let found, let minimum):
+        case .backendTooOld(let found, let minimum):
             return MachineFailureText(
                 L10n.text("failure.herdrTooOld \(found) \(minimum)"), advice: L10n.text("failure.herdrTooOld.advice")
             )

@@ -40,7 +40,7 @@ extension AutomationRun {
         try await connect(host.id)
         try require(true, "online")
         let location = try unwrap(graph.workspace.fleet.machine(host.id)?.location, "the location")
-        try require(location.socketPath.value.contains("/herdr/sessions/nyatest/"), "only session nyatest")
+        try require(location.serverAddress?.contains("/herdr/sessions/nyatest/") == true, "only session nyatest")
         let ref = try await openWorkspace(on: host.id, label: "walk")
         try await typingThroughTheWindow(ref)
         try require(true, "a terminal, typed into through the window")

@@ -2,6 +2,7 @@ import Domain
 import Foundation
 import HerdrClient
 import HostLink
+import TerminalBackend
 import Testing
 
 private func client(_ server: FakeHerdr, limits: HerdrLimits = .standard) -> HerdrClient {

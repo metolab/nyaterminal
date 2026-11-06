@@ -1,13 +1,13 @@
 import Domain
 import Foundation
-import HerdrClient
 import HostLink
 import MachineRuntime
 import os
+import TerminalBackend
 
 /// What happens during an attach that the pane cares about. Rare by design: not one per frame.
 enum TerminalAttachmentEvent: Sendable {
-    case connected(HerdrServerInfo)
+    case connected(BackendInfo)
     case firstFrame
     case scroll(PaneScroll)
 }
@@ -49,14 +49,6 @@ struct TerminalAttachment: Sendable {
     let onEvent: @Sendable (TerminalAttachmentEvent) async -> Void
     let frameObserver: TerminalFrameObserver
 
-    /// Always with `--takeover`: the stale controller is nearly always this client, after a lost connection. A person
-    /// who lost a terminal to someone else only gets here by pressing the button.
-    private func command(_ access: TerminalAccess) -> RemoteCommand {
-        access.command(TerminalStream.controlArguments(
-            target: target, takeover: true, cols: grid.columns, rows: grid.rows
-        ))
-    }
-
     func run() async -> TerminalEnd {
         let gate = BackpressureGate()
         let observer = frameObserver
@@ -67,11 +59,13 @@ struct TerminalAttachment: Sendable {
         defer {
             feed.setBacklogHandler(highWater: limits.backlogHighWater, lowWater: limits.backlogLowWater, nil)
         }
-        let stream: TerminalStream
+        let stream: any PaneTerminalStream
         let access: TerminalAccess
         do {
             access = try await self.access(machine)
-            stream = TerminalStream(stream: try await access.link.exec(command(access)))
+            // Always taking over: the stale controller is nearly always this client, after a lost connection. A person who lost a
+            // terminal to someone else only gets here by pressing the button.
+            stream = try await access.openTerminal(target, takeover: true, cols: grid.columns, rows: grid.rows)
         } catch {
             return TerminalEnd.from(error)
         }
@@ -81,7 +75,9 @@ struct TerminalAttachment: Sendable {
         return end
     }
 
-    private func pump(_ stream: TerminalStream, access: TerminalAccess, gate: BackpressureGate) async -> TerminalEnd {
+    private func pump(
+        _ stream: any PaneTerminalStream, access: TerminalAccess, gate: BackpressureGate
+    ) async -> TerminalEnd {
         await withTaskGroup(of: TerminalEnd?.self) { group in
             group.addTask { await readFrames(from: stream, gate: gate) }
             group.addTask {
@@ -104,7 +100,7 @@ struct TerminalAttachment: Sendable {
         }
     }
 
-    private func readFrames(from stream: TerminalStream, gate: BackpressureGate) async -> TerminalEnd {
+    private func readFrames(from stream: any PaneTerminalStream, gate: BackpressureGate) async -> TerminalEnd {
         var seenFrame = false
         do {
             while true {
@@ -147,22 +143,8 @@ struct TerminalAttachment: Sendable {
         return Data("\u{1b}[?2026h\u{1b}[0m\u{1b}[H\u{1b}[2J".utf8) + frame.bytes
     }
 
-    /// Where the scrollback is. Pane-scoped, so one subscription per attach, which costs a socket and no session slot.
-    /// If it fails, the position is unknown and the terminal works anyway.
+    /// Where the scrollback is. If it cannot be watched, the position is unknown and the terminal works anyway.
     private func watchScroll(_ access: TerminalAccess) async {
-        do {
-            let subscription = try await access.client.subscribe(HerdrSubscription.scroll(of: pane))
-            await withTaskCancellationHandler {
-                if let current = try? await access.client.pane(pane).scroll { await onEvent(.scroll(current)) }
-                while let event = try? await subscription.next(), !Task.isCancelled {
-                    if case .paneScrollChanged(_, let scroll) = event { await onEvent(.scroll(scroll)) }
-                }
-            } onCancel: {
-                Task { await subscription.close() }
-            }
-            await subscription.close()
-        } catch {
-            return
-        }
+        await access.watchScroll(of: pane) { await onEvent(.scroll($0)) }
     }
 }

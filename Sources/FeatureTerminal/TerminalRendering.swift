@@ -1,6 +1,6 @@
 import DesignSystem
 import Foundation
-import HerdrClient
+import TerminalBackend
 import Transfers
 
 /// The part of a renderer output goes through. Called off the main thread, and never blocks.

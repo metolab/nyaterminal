@@ -2,9 +2,10 @@ import CoreText
 import Domain
 @testable import FeatureTerminal
 import Foundation
-import HerdrClient
+@testable import HerdrClient
 import HostLink
 import MachineRuntime
+import TerminalBackend
 import Testing
 
 @Suite(.timeLimit(.minutes(1))) struct OutboxTests {
@@ -184,9 +185,20 @@ import Testing
     }
 
     @Test func errorsMapToEnds() {
-        #expect(TerminalEnd.from(HerdrError.responseTooLarge(limit: 5)) == .protocolError("a record went past 5 bytes"))
+        #expect(TerminalEnd.from(TerminalStreamFailure.protocolError("too long")) == .protocolError("too long"))
+        #expect(TerminalEnd.from(TerminalStreamFailure.endOfStream(detail: "gone")) == .endOfStream(detail: "gone"))
+        #expect(TerminalEnd.from(TerminalStreamFailure.link(.channelRefused("x"))) == .link(.channelRefused("x")))
+        #expect(TerminalEnd.from(TerminalStreamFailure.cancelled) == .cancelled)
         #expect(TerminalEnd.from(HostLinkError.channelRefused("x")) == .link(.channelRefused("x")))
-        #expect(TerminalEnd.from(HerdrError.link(.cancelled)) == .cancelled)
+        #expect(TerminalEnd.from(HostLinkError.cancelled) == .cancelled)
+    }
+
+    @Test func herdrErrorsAreSaidAsStreamFailures() {
+        #expect(HerdrError.responseTooLarge(limit: 5).terminalStreamFailure == .protocolError("a record went past 5 bytes"))
+        #expect(HerdrError.link(.cancelled).terminalStreamFailure == .cancelled)
+        #expect(HerdrError.cancelled.terminalStreamFailure == .cancelled)
+        #expect(HerdrError.connectionClosed(detail: "eof").terminalStreamFailure == .endOfStream(detail: "eof"))
+        #expect(HerdrError.server(code: "c", message: "m").terminalStreamFailure == .protocolError("c: m"))
     }
 }
 

@@ -210,7 +210,7 @@ struct SoakTests {
         continuation.yield(hosts)
         var configuration = RuntimeConfiguration()
         configuration.backoffPolicy = BackoffPolicy(base: .seconds(1), maximum: .seconds(10))
-        let fleet = Fleet(hosts: stream, links: SoakLinks(makers: makers), configuration: configuration)
+        let fleet = Fleet(hosts: stream, backend: HerdrBackend(), links: SoakLinks(makers: makers), configuration: configuration)
         let preferences = TerminalPreferences(directory: nil)
         let hub = TerminalHub(fleet: fleet, renderers: GhosttyRendererFactory(preferences: preferences), preferences: preferences, limits: labLimits())
         await fleet.start()

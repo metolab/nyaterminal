@@ -2,6 +2,7 @@ import Domain
 import Foundation
 import MachineRuntime
 import Observation
+import TerminalBackend
 
 /// Something waiting for a confirmation before it closes. All of these end running programs.
 public struct PendingClose: Hashable, Identifiable, Sendable {

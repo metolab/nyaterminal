@@ -46,14 +46,14 @@ file pickers). Everything else is shared code.
 
 One SwiftPM package at the repository root. `Package.swift` enforces direction: a target may depend
 only on the layers below it, plus the same-layer edges drawn here: `SSHHostLink -> SSHKit`,
-`Fleet -> MachineRuntime` and `CloudSync -> HostCatalog`. `Fleet` also reads `HostLink`, a lower layer, for the file system it hands out. `scripts/check-boundaries.pl` holds the exact table.
+`Fleet -> MachineRuntime`, `HerdrClient -> TerminalBackend` and `CloudSync -> HostCatalog`. `Fleet` also reads `HostLink`, a lower layer, for the file system it hands out. `scripts/check-boundaries.pl` holds the exact table.
 
 ```
 Apps       Apps/NyaMac, Apps/NyaiOS      scenes, menus, thin entry points
 Compose    AppComposition                builds the dependency graph
 Features   FeatureHosts FeatureKeys FeatureWorkspace FeatureTerminal FeatureFiles
 Runtime    MachineRuntime Fleet Transfers Navigation HostCatalog CloudSync
-Protocol   HerdrClient
+Protocol   HerdrClient -> TerminalBackend
 Transport  SSHHostLink LocalHostLink (macOS only) -> SSHKit -> CLibSSH2, COpenSSL
            HostLink (protocols only)
 Base       Domain  Vault  DesignSystem
@@ -68,8 +68,9 @@ Base       Domain  Vault  DesignSystem
 | `SSHKit` | Dialing, SOCKS5, handshake, auth, host key, channels, SFTP, keepalive | Know herdr exists; expose libssh2 types |
 | `SSHHostLink` | `HostLink` over `SSHKit` | Contain herdr logic |
 | `LocalHostLink` | `HostLink` over Unix socket, `posix_spawn`, POSIX file calls | Build on iOS (its only edge is macOS-conditional, so `AppComposition` uses `#if canImport`) |
-| `HerdrClient` | RPC codec, typed methods, event stream, `TerminalStream`, capability gates | Hold UI state or reconnect policy |
-| `MachineRuntime` | One machine: connection state machine, snapshot and event reconciliation | Know other machines |
+| `TerminalBackend` | What a backend is: `TerminalBackend`, `BackendMachine`, `BackendConnection`, `PaneTerminalStream`, and the neutral values the runtime and the features share (`BackendInfo`, `MachineFailure`, `WorkspaceOperation`, `TerminalAccess`, `TerminalFrame`, `TerminalCommand`). Features see a backend only through it. See docs/BACKENDS.md | Know any backend |
+| `HerdrClient` | herdr: RPC codec, typed methods, event stream, `TerminalStream`, and `HerdrBackend`, which finds herdr, follows its session (event reconciliation, `UnseenFinishes`) and runs its server commands | Hold UI state or reconnect policy |
+| `MachineRuntime` | One machine: connection state machine, the snapshot the backend hands it, commands while online | Know other machines, or which backend it runs |
 | `Fleet` | Aggregated read models across runtimes | Send RPCs directly |
 | `Transfers` | Transfer queue, progress, cancel, conflicts, safe names, pasted-file upload, shell words | Know UI |
 | `Navigation` | `SelectionStore`, deep-link routes | Depend on features |
@@ -568,6 +569,13 @@ does not.
 sshd sees `.hostKeyUnknown` and an empty known-hosts store. Other uses of the `SSHHostLinkOptions` default remain only inside
 `SSHHostLink`, for its tests.
 
+**The backend does the rest** (2026-11-06, phase 1 of docs/BACKENDS.md). The runtime is given a `TerminalBackend` and asks it for
+one `BackendMachine`, which lives as long as the runtime and outlives each connection, so what it keeps (herdr's raw session,
+`UnseenFinishes`) survives a reconnect as it did. Each attempt is `connect`, then `start` (the first session) and `follow`; the runtime
+only moves the state, publishes what the backend hands it through `BackendSink`, and gates `perform` on being online. The backend
+works on several tasks at once, so every session it hands over carries a `generation`, and the runtime keeps the newest: an older one
+that arrives late cannot replace it. What follows, to the end of "Agent status", is herdr's, in `HerdrMachine` and its `EventPump`.
+
 **Reconciling.** The order on connect is locate, ping, version gate, subscribe, snapshot. Events apply at once, so the UI
 follows, and nearly all of them also ask for a re-read, because the snapshot is the truth (`SessionReconciler`). The
 exception is `pane.updated` with no status change, which is chatty and complete. A snapshot can be older than an update
@@ -625,6 +633,15 @@ finishes before the first one's answer is told too. A TUI on that server follows
 as the person did nothing, and is tried on a change after `seenRetryDelay`, 10 seconds, not on every snapshot.
 `agentReportsArriveByEvent` checks `done` and its clearing on a real server.
 
+**Finishes in herdr's active tab.** herdr takes a finish in its active tab (the active workspace's active tab) as seen unless a TUI
+says its terminal is unfocused (`active_tab_suppresses_notifications`), and this client is not a TUI. With none attached that tab's
+finishes went straight to `idle`, and as choosing a workspace here does not move herdr's active tab, the tab last chosen or marked
+seen showed no finish at all: reported by the owner on 2026-11-06. herdr cannot be asked to stop, so `HerdrMachine` keeps herdr's
+session as it says it and shows `UnseenFinishes` over it: a pane that went from working or blocked to idle in herdr's active tab is
+`done`, with its tab and workspace unless they are blocked, until it is anything but idle or `markTabSeen` reaches its tab. That
+mark is then kept here: herdr is sent `tab.focus` only if it has a `done` of its own in the tab, so a TUI is not moved for nothing.
+It is this device's alone: another one, or a TUI that did see it, is not told.
+
 **The route alone picks the detail.** `AppRoute` gained `.machine`, `.workspace` and `.pane`, with links. An earlier version used
 `NavigationStack(path:)`, whose binding wrote an empty path back during a sheet's dismissal, and dropped the selection. On a phone
 a workspace opens at its pane, and the system's back button goes to the list; there is no up button (see "The phone" below).
@@ -678,6 +695,9 @@ Behavior below was run against herdr 0.9.0 on `lyn` and 0.9.3 locally, with real
 - **A shell throws away what was typed ahead when an interrupt arrives.** Tests that send `^C` and go on typing lose the text.
 
 ### `TerminalStream` (`HerdrClient`)
+
+`FeatureTerminal` sees it as a `PaneTerminalStream` from `TerminalAccess.openTerminal`, through `HerdrPaneTerminal`, which says its
+failures as `TerminalStreamFailure` (2026-11-06). Frames, records and commands are `TerminalBackend`'s types; their JSON is here.
 
 **Reading is pull based.** `next()` reads only when asked, so a consumer that stops asking stops the channel's window, then sshd,
 then herdr, which coalesces. Nothing buffers more than one line, bounded at 16 MiB.
@@ -1619,6 +1639,7 @@ a violation of each rule and fails if it goes undetected.
 
 ## Testing
 
+- `MachineRuntime` and `Fleet` on a backend that is not herdr: `BackendSeamTests`, on `FakeBackend`.
 - `HerdrClient`, `MachineRuntime`, `Fleet`, and `FeatureWorkspace`'s models: unit tests with a fake `HostLink` and
   recorded JSON, all in the `HerdrClientTests` target, since test targets cannot share a fake otherwise. The real stack:
   `Tests/SSHKitTests/HerdrE2ETests.swift`.

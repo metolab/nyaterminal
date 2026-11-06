@@ -44,10 +44,10 @@ private struct FleetHarness {
     let fleet: Fleet
     let hostInput: AsyncStream<[Domain.Host]>.Continuation
 
-    init(configuration: RuntimeConfiguration = quickConfiguration()) {
+    init(configuration: TestConfiguration = quickConfiguration()) {
         let (stream, continuation) = AsyncStream.makeStream(of: [Domain.Host].self)
         hostInput = continuation
-        fleet = Fleet(hosts: stream, links: links, configuration: configuration)
+        fleet = Fleet(hosts: stream, backend: configuration.backend, links: links, configuration: configuration.runtime)
     }
 
     func until(_ what: String, _ condition: @Sendable (FleetSnapshot) -> Bool) async throws {

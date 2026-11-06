@@ -1,10 +1,10 @@
 import DesignSystem
 import Domain
 import Foundation
-import HerdrClient
 import HostLink
 import MachineRuntime
 import Observation
+import TerminalBackend
 import Transfers
 
 /// One pane's terminal: its surface, its stream, and what it says about them. A state machine whose inputs are what the

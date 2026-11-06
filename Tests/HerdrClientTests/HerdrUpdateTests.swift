@@ -1,8 +1,9 @@
 import Domain
 import Foundation
-import HerdrClient
+@testable import HerdrClient
 import HostLink
 @testable import MachineRuntime
+import TerminalBackend
 import Testing
 
 /// `herdr update` on a machine, against the fake server: never a real binary, which would update itself.
@@ -15,7 +16,7 @@ import Testing
         let harness = try RuntimeHarness(server: server)
         await harness.start()
         try await harness.untilOnline()
-        let outcome = try await harness.runtime.updateHerdr()
+        let outcome = try await harness.runtime.updateBackend()
         #expect(outcome.version == "0.9.5")
         #expect(outcome.output == "Downloading 0.9.5\nInstalled")
         let command = try #require(await server.execs.first { $0.contains("herdr-update") })
@@ -32,7 +33,7 @@ import Testing
         await harness.start()
         try await harness.untilOnline()
         await #expect(throws: MachineCommandError.updateFailed("error: could not reach the release server")) {
-            try await harness.runtime.updateHerdr()
+            try await harness.runtime.updateBackend()
         }
         await harness.stop()
     }
@@ -45,17 +46,17 @@ import Testing
         let harness = try RuntimeHarness(server: server, configuration: configuration)
         await harness.start()
         try await harness.untilOnline()
-        let first = Task { try await harness.runtime.updateHerdr() }
+        let first = Task { try await harness.runtime.updateBackend() }
         try await eventually("the update to start") { await server.execs.contains { $0.contains("herdr-update") } }
-        await #expect(throws: MachineCommandError.notApplicable) { try await harness.runtime.updateHerdr() }
+        await #expect(throws: MachineCommandError.notApplicable) { try await harness.runtime.updateBackend() }
         await #expect(throws: HerdrError.self) { try await first.value }
         await harness.stop()
     }
 
     @Test func theStatusLineIsTakenOff() {
-        #expect(MachineRuntime.splitExitStatus("a\nb\nnya-exit 0\n") == ("a\nb", 0))
-        #expect(MachineRuntime.splitExitStatus("nya-exit 2") == ("", 2))
-        let cut = MachineRuntime.splitExitStatus("half a line")
+        #expect(HerdrServerControl.splitExitStatus("a\nb\nnya-exit 0\n") == ("a\nb", 0))
+        #expect(HerdrServerControl.splitExitStatus("nya-exit 2") == ("", 2))
+        let cut = HerdrServerControl.splitExitStatus("half a line")
         #expect(cut.said == "half a line" && cut.status == nil, "no status: cut off, which is not a success")
     }
 }

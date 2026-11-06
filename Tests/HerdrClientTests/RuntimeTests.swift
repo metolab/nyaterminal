@@ -1,8 +1,9 @@
 import Domain
 import Foundation
-import HerdrClient
+@testable import HerdrClient
 import HostLink
 import MachineRuntime
+import TerminalBackend
 import Testing
 
 @Suite(.timeLimit(.minutes(1))) struct RuntimeConnectionTests {
@@ -371,7 +372,7 @@ import Testing
         }
         let first = try RuntimeHarness(server: nothing)
         await first.start()
-        try await first.until("attention") { $0.connection == .attention(.herdrMissing) }
+        try await first.until("attention") { $0.connection == .attention(.backendMissing) }
         await first.stop()
 
         let notRunning = try FakeHerdr()
@@ -382,7 +383,7 @@ import Testing
         let second = try RuntimeHarness(server: notRunning)
         await second.start()
         try await second.until("the report") { $0.connection.failure == .serverNotRunning }
-        #expect(await second.runtime.snapshot.location?.herdrPath == "/h/bin/herdr")
+        #expect(await second.runtime.snapshot.location?.binaryPath == "/h/bin/herdr")
         await second.stop()
     }
 
@@ -439,7 +440,7 @@ import Testing
         await old.set { $0.pingVersion = "0.8.1" }
         let first = try RuntimeHarness(server: old)
         await first.start()
-        try await first.until("too old") { $0.connection == .attention(.herdrTooOld(found: "0.8.1", minimum: "0.9.0")) }
+        try await first.until("too old") { $0.connection == .attention(.backendTooOld(found: "0.8.1", minimum: "0.9.0")) }
         #expect(await old.count(of: "events.subscribe") == 0)
         await first.stop()
 
@@ -659,6 +660,46 @@ import Testing
         await harness.stop()
     }
 
+    /// herdr takes a finish in its active tab as seen while no TUI says otherwise, so it would be `idle` here, with nothing to show
+    /// that it finished. It is `done` here instead, with its tab and workspace, until marked seen, which herdr is not told of.
+    @Test func aFinishInHerdrsActiveTabIsDoneHereUntilSeenHere() async throws {
+        let server = try FakeHerdr()
+        await server.set { $0.snapshotResult = snapshotJSON(workspaces: ["w1", "w2"], status: "working", focused: "w1") }
+        let harness = try RuntimeHarness(server: server)
+        await harness.start()
+        try await harness.untilOnline()
+        try await eventually("the pane subscription") { await server.paneSubscriptions.count == 1 }
+        await server.set { $0.snapshotResult = snapshotJSON(workspaces: ["w1", "w2"], status: "idle", focused: "w1") }
+        for workspace in ["w1", "w2"] {
+            await server.pushToPaneSubscribers(#"{"event":"pane.agent_status_changed","data":{"pane_id":"\#(workspace):p1","workspace_id":"\#(workspace)","agent_status":"idle"}}"#)
+        }
+        let (active, behind) = (PaneID("w1:p1"), PaneID("w2:p1"))
+        try await harness.until("the finish in the active tab to be done") { snapshot in
+            snapshot.session?.pane(active)?.agentStatus == .done && snapshot.session?.tab(TabID("w1:t1"))?.agentStatus == .done
+                && snapshot.session?.workspace(WorkspaceID("w1"))?.agentStatus == .done
+                && snapshot.session?.pane(behind)?.agentStatus == .idle
+                // The summaries move with the re-read that follows: herdr's elsewhere stays idle.
+                && snapshot.session?.workspace(WorkspaceID("w2"))?.agentStatus == .idle
+        }
+        try await harness.runtime.perform(.markTabSeen(TabID("w1:t1")))
+        let session = await harness.runtime.snapshot.session
+        #expect(session?.pane(active)?.agentStatus == .idle)
+        #expect(session?.workspace(WorkspaceID("w1"))?.agentStatus == .idle)
+        #expect(await server.requests(for: "tab.focus").isEmpty, "herdr had it seen already, and a TUI must not move")
+        await harness.stop()
+    }
+
+    @Test func aTabWithHerdrsOwnDoneIsStillToldWhenSeen() async throws {
+        let server = try FakeHerdr()
+        await server.set { $0.snapshotResult = snapshotJSON(status: "done", focused: "w1") }
+        let harness = try RuntimeHarness(server: server)
+        await harness.start()
+        try await harness.untilOnline()
+        try await harness.runtime.perform(.markTabSeen(TabID("w1:t1")))
+        #expect(await server.requests(for: "tab.focus").count == 1)
+        await harness.stop()
+    }
+
     @Test func terminalAccessIsThereOnlyWhileOnline() async throws {
         let server = try FakeHerdr()
         await server.set { $0.snapshotResult = snapshotJSON() }
@@ -667,8 +708,6 @@ import Testing
         await harness.start()
         try await harness.untilOnline()
         let access = try await harness.runtime.terminalAccess()
-        #expect(access.herdrPath == "/home/fake/.local/bin/herdr")
-        #expect(access.session == "nyatest")
         #expect(!access.server.supportsTerminalMouse)
         #expect(access.command(["terminal", "session", "control", "w1:p1"]).commandLine
             == "'/home/fake/.local/bin/herdr' '--session' 'nyatest' 'terminal' 'session' 'control' 'w1:p1'")

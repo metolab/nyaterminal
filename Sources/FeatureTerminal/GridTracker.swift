@@ -1,5 +1,5 @@
 import Foundation
-import HerdrClient
+import TerminalBackend
 
 /// Decides when a view's new size becomes a `terminal.resize`: only when it settled, only when usable, and only when
 /// different from what the server was last told. Nothing is ever sent again to win a size back from another client.

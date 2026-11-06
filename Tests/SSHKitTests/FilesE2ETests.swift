@@ -9,6 +9,7 @@ import HerdrClient
 import HostLink
 import MachineRuntime
 import SSHHostLink
+import TerminalBackend
 import Testing
 import Transfers
 import Vault
@@ -112,7 +113,7 @@ struct FixtureFilesE2ETests {
         )
         let (hosts, continuation) = AsyncStream.makeStream(of: [Domain.Host].self)
         continuation.yield([host])
-        let fleet = Fleet(hosts: hosts, links: GuardedLinks(
+        let fleet = Fleet(hosts: hosts, backend: HerdrBackend(), links: GuardedLinks(
             vault: keys, secrets: secrets, knownHosts: knownHosts, log: LinkLog(), fileRoot: fixture.directory.path
         ))
         await fleet.start()
@@ -129,10 +130,10 @@ struct FixtureFilesE2ETests {
         var state: MachineConnectionState?
         for _ in 0..<400 {
             state = await fleet.currentSnapshot().machine(host.id)?.connection
-            if case .attention(.herdrMissing)? = state { break }
+            if case .attention(.backendMissing)? = state { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        guard case .attention(.herdrMissing)? = state else {
+        guard case .attention(.backendMissing)? = state else {
             Issue.record("expected no herdr, got \(String(describing: state))")
             await fleet.stop()
             return

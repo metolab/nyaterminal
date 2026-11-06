@@ -1,14 +1,15 @@
 import AppKit
 import CoreImage
 import Domain
-import IOSurface
 @testable import FeatureTerminal
 import Fleet
 import Foundation
 import HerdrClient
 import HostLink
+import IOSurface
 import MachineRuntime
 import os
+import TerminalBackend
 import Testing
 
 /// One scenario per behavior, each on a pane of its own, the same on a fixture and on lyn.

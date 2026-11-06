@@ -1,5 +1,6 @@
 import Foundation
 import HostLink
+import TerminalBackend
 
 /// Why a herdr call failed.
 public enum HerdrError: Error, Hashable, Sendable {
@@ -45,5 +46,17 @@ func withHerdrDeadline<Value: Sendable>(
         defer { group.cancelAll() }
         guard let first = try await group.next() else { throw HerdrError.cancelled }
         return first
+    }
+}
+
+extension HerdrError: BackendErrorDescribing {
+    public var serverMessage: String? {
+        if case .server(_, let message) = self { return message }
+        return nil
+    }
+
+    public var isTimeout: Bool {
+        if case .timedOut = self { return true }
+        return false
     }
 }

@@ -1,5 +1,6 @@
 import Foundation
 import HostLink
+import TerminalBackend
 
 /// What one exec found on the machine: where herdr's files live, and whether the binary and socket exist.
 public struct HerdrLocation: Hashable, Sendable {
@@ -21,6 +22,11 @@ public struct HerdrLocation: Hashable, Sendable {
         self.herdrVersion = herdrVersion
         self.socketPath = socketPath
         self.socketExists = socketExists
+    }
+
+    /// What the app shows of it.
+    public var backendLocation: BackendLocation {
+        BackendLocation(binaryPath: herdrPath, binaryVersion: herdrVersion, serverAddress: socketPath.value)
     }
 
     /// Runs one short command. Throws only for the transport: finding nothing is a result.

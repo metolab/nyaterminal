@@ -1,12 +1,13 @@
 import Domain
 import Foundation
-import HerdrClient
 import HostLink
+import TerminalBackend
 
 /// A machine that answered, with its events flowing.
 struct ConnectedMachine: Sendable {
     let client: HerdrClient
     let events: HerdrEventSubscription
+    let server: HerdrServerInfo
 }
 
 /// One attempt at getting from nothing to a subscribed event stream.
@@ -15,20 +16,21 @@ struct ConnectedMachine: Sendable {
 struct MachineConnector {
     let host: Domain.Host
     let link: any HostLink
-    let configuration: RuntimeConfiguration
+    let timing: SessionTiming
+    let limits: HerdrLimits
 
     func connect(
         onLocated: @Sendable (HerdrLocation) async -> Void,
         onReady: @Sendable (HerdrServerInfo) async -> Void
     ) async throws -> ConnectedMachine {
         let session = host.herdrSession
-        let location = try await HerdrLocation.locate(session: session, on: link, timeout: configuration.locateTimeout)
+        let location = try await HerdrLocation.locate(session: session, on: link, timeout: timing.locateTimeout)
         await onLocated(location)
         let (client, server) = try await reach(location: location, session: session)
         try Self.checkVersion(server)
         await onReady(server)
         let events = try await client.subscribe(HerdrSubscription.lifecycle)
-        return ConnectedMachine(client: client, events: events)
+        return ConnectedMachine(client: client, events: events, server: server)
     }
 
     /// `direct-streamlocal` first. If a server refuses it while the socket exists, `remote-api-bridge`.
@@ -38,7 +40,7 @@ struct MachineConnector {
             return (direct, try await direct.ping())
         } catch HerdrError.link(.channelRefused(let detail)) {
             guard location.socketExists else {
-                throw location.herdrPath == nil ? MachineFailure.herdrMissing : MachineFailure.serverNotRunning
+                throw location.herdrPath == nil ? MachineFailure.backendMissing : MachineFailure.serverNotRunning
             }
             return try await reachByBridge(location: location, session: session, refusal: detail)
         }
@@ -69,7 +71,7 @@ struct MachineConnector {
 
     private func client(_ transport: HerdrEndpoint.Transport, session: String?) -> HerdrClient {
         HerdrClient(
-            link: link, endpoint: HerdrEndpoint(transport: transport, session: session), limits: configuration.limits
+            link: link, endpoint: HerdrEndpoint(transport: transport, session: session), limits: limits
         )
     }
 
@@ -78,7 +80,7 @@ struct MachineConnector {
             throw MachineFailure.incompatible("the server reports the version \"\(server.versionText)\"")
         }
         guard server.isSupported else {
-            throw MachineFailure.herdrTooOld(
+            throw MachineFailure.backendTooOld(
                 found: server.versionText, minimum: HerdrVersion.minimumSupported.description
             )
         }

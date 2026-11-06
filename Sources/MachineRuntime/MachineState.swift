@@ -1,50 +1,7 @@
 import Domain
 import Foundation
-import HerdrClient
 import HostLink
-
-/// Why a machine is not online. Decides what the UI says, and whether it retries by itself.
-public enum MachineFailure: Hashable, Sendable {
-    case hostKeyUnknown(HostKeyDescription)
-    case hostKeyChanged(expected: String, presented: HostKeyDescription)
-    case authenticationFailed(String)
-    /// A missing key or secret: the host's settings cannot work as they are.
-    case configuration(String)
-    case herdrMissing
-    case herdrTooOld(found: String, minimum: String)
-    /// The server does something this client cannot work with.
-    case incompatible(String)
-    /// herdr is installed, and nothing answers on this session's socket.
-    case serverNotRunning
-    /// The socket is there, streamlocal is refused, and this herdr has no bridge.
-    case socketUnavailable(String)
-    case network(String)
-    case proxy(String)
-    case timedOut(String)
-    case disconnected(String)
-    case serverError(code: String, message: String)
-    case protocolError(String)
-
-    /// SSH itself cannot log in, so nothing else on this machine can either, whatever it is that wants to.
-    public var blocksLogin: Bool {
-        switch self {
-        case .hostKeyUnknown, .hostKeyChanged, .authenticationFailed, .configuration: true
-        default: false
-        }
-    }
-
-    /// True if trying again cannot help until a person does something.
-    public var needsPerson: Bool {
-        switch self {
-        case .hostKeyUnknown, .hostKeyChanged, .authenticationFailed, .configuration,
-             .herdrMissing, .herdrTooOld, .incompatible:
-            true
-        case .serverNotRunning, .socketUnavailable, .network, .proxy, .timedOut, .disconnected,
-             .serverError, .protocolError:
-            false
-        }
-    }
-}
+import TerminalBackend
 
 public struct BackoffInfo: Hashable, Sendable {
     public let failure: MachineFailure
@@ -91,18 +48,18 @@ public struct MachineSnapshot: Hashable, Sendable, Identifiable {
     public var id: MachineID { machine }
     public let machine: MachineID
     public var name: String
-    /// The herdr session name from the host's settings. `nil` is herdr's default session.
+    /// The session name from the host's settings. `nil` is the backend's default session.
     public var sessionName: String?
     public var connection: MachineConnectionState = .offline
     /// The last session seen. It stays through a disconnect, marked by `isStale`.
     public var session: SessionSnapshot?
-    public var server: HerdrServerInfo?
+    public var server: BackendInfo?
     /// The host's own choice of a workspace's second line in the sidebar, `nil` for the default. Not the runtime's: the fleet sets it
     /// from the host, as it does the name, so that changing it reconnects nothing.
     public var sidebarDetail: WorkspaceDetailLine?
-    /// This Mac's own herdr, from the host, as the name is. A program there runs on this Mac and reaches its clipboard itself.
+    /// This Mac's own server, from the host, as the name is. A program there runs on this Mac and reaches its clipboard itself.
     public var isLocal = false
-    public var location: HerdrLocation?
+    public var location: BackendLocation?
     public var lastSynced: Date?
     /// Connected, and the last refresh did not work.
     public var refreshIsFailing = false
@@ -128,48 +85,6 @@ public struct MachineSnapshot: Hashable, Sendable, Identifiable {
     public var acceptsCommands: Bool { connection == .online }
 }
 
-public enum MachineCommandError: Error, Hashable, Sendable {
-    case notConnected
-    /// Not something this state allows.
-    case notApplicable
-    /// The API answers, and no `herdr` binary was found to start terminals with.
-    case herdrBinaryMissing
-    /// A host key or a login stands in the way, which only a person can do something about.
-    case needsPerson
-    /// `server live-handoff` did not say it was done. What it said instead.
-    case handoffFailed(String)
-    /// `herdr update` ended with a failure. What it said.
-    case updateFailed(String)
-}
-
-/// What `FeatureTerminal` opens its streams with. The link belongs to the runtime: never close it.
-public struct TerminalAccess: Sendable {
-    public let machine: MachineID
-    public let link: any HostLink
-    public let herdrPath: String
-    public let session: String?
-    public let server: HerdrServerInfo
-    /// The same machine's API, for what a terminal needs beside its stream, such as its scroll position.
-    public let client: HerdrClient
-
-    public init(
-        machine: MachineID, link: any HostLink, herdrPath: String, session: String?, server: HerdrServerInfo,
-        client: HerdrClient
-    ) {
-        self.machine = machine
-        self.link = link
-        self.herdrPath = herdrPath
-        self.session = session
-        self.server = server
-        self.client = client
-    }
-
-    /// `herdr [--session NAME] ARGUMENTS...`, ready for `link.exec`.
-    public func command(_ arguments: [String]) -> RemoteCommand {
-        HerdrEndpoint.command(herdrPath: herdrPath, session: session, arguments)
-    }
-}
-
 /// How a machine's links come about. `AppComposition` implements it, for SSH with `.requireKnown`.
 public protocol MachineLinkFactory: Sendable {
     func makeLink(for host: Domain.Host) async -> MachineLinkHandle
@@ -190,25 +105,8 @@ public struct MachineLinkHandle: Sendable {
 /// How long things take. Tests shrink these.
 public struct RuntimeConfiguration: Sendable {
     public var backoffPolicy = BackoffPolicy.standard
-    public var limits = HerdrLimits.standard
-    /// Bound on one attempt's setup: SSH, then finding herdr.
-    public var locateTimeout: Duration = .seconds(60)
-    /// How long a burst of events may run before the session is re-read.
-    public var refreshDebounce: Duration = .milliseconds(200)
-    /// Events cannot report their own loss, so the session is re-read this often anyway.
-    public var periodicResync: Duration = .seconds(30)
-    /// After this many failed refreshes in a row, the connection counts as gone.
-    public var maxRefreshFailures = 3
-    /// Waiting after a failed refresh.
-    public var refreshRetryDelay: Duration = .seconds(2)
-    /// How long a change in the pane list may settle before its subscription is replaced.
-    public var paneSubscriptionDebounce: Duration = .milliseconds(300)
-    /// Bounds on the server commands a person starts: Start Server, Restart's `live-handoff`, and asking the binary its version.
-    public var serverStartTimeout: Duration = .seconds(30)
-    public var handoffTimeout: Duration = .seconds(120)
-    public var versionTimeout: Duration = .seconds(15)
-    /// `herdr update` downloads a release, which takes as long as the machine's network does.
-    public var updateTimeout: Duration = .seconds(300)
+    /// The backend's own: finding it, following its session, and its server commands.
+    public var session = SessionTiming()
     /// The sidebar's look at the git branches of a machine's workspaces, which it does by itself, not at a person's request.
     public var gitTimeout: Duration = .seconds(10)
 
@@ -220,6 +118,49 @@ public struct RuntimeConfiguration: Sendable {
         // No server may mean a long wait, and each attempt costs an exec on the machine.
         if case .serverNotRunning = failure { return max(backoffPolicy.delay(attempt: attempt), .seconds(10)) }
         return backoffPolicy.delay(attempt: attempt)
+    }
+}
+
+extension RuntimeConfiguration {
+    public var locateTimeout: Duration {
+        get { session.locateTimeout }
+        set { session.locateTimeout = newValue }
+    }
+    public var refreshDebounce: Duration {
+        get { session.refreshDebounce }
+        set { session.refreshDebounce = newValue }
+    }
+    public var periodicResync: Duration {
+        get { session.periodicResync }
+        set { session.periodicResync = newValue }
+    }
+    public var maxRefreshFailures: Int {
+        get { session.maxRefreshFailures }
+        set { session.maxRefreshFailures = newValue }
+    }
+    public var refreshRetryDelay: Duration {
+        get { session.refreshRetryDelay }
+        set { session.refreshRetryDelay = newValue }
+    }
+    public var paneSubscriptionDebounce: Duration {
+        get { session.paneSubscriptionDebounce }
+        set { session.paneSubscriptionDebounce = newValue }
+    }
+    public var serverStartTimeout: Duration {
+        get { session.serverStartTimeout }
+        set { session.serverStartTimeout = newValue }
+    }
+    public var handoffTimeout: Duration {
+        get { session.handoffTimeout }
+        set { session.handoffTimeout = newValue }
+    }
+    public var versionTimeout: Duration {
+        get { session.versionTimeout }
+        set { session.versionTimeout = newValue }
+    }
+    public var updateTimeout: Duration {
+        get { session.updateTimeout }
+        set { session.updateTimeout = newValue }
     }
 }
 

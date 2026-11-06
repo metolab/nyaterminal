@@ -2,9 +2,9 @@ import DesignSystem
 import Domain
 import Fleet
 import Foundation
-import HerdrClient
 import MachineRuntime
 import Observation
+import TerminalBackend
 import Transfers
 
 /// All terminals in the app: who exists, who is on screen, and who gets a stream. See `AttachPlanner` for the last one.

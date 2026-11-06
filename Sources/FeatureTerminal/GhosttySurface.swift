@@ -1,8 +1,8 @@
 import DesignSystem
 import Foundation
 import GhosttyTerminal
-import HerdrClient
 import os
+import TerminalBackend
 
 // The only file allowed to import GhosttyTerminal, see docs/ARCHITECTURE.md. Everything libghostty-shaped ends here. What is
 // not the same on the two platforms is in `TerminalSurfaceView` at the bottom, the one thing here with `#if canImport`.

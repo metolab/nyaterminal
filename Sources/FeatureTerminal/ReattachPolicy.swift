@@ -1,7 +1,7 @@
 import Foundation
-import HerdrClient
 import HostLink
 import MachineRuntime
+import TerminalBackend
 
 /// How one attach ended.
 enum TerminalEnd: Hashable, Sendable {
@@ -14,30 +14,28 @@ enum TerminalEnd: Hashable, Sendable {
     /// Part of the picture was lost, and a new attach gets a full frame.
     case gap
     case machineNotConnected
-    case herdrMissing
+    case backendMissing
     case cancelled
 
     static func from(_ error: any Error) -> TerminalEnd {
         switch error {
         case MachineCommandError.notConnected: return .machineNotConnected
-        case MachineCommandError.herdrBinaryMissing: return .herdrMissing
+        case MachineCommandError.backendBinaryMissing: return .backendMissing
         case is CancellationError: return .cancelled
-        case let herdr as HerdrError: return from(herdr: herdr)
-        case let link as HostLinkError: return from(herdr: .link(link))
+        case let failure as TerminalStreamFailure: return from(failure)
+        case HostLinkError.cancelled: return .cancelled
+        case let link as HostLinkError: return .link(link)
         // `FleetError.noSuchMachine` and `.notApplicable` land here, and mean the same to a terminal.
         default: return .machineNotConnected
         }
     }
 
-    private static func from(herdr: HerdrError) -> TerminalEnd {
-        switch herdr {
-        case .link(.cancelled), .cancelled: return .cancelled
+    private static func from(_ failure: TerminalStreamFailure) -> TerminalEnd {
+        switch failure {
+        case .cancelled: return .cancelled
         case .link(let link): return .link(link)
-        case .responseTooLarge(let limit): return .protocolError("a record went past \(limit) bytes")
-        case .malformed(let text), .timedOut(let text), .unsupported(let text), .invalidEndpoint(let text):
-            return .protocolError(text)
-        case .connectionClosed(let detail): return .endOfStream(detail: detail)
-        case .server(let code, let message): return .protocolError("\(code): \(message)")
+        case .protocolError(let text): return .protocolError(text)
+        case .endOfStream(let detail): return .endOfStream(detail: detail)
         }
     }
 }
@@ -63,7 +61,7 @@ struct ReattachPolicy {
             return decide(reason, attempt: attempt, machineOnline: machineOnline)
         case .machineNotConnected, .cancelled:
             return .waitForMachine(.offline)
-        case .herdrMissing:
+        case .backendMissing:
             return .hold(.failed(L10n.text("failure.herdrMissing")))
         case .gap:
             return .retry(after: .zero, status: .reconnecting(attempt: attempt))

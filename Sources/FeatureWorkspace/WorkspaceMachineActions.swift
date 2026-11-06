@@ -1,7 +1,7 @@
 import Domain
 import Foundation
-import HerdrClient
 import MachineRuntime
+import TerminalBackend
 
 /// Reloading a machine, and restarting its herdr server, for after herdr on it was updated.
 extension WorkspaceModel {
@@ -46,13 +46,13 @@ extension WorkspaceModel {
     /// programs running; one already up to date says so.
     public func confirmUpdate(_ machine: MachineID) async {
         pendingUpdate = nil
-        guard !updatingHerdr.contains(machine) else { return }
-        updatingHerdr.insert(machine)
-        defer { updatingHerdr.remove(machine) }
+        guard !updatingBackend.contains(machine) else { return }
+        updatingBackend.insert(machine)
+        defer { updatingBackend.remove(machine) }
         let before = binaryVersions[machine]
         do {
-            let outcome = try await dependencies.fleet.updateHerdr(on: machine)
-            let after = outcome.version.flatMap(HerdrVersion.init)
+            let outcome = try await dependencies.fleet.updateBackend(on: machine)
+            let after = outcome.version.flatMap(BackendVersion.init)
             if let after { binaryVersions[machine] = after }
             reportUpdate(on: machine, before: before, after: after)
         } catch MachineCommandError.notApplicable {
@@ -62,7 +62,7 @@ extension WorkspaceModel {
         }
     }
 
-    private func reportUpdate(on machine: MachineID, before: HerdrVersion?, after: HerdrVersion?) {
+    private func reportUpdate(on machine: MachineID, before: BackendVersion?, after: BackendVersion?) {
         guard let snapshot = fleet.machine(machine) else { return }
         if serverIsBehind(snapshot) != nil {
             // The restart's own confirmation says which version it would start.
@@ -79,11 +79,11 @@ extension WorkspaceModel {
     /// Asks the machine what its binary is, once per connection.
     func refreshBinaryVersion(of machine: MachineID) async {
         guard let text = await dependencies.fleet.binaryVersion(of: machine) else { return }
-        binaryVersions[machine] = HerdrVersion(text)
+        binaryVersions[machine] = BackendVersion(text)
     }
 
     /// The binary is newer than the server that runs: the server has not been restarted since herdr was updated.
-    public func serverIsBehind(_ snapshot: MachineSnapshot) -> HerdrVersion? {
+    public func serverIsBehind(_ snapshot: MachineSnapshot) -> BackendVersion? {
         guard let binary = binaryVersions[snapshot.machine], let running = snapshot.server?.version else { return nil }
         return binary > running ? binary : nil
     }

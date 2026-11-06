@@ -1,7 +1,7 @@
 import Domain
 import Foundation
-import HerdrClient
 import MachineRuntime
+import TerminalBackend
 
 /// A pane's identity across the fleet. Pane ids are scoped to one server.
 public struct TerminalPaneKey: Hashable, Sendable {

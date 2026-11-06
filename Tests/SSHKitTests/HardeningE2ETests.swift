@@ -8,6 +8,7 @@ import HostLink
 import LocalHostLink
 import MachineRuntime
 import SSHHostLink
+import TerminalBackend
 import Testing
 import Vault
 
@@ -84,8 +85,7 @@ final class ProxiedMachine: Sendable {
         continuation.yield([host])
         var configuration = RuntimeConfiguration()
         configuration.backoffPolicy = BackoffPolicy(base: .milliseconds(300), maximum: .seconds(2))
-        return Fleet(
-            hosts: hosts,
+        return Fleet(hosts: hosts, backend: HerdrBackend(),
             links: GuardedLinks(vault: keys, secrets: secrets, knownHosts: knownHosts, log: LinkLog(), fileRoot: fixture.directory.path),
             configuration: configuration
         )
@@ -218,7 +218,7 @@ struct HostileServerTests {
         continuation.yield([host])
         var configuration = RuntimeConfiguration()
         configuration.backoffPolicy = BackoffPolicy(base: .milliseconds(200), maximum: .seconds(1))
-        let fleet = Fleet(hosts: hosts, links: GuardedLocalLinks(fixture: fixture, log: LinkLog()), configuration: configuration)
+        let fleet = Fleet(hosts: hosts, backend: HerdrBackend(), links: GuardedLocalLinks(fixture: fixture, log: LinkLog()), configuration: configuration)
         await fleet.start()
         let start = ContinuousClock.now
         var seen: MachineConnectionState?
@@ -333,7 +333,7 @@ struct Socks5AppE2ETests {
         #expect(socks.targets.contains { $0.contains(String(machine.fixture.port)) }, "\(socks.targets)")
         let (hosts, continuation) = AsyncStream.makeStream(of: [Domain.Host].self)
         continuation.yield([host])
-        let fleet = Fleet(hosts: hosts, links: GuardedLinks(
+        let fleet = Fleet(hosts: hosts, backend: HerdrBackend(), links: GuardedLinks(
             vault: machine.keys, secrets: machine.secrets, knownHosts: machine.knownHosts, log: LinkLog(),
             fileRoot: machine.fixture.directory.path
         ))

@@ -2,6 +2,7 @@ import Domain
 import Foundation
 import HostLink
 import MachineRuntime
+import TerminalBackend
 
 /// All machines at one moment, in the catalog's order.
 public struct FleetSnapshot: Hashable, Sendable {
@@ -34,18 +35,18 @@ public protocol FleetControlling: Sendable {
     @discardableResult
     func perform(_ operation: WorkspaceOperation, on machine: MachineID) async throws -> WorkspaceOperationOutcome
     func startServer(on machine: MachineID) async throws
-    /// A new connection from nothing: discovery, `ping`, subscriptions and a resync, and terminals attach again. For after herdr on the
-    /// machine changed.
+    /// A new connection from nothing: finding the backend, reaching its server, following its session, and terminals attach again.
+    /// For after the backend on the machine changed.
     func reload(_ machine: MachineID) async
-    /// `herdr server live-handoff`, then a reload. Programs in panes keep running.
+    /// The backend hands its server off to the binary the machine has now, then a reload. Programs in panes keep running.
     func restartServer(on machine: MachineID) async throws
     func binaryVersion(of machine: MachineID) async -> String?
-    /// `herdr update` on the machine. Its server goes on running the old version until restarted.
-    func updateHerdr(on machine: MachineID) async throws -> HerdrUpdateOutcome
+    /// Updates the backend on the machine. Its server goes on running the old version until restarted.
+    func updateBackend(on machine: MachineID) async throws -> BackendUpdateOutcome
     /// Each directory's git branch on the machine, for the sidebar. Empty when it cannot be asked.
     func gitBranches(on machine: MachineID, in directories: [String]) async -> [String: String]
     func terminalAccess(for machine: MachineID) async throws -> TerminalAccess
-    /// Does not need herdr, see `MachineRuntime.fileSystem()`.
+    /// Does not need the backend, see `MachineRuntime.fileSystem()`.
     func fileSystem(for machine: MachineID) async throws -> any RemoteFileSystem
 }
 
@@ -64,7 +65,7 @@ public extension FleetControlling {
 
     func binaryVersion(of machine: MachineID) async -> String? { nil }
 
-    func updateHerdr(on machine: MachineID) async throws -> HerdrUpdateOutcome {
+    func updateBackend(on machine: MachineID) async throws -> BackendUpdateOutcome {
         throw FleetError.noSuchMachine
     }
 
@@ -82,6 +83,7 @@ public enum FleetError: Error, Hashable, Sendable {
 public actor Fleet: FleetControlling {
     private let hostUpdates: AsyncStream<[Domain.Host]>
     private let links: any MachineLinkFactory
+    private let backend: any TerminalBackend
     private let configuration: RuntimeConfiguration
 
     private var hosts: [Domain.Host] = []
@@ -99,11 +101,13 @@ public actor Fleet: FleetControlling {
     }
 
     /// - Parameter hosts: the host list and its changes, normally `HostCatalog.updates()`.
+    /// - Parameter backend: what keeps every machine's terminals: herdr, from the composition.
     public init(
-        hosts: AsyncStream<[Domain.Host]>, links: any MachineLinkFactory,
+        hosts: AsyncStream<[Domain.Host]>, backend: any TerminalBackend, links: any MachineLinkFactory,
         configuration: RuntimeConfiguration = .standard
     ) {
         hostUpdates = hosts
+        self.backend = backend
         self.links = links
         self.configuration = configuration
     }
@@ -186,7 +190,9 @@ public actor Fleet: FleetControlling {
     }
 
     private func launch(_ host: Domain.Host, continuing previous: MachineSnapshot? = nil) {
-        let runtime = MachineRuntime(host: host, links: links, configuration: configuration, continuing: previous)
+        let runtime = MachineRuntime(
+            host: host, backend: backend, links: links, configuration: configuration, continuing: previous
+        )
         let id = host.id
         let forwarder = Task { [weak self] in
             await runtime.start()
@@ -289,9 +295,9 @@ public actor Fleet: FleetControlling {
         await running[machine]?.runtime.gitBranches(in: directories) ?? [:]
     }
 
-    public func updateHerdr(on machine: MachineID) async throws -> HerdrUpdateOutcome {
+    public func updateBackend(on machine: MachineID) async throws -> BackendUpdateOutcome {
         guard let runtime = running[machine]?.runtime else { throw FleetError.noSuchMachine }
-        return try await runtime.updateHerdr()
+        return try await runtime.updateBackend()
     }
 
     public func terminalAccess(for machine: MachineID) async throws -> TerminalAccess {

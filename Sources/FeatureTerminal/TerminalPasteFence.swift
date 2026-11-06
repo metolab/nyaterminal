@@ -1,6 +1,6 @@
 import Foundation
-import HerdrClient
 import os
+import TerminalBackend
 
 /// **The chokepoint for libghostty's paste.** Every byte a surface sends leaves through its session's one write callback, and this
 /// stands there. The surface is told that bracketed paste is on (`modeOn`, fed with every chunk of output, as the server never

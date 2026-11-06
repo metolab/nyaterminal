@@ -250,7 +250,7 @@ final class TerminalTouchClicker: NSObject, UIGestureRecognizerDelegate {
 
 #if canImport(AppKit) && !canImport(UIKit)
 import AppKit
-import HerdrClient
+import TerminalBackend
 
 extension TerminalPointerEvent {
     /// Shift keeps a press local, as in any terminal, so that a selection is possible over an application that tracks the mouse.

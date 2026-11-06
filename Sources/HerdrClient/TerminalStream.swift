@@ -1,5 +1,6 @@
 import Foundation
 import HostLink
+import TerminalBackend
 
 /// One `herdr terminal session control` process: records from it, commands to it.
 ///

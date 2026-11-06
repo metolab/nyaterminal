@@ -1,8 +1,8 @@
 import DesignSystem
 import Foundation
-import HerdrClient
 import HostLink
 import SwiftUI
+import TerminalBackend
 import Transfers
 
 /// A paste of several lines, waiting for a person.

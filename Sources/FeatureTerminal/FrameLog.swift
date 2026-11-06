@@ -1,7 +1,7 @@
 #if DEBUG
 import Domain
 import Foundation
-import HerdrClient
+import TerminalBackend
 
 /// Debug builds only: with `NYA_TEST_FRAME_LOG` set to a file, the end of every frame each pane gets, escapes spelled out, for finding
 /// out what the server said about the cursor and the modes. Compiled out of Release, which `scripts/check.sh` verifies by the name.

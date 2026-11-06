@@ -1,6 +1,6 @@
 import Domain
 import Foundation
-import HerdrClient
+import TerminalBackend
 
 /// What applying an event did.
 public struct SessionEffect: OptionSet, Sendable {

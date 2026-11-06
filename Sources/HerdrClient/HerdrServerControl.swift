@@ -1,6 +1,6 @@
 import Foundation
-import HerdrClient
 import HostLink
+import TerminalBackend
 
 /// Commands for the server's lifetime. Each is `sh -c` with a one-line script and the command as separate words, so the login shell has
 /// nothing to parse, see `RemoteCommand`.
@@ -38,33 +38,28 @@ enum HerdrServerControl {
         .script(#""$@" 2>&1; echo "nya-exit $?""#, name: "herdr-update", arguments: [herdrPath, "update"])
     }
 
-    /// Runs a short command and reads what it says, within `limit`, as `HerdrError.timedOut` past it. A command that hangs must not
-    /// hold a person's button for ever. The stream is closed whichever way it ends, which also ends a read that is waiting.
+    /// What `herdr update` may print, download progress included. Past it the read fails as too long, and an update that may already
+    /// have replaced the binary would read as failed: the 64 KiB a short command gets is not enough for progress lines.
+    static let updateOutputLimit = 4 * 1024 * 1024
+
+    /// What the command said, and the status the script added at its end. No status line means it was cut off.
+    static func splitExitStatus(_ text: String) -> (said: String, status: Int?) {
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        while lines.last?.isEmpty == true { lines.removeLast() }
+        guard let last = lines.last, last.hasPrefix("nya-exit ") else {
+            return (text.trimmingCharacters(in: .whitespacesAndNewlines), nil)
+        }
+        lines.removeLast()
+        let said = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (said, Int(last.dropFirst("nya-exit ".count)))
+    }
+
+    /// Runs a short command and reads what it says, within `limit`, as `HerdrError.timedOut` past it: see `LinkCommand.output`.
     static func output(
         of command: RemoteCommand, on link: any HostLink, limit: Duration, label: String, maxBytes: Int = 64 * 1024
     ) async throws -> Data {
-        let stream = try await link.exec(command)
-        let started = ContinuousClock.now
-        do {
-            let output = try await withThrowingTaskGroup(of: Data.self) { group in
-                group.addTask { try await stream.readToEnd(limit: maxBytes) }
-                group.addTask {
-                    try await Task.sleep(for: limit)
-                    await stream.close()
-                    throw HerdrError.timedOut("\(label) did not finish in \(limit)")
-                }
-                defer { group.cancelAll() }
-                return try await group.next() ?? Data()
-            }
-            await stream.close()
-            return output
-        } catch {
-            await stream.close()
-            // Closing the stream at the bound can end the read first, with the stream's own error: it is still the bound.
-            if ContinuousClock.now - started >= limit {
-                throw HerdrError.timedOut("\(label) did not finish in \(limit)")
-            }
-            throw error
-        }
+        try await LinkCommand.output(
+            of: command, on: link, limit: limit, label: label, maxBytes: maxBytes, timedOut: { HerdrError.timedOut($0) }
+        )
     }
 }

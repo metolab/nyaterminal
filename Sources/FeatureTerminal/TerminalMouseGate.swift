@@ -1,6 +1,6 @@
 import Foundation
-import HerdrClient
 import Observation
+import TerminalBackend
 
 /// What a pane says when a click could not reach its application.
 public struct TerminalMouseNotice: Hashable, Sendable {
@@ -20,7 +20,7 @@ public final class TerminalMouseGate {
     public private(set) var notice: TerminalMouseNotice?
 
     @ObservationIgnored private let duration: Duration
-    @ObservationIgnored private var server: HerdrServerInfo?
+    @ObservationIgnored private var server: BackendInfo?
     @ObservationIgnored private var saidSoThisAttach = false
     @ObservationIgnored private var hide: Task<Void, Never>?
 
@@ -31,7 +31,7 @@ public final class TerminalMouseGate {
     /// Whether this attach can send pointer events. False while nothing is attached.
     var isSupported: Bool { server?.supportsTerminalMouse ?? false }
 
-    func attached(to server: HerdrServerInfo) {
+    func attached(to server: BackendInfo) {
         self.server = server
         saidSoThisAttach = false
     }
@@ -48,7 +48,7 @@ public final class TerminalMouseGate {
             saidSoThisAttach = true
             show(TerminalMouseNotice(
                 serverVersion: server.versionText,
-                minimumVersion: HerdrServerInfo.terminalMouseMinimum.description
+                minimumVersion: server.terminalMouseMinimum?.description ?? ""
             ))
         }
         return false

@@ -1,10 +1,10 @@
 import Domain
 import Fleet
 import Foundation
-import HerdrClient
 import MachineRuntime
 import Navigation
 import Observation
+import TerminalBackend
 
 /// What the workspace feature needs from the rest of the app.
 public struct WorkspaceDependencies: Sendable {
@@ -66,11 +66,11 @@ public final class WorkspaceModel {
     public var pendingRestart: MachineID?
     /// An update of herdr waiting for a person to say yes, and the machines updating now.
     public var pendingUpdate: MachineID?
-    public internal(set) var updatingHerdr: Set<MachineID> = []
+    public internal(set) var updatingBackend: Set<MachineID> = []
     /// Each machine's directories and their git branches, for the sidebar's second line. See `WorkspaceDetails`.
     public internal(set) var branches: [MachineID: [String: String]] = [:]
     /// What each machine's herdr binary says it is, asked when its page shows. Its server can be older.
-    public internal(set) var binaryVersions: [MachineID: HerdrVersion] = [:]
+    public internal(set) var binaryVersions: [MachineID: BackendVersion] = [:]
     public private(set) var collapsedMachines: Set<MachineID> = []
 
     @ObservationIgnored let dependencies: WorkspaceDependencies
@@ -375,10 +375,12 @@ public final class WorkspaceModel {
     }
 
     static func describe(_ error: any Error) -> String {
-        switch error {
+        if let backend = error as? any BackendErrorDescribing {
+            if let message = backend.serverMessage { return message }
+            if backend.isTimeout { return L10n.text("alert.timedOut") }
+        }
+        return switch error {
         case MachineCommandError.notConnected, MachineCommandError.needsPerson: L10n.text("alert.notConnected")
-        case HerdrError.server(_, let message): message
-        case HerdrError.timedOut: L10n.text("alert.timedOut")
         case FleetError.noSuchMachine: L10n.text("alert.noSuchMachine")
         case MachineCommandError.handoffFailed(let said): said.isEmpty ? L10n.text("alert.handoffSilent") : said
         case MachineCommandError.updateFailed(let said): said.isEmpty ? L10n.text("alert.updateSilent") : said

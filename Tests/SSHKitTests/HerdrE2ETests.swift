@@ -6,6 +6,7 @@ import HerdrClient
 import HostLink
 import MachineRuntime
 import SSHHostLink
+import TerminalBackend
 import Testing
 import Vault
 
@@ -120,7 +121,7 @@ private struct Scenario {
     init(host: Domain.Host, vault: E2EVault) {
         self.host = host
         self.vault = vault
-        runtime = MachineRuntime(host: host, links: vault.factory, configuration: e2eConfiguration())
+        runtime = MachineRuntime(host: host, backend: HerdrBackend(), links: vault.factory, configuration: e2eConfiguration())
         outside = SSHHostLink.forMachineRuntime(
             host: host, keys: vault.keys, secrets: vault.secrets, knownHosts: vault.knownHosts
         )
@@ -141,8 +142,8 @@ private struct Scenario {
 
     /// A client outside of the runtime, to see what the server itself says.
     func serverTruth() async throws -> HerdrClient {
-        let path = try #require(await snapshot.location?.socketPath)
-        return HerdrClient(link: outside, endpoint: HerdrEndpoint(transport: .socket(path), session: host.herdrSession))
+        let path = try #require(await snapshot.location?.serverAddress)
+        return HerdrClient(link: outside, endpoint: HerdrEndpoint(transport: .socket(RemotePath(path)), session: host.herdrSession))
     }
 
     /// Reports the first state, then trust, then starts the server if asked to and connects.
@@ -158,7 +159,7 @@ private struct Scenario {
         await runtime.retry()
         try await until("the machine to say there is no server") { $0.connection.failureForE2E == .serverNotRunning }
         #expect(await session == nil)
-        #expect(await snapshot.location?.socketPath.isAbsolute == true)
+        #expect(await snapshot.location?.serverAddress?.hasPrefix("/") == true)
         try await runtime.startServer()
         try await until("online", within: .seconds(45)) { $0.connection == .online }
     }
@@ -260,7 +261,7 @@ private struct Scenario {
 
     /// `server stop`: end of file on the stream, and the machine says so.
     func serverStop() async throws {
-        let path = try #require(await snapshot.location?.herdrPath)
+        let path = try #require(await snapshot.location?.binaryPath)
         let command = HerdrEndpoint.command(herdrPath: path, session: host.herdrSession, ["server", "stop"])
         let stream = try await outside.exec(command)
         _ = try await stream.readToEnd()
@@ -300,7 +301,8 @@ struct LocalHerdrE2ETests {
     }
 
     /// An agent's status report reaches the client by the pane-scoped subscription, in seconds. One that finishes in a tab that is not
-    /// the active one is `done`, and `markTabSeen` makes it `idle`, which is what looking at it here does.
+    /// the active one is `done`, and `markTabSeen` makes it `idle`, which is what looking at it here does. One that finishes in
+    /// herdr's active tab herdr calls `idle`, taking it as seen, and it is `done` here until marked seen, which herdr is not told.
     @Test func agentReportsArriveByEvent() async throws {
         let machine = try await LocalHerdrMachine(name: "reports")
         defer { machine.stopServer() }
@@ -312,7 +314,7 @@ struct LocalHerdrE2ETests {
         try await scenario.until("online", within: .seconds(45)) { $0.connection == .online }
         let outcome = try await scenario.runtime.perform(.createWorkspace(label: "reports"))
         let pane = try #require(outcome.pane)
-        let path = try #require(await scenario.snapshot.location?.herdrPath)
+        let path = try #require(await scenario.snapshot.location?.binaryPath)
         let run = { (arguments: [String]) in
             let stream = try await scenario.outside.exec(HerdrEndpoint.command(
                 herdrPath: path, session: "nyatest", arguments
@@ -326,7 +328,7 @@ struct LocalHerdrE2ETests {
         // A report on a pane at a shell prompt does not stand, so give it something in the foreground.
         try await run(["pane", "run", pane.rawValue, "sleep 600"])
         try await Task.sleep(for: .seconds(1))
-        for (state, expected) in [("blocked", AgentStatus.blocked), ("working", .working), ("idle", .idle)] {
+        for (state, expected) in [("blocked", AgentStatus.blocked), ("working", .working), ("idle", .done)] {
             try await report(pane, state)
             let start = ContinuousClock.now
             try await scenario.until("the pane to be \(state)", within: .seconds(25)) {
@@ -336,7 +338,10 @@ struct LocalHerdrE2ETests {
             print("report \(state) took \(ContinuousClock.now - start)")
         }
 
-        let workspace = try #require(outcome.workspace)
+        let (workspace, activeTab) = (try #require(outcome.workspace), try #require(outcome.tab))
+        #expect(await scenario.snapshot.session?.focusedTab == activeTab, "the finish above was in herdr's active tab")
+        try await scenario.runtime.perform(.markTabSeen(activeTab))
+        #expect(await scenario.snapshot.session?.pane(pane)?.agentStatus == .idle, "seen here")
         let created = try await scenario.runtime.perform(.createTab(workspace, label: "behind"))
         let (behindTab, behind) = (try #require(created.tab), try #require(created.pane))
         #expect(await scenario.snapshot.session?.tab(behindTab)?.isFocused == false, "created without focus")
@@ -450,7 +455,7 @@ struct LocalHerdrE2ETests {
         )
 
         let (hostStream, hostInput) = AsyncStream.makeStream(of: [Domain.Host].self)
-        let fleet = Fleet(hosts: hostStream, links: vault.factory, configuration: e2eConfiguration())
+        let fleet = Fleet(hosts: hostStream, backend: HerdrBackend(), links: vault.factory, configuration: e2eConfiguration())
         await fleet.start()
         hostInput.yield([firstHost, secondHost, unreachable, deniedHost, strangerKey])
         try await startServers(fleet: fleet, hosts: [firstHost, secondHost])
@@ -631,7 +636,7 @@ struct RemoteHerdrE2ETests {
             auth: .privateKey(keyID: keyID)
         )
         let (hosts, input) = AsyncStream.makeStream(of: [Domain.Host].self)
-        let fleet = Fleet(hosts: hosts, links: vault.factory, configuration: e2eConfiguration())
+        let fleet = Fleet(hosts: hosts, backend: HerdrBackend(), links: vault.factory, configuration: e2eConfiguration())
         await fleet.start()
         input.yield([lyn, localHost, unreachable])
         // Each machine's first answer is about its own state, whatever the others are doing.
