@@ -31,21 +31,23 @@ extension EndpointTabViewer {
         }
     }
 
-    /// The first snapshot means requests can be made, and the tab asked for. A later one that says this client shows another tab,
-    /// as when something else moved it, asks for this one again.
+    /// The first snapshot means requests can be made. A later one that says this client shows another tab, as when the app moved
+    /// herdr's active tab through the API, means the tab has to be asked for again, by `askWhatIsWanted` and only while someone
+    /// looks at it: `tab.focus` on this lane moves herdr's active tab too, which the app follows, so a viewer kept for a hidden tab
+    /// asking for its own would take a person straight back to the tab they left.
     private func took(control kind: String, data: String) {
         guard kind == EndpointKinds.snapshot else { return }
         guard hasSnapshot else {
             hasSnapshot = true
             for waiter in snapshotWaiters { waiter.resume() }
             snapshotWaiters = []
-            Task { await self.showTab() }
+            reconsider()
             return
         }
         let snapshot = try? JSONDecoder().decode(EndpointSnapshotHead.self, from: Data(data.utf8))
         guard asked.tabFocused, let shown = snapshot?.focusedTabID, shown != tab.rawValue else { return }
         asked.tabFocused = false
-        Task { await self.showTab() }
+        reconsider()
     }
 
     /// The panes shown, and the grid each one's view has.
@@ -57,15 +59,16 @@ extension EndpointTabViewer {
         return wants
     }
 
-    private func showTab() async {
-        guard let session else { return }
+    private func showTab(_ session: EndpointSession) async {
+        guard !asked.tabFocusing else { return }
+        asked.tabFocusing = true
+        defer { asked.tabFocusing = false }
         do {
             _ = try await session.request("tab.focus", params: ["tab_id": .string(tab.rawValue)])
             asked.tabFocused = true
         } catch {
             // A tab that is gone: its panes find out from the surface and the session.
         }
-        reconsider()
     }
 
     private func askForFullSurface() async {
@@ -119,7 +122,9 @@ extension EndpointTabViewer {
             try? await session.send(.focus(lookedAt))
         }
         await tellColors(session)
-        guard lookedAt, asked.tabFocused else { return }
+        guard lookedAt else { return }
+        if !asked.tabFocused { await showTab(session) }
+        guard asked.tabFocused else { return }
         await askForSize(session)
         await askForLayout(session)
     }

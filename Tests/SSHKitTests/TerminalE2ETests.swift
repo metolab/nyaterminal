@@ -19,10 +19,10 @@ let localHerdr = ProcessInfo.processInfo.environment["NYA_HERDR"]
 let hasLocalHerdr = FileManager.default.isExecutableFile(atPath: localHerdr)
 
 /// Short enough that a test can watch it end, long enough to matter.
-func labLimits(limit: Int = 6, backlogHighWater: Int? = nil) -> TerminalLimits {
+func labLimits(limit: Int = 6, backlogHighWater: Int? = nil, grace: Duration = .seconds(2)) -> TerminalLimits {
     var limits = TerminalLimits()
     limits.maxAttachedPerMachine = limit
-    limits.hiddenGrace = .seconds(2)
+    limits.hiddenGrace = grace
     if let backlogHighWater {
         limits.backlogHighWater = backlogHighWater
         limits.backlogLowWater = backlogHighWater / 4
@@ -35,7 +35,7 @@ func labLimits(limit: Int = 6, backlogHighWater: Int? = nil) -> TerminalLimits {
 @MainActor
 func withLocalLab(
     limit: Int = 6, backlogHighWater: Int? = nil, terminals: HerdrBackend.Terminals = .controlStreams,
-    _ body: (TerminalScenario, SshdFixture) async throws -> Void
+    grace: Duration = .seconds(2), _ body: (TerminalScenario, SshdFixture) async throws -> Void
 ) async throws {
     let fixture = try SshdFixture()
     let bin = fixture.home.appendingPathComponent(".local/bin")
@@ -57,7 +57,7 @@ func withLocalLab(
     let lab = TerminalLab(
         host: host, keys: keys, secrets: secrets, knownHosts: knownHosts,
         socketPrefix: fixture.home.resolvingSymlinksInPath().path,
-        limits: labLimits(limit: limit, backlogHighWater: backlogHighWater),
+        limits: labLimits(limit: limit, backlogHighWater: backlogHighWater, grace: grace),
         fileRoot: fixture.directory.path, terminals: terminals
     )
     defer {

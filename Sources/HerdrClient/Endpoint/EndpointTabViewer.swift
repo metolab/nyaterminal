@@ -248,6 +248,7 @@ struct EndpointAsked: Sendable {
     var size: EndpointGrid?
     var focused: Bool?
     var tabFocused = false
+    var tabFocusing = false
     var layoutWish: String?
     var resizes: [ContinuousClock.Instant] = []
     var reconsidering = false

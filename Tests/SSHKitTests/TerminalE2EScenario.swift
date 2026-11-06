@@ -542,7 +542,7 @@ private extension CALayer {
     }
 }
 
-private extension NSView {
+extension NSView {
     /// The surface: the one with a pane's id as its identifier.
     var firstSurface: NSView? {
         if identifier != nil, !(self is NSControl) { return self }

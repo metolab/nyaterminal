@@ -56,6 +56,43 @@ extension TerminalScenario {
         try await finishWorkspace(of: first)
     }
 
+    /// Switching to another tab while the one left is busy stays switched: the viewer kept for the tab left must not take herdr's
+    /// active tab back, which the app would follow.
+    func endpointTabSwitchStays() async throws {
+        let first = try await openPane(label: "ep-switch")
+        let session = try #require(await lab.snapshot()?.session?.pane(first.key.pane))
+        let workspace = session.workspaceID
+        let firstTab = session.tabID
+        // Busy as an agent is: output, and a title that changes, which herdr's snapshots carry.
+        first.type("while true; do date; printf '\\033]2;busy %s\\007' $RANDOM; sleep 0.1; done\r")
+        try await Task.sleep(for: .milliseconds(500))
+        let created = try await lab.fleet.perform(.createTab(workspace, label: "other"), on: lab.machine)
+        let otherID = try #require(created.pane)
+        let other = try #require(await lab.snapshot()?.session?.pane(otherID))
+        // As a person choosing a tab: the old one's view goes, the new one's comes, and herdr is told. Back and forth, within the
+        // grace that keeps the viewers of both.
+        var shownPane = first
+        for (round, pane) in [other, session, other, session, other].enumerated() {
+            lab.hide(shownPane)
+            shownPane = lab.show(pane)
+            _ = try await lab.fleet.perform(.focusTab(pane.tabID), on: lab.machine)
+            try await shownPane.waitForStatus("live") { $0 == .live }
+            try await lab.waitForMachine("herdr on the chosen tab, round \(round)") {
+                $0.session?.workspace(workspace)?.activeTabID == pane.tabID
+            }
+            let start = ContinuousClock.now
+            while ContinuousClock.now - start < .seconds(3) {
+                let active = await lab.snapshot()?.session?.workspace(workspace)?.activeTabID
+                #expect(active == pane.tabID, "round \(round): herdr went back, from \(pane.tabID) to \(String(describing: active))")
+                if active != pane.tabID { break }
+                try await Task.sleep(for: .milliseconds(200))
+            }
+        }
+        _ = firstTab
+        lab.hide(shownPane)
+        try await lab.fleet.perform(.closeWorkspace(workspace), on: lab.machine)
+    }
+
     /// OSC 52 from a program reaches this device, which herdr gives only to its own kind of client.
     func endpointClipboard() async throws {
         let copied = CopiedText()
@@ -197,6 +234,67 @@ extension LabPane {
     }
 }
 
+extension TerminalScenario {
+    /// A drag over Claude Code is Claude Code's alone, and a scroll after it makes no selection of the surface's: Claude Code
+    /// draws its own, and one of libghostty's beside it stays where it was while Claude Code's moves with its lines.
+    func endpointClaudeDragThenScroll() async throws {
+        let program = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../Fixtures/programs/fake-claude.pl").standardized.path
+        let pane = try await openPane(label: "ep-claude")
+        pane.type("bash -c \"exec -a claude /usr/bin/perl '\(program)'\"\r")
+        try await lab.waitForMachine("herdr to see claude", within: .seconds(15)) {
+            $0.session?.pane(pane.key.pane)?.agent == "claude"
+        }
+        try await pane.waitForScreen("the program to draw") { $0.contains("line 000") }
+        let view = try #require(pane.window.contentView?.firstSurface as? TerminalSurfaceView)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(pane.session.programTakesPlainDrags, "a plain drag over claude is not the program's")
+        pane.drag(from: CGPoint(x: 0.2, y: 0.2), to: CGPoint(x: 0.6, y: 0.4))
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(view.selectionRegion == nil, "the drag made a selection of the surface's")
+        for _ in 0..<4 { pane.scroll(lines: 3) }
+        try await Task.sleep(for: .milliseconds(800))
+        #expect(view.selectionRegion == nil, "the scroll left a selection of the surface's")
+        #expect(!pane.screen.contains("line 000"), "the program did not scroll")
+        pane.type("\u{3}")
+        try await finishWorkspace(of: pane)
+    }
+}
+
+extension LabPane {
+    /// A real left drag through the surface's own handlers, between two points given as fractions of the view.
+    func drag(from start: CGPoint, to end: CGPoint, steps: Int = 8) {
+        guard let view = window.contentView?.firstSurface else { return }
+        func event(_ type: NSEvent.EventType, _ fraction: CGPoint) -> NSEvent? {
+            let local = CGPoint(x: view.bounds.width * fraction.x, y: view.bounds.height * (1 - fraction.y))
+            return NSEvent.mouseEvent(
+                with: type, location: view.convert(local, to: nil), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 1, clickCount: 1, pressure: 1
+            )
+        }
+        if let down = event(.leftMouseDown, start) { view.mouseDown(with: down) }
+        for step in 1...steps {
+            let t = CGFloat(step) / CGFloat(steps)
+            let point = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+            if let drag = event(.leftMouseDragged, point) { view.mouseDragged(with: drag) }
+        }
+        if let up = event(.leftMouseUp, end) { view.mouseUp(with: up) }
+    }
+
+    /// A mouse wheel over the middle of the surface, `lines` notches: negative toward older lines.
+    func scroll(lines: Int32) {
+        guard let view = window.contentView?.firstSurface,
+              let cgEvent = CGEvent(
+                  scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: -lines, wheel2: 0, wheel3: 0
+              ) else { return }
+        let middle = view.convert(CGPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+        cgEvent.location = window.convertPoint(toScreen: middle)
+        guard let event = NSEvent(cgEvent: cgEvent) else { return }
+        view.scrollWheel(with: event)
+    }
+}
+
 /// What programs copied, on the main actor.
 @MainActor
 final class CopiedText {
@@ -226,6 +324,13 @@ struct LocalEndpointE2ETests {
         }
     }
 
+    /// With the app's own grace for a hidden pane, so that the viewer of the tab left is still there.
+    @Test func switchingTabs() async throws {
+        try await withLocalLab(terminals: .endpointWhereAvailable, grace: .seconds(20)) { scenario, _ in
+            try await scenario.endpointTabSwitchStays()
+        }
+    }
+
     @Test func volume() async throws {
         try await withLocalLab(terminals: .endpointWhereAvailable) { scenario, _ in
             try await scenario.flood()
@@ -234,6 +339,7 @@ struct LocalEndpointE2ETests {
 
     @Test func copyMouseAndSeen() async throws {
         try await withLocalLab(terminals: .endpointWhereAvailable) { scenario, _ in
+            try await scenario.endpointClaudeDragThenScroll()
             try await scenario.endpointClipboard()
             try await scenario.endpointMouse()
             try await scenario.endpointSeen()
