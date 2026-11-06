@@ -1,0 +1,43 @@
+    Finished `release` profile [optimized] target(s) in 52.49s
+     Running unittests src/main.rs (target/release/deps/herdr-bca4370e20e33b09)
+running 1 test
+1 surfaces, 16 patches (0 re-encoded whole), 7306 VT bytes, 34 differences over all steps
+VT carries "\u{1b}[5 q": true
+VT carries "\u{1b}[2 q": true
+final rows: [
+    "plain ASCII 0123456789",
+    "中 文 宽 字 符  テ ス ト  한 국 어",
+    "emoji: 😀  👍🏽  🇯🇵  👨\u{200d}👩\u{200d}👧  ok",
+    "combining: e\u{301} a\u{308} n\u{303} ok",
+    "bold faint italic under curly double dotted strike reverse blink hidden overline",
+    "red bright 256 truecolor bg underline colour mixed",
+    "link one and link two end",
+    "box: ┌─┬─┐│ │ │└─┴─┘ powerline: \u{e0b0}\u{e0b2} nerd: \u{f418}",
+    "tab     stop    end",
+    "                                                                                                                  edge",
+    "中",
+    "trailing background ->",
+    "cleared line with background",
+    "root@lyn:~# typed: 中文 é 😀seq 1 60; printf '\\e[2 q'",
+]
+hyperlinks: ["https://example.com/a", "https://example.com/b"]
+test spike_ssh::fidelity::spike_fidelity ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3644 filtered out; finished in 0.03s
+
+per step:
+after message 2: 0 cells differ of 4800; cursor same false 
+after message 3: 0 cells differ of 4800; cursor same false 
+after message 4: 0 cells differ of 4800; cursor same false 
+after message 5: 0 cells differ of 4800; cursor same false 
+after message 6: 0 cells differ of 4800; cursor same false 
+after message 7: 0 cells differ of 4800; cursor same false 
+after message 8: 0 cells differ of 4800; cursor same false 
+after message 9: 0 cells differ of 4800; cursor same false 
+after message 10: 1 cells differ of 4800; cursor same false 
+after message 11: 2 cells differ of 4800; cursor same false 
+after message 12: 2 cells differ of 4800; cursor same false 
+after message 13: 2 cells differ of 4800; cursor same false 
+after message 14: 2 cells differ of 4800; cursor same false 
+after message 15: 3 cells differ of 4800; cursor same false 
+after message 16: 3 cells differ of 4800; cursor same false 
+after message 17: 3 cells differ of 4800; cursor same false 

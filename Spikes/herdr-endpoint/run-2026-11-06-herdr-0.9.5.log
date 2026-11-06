@@ -1,0 +1,57 @@
+== setup: one workspace, tab 1 split in two, tab 2 behind
+workspace w1 tab1 w1:t1 [w1:p1 | w1:p2] tab2 w1:t2 [w1:p3]
+
+== 1. mac connects, 160x45
+[mac] welcome in 15.675917ms: server 0.9.5 gen 1 methods 40 capabilities ["surface_reuse", "surface_delta", "surface_scroll", "surface_interest", "presentation_effects_fence", "health_check", "agent_view_projection", "agent_completions"] error None
+[mac] snapshot + first surface after Some(25.162042ms)
+[mac] surface 160x45 (53474 B), panes [("w1:p1", (1, 1, 77, 43), true), ("w1:p2", (81, 1, 77, 43), false)]; surfaces 1 patches 0 (0 B) other {"ClientShellKeyboardReportAll": 1, "MouseCapture": 1, "WindowTitle": 1, "control:endpoint.agent-completions.v1": 1}
+PTY sizes: w1:p1 43 77, w1:p2 43 77
+
+== 2. phone connects, 50x30, and wants w1:p2 alone
+[phone] welcome in 250.913583ms: server 0.9.5 gen 1 methods 40 capabilities ["surface_reuse", "surface_delta", "surface_scroll", "surface_interest", "presentation_effects_fence", "health_check", "agent_view_projection", "agent_completions"] error None
+[phone] snapshot + first surface after Some(256.123375ms)
+[phone] surface 50x30 (11890 B), panes [("w1:p1", (1, 1, 22, 28), true), ("w1:p2", (26, 1, 22, 28), false)]; surfaces 1 patches 0 (0 B) other {"ClientShellKeyboardReportAll": 1, "MouseCapture": 1, "WindowTitle": 1, "control:endpoint.agent-completions.v1": 1}
+[phone] pane.focus {"pane_id":"w1:p2"} -> {"id":"phone-1","result":{"pane":{"agent_status":"unknown","cwd":"/private/tmp/claude-501/nsp","focused":true,"foreground_cwd":"/private/tmp/claude-501/nsp","pa
+[phone] pane.zoom {"mode":"on","pane_id":"w1:p2"} -> {"id":"phone-2","result":{"type":"pane_zoom","zoom":{"changed":true,"focus_changed":false,"focused_pane_id":"w1:p2","layout":{"area":{"height":30,"width":50,"x"
+[phone] focus + zoom to one-pane surface: Some(24.148ms)
+[phone] surface 50x30 (11517 B), panes [("w1:p2", (1, 1, 47, 28), true)]; surfaces 3 patches 0 (0 B) other {"ClientShellKeyboardReportAll": 1, "MouseCapture": 1, "WindowTitle": 1, "control:endpoint.agent-completions.v1": 3}
+PTY sizes: w1:p1 28 22, w1:p2 28 47
+[mac] surface 160x45 (52917 B), panes [("w1:p2", (1, 1, 157, 43), true)]; surfaces 3 patches 6 (4225 B) other {"ClientShellKeyboardReportAll": 1, "MouseCapture": 1, "WindowTitle": 1, "control:endpoint.agent-completions.v1": 3}
+
+== 3. back to the mac: one keystroke, then unzoom
+[mac] keystroke to a surface at mac size: Some(5.005208ms)
+PTY w1:p2 after the keystroke: 43 157
+[mac] pane.zoom {"mode":"off","pane_id":"w1:p2"} -> {"id":"mac-1","result":{"type":"pane_zoom","zoom":{"changed":true,"focus_changed":false,"focused_pane_id":"w1:p2","layout":{"area":{"height":45,"width":160,"x":
+[mac] unzoom to two panes: Some(3.995292ms)
+[mac] surface 160x45 (53474 B), panes [("w1:p1", (1, 1, 77, 43), false), ("w1:p2", (81, 1, 77, 43), true)]; surfaces 5 patches 11 (5231 B) other {"ClientShellKeyboardReportAll": 1, "MouseCapture": 1, "WindowTitle": 2, "control:endpoint.agent-completions.v1": 4}
+PTY sizes: w1:p1 43 77, w1:p2 43 77
+
+== 4. switching, five round trips: keystroke on one device to its own geometry
+[(0, "phone", Some(4.883583ms)), (0, "mac", Some(4.41725ms)), (1, "phone", Some(3.261459ms)), (1, "mac", Some(3.66275ms)), (2, "phone", Some(3.58525ms)), (2, "mac", Some(2.898959ms)), (3, "phone", Some(2.888666ms)), (3, "mac", Some(2.9895ms)), (4, "phone", Some(2.490416ms)), (4, "mac", Some(2.748917ms))]
+after switching the phone sees 2 pane(s): zoom stays off, the phone would zoom again on taking over
+
+== 5. done: an agent finishing in the tab both look at
+working: working
+finished, nobody focused: done
+mac focused again on that tab: idle
+finished while the mac is focused on it: idle
+[mac] tab.focus {"tab_id":"w1:t2"} -> {"id":"mac-2","result":{"tab":{"agent_status":"unknown","focused":true,"label":"behind","number":2,"pane_count":1,"tab_id":"w1:t2","workspace_id":"w1"},"type":"
+finished in tab 1 while the mac is focused on tab 2: done
+phone, still on tab 1 but unfocused: no TUI. done
+[mac] tab.focus {"tab_id":"w1:t1"} -> {"id":"mac-3","result":{"tab":{"agent_status":"idle","focused":true,"label":"1","number":1,"pane_count":2,"tab_id":"w1:t1","workspace_id":"w1"},"type":"tab_info
+mac goes back to tab 1: idle
+
+== 6. OSC 52 from a program
+mac in front: mac got ["aGVsbG8="], phone got []
+phone in front: mac got [], phone got ["aGVsbG8="]
+
+== 7. colours: mac light, phone dark, asked with OSC 11
+mac in front: BG<$'\E]11;rgb:fafa/fafa/fafa\E'>
+phone in front: BG<$'\E]11;rgb:1010/10
+mac in front: BG<$'\E]11;rgb:fafa/fafa/fafa\E'>
+
+== 8. the phone leaves: surface.set inactive, then the mac alone
+[phone] client_shell.surface.set {"active":false} -> {"id":"phone-3","result":{"type":"client_shell_surface_set","active":false,"projection_revision":13}}
+PTY w1:p2: 43 77
+[mac] surface 160x45 (53476 B), panes [("w1:p1", (1, 1, 77, 43), false), ("w1:p2", (81, 1, 77, 43), true)]; surfaces 31 patches 35 (10656 B) other {"ClientShellKeyboardReportAll": 1, "MouseCapture": 1, "SemanticNotification": 3, "WindowTitle": 9, "control:endpoint.agent-completions.v1": 14}
+[phone] surface 50x30 (11892 B), panes [("w1:p1", (1, 1, 22, 28), false), ("w1:p2", (26, 1, 22, 28), true)]; surfaces 30 patches 29 (4788 B) other {"ClientShellKeyboardReportAll": 1, "MouseCapture": 2, "SemanticNotification": 3, "WindowTitle": 8, "control:endpoint.agent-completions.v1": 13}

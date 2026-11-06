@@ -1,0 +1,158 @@
+== setup on lyn: one workspace, tab 1 split in two, tab 2 behind
+workspace w1 tab1 w1:t1 [w1:p1 | w1:p2] tab2 w1:t2 [w1:p3]
+
+== 1. transports: exec bridge and stream-local forward, 160x45
+[exec] welcome "208.5 ms" capabilities ["surface_reuse", "surface_delta", "surface_scroll", "surface_interest", "presentation_effects_fence", "health_check", "agent_view_projection", "agent_completions"] error None
+[exec] spawn to welcome 208.5 ms, to snapshot + first surface 253.6 ms (56929 B surface)
+[exec] welcome "174.8 ms" capabilities ["surface_reuse", "surface_delta", "surface_scroll", "surface_interest", "presentation_effects_fence", "health_check", "agent_view_projection", "agent_completions"] error None
+[exec] spawn to welcome 174.8 ms, to snapshot + first surface 209.2 ms (56929 B surface)
+[exec] welcome "274.7 ms" capabilities ["surface_reuse", "surface_delta", "surface_scroll", "surface_interest", "presentation_effects_fence", "health_check", "agent_view_projection", "agent_completions"] error None
+[exec] spawn to welcome 274.7 ms, to snapshot + first surface 293.1 ms (56929 B surface)
+[fwd] welcome "273.4 ms" capabilities ["surface_reuse", "surface_delta", "surface_scroll", "surface_interest", "presentation_effects_fence", "health_check", "agent_view_projection", "agent_completions"] error None
+[fwd] connect to welcome 273.4 ms, to first surface 294.2 ms (56929 B)
+[fwd] welcome "233.6 ms" capabilities ["surface_reuse", "surface_delta", "surface_scroll", "surface_interest", "presentation_effects_fence", "health_check", "agent_view_projection", "agent_completions"] error None
+[fwd] connect to welcome 233.6 ms, to first surface 253.9 ms (56929 B)
+[fwd] welcome "238.0 ms" capabilities ["surface_reuse", "surface_delta", "surface_scroll", "surface_interest", "presentation_effects_fence", "health_check", "agent_view_projection", "agent_completions"] error None
+[fwd] connect to welcome 238.0 ms, to first surface 258.5 ms (56929 B)
+[mac] welcome "236.5 ms" capabilities ["surface_reuse", "surface_delta", "surface_scroll", "surface_interest", "presentation_effects_fence", "health_check", "agent_view_projection", "agent_completions"] error None
+[mac] sees [("w1:p1", 77, 43), ("w1:p2", 77, 43)]; kinds ClientShellKeyboardReportAll 1x 6B, MouseCapture 1x 7B, PaneSurface 1x 53476B, WindowTitle 1x 17B, control:endpoint.agent-completions.v1 1x 107B, control:shell.snapshot.v1 1x 3316B
+
+== 2. key echo over SSH: TextCommit 'x' to the first frame, then Backspace
+[exec] welcome "214.8 ms" capabilities ["surface_reuse", "surface_delta", "surface_scroll", "surface_interest", "presentation_effects_fence", "health_check", "agent_view_projection", "agent_completions"] error None
+[exec] echo n 30 min 23.1 median 38.6 p90 51.1 max 59.4 ms
+[fwd] welcome "51.0 ms" capabilities ["surface_reuse", "surface_delta", "surface_scroll", "surface_interest", "presentation_effects_fence", "health_check", "agent_view_projection", "agent_completions"] error None
+[fwd] echo n 30 min 21.9 median 26.0 p90 29.3 max 33.0 ms
+
+== 3. keys: semantic events to a raw byte dumper, legacy and kitty
+[legacy] ClientShellKeyboardReportAll messages: 0
+  a              -> b'a'
+  Enter          -> b'\r'
+  Up             -> b'\x1b[A'
+  Ctrl-C         -> b'\x03'
+  Alt-x          -> b'\x1bx'
+  Ctrl-Left      -> b'\x1b[1;5D'
+  Shift-Tab      -> b'\x1b[Z'
+  F5             -> b'\x1b[15~'
+  PageUp         -> b'\x1b'
+  Esc            -> b'\r'
+  Ctrl-Enter     -> b'\r'
+  Shift-Enter    -> b'\x7f'
+  Backspace      -> b'\x1b\x7f'
+  Alt-Backspace  -> b'\xc3\xa9\xe4\xb8\xad'
+  é text         -> b'pasted\nline'
+  paste          -> b'Q'
+  (log has 16 lines for 17 keys: ["b'a'", "b'\\r'", "b'\\x1b[A'", "b'\\x03'", "b'\\x1bx'", "b'\\x1b[1;5D'", "b'\\x1b[Z'", "b'\\x1b[15~'", "b'\\x1b'", "b'\\r'", "b'\\r'", "b'\\x7f'", "b'\\x1b\\x7f'", "b'\\xc3\\xa9\\xe4\\xb8\\xad'", "b'pasted\\nline'", "b'Q'"])
+[kitty] ClientShellKeyboardReportAll messages: 0
+  a              -> b'a'
+  Enter          -> b'\r'
+  Up             -> b'\x1b[A'
+  Ctrl-C         -> b'\x1b[99;5u'
+  Alt-x          -> b'\x1b[120;3u'
+  Ctrl-Left      -> b'\x1b[1;5D'
+  Shift-Tab      -> b'\x1b[9;2u'
+  F5             -> b'\x1b[15~'
+  PageUp         -> b'\x1b[27u'
+  Esc            -> b'\x1b[13;5u'
+  Ctrl-Enter     -> b'\x1b[13;2u'
+  Shift-Enter    -> b'\x7f'
+  Backspace      -> b'\x1b[127;3u'
+  Alt-Backspace  -> b'\xc3\xa9\xe4\xb8\xad'
+  é text         -> b'pasted\nline'
+  paste          -> b'Q'
+  (log has 16 lines for 17 keys: ["b'a'", "b'\\r'", "b'\\x1b[A'", "b'\\x1b[99;5u'", "b'\\x1b[120;3u'", "b'\\x1b[1;5D'", "b'\\x1b[9;2u'", "b'\\x1b[15~'", "b'\\x1b[27u'", "b'\\x1b[13;5u'", "b'\\x1b[13;2u'", "b'\\x7f'", "b'\\x1b[127;3u'", "b'\\xc3\\xa9\\xe4\\xb8\\xad'", "b'pasted\\nline'", "b'Q'"])
+[kittyall] ClientShellKeyboardReportAll messages: 0
+  a              -> b'\x1b[97;;97u'
+  Enter          -> b'\x1b[13u'
+  Up             -> b'\x1b[1;1:1A'
+  Ctrl-C         -> b'\x1b[99;5u'
+  Alt-x          -> b'\x1b[120;3u'
+  Ctrl-Left      -> b'\x1b[1;5:1D'
+  Shift-Tab      -> b'\x1b[9;2u'
+  F5             -> b'\x1b[15~'
+  PageUp         -> b'\x1b[27u'
+  Esc            -> b'\x1b[13;5u'
+  Ctrl-Enter     -> b'\x1b[13;2u'
+  Shift-Enter    -> b'\x1b[127u'
+  Backspace      -> b'\x1b[127;3u'
+  Alt-Backspace  -> b'\xc3\xa9\xe4\xb8\xad'
+  é text         -> b'pasted\nline'
+  paste          -> b'Q'
+  (log has 16 lines for 17 keys: ["b'\\x1b[97;;97u'", "b'\\x1b[13u'", "b'\\x1b[1;1:1A'", "b'\\x1b[99;5u'", "b'\\x1b[120;3u'", "b'\\x1b[1;5:1D'", "b'\\x1b[9;2u'", "b'\\x1b[15~'", "b'\\x1b[27u'", "b'\\x1b[13;5u'", "b'\\x1b[13;2u'", "b'\\x1b[127u'", "b'\\x1b[127;3u'", "b'\\xc3\\xa9\\xe4\\xb8\\xad'", "b'pasted\\nline'", "b'Q'"])
+
+== 4. mouse: to an app with SGR mouse on, in the right pane
+[mac] w1:p2 mouse_reporting Some(true); MouseCapture messages Some((1, 7))
+  down 5,3       -> b'\x1b[<0;6;4M'
+  drag 8,3       -> b'\x1b[<32;9;4M'
+  up 8,3         -> b'\x1b[<0;9;4m'
+  right down 0,0 -> b'\x1b[<2;1;1M'
+  wheel up 2,2   -> b'\x1b[<64;3;3M'
+
+== 5. scrollback and selection, server side, over SSH
+[mac] w1:p1 scroll before Some(PaneSurfaceScrollMetrics { offset_from_bottom: 0, max_offset_from_bottom: 2958, viewport_rows: 43 })
+[mac] pane.scroll 500: response 22.3 ms ({"id":"mac-1","result":{"pane":{"agent_status":"unknown","cwd":"/tmp/nsp","focused":true,"foreground), surface scrolled 36.0 ms
+[mac] metrics Some(PaneSurfaceScrollMetrics { offset_from_bottom: 500, max_offset_from_bottom: 2958, viewport_rows: 43 }); top rows "2459" "2460"
+[mac] pane.selection.read rows 2458..2460: 21.5 ms -> {"id":"mac-2","result":{"pane_id":"w1:p1","text":"2459\n2460\n2461","type":"pane_selection"}}
+[mac] pane.selection.read whole history: 21.3 ms -> 97 bytes
+[mac] wheel up as pane input, no mouse reporting: 38.4 ms -> Some(PaneSurfaceScrollMetrics { offset_from_bottom: 503, max_offset_from_bottom: 2958, viewport_rows: 43 })
+[mac] a key while scrolled back: back to the live end 77.6 ms
+
+== 6. phone over SSH: one pane alone, then switching
+[phone] welcome "273.9 ms" capabilities ["surface_reuse", "surface_delta", "surface_scroll", "surface_interest", "presentation_effects_fence", "health_check", "agent_view_projection", "agent_completions"] error None
+[phone] welcome 273.9 ms first surface 288.8 ms
+[phone] focus + zoom to one pane: 60.2 ms sees [("w1:p2", 47, 28)]
+handover, keystroke to the device's own geometry: n 10 min 3.0 median 15.5 p90 53.4 max 60.4 ms
+
+== 7. done, OSC 52, OSC 11 over SSH
+finished, nobody focused: done
+mac focused on that tab: idle
+mac in front: OSC 52 mac ["aGVsbG8="] phone []
+mac in front: OSC 11 BG<$'\E]11;rgb:fafa/fafa/fafa\E'>
+phone in front: OSC 52 mac [] phone ["aGVsbG8="]
+phone in front: OSC 11 BG<$'\E]11;rgb:1010/1010/1010\E'>
+
+== 8. the phone stalls (SIGSTOP on its ssh), while the mac works
+[mac] flood with the phone stalled: settled after 0.0 ms (0 B, 1 frames, longest gap TIMEOUT)
+PTY w1:p1 while the phone is stalled: 28 22
+[phone] resumed: caught up 0.0 ms after 0 B more; kinds ClientShellEndpointResponseChunk 2x 995B, ClientShellKeyboardReportAll 1x 6B, Clipboard 1x 14B, MouseCapture 1x 7B, PaneSurface 21x 242993B, PaneSurfacePatch 15x 4687B, SemanticNotification 1x 66B, WindowTitle 7x 119B, control:endpoint.agent-completions.v1 7x 767B, control:shell.snapshot.v1 7x 24017B
+
+== 9. the phone in front, zoomed, loses its connection (ssh killed)
+PTY w1:p2 with the phone in front: 28 47
+[mac] surface back at mac size without input: 64.9 ms; sees [("w1:p2", 157, 43)]
+PTY w1:p2 after the phone dropped: 43 157
+[phone] welcome "231.9 ms" capabilities ["surface_reuse", "surface_delta", "surface_scroll", "surface_interest", "presentation_effects_fence", "health_check", "agent_view_projection", "agent_completions"] error None
+[phone] reconnect to first surface 246.1 ms (from 246.140959ms)
+
+== 10. two Mac windows: 160x45 on tab 1, 120x40 on tab 2
+[win2] welcome "277.3 ms" capabilities ["surface_reuse", "surface_delta", "surface_scroll", "surface_interest", "presentation_effects_fence", "health_check", "agent_view_projection", "agent_completions"] error None
+[win2] tab.focus tab2: 35.4 ms sees [("w1:p3", 119, 40)]; [mac] sees [("w1:p1", 77, 43), ("w1:p2", 77, 43)]
+after typing in both: [mac] 160 wide sees [("w1:p1", 77, 43), ("w1:p2", 77, 43)]; [win2] 120 wide sees [("w1:p3", 119, 40)]
+PTY w1:p1 43 77, w1:p3 40 119
+server's own focused tab: {"id":"cli:tab:list","result":{"tabs":[{"agent_status":"unknown","focused":false,"label":"1","number":1,"pane_count":2,"tab_id":"w1:t1","workspace_id":"w1"},{"agent_status":"unknown","focused":true,"label":"behind","number":2,"pane_count":1,"tab_id":"w1:t2","workspace_id":"w1"}],"type":"tab_list"}}
+
+== 11. kitty graphics to a client with direct_graphics
+[gfx] welcome "235.9 ms" capabilities ["surface_reuse", "surface_delta", "surface_scroll", "surface_interest", "presentation_effects_fence", "health_check", "agent_view_projection", "agent_completions"] error None
+[gfx] ["surface graphics: 1 assets (48 B), 1 placements"]; kinds ClientShellEndpointResponseChunk 1x 212B, ClientShellKeyboardReportAll 1x 6B, MouseCapture 1x 7B, PaneSurface 3x 215403B, PaneSurfacePatch 1x 2167B, WindowTitle 1x 17B, control:endpoint.agent-completions.v1 1x 107B, control:shell.snapshot.v1 1x 3316B
+[mac, no direct_graphics] graphics []
+
+== 12. fidelity fixtures: the pattern in tab 2, recorded as surfaces and patches
+[win2] recorded 34 messages to /private/tmp/claude-501/-Users-lyn-Code-nyaterminal/bb8d0ab8-9969-427e-9043-00dc06b38764/scratchpad/ssh-fixtures/surfaces-pattern.json; sees [("w1:p3", 119, 40)]
+
+== 13. bandwidth: one pane at 160x45, endpoint plain, endpoint compact, control stream
+[endpoint plain] welcome "298.7 ms" capabilities ["surface_reuse", "surface_delta", "surface_scroll", "surface_interest", "presentation_effects_fence", "health_check", "agent_view_projection", "agent_completions"] error None
+[endpoint plain] typing                  113274 B in   50 frames, settled  3202.2 ms  PaneSurface 1x 107723B, PaneSurfacePatch 49x 5551B
+[endpoint plain] seq 1 200000            143162 B in   40 frames, settled   329.1 ms  PaneSurfacePatch 40x 143162B
+[endpoint plain] top 5 s                 208961 B in   14 frames, settled  5044.9 ms  PaneSurfacePatch 14x 208961B
+[endpoint plain] less, 40 lines down      63720 B in   40 frames, settled  2049.7 ms  PaneSurfacePatch 40x 63720B
+[endpoint plain] typing echo n 48 min 20.7 median 22.2 p90 23.0 max 25.3 ms
+[endpoint compact] welcome "276.3 ms" capabilities ["surface_reuse", "surface_delta", "surface_scroll", "surface_interest", "presentation_effects_fence", "health_check", "agent_view_projection", "agent_completions"] error None
+[endpoint compact] typing                    5907 B in   50 frames, settled  3175.5 ms  PaneSurfacePatch 50x 5907B
+[endpoint compact] seq 1 200000            151712 B in   43 frames, settled   341.1 ms  PaneSurfacePatch 43x 151712B
+[endpoint compact] top 5 s                 215518 B in   14 frames, settled  5027.7 ms  PaneSurfacePatch 12x 213644B, control:endpoint.surface-scroll.v1 2x 1874B
+[endpoint compact] less, 40 lines down       9380 B in   40 frames, settled  2043.0 ms  control:endpoint.surface-scroll.v1 40x 9380B
+[endpoint compact] typing echo n 48 min 20.9 median 22.4 p90 23.2 max 24.2 ms
+[control stream] open to first frame 288.0 ms
+[control stream] typing                   11207 B in   49 frames, settled  3244.2 ms  
+[control stream] seq 1 200000             18095 B in   19 frames, settled   332.5 ms  
+[control stream] top 5 s                  42418 B in   14 frames, settled  5044.3 ms  
+[control stream] less, 40 lines down          0 B in    0 frames, settled    60.3 ms  
+[control stream] typing echo n 48 min 22.4 median 23.8 p90 24.9 max 25.2 ms
