@@ -18,6 +18,8 @@ public final class TerminalHub {
     @ObservationIgnored public var openURL: @MainActor (URL) -> Void = { _ in }
     /// A surface took the keyboard because a person clicked on it. Their selection should follow.
     @ObservationIgnored public var focusGained: @MainActor (TerminalPaneKey) -> Void = { _ in }
+    /// Where a program's OSC 52 copy goes. Tests catch it here instead of on the pasteboard.
+    @ObservationIgnored public var copyToClipboard: @MainActor (String) -> Void = { Clipboard.copy($0) }
 
     public let preferences: TerminalPreferences
     /// How pasted files and images reach a machine. Without one, they are not offered.
@@ -31,6 +33,8 @@ public final class TerminalHub {
     @ObservationIgnored private var machines: [MachineID: MachineView] = [:]
     @ObservationIgnored private var clock: UInt64 = 0
     @ObservationIgnored private var sceneIsActive = true
+    @ObservationIgnored private var isLookedAt = true
+    @ObservationIgnored private var isDark = false
     @ObservationIgnored private var follower: Task<Void, Never>?
     @ObservationIgnored private var graceTimers: [TerminalPaneKey: Task<Void, Never>] = [:]
     @ObservationIgnored private var retiring: [UUID: Task<Void, Never>] = [:]
@@ -43,6 +47,7 @@ public final class TerminalHub {
         var isSelected = false
         var isWithinGrace = false
         var lastActive: UInt64 = 0
+        var showsWholeTab = true
     }
 
     private struct MachineView {
@@ -146,6 +151,7 @@ public final class TerminalHub {
             session.machineChanged(online: machine.online, epoch: machine.epoch)
             session.machineIsLocal = machine.isLocal
         }
+        syncPresence(key)
         return session
     }
 
@@ -160,7 +166,8 @@ public final class TerminalHub {
             focusGained: { [weak self] in self?.surfaceTookFocus($0) },
             slotMayHaveChanged: { [weak self] in self?.replan($0.machine) },
             pasteUploader: pasteUploader,
-            warnsOnMultilinePaste: { [preferences] in preferences.warnsOnMultilinePaste }
+            warnsOnMultilinePaste: { [preferences] in preferences.warnsOnMultilinePaste },
+            copy: { [weak self] in self?.copyToClipboard($0) }
         )
     }
 
@@ -172,9 +179,11 @@ public final class TerminalHub {
         claim.isVisible = true
         claim.isWithinGrace = false
         claim.isSelected = context.isSelected
+        claim.showsWholeTab = context.showsWholeTab
         claim.lastActive = tick()
         claims[key] = claim
         sessions[key]?.update(pane: context.pane, isLive: context.isLive)
+        syncPresence(key)
         replan(key.machine)
     }
 
@@ -190,6 +199,7 @@ public final class TerminalHub {
         claim.isWithinGrace = true
         claim.lastActive = tick()
         claims[key] = claim
+        syncPresence(key)
         replan(key.machine)
         let grace = limits.hiddenGrace
         graceTimers[key] = Task { [weak self] in
@@ -201,6 +211,8 @@ public final class TerminalHub {
 
     func contextChanged(_ context: TerminalPaneContext) {
         sessions[context.key]?.update(pane: context.pane, isLive: context.isLive)
+        claims[context.key]?.showsWholeTab = context.showsWholeTab
+        defer { syncPresence(context.key) }
         guard claims[context.key]?.isSelected != context.isSelected else { return }
         claims[context.key]?.isSelected = context.isSelected
         if context.isSelected { claims[context.key]?.lastActive = tick() }
@@ -232,6 +244,7 @@ public final class TerminalHub {
     public func setSceneActive(_ active: Bool) {
         guard active != sceneIsActive else { return }
         sceneIsActive = active
+        for key in sessions.keys { syncPresence(key) }
         for machine in Set(sessions.keys.map(\.machine)) { replan(machine) }
     }
 
@@ -305,4 +318,32 @@ public final class TerminalHub {
     public var attachedCount: Int { sessions.values.filter(\.hasStream).count }
 
     public func existingSession(for key: TerminalPaneKey) -> TerminalPaneSession? { sessions[key] }
+}
+
+// MARK: Presence
+
+extension TerminalHub {
+    /// Whether a window is in front with nothing over its detail, which is a person reading what it shows. A backend that follows
+    /// the device in front gives this one the panes' geometry and colours while it is, and counts what finishes there as seen.
+    public func setLookedAt(_ lookedAt: Bool) {
+        guard lookedAt != isLookedAt else { return }
+        isLookedAt = lookedAt
+        for key in sessions.keys { syncPresence(key) }
+    }
+
+    /// The system's light or dark, which the surfaces follow by themselves. What the panes are drawn in is told to the server.
+    public func setDark(_ dark: Bool) {
+        guard dark != isDark else { return }
+        isDark = dark
+        for key in sessions.keys { syncPresence(key) }
+    }
+
+    fileprivate func syncPresence(_ key: TerminalPaneKey) {
+        guard let session = sessions[key], let claim = claims[key] else { return }
+        session.setPresence(TerminalPresence(
+            isVisible: claim.isVisible, isSelected: claim.isSelected,
+            isLookedAt: claim.isVisible && isLookedAt && sceneIsActive, showsWholeTab: claim.showsWholeTab,
+            colors: (isDark ? TerminalPalette.dark : TerminalPalette.light).colors(isDark: isDark)
+        ))
+    }
 }

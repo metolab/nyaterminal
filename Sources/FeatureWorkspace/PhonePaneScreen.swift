@@ -20,7 +20,8 @@ struct PaneScreen: View {
             VStack(spacing: 0) {
                 MachineStateNotice(machine: machine, model: model)
                 surface.view(for: PaneSurfaceContext(
-                    machine: machineID, pane: pane, isSelected: true, isLive: machine.acceptsCommands
+                    machine: machineID, pane: pane, isSelected: true, isLive: machine.acceptsCommands,
+                    showsWholeTab: false
                 ))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }

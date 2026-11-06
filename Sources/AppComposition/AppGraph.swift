@@ -87,7 +87,7 @@ public final class AppGraph {
         ))
         keys.onKeysChanged = { [hosts] in await hosts.refreshKeys() }
         let fleet = Fleet(
-            hosts: catalog.updates(), backend: HerdrBackend(),
+            hosts: catalog.updates(), backend: HerdrBackend(terminals: Self.herdrTerminals),
             links: AppMachineLinkFactory(keys: vault, secrets: backend.store, knownHosts: knownHosts)
         )
         self.fleet = fleet
@@ -131,6 +131,12 @@ public final class AppGraph {
         settingsRequests += 1
     }
 
+    /// herdr's endpoint protocol for terminals, unless `herdrControlStreams` is set in the app's defaults: the way back to one
+    /// control stream per pane, kept while the endpoint is new.
+    static var herdrTerminals: HerdrBackend.Terminals {
+        UserDefaults.standard.bool(forKey: "herdrControlStreams") ? .controlStreams : .endpointWhereAvailable
+    }
+
     @ObservationIgnored private var scenes = SceneActivity()
 
     /// One window's phase, `nil` once it is gone. Streams go only when no window can be seen, and a transfer in progress gets
@@ -139,6 +145,7 @@ public final class AppGraph {
         scenes.set(scene, phase)
         terminals.setSceneActive(scenes.anyVisible)
         workspace.isLookedAt = scenes.anyDetailInFront
+        terminals.setLookedAt(scenes.anyDetailInFront)
         backgroundKeeper.sceneChanged(inBackground: scenes.allInBackground)
     }
 
@@ -146,6 +153,7 @@ public final class AppGraph {
     public func scene(_ scene: UUID, covered: Bool) {
         scenes.set(scene, covered: covered)
         workspace.isLookedAt = scenes.anyDetailInFront
+        terminals.setLookedAt(scenes.anyDetailInFront)
     }
 
     private func followTransfers() {

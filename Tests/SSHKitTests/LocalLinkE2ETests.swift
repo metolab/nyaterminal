@@ -13,8 +13,9 @@ import Transfers
 // The same stack as over SSH, on a real local herdr, in an isolated home and session `nyatest`. See `LocalFixture`.
 
 @MainActor
-private func withLocalLinkLab(
-    limit: Int = 6, _ body: (TerminalScenario, LocalFixture) async throws -> Void
+func withLocalLinkLab(
+    limit: Int = 6, terminals: HerdrBackend.Terminals = .controlStreams,
+    _ body: (TerminalScenario, LocalFixture) async throws -> Void
 ) async throws {
     let fixture = try LocalFixture()
     defer { fixture.remove() }
@@ -24,7 +25,8 @@ private func withLocalLinkLab(
     let lab = TerminalLab(
         host: host, log: log, links: GuardedLocalLinks(fixture: fixture, log: log),
         outside: GuardedLink(inner: outsideLink, log: LinkLog(), fileRoot: fixture.home),
-        outsideClose: { await outsideLink.close() }, socketPrefix: fixture.home, limits: labLimits(limit: limit)
+        outsideClose: { await outsideLink.close() }, socketPrefix: fixture.home, limits: labLimits(limit: limit),
+        terminals: terminals
     )
     await lab.start()
     try await lab.waitForMachine("no server yet") {
@@ -66,6 +68,20 @@ struct LocalLinkE2ETests {
             try await scenario.flood()
             try await scenario.takeover()
             try await scenario.paneCloses()
+        }
+    }
+
+    /// This Mac's own herdr over its endpoint, as the Local machine has it by default.
+    @Test func overTheEndpoint() async throws {
+        try await withLocalLinkLab(terminals: .endpointWhereAvailable) { scenario, _ in
+            try await scenario.shellEcho()
+            try await scenario.wideCharacters()
+            let report = try await scenario.latency()
+            print("[local-e2e] endpoint latency: \(report)")
+            try await scenario.endpointSplits()
+            try await scenario.endpointClipboard()
+            try await scenario.endpointPaneCloses()
+            try await scenario.endpointServerRestart()
         }
     }
 

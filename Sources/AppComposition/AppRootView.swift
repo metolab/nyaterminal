@@ -170,7 +170,8 @@ public struct AppRootView: View {
     private var paneSurface: PaneSurfaceBuilder {
         PaneSurfaceBuilder { [terminals = graph.terminals] context in
             TerminalPaneView(hub: terminals, context: TerminalPaneContext(
-                machine: context.machine, pane: context.pane, isSelected: context.isSelected, isLive: context.isLive
+                machine: context.machine, pane: context.pane, isSelected: context.isSelected, isLive: context.isLive,
+                showsWholeTab: context.showsWholeTab
             ))
         }
     }

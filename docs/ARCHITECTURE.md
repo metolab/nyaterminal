@@ -69,7 +69,7 @@ Base       Domain  Vault  DesignSystem
 | `SSHHostLink` | `HostLink` over `SSHKit` | Contain herdr logic |
 | `LocalHostLink` | `HostLink` over Unix socket, `posix_spawn`, POSIX file calls | Build on iOS (its only edge is macOS-conditional, so `AppComposition` uses `#if canImport`) |
 | `TerminalBackend` | What a backend is: `TerminalBackend`, `BackendMachine`, `BackendConnection`, `PaneTerminalStream`, and the neutral values the runtime and the features share (`BackendInfo`, `MachineFailure`, `WorkspaceOperation`, `TerminalAccess`, `TerminalFrame`, `TerminalCommand`). Features see a backend only through it. See docs/BACKENDS.md | Know any backend |
-| `HerdrClient` | herdr: RPC codec, typed methods, event stream, `TerminalStream`, and `HerdrBackend`, which finds herdr, follows its session (event reconciliation, `UnseenFinishes`) and runs its server commands | Hold UI state or reconnect policy |
+| `HerdrClient` | herdr: RPC codec, typed methods, event stream, `TerminalStream`, the endpoint protocol (`Endpoint/`: bincode codec, `EndpointVTEncoder`, a viewer per tab shown), and `HerdrBackend`, which finds herdr, follows its session (event reconciliation, `UnseenFinishes`) and runs its server commands | Hold UI state or reconnect policy |
 | `MachineRuntime` | One machine: connection state machine, the snapshot the backend hands it, commands while online | Know other machines, or which backend it runs |
 | `Fleet` | Aggregated read models across runtimes | Send RPCs directly |
 | `Transfers` | Transfer queue, progress, cancel, conflicts, safe names, pasted-file upload, shell words | Know UI |
@@ -734,6 +734,10 @@ The same holds, for the same reason, for `TerminalDrop.swift` (UIKit's drop inte
 `KeyboardReturn.swift` (UIKit's key commands), and in `AppComposition` for `TransferBackgroundKeeper.swift` (UIKit's background task)
 and `LocalMachine.swift` (a target that exists only on macOS). Each guard is on the framework it needs, never on the platform's name.
 
+**On herdr's endpoint** (the default where `ping` advertises it, docs/BACKENDS.md), a pane's stream is a subscription to its tab's
+viewer, one client connection per tab shown rather than one exec per pane, and nothing below the hub changes: the rules here hold
+as they are, a slot is still a pane's. What the hub knows of where a pane is goes down as `TerminalCommand.presence`.
+
 #### Attach policy
 
 The numbers are in `TerminalLimits`. A stream is an exec channel, which counts against sshd's `MaxSessions` per SSH connection (default 10)
@@ -758,7 +762,7 @@ so the pane does not start at a size nobody wants.
 
 | How it ended | What happens | Status |
 | --- | --- | --- |
-| `terminal attach taken over`, `already has an attached client` | **Nothing, until a person presses Take Back.** Not on reconnect, foreground or server restart either | `takenOver` |
+| `terminal attach taken over`, `already has an attached client` (control streams only: a viewer is never taken over) | **Nothing, until a person presses Take Back.** Not on reconnect, foreground or server restart either | `takenOver` |
 | Pane closed, bad target | Nothing. If the pane's `terminal_id` changes, attaches to the new one | `paneClosed` |
 | Shell exited | Nothing | `processExited` |
 | `server is shutting down` | Waits for `onlineEpoch` to change. No timer | `serverStopped` |
@@ -800,6 +804,8 @@ this view's own size changes.
   mouse, and there a plain drag selects nothing. Over SSH the drag stays the surface's too, since Claude Code then only has OSC 52, which herdr gives to its own TUI
   client alone (`ClipboardWrite` in `src/server/headless/notifications.rs` goes to the foreground client, never a `terminal session control` one). That, and keeping
   soft wraps in frames, need herdr. The `local` and `walkthrough` UI scenarios drag over `cat -v` started as `exec -a claude`.
+  On herdr's endpoint (2026-11-06) this client is such a foreground client: OSC 52 arrives as `TerminalRecord.clipboard` and goes to the
+  pasteboard, and the connection says so (`BackendInfo.deliversProgramCopies`), so over SSH a plain drag over Claude Code is the program's too.
 - **Paste is `TerminalPaneSession.pasteText`.** One `terminal.input` holding one `ESC[200~...ESC[201~`, and line ends as `\r`. Over 1 MiB is refused rather than split. The text
   is `TerminalPaste.sanitized` first: every control character but tab, line feed and carriage return goes (C0, DEL, C1). Removing the brackets alone was not enough, as the pieces
   around a removed one could join into a new one (`x ESC[20 ESC[201~ 1~` read `x ESC[201~`); with no escape left nothing can end the paste, and nothing a line editor binds
@@ -836,6 +842,8 @@ Claude Code's "auto" theme then reads `COLORFGBG` and otherwise takes dark. So `
 `COLORFGBG` for the palette the pane will be drawn in (`TerminalLaunchEnvironment`, `0;15` light and `15;0` dark, rxvt's form), from the system's light or dark
 (`SystemAppearance` in `DesignSystem`, which `AppGraph` hands to `WorkspaceDependencies.newPaneEnvironment`). It is fixed when the pane is made, panes made
 elsewhere do not have it, and a TUI's answer to OSC 11, when there is one, comes first. Following the appearance live needs herdr to take this client's colors.
+On herdr's endpoint it does (2026-11-06): each viewer sends `ClientShellHostTheme` with the palette its panes are drawn in, and herdr
+answers OSC 10, 11, 4 and `?996n` from it while that viewer is in front. `COLORFGBG` stays for panes made when none is.
 
 #### Links
 
@@ -1640,6 +1648,9 @@ a violation of each rule and fails if it goes undetected.
 ## Testing
 
 - `MachineRuntime` and `Fleet` on a backend that is not herdr: `BackendSeamTests`, on `FakeBackend`.
+- herdr's endpoint protocol: `EndpointCodecTests` against bytes herdr's own types wrote and frames recorded over SSH,
+  `EndpointVTEncoderTests` byte for byte against herdr's `BlitEncoder`, `EndpointViewerTests` for sizing, input and patches, and
+  `LocalEndpointE2ETests`, the terminal scenarios on a real herdr over the local sshd fixture with `.endpointWhereAvailable`.
 - `HerdrClient`, `MachineRuntime`, `Fleet`, and `FeatureWorkspace`'s models: unit tests with a fake `HostLink` and
   recorded JSON, all in the `HerdrClientTests` target, since test targets cannot share a fake otherwise. The real stack:
   `Tests/SSHKitTests/HerdrE2ETests.swift`.

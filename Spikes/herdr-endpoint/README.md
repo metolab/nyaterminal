@@ -53,3 +53,19 @@ Do not give `cargo` the spike's `HOME`: rustup then installs a toolchain into it
 - `run-2026-11-06-ssh-lyn-2.log`: the second pass.
 - `fidelity-2026-11-06-utf8.log`: recorded surfaces and patches, through herdr's `BlitEncoder` into a fresh libghostty terminal and
   back to cells, compared at every step.
+
+## The app's fixtures
+
+`spike_ssh.rs` also holds the generators of the endpoint fixtures the Swift tests check against, so that a herdr update can be
+checked by regenerating them with herdr's own types:
+
+```sh
+# Tests/Fixtures/endpoint/golden: bincode of ClientMessage and ServerMessage values
+NYA_GOLDEN_OUT=/path/to/nyaterminal/Tests/Fixtures/endpoint/golden cargo test --release --bin herdr nya_golden -- --nocapture
+# Tests/Fixtures/endpoint-vt: BlitEncoder's bytes for recorded and synthetic frames
+NYA_FIXTURE=$SPIKE_OUT/surfaces-pattern-utf8.json NYA_GOLDEN_OUT=/path/to/nyaterminal/Tests/Fixtures/endpoint-vt \
+    cargo test --release --bin herdr nya_blit_golden -- --nocapture
+```
+
+`gen_width_tables.py` writes `EndpointVTEncoderWidthTables.swift` from unicode-width 0.2.2's `src/tables.rs`, the width herdr's
+cells use.

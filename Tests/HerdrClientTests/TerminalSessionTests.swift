@@ -3,7 +3,7 @@ import Domain
 @testable import FeatureTerminal
 import Fleet
 import Foundation
-import HerdrClient
+@testable import HerdrClient
 import HostLink
 import MachineRuntime
 import os
@@ -79,6 +79,8 @@ actor FakeTerminalFleet: FleetControlling {
     let link: FakeControlLink
     var accessFailure: (any Error)?
     var serverVersion = "0.9.3"
+    /// As herdr's endpoint says: a program's OSC 52 reaches this device.
+    var copiesArrive = false
 
     init(machine: MachineID, link: FakeControlLink, panes: [Pane]) {
         self.machine = machine
@@ -96,6 +98,7 @@ actor FakeTerminalFleet: FleetControlling {
 
     func setAccessFailure(_ failure: (any Error)?) { accessFailure = failure }
     func useOldServer() { serverVersion = "0.9.0" }
+    func letCopiesArrive() { copiesArrive = true }
 
     func change(_ body: @Sendable (inout MachineSnapshot) -> Void) {
         var machine = current.machines[0]
@@ -126,9 +129,15 @@ actor FakeTerminalFleet: FleetControlling {
             link: link,
             endpoint: HerdrEndpoint(transport: .socket(RemotePath("/h/.config/herdr/sessions/nyatest/herdr.sock")), session: "nyatest")
         )
-        return client.terminalAccess(
-            machine: machine, server: HerdrServerInfo(versionText: serverVersion, protocolVersion: 22),
-            herdrPath: "/bin/herdr", session: "nyatest"
+        let server = HerdrServerInfo(versionText: serverVersion, protocolVersion: 22)
+        guard copiesArrive else {
+            return client.terminalAccess(machine: machine, server: server, herdrPath: "/bin/herdr", session: "nyatest")
+        }
+        return TerminalAccess(
+            machine: machine, link: link, server: server.backendInfo.adding(capability: BackendInfo.programCopiesCapability),
+            opener: HerdrTerminalOpener(link: link, herdrPath: "/bin/herdr", session: "nyatest"),
+            scroll: HerdrScrollWatcher(client: client),
+            command: { HerdrEndpoint.command(herdrPath: "/bin/herdr", session: "nyatest", $0) }
         )
     }
 }
@@ -606,6 +615,20 @@ struct TerminalRig {
         try await eventually("Claude Code on this Mac") { await MainActor.run { takes() } }
         await rig.fleet.change { $0.isLocal = false }
         try await eventually("Claude Code on another machine") { await MainActor.run { !takes() } }
+        await rig.hub.stop()
+    }
+
+    /// Over a connection that hands on a program's copies, as herdr's endpoint does, Claude Code on another machine copies by
+    /// itself too, and a plain drag is its alone there.
+    @Test func claudeCodeElsewhereTakesPlainDragsWhereItsCopiesArrive() async throws {
+        let rig = try await TerminalRig()
+        await rig.fleet.letCopiesArrive()
+        let claude = Self.claude(rig.panes[0])
+        await rig.fleet.change { $0.session = FakeTerminalFleet.session([claude]) }
+        let renderer = try #require(rig.show())
+        try await rig.waitForStatus(.live)
+        #expect(!rig.session().machineIsLocal)
+        try await eventually("Claude Code over SSH") { await MainActor.run { renderer.events.programTakesPlainDrags() } }
         await rig.hub.stop()
     }
 

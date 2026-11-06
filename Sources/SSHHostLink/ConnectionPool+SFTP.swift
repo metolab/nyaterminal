@@ -38,7 +38,7 @@ extension ConnectionPool {
 
     func connectSFTP() async throws -> SFTPLink {
         defer { sftpDialing = nil }
-        let connection = try await factory.connect()
+        let connection = try await factory.connect(compressed: false)
         do {
             let client = try await connection.openSFTP(callTimeout: options.sftpCallTimeout)
             guard !closed else { throw SSHError.closed }

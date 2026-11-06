@@ -62,6 +62,21 @@ public struct BackendInfo: Hashable, Sendable {
         self.supportsTerminalMouse = supportsTerminalMouse
         self.terminalMouseMinimum = terminalMouseMinimum
     }
+
+    /// Said by a terminal connection rather than the server: what a program copies with OSC 52 reaches this device, as
+    /// `TerminalRecord.clipboard`.
+    public static let programCopiesCapability = "nya.program_copies"
+
+    public var deliversProgramCopies: Bool { capabilities.contains(Self.programCopiesCapability) }
+
+    /// The same, with `capability` among its capabilities.
+    public func adding(capability: String) -> BackendInfo {
+        BackendInfo(
+            kind: kind, versionText: versionText, protocolVersion: protocolVersion,
+            capabilities: capabilities.union([capability]), supportsTerminalMouse: supportsTerminalMouse,
+            terminalMouseMinimum: terminalMouseMinimum
+        )
+    }
 }
 
 /// What looking for a backend on a machine found, as far as the app shows it.

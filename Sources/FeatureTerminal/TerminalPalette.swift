@@ -1,4 +1,5 @@
 import Foundation
+import TerminalBackend
 
 /// The terminal's colors. Light and dark follow the system.
 struct TerminalPalette {
@@ -18,6 +19,18 @@ struct TerminalPalette {
             "#57606A", "#D1242F", "#3A9A3F", "#B58105", "#1F6FEB", "#A347BA", "#118EA3", "#8C959F"
         ]
     )
+
+    /// As a backend tells a server, for a program that asks.
+    func colors(isDark: Bool) -> TerminalColors {
+        TerminalColors(
+            isDark: isDark, foreground: Self.rgb(foreground), background: Self.rgb(background),
+            palette: ansi.map(Self.rgb)
+        )
+    }
+
+    private static func rgb(_ hex: String) -> UInt32 {
+        UInt32(hex.hasPrefix("#") ? String(hex.dropFirst()) : hex, radix: 16) ?? 0
+    }
 
     static let dark = TerminalPalette(
         background: "1C1E22", foreground: "D8DADD", cursor: "D8DADD", selection: "3A4A63", minimumContrast: 3,

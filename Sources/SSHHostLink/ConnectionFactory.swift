@@ -41,7 +41,10 @@ struct ConnectionFactory: Sendable {
     let policy: HostKeyPolicy
     let tuning: (@Sendable (inout SSHConfiguration) -> Void)?
 
-    func connect() async throws -> SSHConnection {
+    /// - Parameter compressed: zlib on the connection, which is where terminals and the API go. herdr's endpoint sends cell
+    ///   grids that are 4 to 22 times their compressed size (docs/BACKENDS.md). Files go on a connection without it: most of
+    ///   what is moved is compressed already, and the CPU is better spent on the transfer.
+    func connect(compressed: Bool = true) async throws -> SSHConnection {
         var configuration = SSHConfiguration(
             host: host.address,
             port: host.port,
@@ -49,7 +52,8 @@ struct ConnectionFactory: Sendable {
             authentication: try await authentication(),
             hostKeyVerifier: KnownHostVerifier(store: knownHosts, policy: policy),
             dialer: try await dialer(),
-            keepalive: keepalive()
+            keepalive: keepalive(),
+            compression: compressed
         )
         tuning?(&configuration)
         return try await SSHConnection.connect(configuration)

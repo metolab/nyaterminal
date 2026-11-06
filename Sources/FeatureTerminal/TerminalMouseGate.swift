@@ -30,6 +30,8 @@ public final class TerminalMouseGate {
 
     /// Whether this attach can send pointer events. False while nothing is attached.
     var isSupported: Bool { server?.supportsTerminalMouse ?? false }
+    /// Whether this attach hands on what a program copies with OSC 52.
+    var deliversProgramCopies: Bool { server?.deliversProgramCopies ?? false }
 
     func attached(to server: BackendInfo) {
         self.server = server

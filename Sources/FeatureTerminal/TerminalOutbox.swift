@@ -28,9 +28,9 @@ struct OutboxQueue {
             }
             pendingBytes += data.count
             commands.append(command)
-        case .resize:
-            // Only the latest size means anything.
-            commands.removeAll { if case .resize = $0 { true } else { false } }
+        case .resize, .presence:
+            // Only the latest size, or the latest word on where the pane is, means anything.
+            commands.removeAll { Self.isSameKind($0, as: command) }
             commands.append(command)
         case .scroll(let direction, let lines, let source, let cell):
             addScroll(direction, lines: lines, source: source, cell: cell)
@@ -39,6 +39,13 @@ struct OutboxQueue {
             appendBounded(command)
         case .mouse, .release:
             appendBounded(command)
+        }
+    }
+
+    private static func isSameKind(_ first: TerminalCommand, as second: TerminalCommand) -> Bool {
+        switch (first, second) {
+        case (.resize, .resize), (.presence, .presence): true
+        default: false
         }
     }
 

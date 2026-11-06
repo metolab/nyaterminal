@@ -13,6 +13,8 @@ struct HerdrConnection: BackendConnection {
     let herdrPath: String?
     let session: String?
     let live: LiveSession
+    /// The tabs shown over herdr's endpoint, when terminals go that way.
+    let viewers: EndpointViewers?
 
     init(
         machine: HerdrMachine, client: HerdrClient, events: HerdrEventSubscription, server: HerdrServerInfo,
@@ -25,6 +27,13 @@ struct HerdrConnection: BackendConnection {
         self.herdrPath = herdrPath
         self.session = session
         live = LiveSession(client: client)
+        viewers = machine.terminals == .endpointWhereAvailable && server.hasEndpoint
+            ? EndpointViewers(
+                link: client.link, transport: EndpointTransport(api: client.endpoint),
+                fallback: herdrPath.map { HerdrTerminalOpener(link: client.link, herdrPath: $0, session: session) },
+                whereabouts: { [machine] in await machine.whereabouts(of: $0) }
+            )
+            : nil
     }
 
     func start() async throws {
@@ -41,10 +50,20 @@ struct HerdrConnection: BackendConnection {
 
     func terminalAccess(machine id: MachineID) throws -> TerminalAccess {
         guard let path = herdrPath else { throw MachineCommandError.backendBinaryMissing }
-        return client.terminalAccess(machine: id, server: server, herdrPath: path, session: session)
+        guard let viewers else {
+            return client.terminalAccess(machine: id, server: server, herdrPath: path, session: session)
+        }
+        // herdr gives a program's OSC 52 to the endpoint client in front, so copies arrive.
+        let info = server.backendInfo.adding(capability: BackendInfo.programCopiesCapability)
+        return TerminalAccess(
+            machine: id, link: client.link, server: info, opener: viewers,
+            scroll: HerdrScrollWatcher(client: client),
+            command: { [session] in HerdrEndpoint.command(herdrPath: path, session: session, $0) }
+        )
     }
 
     func close() async {
+        await viewers?.close()
         await events.close()
     }
 }

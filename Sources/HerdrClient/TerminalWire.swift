@@ -83,6 +83,8 @@ extension TerminalCommand {
 
     /// The line to write, with its newline. `nil` for input past the server's bound, which it would only reject.
     public func encodedLine() -> Data? {
+        // The control stream has no word for where the pane is: one stream per pane needs none.
+        if case .presence = self { return nil }
         guard var line = try? JSONEncoder().encode(wire) else { return nil }
         if case .input(let data) = self, data.count > Self.maxInputBytes { return nil }
         if case .paste(let data) = self, data.count > Self.maxInputBytes { return nil }
@@ -108,7 +110,7 @@ extension TerminalCommand {
                 type: "terminal.mouse", column: cell.column, row: cell.row, action: action.rawValue,
                 button: button.rawValue, modifiers: modifiers.rawValue
             )
-        case .release:
+        case .release, .presence:
             return Wire(type: "terminal.release")
         }
     }

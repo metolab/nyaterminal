@@ -50,6 +50,7 @@ public final class TerminalPaneSession {
     @ObservationIgnored private var lastGapResync: ContinuousClock.Instant?
     @ObservationIgnored private var attachedTarget: String?
     @ObservationIgnored private var renderer: (any TerminalRendering)?
+    @ObservationIgnored private var presence = TerminalPresence.hidden
     @ObservationIgnored private var isClosed = false
     @ObservationIgnored private let frames = TerminalFrameObserver()
     /// Whether clicks can reach the application, and the notice when they cannot.
@@ -70,6 +71,8 @@ public final class TerminalPaneSession {
         let slotMayHaveChanged: @MainActor (TerminalPaneKey) -> Void
         var pasteUploader: (any PasteUploading)?
         var warnsOnMultilinePaste: @MainActor () -> Bool = { false }
+        /// Where a program's OSC 52 copy goes: the system's pasteboard.
+        var copy: @MainActor (String) -> Void = { Clipboard.copy($0) }
     }
 
     init(key: TerminalPaneKey, dependencies: Dependencies) {
@@ -175,6 +178,13 @@ public final class TerminalPaneSession {
         await runner.finish()
     }
 
+    /// Where the pane is for the person, told to the stream whenever it changes and at each attach.
+    func setPresence(_ presence: TerminalPresence) {
+        guard presence != self.presence else { return }
+        self.presence = presence
+        router.sendControl(.presence(presence))
+    }
+
     // MARK: The state machine
 
     private var target: String? {
@@ -224,6 +234,7 @@ public final class TerminalPaneSession {
         guard let target, let pane else { return }
         let outbox = TerminalOutbox(byteLimit: dependencies.limits.outboxByteLimit)
         router.route(to: outbox)
+        outbox.add(.presence(presence))
         resizer.attached(with: grid)
         attachedTarget = target
         attachEpoch = machineEpoch
@@ -251,6 +262,8 @@ public final class TerminalPaneSession {
             status = .live
         case .scroll(let position):
             scroll = position
+        case .clipboard(let text):
+            dependencies.copy(text)
         }
     }
 

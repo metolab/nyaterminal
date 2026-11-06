@@ -1451,3 +1451,940 @@ mod fidelity {
         println!("hyperlinks: {:?}", final_frame.hyperlinks);
     }
 }
+
+/// nyaterminal: golden bincode and JSON fixtures for the Swift endpoint codec, written with herdr's own types.
+/// Run: `cargo test --release --bin herdr nya_golden -- --nocapture`. Output dir: NYA_GOLDEN_OUT.
+#[cfg(test)]
+mod nya_golden {
+    use crate::protocol::endpoint::*;
+    use crate::protocol::*;
+
+    fn out_dir() -> std::path::PathBuf {
+        let dir = std::env::var("NYA_GOLDEN_OUT")
+            .unwrap_or_else(|_| "/Users/lyn/Code/nyaterminal/Tests/Fixtures/endpoint/golden".into());
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.into()
+    }
+
+    fn write<M: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(name: &str, msg: &M) {
+        let bytes = bincode::serde::encode_to_vec(msg, bincode::config::standard()).unwrap();
+        let (back, used): (M, usize) = bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(&back, msg);
+        assert_eq!(used, bytes.len());
+        std::fs::write(out_dir().join(format!("{name}.bin")), &bytes).unwrap();
+        println!("{name}: {} bytes", bytes.len());
+    }
+
+    fn write_json(name: &str, json: String) {
+        std::fs::write(out_dir().join(format!("{name}.json")), json).unwrap();
+    }
+
+    fn key(code: ClientKeyCode, modifiers: u8) -> ClientPaneInputEvent {
+        ClientPaneInputEvent::Key {
+            code,
+            modifiers,
+            kind: ClientKeyKind::Press,
+            repeat_count: 1,
+            shifted_codepoint: None,
+            generated_text: None,
+            tracks_release: false,
+            physical_key_id: None,
+            windows_record: None,
+        }
+    }
+
+    fn mouse(kind: ClientMouseKind, column: u16, row: u16, modifiers: u8, lines: u16) -> ClientPaneInputEvent {
+        ClientPaneInputEvent::Mouse {
+            kind,
+            position: ClientMousePosition::Cell { column, row },
+            geometry: None,
+            modifiers,
+            lines,
+        }
+    }
+
+    fn color(r: u8, g: u8, b: u8) -> ClientHostColor {
+        ClientHostColor { r, g, b }
+    }
+
+    fn cell(symbol: &str, fg: u32, bg: u32, modifier: u16, skip: bool, hyperlink: Option<u32>) -> CellData {
+        CellData { symbol: symbol.into(), fg, bg, modifier, skip, hyperlink }
+    }
+
+    fn rect(x: u16, y: u16, width: u16, height: u16) -> SurfaceRect {
+        SurfaceRect { x, y, width, height }
+    }
+
+    fn client_messages() {
+        write("client-control", &ClientMessage::EndpointControl {
+            kind: ENDPOINT_HELLO_KIND.into(),
+            data: r#"{"generation":1}"#.into(),
+        });
+        write("client-control-long", &ClientMessage::EndpointControl {
+            kind: HEALTH_PING_KIND.into(),
+            data: format!("é漢🙂{}", "x".repeat(300)),
+        });
+        write("client-resize", &ClientMessage::ClientShellResize {
+            cell_width_px: 70_000,
+            cell_height_px: 300,
+            surface_size: ClientSurfaceSize { cols: 251, rows: 24 },
+            pixel_mouse: false,
+        });
+        let codes = [
+            ClientKeyCode::Backspace, ClientKeyCode::Enter, ClientKeyCode::Left, ClientKeyCode::Right,
+            ClientKeyCode::Up, ClientKeyCode::Down, ClientKeyCode::Home, ClientKeyCode::End,
+            ClientKeyCode::PageUp, ClientKeyCode::PageDown, ClientKeyCode::Tab, ClientKeyCode::BackTab,
+            ClientKeyCode::Delete, ClientKeyCode::Insert, ClientKeyCode::Esc, ClientKeyCode::Char('a'),
+            ClientKeyCode::Char('é'), ClientKeyCode::Char('漢'), ClientKeyCode::Char('🙂'), ClientKeyCode::F(1),
+            ClientKeyCode::F(12), ClientKeyCode::F(255), ClientKeyCode::Null,
+        ];
+        let mut events: Vec<_> = codes.iter().enumerate().map(|(i, c)| key(c.clone(), i as u8)).collect();
+        events.push(ClientPaneInputEvent::Key {
+            code: ClientKeyCode::Char('é'),
+            modifiers: 0xFF,
+            kind: ClientKeyKind::Repeat,
+            repeat_count: 300,
+            shifted_codepoint: Some(0x1F600),
+            generated_text: Some("É🙂".into()),
+            tracks_release: true,
+            physical_key_id: Some(70_000),
+            windows_record: None,
+        });
+        events.push(ClientPaneInputEvent::Key {
+            code: ClientKeyCode::Enter,
+            modifiers: 2,
+            kind: ClientKeyKind::Release,
+            repeat_count: 0,
+            shifted_codepoint: Some(250),
+            generated_text: Some(String::new()),
+            tracks_release: false,
+            physical_key_id: Some(251),
+            windows_record: None,
+        });
+        write("client-pane-keys", &ClientMessage::ClientShellPaneInput { pane_id: "w1:p2".into(), events });
+        let events = vec![
+            ClientPaneInputEvent::TextCommit("héllo 🙂".into()),
+            ClientPaneInputEvent::Paste("line1\nline2\t漢".into()),
+            mouse(ClientMouseKind::Down(ClientMouseButton::Left), 0, 0, 0, 1),
+            mouse(ClientMouseKind::Up(ClientMouseButton::Right), 251, 300, 4, 1),
+            mouse(ClientMouseKind::Drag(ClientMouseButton::Middle), 65_535, 7, 8, 1),
+            mouse(ClientMouseKind::Moved, 3, 4, 0, 1),
+            mouse(ClientMouseKind::ScrollUp, 1, 2, 2, 3),
+            mouse(ClientMouseKind::ScrollDown, 1, 2, 0, 300),
+            mouse(ClientMouseKind::ScrollLeft, 1, 2, 0, 1),
+            mouse(ClientMouseKind::ScrollRight, 1, 2, 0, 1),
+        ];
+        write("client-pane-mixed", &ClientMessage::ClientShellPaneInput { pane_id: "工作:p1".into(), events });
+        write("client-pane-empty", &ClientMessage::ClientShellPaneInput { pane_id: String::new(), events: vec![] });
+        write("client-request", &ClientMessage::ClientShellEndpointRequest {
+            boot_id: "1481547-179395476437531138".into(),
+            request: r#"{"id":"nya-1","method":"pane.focus","params":{"pane_id":"w1:p2"}}"#.into(),
+        });
+        write("client-theme-fg", &ClientMessage::ClientShellHostTheme {
+            update: ClientHostThemeUpdate::DefaultColor {
+                kind: ClientHostDefaultColorKind::Foreground,
+                color: color(0xee, 0xdd, 0xcc),
+            },
+        });
+        write("client-theme-bg", &ClientMessage::ClientShellHostTheme {
+            update: ClientHostThemeUpdate::DefaultColor {
+                kind: ClientHostDefaultColorKind::Background,
+                color: color(0x10, 0x20, 0xff),
+            },
+        });
+        write("client-theme-palette", &ClientMessage::ClientShellHostTheme {
+            update: ClientHostThemeUpdate::PaletteColors(vec![(0, color(1, 2, 3)), (255, color(251, 252, 253))]),
+        });
+        write("client-theme-dark", &ClientMessage::ClientShellHostTheme {
+            update: ClientHostThemeUpdate::Appearance(ClientHostAppearance::Dark),
+        });
+        write("client-theme-light", &ClientMessage::ClientShellHostTheme {
+            update: ClientHostThemeUpdate::Appearance(ClientHostAppearance::Light),
+        });
+        write("client-focus-true", &ClientMessage::ClientShellFocus { focused: true });
+        write("client-focus-false", &ClientMessage::ClientShellFocus { focused: false });
+        write("client-detach", &ClientMessage::Detach);
+    }
+
+    fn asset_key(source: SurfaceGraphicsSource, format: SurfaceGraphicsFormat) -> SurfaceGraphicsAssetKey {
+        SurfaceGraphicsAssetKey {
+            source,
+            image_width: 70_000,
+            image_height: 2,
+            format,
+            data_len: 300,
+            data_fingerprint: u64::MAX,
+        }
+    }
+
+    fn full_surface() -> PaneSurfaceFrame {
+        let frame = FrameData {
+            cells: vec![
+                cell("a", 0, 0, 0, false, None),
+                cell("漢", 0x02_FF_80_00, 0x01_00_00_FB, 0xF001, false, Some(0)),
+                cell("", 0x02_FF_80_00, 0x01_00_00_FB, 0xF001, true, Some(0)),
+                cell("👩‍💻", 0x00_00_00_10, 0x02_00_00_00, 0x0100, false, Some(70_000)),
+                cell("e\u{301}", 7, 0, 1, false, None),
+                cell(" ", 0, 0, 0, false, None),
+            ],
+            width: 3,
+            height: 2,
+            cursor: Some(CursorState { x: 2, y: 1, visible: true, shape: 5 }),
+            hyperlinks: vec!["https://example.com/é".into()],
+            graphics: vec![0x1b, b'_', b'G', 0xff, 0],
+        };
+        let popup_frame = FrameData {
+            cells: vec![cell("p", 1, 2, 3, false, None)],
+            width: 1,
+            height: 1,
+            cursor: None,
+            hyperlinks: vec![],
+            graphics: vec![],
+        };
+        let pane_key = asset_key(
+            SurfaceGraphicsSource::Terminal {
+                target: SurfaceGraphicsTarget::Pane { pane_id: "w1:p1".into() },
+                image_id: 70_000,
+            },
+            SurfaceGraphicsFormat::Png,
+        );
+        PaneSurfaceFrame {
+            boot_id: "boot-é".into(),
+            projection_revision: 1 << 40,
+            surface_revision: 65_536,
+            frame,
+            panes: vec![
+                PaneSurfacePane {
+                    pane_id: "w1:p1".into(),
+                    content_revision: 251,
+                    rect: rect(0, 0, 2, 2),
+                    inner_rect: rect(0, 0, 2, 1),
+                    scrollbar_rect: Some(rect(1, 0, 1, 1)),
+                    scroll: Some(PaneSurfaceScrollMetrics {
+                        offset_from_bottom: 0,
+                        max_offset_from_bottom: 1 << 33,
+                        viewport_rows: 300,
+                    }),
+                    focused: true,
+                    mouse_reporting: false,
+                    sgr_pixel_mouse: true,
+                    alternate_screen_active: false,
+                    pixel_width: 70_000,
+                    pixel_height: 250,
+                },
+                PaneSurfacePane {
+                    pane_id: "w1:p2".into(),
+                    content_revision: 0,
+                    rect: rect(2, 0, 1, 2),
+                    inner_rect: rect(2, 0, 1, 2),
+                    scrollbar_rect: None,
+                    scroll: None,
+                    focused: false,
+                    mouse_reporting: true,
+                    sgr_pixel_mouse: false,
+                    alternate_screen_active: true,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+            ],
+            splits: vec![
+                PaneSurfaceSplit {
+                    direction: PaneSurfaceSplitDirection::Vertical,
+                    pos: 300,
+                    area: rect(0, 0, 3, 2),
+                    hit_rect: rect(1, 0, 1, 2),
+                    path: vec![true, false, true],
+                },
+                PaneSurfaceSplit {
+                    direction: PaneSurfaceSplitDirection::Horizontal,
+                    pos: 1,
+                    area: rect(0, 0, 3, 2),
+                    hit_rect: rect(0, 1, 3, 1),
+                    path: vec![],
+                },
+            ],
+            popup: Some(Box::new(ClientShellPopupSurface {
+                terminal_id: "popup-1".into(),
+                title: "Popup ✨".into(),
+                width: Some(ClientShellPopupSize::Cells(300)),
+                height: Some(ClientShellPopupSize::Percent(50)),
+                frame: popup_frame,
+                mouse_reporting: true,
+                sgr_pixel_mouse: false,
+                pixel_width: 8,
+                pixel_height: 16,
+            })),
+            graphics: SurfaceGraphicsScene {
+                assets: vec![SurfaceGraphicsAsset { key: pane_key.clone(), data: (0..=255).chain(0..44).collect() }],
+                placements: vec![SurfaceGraphicsPlacement {
+                    asset: pane_key,
+                    logical_placement_id: 70_000,
+                    x: 1,
+                    y: 251,
+                    cols: 2,
+                    rows: 3,
+                    source_x: 4,
+                    source_y: 5,
+                    source_width: 600,
+                    source_height: 70_001,
+                    x_offset: 7,
+                    y_offset: 8,
+                    z: -1_000_000_000,
+                    scrollback_offset: 9,
+                }],
+                retained_assets: vec![
+                    asset_key(
+                        SurfaceGraphicsSource::PaneLayer { pane_id: "w1:p2".into(), layer_id: "layer".into() },
+                        SurfaceGraphicsFormat::Rgb,
+                    ),
+                    asset_key(
+                        SurfaceGraphicsSource::Terminal {
+                            target: SurfaceGraphicsTarget::Popup { terminal_id: "popup-1".into() },
+                            image_id: 1,
+                        },
+                        SurfaceGraphicsFormat::Rgba,
+                    ),
+                ],
+            },
+        }
+    }
+
+    fn server_messages() {
+        write("server-shutdown-none", &ServerMessage::ServerShutdown { reason: None });
+        write("server-shutdown-some", &ServerMessage::ServerShutdown { reason: Some("bye é".into()) });
+        write("server-clipboard", &ServerMessage::Clipboard { data: "aGVsbG8=".into() });
+        write("server-bell", &ServerMessage::TerminalBell { count: 300 });
+        write("server-surface", &ServerMessage::PaneSurface(full_surface()));
+        write("server-surface-minimal", &ServerMessage::PaneSurface(PaneSurfaceFrame {
+            boot_id: "b".into(),
+            projection_revision: 0,
+            surface_revision: 1,
+            frame: FrameData {
+                cells: vec![],
+                width: 0,
+                height: 0,
+                cursor: None,
+                hyperlinks: vec![],
+                graphics: vec![],
+            },
+            panes: vec![],
+            splits: vec![],
+            popup: None,
+            graphics: SurfaceGraphicsScene::default(),
+        }));
+        let surface = full_surface();
+        write("server-patch", &ServerMessage::PaneSurfacePatch(PaneSurfacePatch {
+            boot_id: "boot-é".into(),
+            projection_revision: 1 << 40,
+            base_surface_revision: 65_536,
+            surface_revision: 65_537,
+            rows: vec![
+                PaneSurfacePatchRow { x: 1, y: 0, cells: surface.frame.cells[1..3].to_vec() },
+                PaneSurfacePatchRow { x: 0, y: 1, cells: vec![cell("Z", 3, 4, 5, false, None)] },
+            ],
+            panes: vec![surface.panes[0].clone()],
+            cursor: Some(CursorState { x: 300, y: 1, visible: false, shape: 0 }),
+        }));
+        write("server-patch-nocursor", &ServerMessage::PaneSurfacePatch(PaneSurfacePatch {
+            boot_id: "b".into(),
+            projection_revision: 2,
+            base_surface_revision: 3,
+            surface_revision: 4,
+            rows: vec![],
+            panes: vec![],
+            cursor: None,
+        }));
+        write("server-response-chunk", &ServerMessage::ClientShellEndpointResponseChunk {
+            boot_id: "boot".into(),
+            request_id: "nya-1".into(),
+            final_chunk: true,
+            data: br#"{"id":"nya-1","result":{"type":"ok"}}"#.to_vec(),
+        });
+        write("server-response-chunk-partial", &ServerMessage::ClientShellEndpointResponseChunk {
+            boot_id: "boot".into(),
+            request_id: "nya-2".into(),
+            final_chunk: false,
+            data: vec![0xe6, 0xbc],
+        });
+        write("server-control", &ServerMessage::EndpointControl {
+            kind: ENDPOINT_WELCOME_KIND.into(),
+            data: r#"{"generation":1}"#.into(),
+        });
+        write("server-shell-error", &ServerMessage::ClientShellError { message: "nope 🙅".into() });
+        write("server-title-some", &ServerMessage::WindowTitle { title: Some("vim — é".into()) });
+        write("server-title-none", &ServerMessage::WindowTitle { title: None });
+        // Variants the Swift client reads past by tag.
+        write("server-welcome", &ServerMessage::Welcome {
+            version: 22,
+            encoding: RenderEncoding::TerminalAnsi,
+            error: Some("x".into()),
+        });
+        write("server-reload-sound", &ServerMessage::ReloadSoundConfig);
+        write("server-mouse-capture", &ServerMessage::MouseCapture { enabled: true, sgr_pixels: false });
+        write("server-keyboard-report-all", &ServerMessage::ClientShellKeyboardReportAll { enabled: true });
+        write("server-notify", &ServerMessage::Notify {
+            kind: NotifyKind::Toast,
+            message: "m".into(),
+            body: None,
+        });
+    }
+
+    fn json_fixtures() {
+        let hello = EndpointClientHello {
+            generation: ENDPOINT_PROTOCOL_GENERATION,
+            cell_width_px: 8,
+            cell_height_px: 17,
+            surface_size: ClientSurfaceSize { cols: 120, rows: 40 },
+            pixel_mouse: false,
+            direct_graphics: false,
+            endpoint_keybindings: false,
+            mouse_capture: true,
+            surface_active: true,
+            surface_reuse: false,
+            surface_delta: false,
+            surface_scroll: false,
+            snapshot_codecs: vec![SNAPSHOT_CODEC_V1.into()],
+            surface_codecs: vec![SURFACE_CODEC_V1.into()],
+            input_codecs: vec![INPUT_CODEC_V1.into()],
+            blob_codecs: vec![BLOB_CODEC_V1.into()],
+        };
+        write_json("hello", serde_json::to_string(&hello).unwrap());
+        let mut welcome = EndpointServerWelcome::compatible(vec!["pane.focus".into(), "tab.focus".into()]);
+        welcome.server_version = "0.9.5".into();
+        write_json("welcome", serde_json::to_string(&welcome).unwrap());
+        let mut refused = EndpointServerWelcome::incompatible("unsupported_generation", "generation 2 required");
+        refused.server_version = "0.9.5".into();
+        write_json("welcome-error", serde_json::to_string(&refused).unwrap());
+        write_json("snapshot", serde_json::to_string(&snapshot()).unwrap());
+        write_json(
+            "agent-completions",
+            serde_json::to_string(&EndpointAgentCompletions {
+                boot_id: "boot".into(),
+                revision: 9,
+                completions: [("w1:p2".to_string(), 3u64)].into_iter().collect(),
+            })
+            .unwrap(),
+        );
+        let success = crate::api::schema::SuccessResponse {
+            id: "nya-1".into(),
+            result: crate::api::schema::ResponseResult::Pong {
+                version: "0.9.5".into(),
+                protocol: 22,
+                capabilities: None,
+            },
+        };
+        write_json("response-success", serde_json::to_string(&success).unwrap());
+        write_json(
+            "response-error",
+            crate::server::client_commands::error_response("nya-2".into(), "pane_not_found", "no pane w9:p9"),
+        );
+    }
+
+    fn snapshot() -> ClientShellSnapshot {
+        use crate::api::schema::AgentStatus;
+        ClientShellSnapshot {
+            boot_id: "boot".into(),
+            revision: 7,
+            config_diagnostic: None,
+            product_announcement: None,
+            update_available: None,
+            update_install_command: "herdr update".into(),
+            server_keybindings_toml: None,
+            latest_release_notes_available: false,
+            integration_updates_available: false,
+            worktree_directory: "/tmp/wt".into(),
+            release_notes: None,
+            focused_workspace_id: Some("w1".into()),
+            focused_tab_id: Some("w1:t2".into()),
+            focused_pane_id: Some("w1:p3".into()),
+            tab_bar_right: vec![],
+            tab_bar_right_separator: " · ".into(),
+            agent_view_label: None,
+            agent_order: vec!["w1:p3".into()],
+            workspaces: vec![ClientShellWorkspace {
+                workspace_id: "w1".into(),
+                active_tab_id: "w1:t2".into(),
+                new_workspace_cwd: "/home/lyn".into(),
+                number: 1,
+                label: "nyaterminal".into(),
+                custom_label: false,
+                branch: Some("main".into()),
+                git_ahead_behind: Some((1, 2)),
+                tokens: vec![("k".into(), "v".into())],
+                worktree: None,
+                focused: true,
+                agent_status: AgentStatus::Working,
+            }],
+            tabs: vec![ClientShellTab {
+                tab_id: "w1:t2".into(),
+                workspace_id: "w1".into(),
+                number: 2,
+                label: "claude".into(),
+                custom_label: true,
+                zoomed: false,
+                focused: true,
+                agent_status: AgentStatus::Done,
+            }],
+            panes: vec![ClientShellPane {
+                pane_id: "w1:p3".into(),
+                workspace_id: "w1".into(),
+                tab_id: "w1:t2".into(),
+                label: None,
+                cwd: Some("/home/lyn".into()),
+                foreground_cwd: None,
+                focused: true,
+                right_click_passthrough: false,
+            }],
+            agents: vec![ClientShellAgent {
+                pane_id: "w1:p3".into(),
+                workspace_id: "w1".into(),
+                tab_id: "w1:t2".into(),
+                name: None,
+                display_agent: Some("Claude".into()),
+                agent: Some("claude".into()),
+                title: None,
+                terminal_title: None,
+                terminal_title_stripped: None,
+                agent_status: AgentStatus::Done,
+                state_change_seq: 4,
+                state_labels: vec![],
+                tokens: vec![],
+                focused: true,
+            }],
+            commands: vec![],
+        }
+    }
+
+    #[test]
+    fn nya_golden() {
+        client_messages();
+        server_messages();
+        json_fixtures();
+    }
+}
+
+#[cfg(test)]
+mod nya_blit_golden {
+    //! Golden VT bytes for nyaterminal's Swift port of BlitEncoder: inputs and herdr's output, driven the way herdr's
+    //! client drives the encoder (`ClientState::try_present_frame_to`, `ClientState::present_surface_patch`).
+    use crate::protocol::render_ansi::BlitEncoder;
+    use crate::protocol::{CellData, CursorState, FrameData, PaneSurfacePatchRow, ServerMessage};
+    use base64::Engine;
+    use serde_json::{json, Value};
+    use unicode_width::UnicodeWidthStr;
+
+    fn b64(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn cell_json(cell: &CellData) -> Vec<Value> {
+        vec![json!(cell.symbol), json!(cell.fg), json!(cell.bg), json!(cell.modifier), json!(cell.skip as u8), json!(cell.hyperlink)]
+    }
+
+    /// Runs of equal cells: [count, symbol, fg, bg, modifier, skip, hyperlink].
+    fn cells_json(cells: &[CellData]) -> Value {
+        let mut runs: Vec<Value> = Vec::new();
+        let mut i = 0;
+        while i < cells.len() {
+            let mut n = 1;
+            while i + n < cells.len() && cells[i + n] == cells[i] {
+                n += 1;
+            }
+            let mut run = vec![json!(n)];
+            run.extend(cell_json(&cells[i]));
+            runs.push(Value::Array(run));
+            i += n;
+        }
+        Value::Array(runs)
+    }
+
+    fn cursor_json(cursor: &Option<CursorState>) -> Value {
+        match cursor {
+            Some(c) => json!([c.x, c.y, c.visible, c.shape]),
+            None => Value::Null,
+        }
+    }
+
+    fn frame_json(frame: &FrameData) -> Value {
+        json!({"w": frame.width, "h": frame.height, "cursor": cursor_json(&frame.cursor), "links": frame.hyperlinks, "cells": cells_json(&frame.cells)})
+    }
+
+    fn rows_json(rows: &[PaneSurfacePatchRow]) -> Value {
+        Value::Array(rows.iter().map(|r| json!({"x": r.x, "y": r.y, "cells": cells_json(&r.cells)})).collect())
+    }
+
+    /// One client: an encoder and the frame it last committed, as `ClientState` and its shell keep them.
+    struct Client {
+        encoder: BlitEncoder,
+        kept: Option<FrameData>,
+        steps: Vec<Value>,
+    }
+
+    impl Client {
+        fn new() -> Self {
+            Self { encoder: BlitEncoder::new(), kept: None, steps: Vec::new() }
+        }
+
+        fn frame(&mut self, frame: FrameData, repaint: bool) {
+            let encoded = self.encoder.encode(&frame, repaint);
+            self.steps.push(json!({"kind": "frame", "repaint": repaint, "frame": frame_json(&frame), "out": b64(&encoded.bytes)}));
+            self.encoder.commit(frame.clone(), encoded);
+            self.kept = Some(frame);
+        }
+
+        fn patch(&mut self, rows: Vec<PaneSurfacePatchRow>, cursor: Option<CursorState>) {
+            let Some(kept) = self.kept.as_mut() else { return };
+            let mut next = kept.clone();
+            crate::protocol::surface_delta::apply_rows(&mut next.cells, next.width, &rows);
+            next.cursor = cursor.clone();
+            let (bytes, fallback) = match self.encoder.encode_patch(&rows, cursor.clone(), false) {
+                Some(encoded) => {
+                    let bytes = encoded.bytes.clone();
+                    assert!(self.encoder.commit_patch(&rows, cursor.clone(), encoded));
+                    (bytes, false)
+                }
+                None => {
+                    let encoded = self.encoder.encode(&next, false);
+                    let bytes = encoded.bytes.clone();
+                    self.encoder.commit(next.clone(), encoded);
+                    (bytes, true)
+                }
+            };
+            *kept = next;
+            self.steps.push(json!({"kind": "patch", "rows": rows_json(&rows), "cursor": cursor_json(&cursor), "fallback": fallback, "out": b64(&bytes)}));
+        }
+
+        fn case(self, name: &str) -> Value {
+            json!({"name": name, "steps": self.steps})
+        }
+    }
+
+    fn cell(symbol: &str) -> CellData {
+        CellData { symbol: symbol.into(), fg: 0, bg: 0, modifier: 0, skip: false, hyperlink: None }
+    }
+
+    fn styled(symbol: &str, fg: u32, bg: u32, modifier: u16) -> CellData {
+        CellData { symbol: symbol.into(), fg, bg, modifier, skip: false, hyperlink: None }
+    }
+
+    fn blank_frame(width: u16, height: u16) -> FrameData {
+        FrameData { cells: vec![cell(" "); usize::from(width) * usize::from(height)], width, height, cursor: None, hyperlinks: Vec::new(), graphics: Vec::new() }
+    }
+
+    fn put(frame: &mut FrameData, x: u16, y: u16, cells: Vec<CellData>) {
+        let start = usize::from(y) * usize::from(frame.width) + usize::from(x);
+        for (i, c) in cells.into_iter().enumerate() {
+            frame.cells[start + i] = c;
+        }
+    }
+
+    /// A wide symbol followed by the blank cells ratatui leaves under it.
+    fn wide(symbol: &str) -> Vec<CellData> {
+        let mut cells = vec![cell(symbol)];
+        for _ in 1..symbol.width().max(1) {
+            cells.push(cell(" "));
+        }
+        cells
+    }
+
+    fn cursor(x: u16, y: u16, visible: bool, shape: u8) -> Option<CursorState> {
+        Some(CursorState { x, y, visible, shape })
+    }
+
+    fn recorded() -> Value {
+        let path = std::env::var("NYA_FIXTURE").expect("NYA_FIXTURE");
+        let messages: Vec<ServerMessage> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut client = Client::new();
+        for message in messages {
+            match message {
+                ServerMessage::PaneSurface(surface) => client.frame(surface.frame, false),
+                ServerMessage::PaneSurfacePatch(patch) => client.patch(patch.rows, patch.cursor),
+                _ => {}
+            }
+        }
+        client.case("recorded")
+    }
+
+    fn colours() -> Value {
+        let mut client = Client::new();
+        let mut frame = blank_frame(24, 6);
+        let mut colours: Vec<u32> = (0..=17).collect();
+        colours.extend([0x0100_0000, 0x0100_0007, 0x0100_00FF, 0x0200_0000, 0x02FF_8040, 0x02FF_FFFF, 0x0300_0001, 0xFF00_0005]);
+        for (i, colour) in colours.iter().enumerate() {
+            let (x, y) = ((i % 12) as u16 * 2, (i / 12) as u16);
+            put(&mut frame, x, y, vec![styled("f", *colour, 0, 0), styled("b", 0, *colour, 0)]);
+        }
+        // Two styles that build the same SGR: 0x11 and 0 are both the default.
+        put(&mut frame, 0, 4, vec![styled("x", 0x11, 0, 0), styled("y", 0, 0, 0), styled("z", 0x0300_0000, 0x0400_0000, 0)]);
+        frame.cursor = cursor(0, 5, true, 0);
+        client.frame(frame.clone(), false);
+        put(&mut frame, 3, 1, vec![styled("Q", 0x0200_1020, 0x0100_0010, 1)]);
+        put(&mut frame, 4, 1, vec![styled("R", 0x0200_1020, 0x0100_0010, 1)]);
+        put(&mut frame, 10, 3, vec![styled("S", 5, 12, 0)]);
+        client.frame(frame, false);
+        client.case("colours")
+    }
+
+    fn modifiers() -> Value {
+        let mut client = Client::new();
+        let mut frame = blank_frame(20, 4);
+        for bit in 0..16u16 {
+            put(&mut frame, bit, 0, vec![styled("m", 0, 0, 1 << bit)]);
+        }
+        for style in 0..8u16 {
+            put(&mut frame, style * 2, 1, vec![styled("u", 0, 0, 0x08 | (style << 12)), styled("v", 0, 0, style << 12)]);
+        }
+        put(&mut frame, 0, 2, vec![styled("a", 3, 4, 0x1FF | (3 << 12)), styled("b", 3, 4, 0x1FF | (3 << 12)), styled("c", 0x0100_00C8, 0, 0x41)]);
+        frame.cursor = cursor(1, 3, false, 2);
+        client.frame(frame, false);
+        client.case("modifiers")
+    }
+
+    fn cursors() -> Value {
+        let mut client = Client::new();
+        let mut frame = blank_frame(10, 4);
+        put(&mut frame, 0, 0, vec![cell("$"), cell(" "), cell("l"), cell("s")]);
+        let cursors = [
+            cursor(4, 0, true, 0), cursor(4, 0, true, 1), cursor(4, 0, true, 2), cursor(5, 1, true, 3), cursor(5, 1, true, 4),
+            cursor(5, 1, true, 5), cursor(5, 1, true, 6), cursor(5, 1, true, 7), cursor(5, 1, true, 255), cursor(6, 2, true, 5),
+            cursor(2, 2, false, 5), None, cursor(40, 30, true, 2), None, cursor(1, 1, false, 0), None,
+        ];
+        for c in cursors {
+            frame.cursor = c;
+            client.frame(frame.clone(), false);
+        }
+        let mut fresh = Client::new();
+        frame.cursor = None;
+        fresh.frame(frame.clone(), false);
+        fresh.frame(frame, true);
+        json!([client.case("cursors"), fresh.case("cursor-none-first")])
+    }
+
+    fn wides() -> Value {
+        let mut client = Client::new();
+        let mut frame = blank_frame(12, 6);
+        put(&mut frame, 10, 0, wide("中"));
+        put(&mut frame, 0, 1, [wide("👨\u{200d}👩\u{200d}👧"), wide("🇯🇵"), wide("❤\u{fe0f}"), vec![cell("e\u{301}")], wide("👍🏽")].concat());
+        put(&mut frame, 0, 2, [vec![cell("ｶ\u{ff9e}"), cell(" ")], vec![cell("\u{17D8}"), cell(" "), cell(" ")], wide("कि"), wide("한"), vec![cell("\u{2764}")]].concat());
+        put(&mut frame, 0, 3, [wide("宽"), wide("字"), vec![cell("a"), cell("b")], wide("１"), vec![cell("☺\u{fe0e}")]].concat());
+        put(&mut frame, 11, 4, vec![cell("文")]);
+        put(&mut frame, 0, 5, vec![cell(""), cell("x"), cell("\u{200b}"), cell("y")]);
+        frame.cursor = cursor(2, 3, true, 5);
+        client.frame(frame.clone(), false);
+        // Narrow over wide and wide over narrow: the cells right of each change are written again.
+        put(&mut frame, 0, 3, vec![cell("n"), cell("m")]);
+        put(&mut frame, 4, 3, wide("新"));
+        put(&mut frame, 10, 0, vec![cell("o"), cell("k")]);
+        put(&mut frame, 2, 1, wide("😀"));
+        client.frame(frame.clone(), false);
+        put(&mut frame, 0, 3, wide("再"));
+        put(&mut frame, 10, 0, wide("中"));
+        client.frame(frame, false);
+        client.case("wide")
+    }
+
+    fn skips() -> Value {
+        let mut client = Client::new();
+        let mut frame = blank_frame(10, 3);
+        let mut skipped = cell("X");
+        skipped.skip = true;
+        let mut wide_skipped = cell("宽");
+        wide_skipped.skip = true;
+        put(&mut frame, 0, 0, vec![cell("a"), skipped.clone(), cell("b"), cell("c"), skipped.clone(), skipped.clone(), cell("d")]);
+        put(&mut frame, 0, 1, vec![wide_skipped.clone(), cell("w"), cell("z")]);
+        put(&mut frame, 0, 2, [wide("中"), vec![skipped.clone(), cell("q")]].concat());
+        frame.cursor = cursor(9, 2, true, 0);
+        client.frame(frame.clone(), false);
+        put(&mut frame, 0, 0, vec![cell("A"), skipped.clone(), cell("B"), cell("C")]);
+        put(&mut frame, 1, 1, vec![cell("W")]);
+        put(&mut frame, 0, 2, vec![cell("n"), skipped, cell("p")]);
+        client.frame(frame, false);
+        client.case("skip")
+    }
+
+    fn links() -> Value {
+        let mut client = Client::new();
+        let mut frame = blank_frame(16, 3);
+        frame.hyperlinks = vec![
+            "https://example.com/a".into(),
+            "https://example.com/\u{1b}]8;;evil\u{7}x\ny\u{9b}z\u{7f}".into(),
+            "\u{1b}\u{7}\n".into(),
+            "https://example.com/文字".into(),
+        ];
+        let linked = |s: &str, i: u32| CellData { hyperlink: Some(i), ..cell(s) };
+        put(&mut frame, 0, 0, vec![linked("a", 0), linked("b", 0), cell(" "), linked("c", 1), linked("d", 1), linked("e", 2), linked("f", 9), linked("g", 3)]);
+        put(&mut frame, 0, 1, vec![linked("h", 0), styled("i", 2, 0, 1), CellData { hyperlink: Some(0), ..styled("j", 2, 0, 1) }]);
+        frame.cursor = cursor(0, 2, true, 0);
+        client.frame(frame.clone(), false);
+        // Same URI under another index looks the same and is not written again; a changed URI is.
+        let mut next = frame.clone();
+        next.hyperlinks = vec!["https://example.com/b".into(), "https://example.com/\u{1b}]8;;evil\u{7}x\ny\u{9b}z\u{7f}".into(), "x".into(), "https://example.com/文字".into(), "https://example.com/a".into()];
+        put(&mut next, 0, 0, vec![linked("a", 4), linked("b", 0)]);
+        put(&mut next, 5, 0, vec![linked("e", 2)]);
+        client.frame(next, false);
+        client.case("links")
+    }
+
+    fn sizes() -> Value {
+        let mut client = Client::new();
+        let mut frame = blank_frame(6, 2);
+        put(&mut frame, 0, 0, vec![cell("o"), cell("n"), cell("e")]);
+        frame.cursor = cursor(3, 0, true, 0);
+        client.frame(frame, false);
+        let mut bigger = blank_frame(8, 3);
+        put(&mut bigger, 0, 2, vec![cell("t"), cell("w"), cell("o")]);
+        bigger.cursor = cursor(3, 2, true, 0);
+        client.frame(bigger.clone(), false);
+        client.frame(bigger.clone(), true);
+        client.frame(bigger, false);
+        client.case("resize")
+    }
+
+    fn patches() -> Value {
+        let mut client = Client::new();
+        let mut frame = blank_frame(12, 4);
+        frame.hyperlinks = vec!["https://example.com".into()];
+        put(&mut frame, 0, 0, vec![cell("a"), cell("b"), cell("c")]);
+        put(&mut frame, 0, 3, vec![CellData { hyperlink: Some(0), ..cell("L") }]);
+        put(&mut frame, 4, 1, wide("中"));
+        frame.cursor = cursor(3, 0, true, 0);
+        client.frame(frame, false);
+        let row = |x: u16, y: u16, cells: Vec<CellData>| PaneSurfacePatchRow { x, y, cells };
+        client.patch(vec![row(3, 0, vec![cell("d"), cell("e")])], cursor(5, 0, true, 0));
+        client.patch(vec![], cursor(5, 0, true, 0));
+        client.patch(vec![], cursor(5, 0, true, 6));
+        client.patch(vec![], None);
+        client.patch(vec![row(4, 1, vec![cell("x"), cell("y"), cell("z")]), row(0, 2, [wide("字"), vec![styled("s", 2, 0, 8 | (4 << 12))]].concat())], cursor(0, 2, false, 0));
+        client.patch(vec![row(4, 1, wide("宽")), row(0, 0, vec![cell("A")])], cursor(1, 1, true, 2));
+        client.patch(vec![row(0, 1, vec![cell("o"), cell("v")]), row(1, 1, vec![cell("w")])], cursor(1, 1, true, 2));
+        client.patch(vec![row(2, 3, vec![CellData { hyperlink: Some(0), ..cell("k") }])], cursor(1, 1, true, 2));
+        client.patch(vec![row(0, 3, vec![cell("M")])], cursor(1, 1, true, 2));
+        client.patch(vec![row(1, 3, vec![cell("p"), cell("q")])], cursor(1, 1, true, 2));
+        client.case("patch")
+    }
+
+    /// The Swift side's cut: a wide symbol cut by either edge becomes a space in its style.
+    fn crop(frame: &FrameData, x: u16, y: u16, width: u16, height: u16) -> FrameData {
+        let mut out = blank_frame(width, height);
+        out.hyperlinks = frame.hyperlinks.clone();
+        let (start, count) = (usize::from(x), usize::from(width));
+        for row in 0..usize::from(height) {
+            let fy = usize::from(y) + row;
+            if fy >= usize::from(frame.height) {
+                break;
+            }
+            let end = (start + count).min(usize::from(frame.width));
+            let (mut covered, mut owner) = (0usize, 0usize);
+            for fx in 0..end {
+                let mut c = frame.cells[fy * usize::from(frame.width) + fx].clone();
+                let covered_here = covered > 0;
+                let mut w = 1;
+                if covered_here {
+                    covered -= 1;
+                } else if !c.skip {
+                    // render_ansi's private `cell_width`: unicode-width, but a halfwidth voiced kana is two.
+                    let chars: Vec<char> = c.symbol.chars().collect();
+                    let kana = chars.len() == 2 && ('\u{ff66}'..='\u{ff9d}').contains(&chars[0]) && matches!(chars[1], '\u{ff9e}' | '\u{ff9f}');
+                    w = if kana { 2 } else { c.symbol.width() };
+                    covered = w.saturating_sub(1);
+                    owner = fx;
+                }
+                if fx < start {
+                    continue;
+                }
+                if (covered_here && owner < start) || fx + w > start + count {
+                    c.symbol = " ".into();
+                }
+                out.cells[row * count + fx - start] = c;
+            }
+        }
+        out.cursor = frame.cursor.clone().filter(|c| c.x >= x && c.y >= y && c.x < x + width && c.y < y + height).map(|c| CursorState { x: c.x - x, y: c.y - y, ..c });
+        out
+    }
+
+    fn panes() -> Value {
+        // Two panes side by side, a border column between; wide symbols across both inner edges.
+        let mut frame = blank_frame(21, 4);
+        frame.hyperlinks = vec!["https://example.com/left".into()];
+        for y in 0..4 {
+            put(&mut frame, 10, y, vec![styled("│", 0x0100_00F0, 0, 0)]);
+        }
+        put(&mut frame, 0, 0, vec![styled("l", 2, 0, 1), CellData { hyperlink: Some(0), ..cell("k") }]);
+        put(&mut frame, 9, 1, wide("中"));
+        put(&mut frame, 9, 2, wide("文"));
+        put(&mut frame, 11, 0, vec![cell("r"), cell("i")]);
+        put(&mut frame, 19, 3, wide("字"));
+        frame.cursor = cursor(13, 0, true, 5);
+        let rects = [(0u16, 0u16, 10u16, 4u16), (11, 0, 10, 4)];
+        let mut next = frame.clone();
+        put(&mut next, 11, 1, vec![cell("A"), cell("B")]);
+        put(&mut next, 2, 2, wide("宽"));
+        put(&mut next, 9, 3, vec![cell("ｶ\u{ff9e}"), styled("│", 0x0100_00F0, 0, 0)]);
+        next.cursor = cursor(3, 2, true, 1);
+        let mut cases = Vec::new();
+        for (i, (x, y, w, h)) in rects.iter().enumerate() {
+            let mut client = Client::new();
+            client.frame(crop(&frame, *x, *y, *w, *h), false);
+            client.frame(crop(&next, *x, *y, *w, *h), false);
+            cases.push(json!({"name": format!("pane-{i}"), "rect": [x, y, w, h], "steps": client.steps}));
+        }
+        json!({"surface": frame_json(&frame), "next": frame_json(&next), "panes": cases})
+    }
+
+    /// Runs of equal widths over every scalar, alone and in the sequences that change widths.
+    fn widths() -> Value {
+        let forms: [(&str, fn(char) -> String); 6] = [
+            ("alone", |c| c.to_string()),
+            ("vs16", |c| format!("{c}\u{fe0f}")),
+            ("vs15", |c| format!("{c}\u{fe0e}")),
+            ("modifier", |c| format!("{c}\u{1f3fd}")),
+            ("zwj", |c| format!("\u{1f600}\u{200d}{c}")),
+            ("alef", |c| format!("{c}\u{627}")),
+        ];
+        let mut out = serde_json::Map::new();
+        for (name, form) in forms {
+            let mut runs: Vec<Value> = Vec::new();
+            let (mut last, mut start) = (usize::MAX, 0u32);
+            for cp in (0..=0x10FFFFu32).filter(|cp| char::from_u32(*cp).is_some()) {
+                let w = form(char::from_u32(cp).unwrap()).width();
+                if w != last {
+                    runs.push(json!([cp, w]));
+                    last = w;
+                    start = cp;
+                }
+            }
+            let _ = start;
+            out.insert(name.into(), Value::Array(runs));
+        }
+        let sequences = [
+            "\r\n", "a\u{301}\u{302}", "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}", "1\u{fe0f}\u{20e3}", "#\u{20e3}",
+            "🇯🇵🇺🇸", "🇯", "🇯🇵🇺", "👩\u{200d}❤\u{fe0f}\u{200d}💋\u{200d}👨", "🏳\u{fe0f}\u{200d}🌈", "👁\u{fe0f}\u{200d}🗨\u{fe0f}",
+            "ក្ក", "ក\u{17d2}", "\u{17d2}ក", "\u{644}\u{627}", "\u{644}\u{64e}\u{627}", "\u{5dc}\u{200d}\u{5d0}", "\u{5d0}\u{200d}\u{5dc}",
+            "\u{1a10}\u{200d}\u{1a17}\u{1a15}", "\u{2d31}\u{2d7f}\u{2d31}", "\u{2d31}\u{200d}\u{2d31}", "\u{a4fc}\u{a4f8}",
+            "\u{10c03}\u{200d}\u{10c32}", "\u{16d67}\u{16d63}", "\u{16d63}\u{16d67}\u{16d67}", "\u{2018}\u{fe01}", "a\u{fe01}",
+            "\u{1100}\u{1161}\u{11a8}", "\u{1100}\u{1161}", "क्षि", "ﾊﾟ", "ｶﾞ", "a\u{200d}b", "😀\u{200d}", "\u{200d}😀",
+            "👍\u{1f3fd}\u{200d}", "🇯\u{200d}🇵🇺🇸", "\u{1f1ef}\u{200d}\u{1f1f5}\u{1f1fa}\u{1f1f8}\u{1f1e6}", "x\u{e0067}\u{e007f}",
+            "🏴\u{e0031}\u{e0032}\u{e0033}\u{e007f}", "\u{0}", "\u{1b}", "\u{7f}", "\u{9b}", "\u{a0}", "\u{ad}", "\u{17d8}",
+        ];
+        let seq: Vec<Value> = sequences.iter().map(|s| json!([s, s.width()])).collect();
+        out.insert("sequences".into(), Value::Array(seq));
+        Value::Object(out)
+    }
+
+    #[test]
+    fn nya_blit_golden() {
+        let dir = std::env::var("NYA_GOLDEN_OUT").expect("NYA_GOLDEN_OUT");
+        let mut cases = vec![recorded(), colours(), modifiers(), wides(), skips(), links(), sizes(), patches()];
+        if let Value::Array(more) = cursors() {
+            cases.extend(more);
+        }
+        let write = |name: &str, value: &Value| {
+            let text = serde_json::to_vec(value).unwrap();
+            println!("{name}: {} bytes", text.len());
+            std::fs::write(format!("{dir}/{name}"), text).unwrap();
+        };
+        write("cases.json", &json!({"cases": cases}));
+        write("panes.json", &panes());
+        write("widths.json", &widths());
+    }
+}

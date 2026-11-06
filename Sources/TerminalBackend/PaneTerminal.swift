@@ -49,6 +49,8 @@ public enum TerminalRecord: Hashable, Sendable {
     /// Part of the picture was lost: a line that could not be read, or a jump in `seq`. Frames are incremental,
     /// so what is on screen may be wrong from here on, and only a new attach brings a full frame.
     case gap(String)
+    /// A program in the pane copied this, with OSC 52, for the device in front. Only from a backend that says so.
+    case clipboard(Data)
 }
 
 /// Toward older lines or back toward the live end, `up` and `down` on the wire.
@@ -113,9 +115,56 @@ public enum TerminalCommand: Hashable, Sendable {
         TerminalMouseAction, button: TerminalMouseButton, cell: TerminalCell, modifiers: TerminalMouseModifiers = []
     )
     case release
+    /// Where the pane is for the person, for a backend that lays a tab out for one device in front. Others ignore it.
+    case presence(TerminalPresence)
 
     /// Larger messages are rejected by the server (`MAX_INPUT_PAYLOAD`).
     public static let maxInputBytes = 1024 * 1024
+}
+
+/// Where a pane is for the person using this device. A backend whose server follows one device in front (herdr's endpoint) gives
+/// geometry, focus and colours to the device being looked at, and shows a pane alone or with its tab as it asks.
+public struct TerminalPresence: Hashable, Sendable {
+    /// On screen.
+    public var isVisible: Bool
+    /// The pane the keyboard goes to in its tab.
+    public var isSelected: Bool
+    /// On screen in a window in front, with nothing over it: a person reads it.
+    public var isLookedAt: Bool
+    /// Shown with the rest of its tab, as the server lays it out, rather than alone.
+    public var showsWholeTab: Bool
+    /// What the pane is drawn in on this device, for a program that asks the terminal's colours (OSC 10, 11 and 4, `?996n`).
+    public var colors: TerminalColors?
+
+    public init(
+        isVisible: Bool, isSelected: Bool, isLookedAt: Bool, showsWholeTab: Bool, colors: TerminalColors? = nil
+    ) {
+        self.isVisible = isVisible
+        self.isSelected = isSelected
+        self.isLookedAt = isLookedAt
+        self.showsWholeTab = showsWholeTab
+        self.colors = colors
+    }
+
+    public static let hidden = TerminalPresence(
+        isVisible: false, isSelected: false, isLookedAt: false, showsWholeTab: false
+    )
+}
+
+/// A terminal's colours, each `0xRRGGBB`.
+public struct TerminalColors: Hashable, Sendable {
+    public var isDark: Bool
+    public var foreground: UInt32
+    public var background: UInt32
+    /// The 16 ANSI colours, in order.
+    public var palette: [UInt32]
+
+    public init(isDark: Bool, foreground: UInt32, background: UInt32, palette: [UInt32]) {
+        self.isDark = isDark
+        self.foreground = foreground
+        self.background = background
+        self.palette = palette
+    }
 }
 
 /// Text as the one message the server's mode-aware paste needs.

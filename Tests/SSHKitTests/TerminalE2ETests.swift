@@ -33,7 +33,10 @@ func labLimits(limit: Int = 6, backlogHighWater: Int? = nil) -> TerminalLimits {
 /// A fixture sshd with a throwaway `$HOME`, so that `herdr --session nyatest` there has all of its files inside it. The
 /// fixture's sessions do not inherit this process's `HERDR_*`: sshd starts them with a clean environment.
 @MainActor
-func withLocalLab(limit: Int = 6, backlogHighWater: Int? = nil, _ body: (TerminalScenario, SshdFixture) async throws -> Void) async throws {
+func withLocalLab(
+    limit: Int = 6, backlogHighWater: Int? = nil, terminals: HerdrBackend.Terminals = .controlStreams,
+    _ body: (TerminalScenario, SshdFixture) async throws -> Void
+) async throws {
     let fixture = try SshdFixture()
     let bin = fixture.home.appendingPathComponent(".local/bin")
     try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
@@ -55,7 +58,7 @@ func withLocalLab(limit: Int = 6, backlogHighWater: Int? = nil, _ body: (Termina
         host: host, keys: keys, secrets: secrets, knownHosts: knownHosts,
         socketPrefix: fixture.home.resolvingSymlinksInPath().path,
         limits: labLimits(limit: limit, backlogHighWater: backlogHighWater),
-        fileRoot: fixture.directory.path
+        fileRoot: fixture.directory.path, terminals: terminals
     )
     defer {
         // `-i`, as this may run in a herdr pane, whose HERDR_* variables name the real session.

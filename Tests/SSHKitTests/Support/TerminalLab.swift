@@ -35,7 +35,11 @@ final class GuardedLink: HostLink, Sendable {
             await log.refuse("socket \(path)")
             throw HostLinkError.protocolFailure("refused socket outside session nyatest: \(path)")
         }
-        return try await inner.openSocket(path)
+        let stream = try await inner.openSocket(path)
+        guard path.description.hasSuffix("-client.sock") else { return stream }
+        // A tab's viewer on herdr's endpoint: counted and checked for closing, as control streams are.
+        await log.endpointOpened()
+        return CountingStream(inner: stream, log: log)
     }
 
     func exec(_ command: RemoteCommand) async throws -> any ByteStream {
@@ -89,10 +93,13 @@ final class CountingStream: ByteStream, Sendable {
 actor LinkLog {
     private(set) var refused: [String] = []
     private(set) var controls: [String] = []
+    /// Connections to herdr's client socket, one per tab shown.
+    private(set) var endpoints = 0
     private(set) var written: [String] = []
     private var open = Set<UUID>()
 
     func refuse(_ what: String) { refused.append(what) }
+    func endpointOpened() { endpoints += 1 }
 
     func exec(_ line: String) {
         if line.contains("'terminal' 'session' 'control'") { controls.append(line) }
@@ -134,10 +141,14 @@ final class LabPane {
     let hub: TerminalHub
     private let host: NSHostingView<AnyView>
 
-    init(hub: TerminalHub, machine: MachineID, pane: Pane, size: CGSize, offset: CGFloat = 0) {
+    init(
+        hub: TerminalHub, machine: MachineID, pane: Pane, size: CGSize, offset: CGFloat = 0, showsWholeTab: Bool = true
+    ) {
         self.hub = hub
         key = TerminalPaneKey(machine: machine, pane: pane.id)
-        let context = TerminalPaneContext(machine: machine, pane: pane, isSelected: true, isLive: true)
+        let context = TerminalPaneContext(
+            machine: machine, pane: pane, isSelected: true, isLive: true, showsWholeTab: showsWholeTab
+        )
         host = NSHostingView(rootView: AnyView(TerminalPaneView(hub: hub, context: context)))
         window = NSWindow(
             contentRect: CGRect(origin: CGPoint(x: labOriginX + offset, y: 40 + offset), size: size),
@@ -219,7 +230,7 @@ final class TerminalLab {
 
     convenience init(
         host: Domain.Host, keys: KeyVault, secrets: any SecretStore, knownHosts: KnownHostsStore, socketPrefix: String?,
-        limits: TerminalLimits = .standard, fileRoot: String = "/tmp/nyatest"
+        limits: TerminalLimits = .standard, fileRoot: String = "/tmp/nyatest", terminals: HerdrBackend.Terminals = .controlStreams
     ) {
         let log = LinkLog()
         let outsideLink = SSHHostLink.forMachineRuntime(host: host, keys: keys, secrets: secrets, knownHosts: knownHosts)
@@ -228,14 +239,15 @@ final class TerminalLab {
             links: GuardedLinks(vault: keys, secrets: secrets, knownHosts: knownHosts, log: log, fileRoot: fileRoot),
             outside: GuardedLink(inner: outsideLink, log: LinkLog(), fileRoot: fileRoot),
             outsideClose: { await outsideLink.close() },
-            socketPrefix: socketPrefix, limits: limits
+            socketPrefix: socketPrefix, limits: limits, terminals: terminals
         )
     }
 
     /// - Parameter outside: how the test itself asks the machine things, as another client would. Guarded as well.
     init(
         host: Domain.Host, log: LinkLog, links: any MachineLinkFactory, outside: any HostLink,
-        outsideClose: @escaping @Sendable () async -> Void, socketPrefix: String?, limits: TerminalLimits
+        outsideClose: @escaping @Sendable () async -> Void, socketPrefix: String?, limits: TerminalLimits,
+        terminals: HerdrBackend.Terminals = .controlStreams
     ) {
         _ = NSApplication.shared
         // No Dock icon and no menu bar for a test run.
@@ -247,7 +259,7 @@ final class TerminalLab {
         configuration.backoffPolicy = BackoffPolicy(base: .milliseconds(500), maximum: .seconds(3))
         let (hosts, continuation) = AsyncStream.makeStream(of: [Domain.Host].self)
         continuation.yield([host])
-        fleet = Fleet(hosts: hosts, backend: HerdrBackend(), links: links, configuration: configuration)
+        fleet = Fleet(hosts: hosts, backend: HerdrBackend(terminals: terminals), links: links, configuration: configuration)
         let preferences = TerminalPreferences(directory: nil)
         hub = TerminalHub(
             fleet: fleet, renderers: GhosttyRendererFactory(preferences: preferences), preferences: preferences,
@@ -295,8 +307,10 @@ final class TerminalLab {
         if let socketPrefix { try #require(socket.hasPrefix(socketPrefix), "socket \(socket) is outside the fixture") }
     }
 
-    func show(_ pane: Pane, size: CGSize = CGSize(width: 900, height: 560), offset: CGFloat = 0) -> LabPane {
-        let shown = LabPane(hub: hub, machine: machine, pane: pane, size: size, offset: offset)
+    func show(
+        _ pane: Pane, size: CGSize = CGSize(width: 900, height: 560), offset: CGFloat = 0, showsWholeTab: Bool = true
+    ) -> LabPane {
+        let shown = LabPane(hub: hub, machine: machine, pane: pane, size: size, offset: offset, showsWholeTab: showsWholeTab)
         panes.append(shown)
         return shown
     }

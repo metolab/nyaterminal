@@ -89,8 +89,9 @@ public protocol PaneScrollWatching: Sendable {
 
 /// Attaches to a pane's terminal.
 public protocol PaneTerminalOpening: Sendable {
+    /// - Parameter target: what the server attaches to: the pane's terminal, or the pane.
     func openTerminal(
-        _ target: String, takeover: Bool, cols: UInt16, rows: UInt16
+        _ target: String, pane: PaneID, takeover: Bool, cols: UInt16, rows: UInt16
     ) async throws -> any PaneTerminalStream
 }
 
@@ -115,12 +116,12 @@ public struct TerminalAccess: Sendable {
         self.commandLine = command
     }
 
-    /// Attaches to the terminal of `target`, a pane, at `cols` by `rows`. `takeover` takes it from whoever holds it. Throws
-    /// `TerminalStreamFailure`.
+    /// Attaches to the terminal of `target`, `pane`'s terminal or the pane, at `cols` by `rows`. `takeover` takes it from whoever
+    /// holds it, where holding is a thing. Throws `TerminalStreamFailure`.
     public func openTerminal(
-        _ target: String, takeover: Bool, cols: UInt16, rows: UInt16
+        _ target: String, pane: PaneID, takeover: Bool, cols: UInt16, rows: UInt16
     ) async throws -> any PaneTerminalStream {
-        try await opener.openTerminal(target, takeover: takeover, cols: cols, rows: rows)
+        try await opener.openTerminal(target, pane: pane, takeover: takeover, cols: cols, rows: rows)
     }
 
     /// The backend's program with `arguments`, ready for `link.exec`.

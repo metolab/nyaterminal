@@ -1,0 +1,1 @@
+{"generation":1,"server_version":"0.9.5","snapshot_codec":"shell.snapshot.v1","surface_codec":"shell.surface.v1","input_codec":"shell.input.semantic.v1","blob_codec":"shell.blob.v1","methods":[],"capabilities":[],"error":{"code":"unsupported_generation","message":"generation 2 required"}}

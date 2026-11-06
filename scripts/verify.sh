@@ -39,7 +39,8 @@ git diff --no-renames "$BASE" >"$WORK/diff"
 while IFS= read -r path; do
     [[ -f "$path" ]] || continue
     echo "diff --git a/$path b/$path" >>"$WORK/diff"
-    sed 's/^/+/' "$path" >>"$WORK/diff"
+    # Bytes, not text: a fixture may be binary, which sed in a UTF-8 locale gives up on.
+    LC_ALL=C sed 's/^/+/' "$path" >>"$WORK/diff"
 done < <(git ls-files --others --exclude-standard)
 
 if [[ ! -s "$WORK/paths" ]]; then

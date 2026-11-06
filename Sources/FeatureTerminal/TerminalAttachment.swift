@@ -10,6 +10,8 @@ enum TerminalAttachmentEvent: Sendable {
     case connected(BackendInfo)
     case firstFrame
     case scroll(PaneScroll)
+    /// A program copied text with OSC 52, and the backend gave it to this device.
+    case clipboard(String)
 }
 
 /// Who else wants to see each frame as it arrives, for measuring. Nobody, normally.
@@ -65,7 +67,9 @@ struct TerminalAttachment: Sendable {
             access = try await self.access(machine)
             // Always taking over: the stale controller is nearly always this client, after a lost connection. A person who lost a
             // terminal to someone else only gets here by pressing the button.
-            stream = try await access.openTerminal(target, takeover: true, cols: grid.columns, rows: grid.rows)
+            stream = try await access.openTerminal(
+                target, pane: pane, takeover: true, cols: grid.columns, rows: grid.rows
+            )
         } catch {
             return TerminalEnd.from(error)
         }
@@ -133,6 +137,10 @@ struct TerminalAttachment: Sendable {
             return .closed(reason)
         case .gap:
             return ContinuousClock.now >= tolerateGapsUntil ? .gap : nil
+        case .clipboard(let data):
+            // Text only: OSC 52 is how a program copies, and what it copies is text. Anything else is not a copy.
+            if let text = String(bytes: data, encoding: .utf8), !text.isEmpty { await onEvent(.clipboard(text)) }
+            return nil
         }
     }
 

@@ -84,7 +84,8 @@ struct PaneCell: View {
 
     private var terminal: some View {
         surface.view(for: PaneSurfaceContext(
-            machine: machine.machine, pane: pane, isSelected: isSelected, isLive: machine.acceptsCommands
+            machine: machine.machine, pane: pane, isSelected: isSelected, isLive: machine.acceptsCommands,
+            showsWholeTab: true
         ))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

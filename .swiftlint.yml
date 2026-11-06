@@ -34,7 +34,7 @@ line_length:
   error: 160
   ignores_comments: true
 identifier_name:
-  excluded: [id, ok, fd, to, ip]
+  excluded: [id, ok, fd, to, ip, up, x, y, z]
 
 custom_rules:
   no_fatal_error:

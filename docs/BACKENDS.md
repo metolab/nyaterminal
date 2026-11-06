@@ -1,7 +1,8 @@
 # Terminal backends
 
-Status: phase 1 built, 2026-11-06 (steps 1 to 4 below). Phase 2 next. The spike in `Spikes/herdr-endpoint` was run on this
-Mac and over SSH against lyn.
+Status: phases 1, 2 and 3 built, 2026-11-06. Terminals go over herdr's endpoint protocol wherever `ping` advertises it, and over
+control streams elsewhere; "What was built" below says how, and where it differs from the plan. Phase 4 waits for a second backend.
+The spike in `Spikes/herdr-endpoint` was run on this Mac and over SSH against lyn.
 
 The app keeps terminals alive on a machine through a **backend**: today herdr, spoken to through its JSON API and one control stream
 per pane. This document makes the backend a plug-in, so that herdr can move to its endpoint protocol and another persistent terminal
@@ -235,6 +236,94 @@ herdr freezes generation 1 by digest tests and keeps every type reachable from i
 as 0.9.5's `surface_delta` and `surface_scroll` showed. A frame of a kind not understood is skipped whole by its length. The Swift codec
 is tested against frames recorded by the spike tool, not against itself.
 
+## What was built
+
+### The shape: a tab's viewer, fanned out to its panes
+
+herdr lays out a whole tab per client; the app draws each pane in a libghostty surface of its own, with its header, outline,
+selection and links, and lays the tab out itself from `layout.export`. Phase 2 keeps that. The tab-wide viewer lives inside
+`HerdrClient`, and what `FeatureTerminal` opens stays a `PaneTerminalStream`:
+
+```
+TerminalAccess.openTerminal(target, pane:, ...)        FeatureTerminal, per pane, unchanged
+  EndpointViewers            one per connection: a viewer for each tab some pane is shown from (PaneTerminalOpening)
+    EndpointTabViewer        one client connection to <session>-client.sock, `tab.focus`ed on its tab
+      EndpointSession        handshake, frames, requests over the client's lane, heartbeat
+      EndpointSurfaceState   the surface, patches written over it, which panes each change touched
+      EndpointSubscriber     one pane: its grid, presence, last crop, and an EndpointVTEncoder
+  EndpointPaneTerminal       the PaneTerminalStream: frames pulled from the viewer, input to the connection
+```
+
+A pane's frame is its `inner_rect` cropped from the surface and encoded by `EndpointVTEncoder`, a byte-exact port of herdr's
+`BlitEncoder` (golden tests against the Rust encoder on recorded and synthetic frames), behind `?7l` as herdr's client sets its
+terminal. Encoding is pull based: nothing is encoded for a pane whose reader is behind, so a slow parser coalesces as before.
+The bincode codec (`Bincode.swift`, `EndpointWire.swift`) is tested against bytes herdr's own types wrote, and against frames
+recorded over SSH. A second backend's per-pane stream needs no viewer at all; one with a tab-wide protocol does the same fan-out.
+
+### What the app tells it: presence
+
+`TerminalCommand.presence(TerminalPresence)`, from the hub, at each attach and on change: visible, selected, looked at (a window
+in front with nothing over its detail, `SceneActivity.anyDetailInFront`), shows the whole tab or one pane alone (the Mac's layout
+against the phone's pane screen, `PaneSurfaceContext.showsWholeTab`), and the colours it is drawn in. Control streams drop it.
+The viewer of a tab:
+
+- **sizes the surface** so that each pane shown gets no more cells than its view has (`EndpointSizing`): a pane alone gets its grid
+  plus herdr's border (3 columns, 2 rows on 0.9.5); several get the size their shares of the last surface say, which converges in
+  one step for an even split. The E2E checks `stty size` against each view's grid.
+- **asks for the layout it shows**: one pane alone has herdr `pane.zoom` it, the whole tab unzooms, the selected pane gets
+  `pane.focus` so herdr draws its cursor there.
+- **says whether it is looked at** with `ClientShellFocus`, which is what herdr's `done` is made of (below).
+- **tells its colours** with `ClientShellHostTheme`: default foreground and background, the 16 ANSI colours, light or dark. herdr
+  answers OSC 10, 11, 4 and `?996n` from them while this client is in front.
+
+Only a viewer someone looks at resizes or asks for a layout: those make herdr put a client in front.
+
+### Input
+
+- **Keys** go as libghostty encodes them, as `TextCommit`, which herdr writes to the PTY as it is: the same bytes as on a control
+  stream, so nothing changes for a key. Semantic keys, which would let herdr encode for a program's kitty flags (Shift-Enter for
+  agents), are not done: they need the key events before libghostty encodes them. See "Not done".
+- **Paste** goes without its brackets as `Paste`; herdr brackets it for a program that asked.
+- **The wheel and the mouse** go in the pane's cells; herdr decides whether a wheel scrolls its history or reaches the program,
+  and encodes a click for the program's mouse mode. History stays herdr's, as it already was (`scrollback-limit = 0`).
+
+### What comes back
+
+OSC 52 from a program arrives as `Clipboard` for the device in front and becomes `TerminalRecord.clipboard`, copied to the
+pasteboard (`TerminalHub.copyToClipboard`). A pane that leaves the surface is asked about: closed or moved ends its stream with
+`terminalNotFound`; behind a zoom it waits. `ServerShutdown` ends every pane with `serverShuttingDown`. A patch made against
+another surface asks for a full one (`client_shell.surface.set`). A snapshot that says the client shows another tab asks for its
+own again.
+
+### Phase 3, as decided
+
+- **The default.** `HerdrBackend(terminals: .endpointWhereAvailable)`, wherever `ping` has `endpoint_protocol_generation`. The
+  defaults key `herdrControlStreams` (a Boolean in the app's defaults) goes back to control streams. `FakeHerdr` advertises no
+  endpoint, so the unit tests of control streams are unchanged; the SSH E2E runs both.
+- **`UnseenFinishes` stays.** herdr counts a finish in its active tab as seen whenever no client is in front
+  (`active_tab_suppresses_notifications` with the foreground client's focus `None`), and only an active client with a surface can
+  be in front (`latest_shell_client`). With no tab of a machine on screen there is no viewer, so herdr is back to the bug it
+  patches; with one, herdr's own answer is right and `UnseenFinishes` agrees with it. Keeping a viewer per machine alive while
+  nobody looks would cost a surface stream for nothing.
+- **`markTabSeen`'s `tab.focus` stays**, for the same case. With a viewer looked at, herdr has marked the tab seen already.
+- **`COLORFGBG` stays** for panes made while no viewer is in front. With one, herdr answers OSC 11 live.
+- **Take Back** only exists on control streams: a viewer is never taken over, and the device in front changes by being used.
+- **SSH compression** is on for the pool's connections, which carry the API and terminals, and off for SFTP's.
+
+### Measured
+
+Local fixture (sshd on this Mac, herdr 0.9.5), debug build, keystroke to frame: endpoint p50 7.0 ms, p95 8.7; control stream
+3.4, 4.7 in the same run. The difference is the debug build's encoder (a diff of a 160x45 pane is about 0.2 ms optimized, 15
+times that in debug). A 3 000 000 line flood: 150 frames, 66 KB, answered 36 ms after. Over SSH the spike measured the two
+transports level (docs above); the app over SSH to lyn is not measured yet.
+
+### Not done
+
+- Semantic keys (`ClientPaneInputEvent::Key`).
+- `surface_reuse`, `surface_delta`, `surface_scroll`: the hello keeps them off, so a scroll in `less` is plain patches.
+- Kitty graphics, `pane.selection.read`, `pane.copy_search`, the popup terminal.
+- The bridge (`remote-client-bridge`) is used where the API goes through its bridge; nothing has run it in the app yet.
+
 ## Phases
 
 1. **Neutral seam, no change in behaviour.** In four steps, each passing `scripts/verify.sh`:
@@ -257,11 +346,12 @@ is tested against frames recorded by the spike tool, not against itself.
 
    The saved and synced host keeps its shape: `herdrSession` and `herdrPath` stay its fields, and a backend's settings are read from
    them. Changing what is stored, and with it iCloud records an older build on another device reads, waits for a second backend.
-2. **Endpoint viewer.** Swift bincode for the generation 1 types used, recorded fixtures, stream-local transport with the bridge as
+2. **Endpoint viewer** (built, see above). Swift bincode for the generation 1 types used, recorded fixtures, stream-local transport with the bridge as
    fallback, heartbeat, `CellGridEncoder` (a port of herdr's `BlitEncoder`, checked against it on the recorded frames), semantic
    input, server scrollback and selection, presence, SSH compression. Measured over SSH against the owner's machines in the app,
    with libssh2, before it is the default.
-3. **Default to the endpoint.** Retire `UnseenFinishes` for it, the `tab.focus` seen marking, `COLORFGBG`, and Take Back.
+3. **Default to the endpoint** (built). Take Back is gone for it; `UnseenFinishes`, the `tab.focus` seen marking and `COLORFGBG`
+   stay for when no viewer is in front, see above.
 4. **A second backend**, when wanted. tmux control mode (`tmux -CC`) fits the per-pane shape: sessions, windows and panes map to
    workspaces, tabs and panes, without agent status.
 
@@ -274,5 +364,6 @@ is tested against frames recorded by the spike tool, not against itself.
   scrolling, not floods.
 - **Search in history** moves to herdr (`pane.copy_search`) on the endpoint, and with it whatever the app's find does today.
 - **Kitty graphics** arrive as images and placements, not as VT: the app re-emits them to libghostty or draws them itself. Later.
-- **Not yet measured:** libssh2 instead of OpenSSH, a cellular link, iOS in the background, reverse video with a host theme sent.
+- **Not yet measured:** the app over SSH to a real machine, a cellular link, iOS in the background, reverse video with a host theme
+  sent.
 - **Two devices in use at once** flip geometry and zoom between them. Accepted by the rule above, not solved.

@@ -3,13 +3,24 @@ import Foundation
 import HostLink
 import TerminalBackend
 
-/// herdr, through its JSON API and one control stream per pane. See docs/BACKENDS.md.
+/// herdr, through its JSON API, with terminals over its endpoint protocol where the server has it and one control stream per
+/// pane where not. See docs/BACKENDS.md.
 public struct HerdrBackend: TerminalBackend {
+    /// How panes' terminals reach herdr.
+    public enum Terminals: Sendable, Hashable {
+        /// herdr's own client protocol, one connection per tab shown, where the server offers generation 1 (0.9.0 on).
+        case endpointWhereAvailable
+        /// `terminal session control`, one per pane: what every version has.
+        case controlStreams
+    }
+
     /// Bounds on what the API may take and send. Tests shrink these.
     public var limits: HerdrLimits
+    public var terminals: Terminals
 
-    public init(limits: HerdrLimits = .standard) {
+    public init(limits: HerdrLimits = .standard, terminals: Terminals = .endpointWhereAvailable) {
         self.limits = limits
+        self.terminals = terminals
     }
 
     public var kind: BackendKind { .herdr }
@@ -17,7 +28,7 @@ public struct HerdrBackend: TerminalBackend {
     public func machine(
         for host: Domain.Host, timing: SessionTiming, continuing shown: SessionSnapshot?
     ) -> any BackendMachine {
-        HerdrMachine(host: host, timing: timing, limits: limits, continuing: shown)
+        HerdrMachine(host: host, timing: timing, limits: limits, terminals: terminals, continuing: shown)
     }
 }
 
@@ -29,6 +40,7 @@ actor HerdrMachine: BackendMachine, EventPumpSink {
     let host: Domain.Host
     let timing: SessionTiming
     let limits: HerdrLimits
+    let terminals: HerdrBackend.Terminals
     /// The session as herdr says it, which what is shown has `unseen` over.
     private var raw: SessionSnapshot?
     /// What was last shown: before herdr's first snapshot, the one a reload carried over.
@@ -38,10 +50,14 @@ actor HerdrMachine: BackendMachine, EventPumpSink {
     private var sink: (any BackendSink)?
     private var generation: UInt64 = 0
 
-    init(host: Domain.Host, timing: SessionTiming, limits: HerdrLimits, continuing shown: SessionSnapshot?) {
+    init(
+        host: Domain.Host, timing: SessionTiming, limits: HerdrLimits, terminals: HerdrBackend.Terminals,
+        continuing shown: SessionSnapshot?
+    ) {
         self.host = host
         self.timing = timing
         self.limits = limits
+        self.terminals = terminals
         self.shown = shown
     }
 
@@ -80,6 +96,12 @@ actor HerdrMachine: BackendMachine, EventPumpSink {
 
     func paneIDs() -> [PaneID] {
         raw?.panes.map(\.id) ?? []
+    }
+
+    /// Which tab a pane is in, as herdr last said.
+    func whereabouts(of pane: PaneID) -> EndpointPaneWhereabouts {
+        guard let session = raw, let found = session.pane(pane) else { return .gone }
+        return .inTab(found.tabID, panesInTab: session.panes(in: found.tabID).count)
     }
 
     func install(_ snapshot: SessionSnapshot) async {

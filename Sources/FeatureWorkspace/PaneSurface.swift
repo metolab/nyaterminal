@@ -10,12 +10,15 @@ public struct PaneSurfaceContext: Hashable, Sendable {
     public let isSelected: Bool
     /// False while the machine is not online: show the last frame, and do not send input.
     public let isLive: Bool
+    /// Shown in its tab's layout, beside the others, rather than alone on a screen of its own.
+    public let showsWholeTab: Bool
 
-    public init(machine: MachineID, pane: Pane, isSelected: Bool, isLive: Bool) {
+    public init(machine: MachineID, pane: Pane, isSelected: Bool, isLive: Bool, showsWholeTab: Bool) {
         self.machine = machine
         self.pane = pane
         self.isSelected = isSelected
         self.isLive = isLive
+        self.showsWholeTab = showsWholeTab
     }
 }
 

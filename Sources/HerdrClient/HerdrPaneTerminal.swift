@@ -1,3 +1,4 @@
+import Domain
 import Foundation
 import HostLink
 import TerminalBackend
@@ -9,7 +10,7 @@ struct HerdrTerminalOpener: PaneTerminalOpening {
     let session: String?
 
     func openTerminal(
-        _ target: String, takeover: Bool, cols: UInt16, rows: UInt16
+        _ target: String, pane: PaneID, takeover: Bool, cols: UInt16, rows: UInt16
     ) async throws -> any PaneTerminalStream {
         let arguments = TerminalStream.controlArguments(target: target, takeover: takeover, cols: cols, rows: rows)
         do {

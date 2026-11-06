@@ -38,6 +38,9 @@ public struct HerdrServerInfo: Hashable, Sendable {
 
     public static let terminalMouseMinimum = HerdrVersion(major: 0, minor: 9, patch: 2)
 
+    /// Whether `ping` advertises the endpoint protocol (`endpoint_protocol_generation`, from 0.9.0) that terminals can use.
+    public var hasEndpoint: Bool { capabilities.contains("endpoint_protocol_generation") }
+
     /// What the app shows and decides with, from what herdr said.
     public var backendInfo: BackendInfo {
         BackendInfo(

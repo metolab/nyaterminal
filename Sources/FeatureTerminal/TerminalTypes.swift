@@ -36,12 +36,15 @@ public struct TerminalPaneContext: Hashable, Sendable {
     public let isSelected: Bool
     /// False while the machine is not online: show the last frame, and do not send input.
     public let isLive: Bool
+    /// In its tab's layout rather than alone: see `TerminalPresence.showsWholeTab`.
+    public let showsWholeTab: Bool
 
-    public init(machine: MachineID, pane: Pane, isSelected: Bool, isLive: Bool) {
+    public init(machine: MachineID, pane: Pane, isSelected: Bool, isLive: Bool, showsWholeTab: Bool = true) {
         self.machine = machine
         self.pane = pane
         self.isSelected = isSelected
         self.isLive = isLive
+        self.showsWholeTab = showsWholeTab
     }
 
     var key: TerminalPaneKey { TerminalPaneKey(machine: machine, pane: pane.id) }

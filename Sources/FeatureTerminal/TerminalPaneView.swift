@@ -8,6 +8,7 @@ public struct TerminalPaneView: View {
     private let hub: TerminalHub
     private let context: TerminalPaneContext
     @Environment(\.openURL) private var openURL
+    @Environment(\.colorScheme) private var colorScheme
 
     public init(hub: TerminalHub, context: TerminalPaneContext) {
         self.hub = hub
@@ -30,11 +31,13 @@ public struct TerminalPaneView: View {
         .accessibilityIdentifier("pane.surface.\(context.pane.id.rawValue)")
         .onAppear {
             hub.openURL = { openURL($0) }
+            hub.setDark(colorScheme == .dark)
             hub.paneAppeared(context)
             if context.isSelected { session.focus() }
         }
         .onDisappear { hub.paneDisappeared(context.key) }
         .onChange(of: context) { _, new in hub.contextChanged(new) }
+        .onChange(of: colorScheme) { _, scheme in hub.setDark(scheme == .dark) }
         .onChange(of: context.isSelected) { _, selected in
             if selected { session.focus() }
         }
