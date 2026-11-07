@@ -21,8 +21,8 @@ The name is **Nya Terminal**, wherever a person reads it: the menu bar, the Dock
 `nyaterminal` (the bundle identifier, the URL scheme, the data directory).
 
 The lockup is the mark, the "nya" wordmark and "terminal", left to right, at 64, 50 and 30 to the wordmark's 50, with 10 between
-them (`Proposals/v4-square.html`). The app draws it as `BrandLockup` in `Sources/DesignSystem/Brand.swift`, at the top of the iOS
-sidebar.
+them (`Proposals/v4-square.html`). The app draws it as `BrandLockup` in `Sources/DesignSystem/Brand.swift`. The top of the iOS sidebar
+shows it without the mark: "nya" and "terminal" only.
 
 ## Files
 

@@ -16,19 +16,24 @@ enum BrandPalette {
 /// The full logo, as the design's lockup has it: the mark, the "nya" wordmark, and "terminal" beside them, in colour.
 public struct BrandLockup: View {
     private let height: CGFloat
+    private let showsMark: Bool
     private let showsProduct: Bool
 
     /// - Parameters:
     ///   - height: the wordmark's box. The mark and "terminal" are sized from it, as in the design: 64 and 30 to its 50.
-    ///   - showsProduct: "terminal" after the wordmark. Without it, for where there is no room: the mark and "nya" still say whose.
-    public init(height: CGFloat = 50, showsProduct: Bool = true) {
+    ///   - showsMark: the mark before the wordmark. Without it, for where the app's icon is already in view or the words alone say enough.
+    ///   - showsProduct: "terminal" after the wordmark. Without it, for where there is no room: "nya" still says whose.
+    public init(height: CGFloat = 50, showsMark: Bool = true, showsProduct: Bool = true) {
         self.height = height
+        self.showsMark = showsMark
         self.showsProduct = showsProduct
     }
 
     public var body: some View {
         HStack(alignment: .center, spacing: height * 10 / 50) {
-            BrandMark().frame(width: height * 64 / 50, height: height * 64 / 50)
+            if showsMark {
+                BrandMark().frame(width: height * 64 / 50, height: height * 64 / 50)
+            }
             BrandWordmark().frame(width: height * 196 / 128, height: height)
             if showsProduct {
                 Text(verbatim: "terminal")

@@ -53,13 +53,14 @@ struct SidebarBarItems: ToolbarContent {
             .help(L10n.text("settings.open"))
             .accessibilityIdentifier("settings.open")
         }
-        // The logo in place of the title's text. The title stays, for a back button and for VoiceOver. Smaller where the bar is
-        // narrow, as an iPad's sidebar column is, and with room kept from the buttons beside it.
+        // The logo in place of the title's text: the words "nya terminal", without the mark. The title stays, for a back button
+        // and for VoiceOver. Smaller where the bar is narrow, as an iPad's sidebar column is, and with room kept from the buttons
+        // beside it.
         ToolbarItem(placement: .principal) {
             ViewThatFits(in: .horizontal) {
-                BrandLockup(height: 28).padding(.horizontal, Spacing.medium)
-                BrandLockup(height: 22).padding(.horizontal, Spacing.medium)
-                BrandLockup(height: 22, showsProduct: false)
+                BrandLockup(height: 28, showsMark: false).padding(.horizontal, Spacing.medium)
+                BrandLockup(height: 22, showsMark: false).padding(.horizontal, Spacing.medium)
+                BrandLockup(height: 22, showsMark: false, showsProduct: false)
             }
             .accessibilityIdentifier("sidebar.logo")
         }
