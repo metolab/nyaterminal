@@ -58,8 +58,8 @@ struct SidebarBarItems: ToolbarContent {
         // beside it.
         ToolbarItem(placement: .principal) {
             ViewThatFits(in: .horizontal) {
+                BrandLockup(height: 34, showsMark: false).padding(.horizontal, Spacing.medium)
                 BrandLockup(height: 28, showsMark: false).padding(.horizontal, Spacing.medium)
-                BrandLockup(height: 22, showsMark: false).padding(.horizontal, Spacing.medium)
                 BrandLockup(height: 22, showsMark: false, showsProduct: false)
             }
             .accessibilityIdentifier("sidebar.logo")
