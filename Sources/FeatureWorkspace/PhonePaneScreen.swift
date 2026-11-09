@@ -17,13 +17,15 @@ struct PaneScreen: View {
            let pane = session.pane(paneID) {
             let workspace = session.workspace(pane.workspaceID)
             let tab = session.tab(pane.tabID)
+            let context = PaneSurfaceContext(
+                machine: machineID, pane: pane, isSelected: true, isLive: machine.acceptsCommands, showsWholeTab: false
+            )
             VStack(spacing: 0) {
                 MachineStateNotice(machine: machine, model: model)
-                surface.view(for: PaneSurfaceContext(
-                    machine: machineID, pane: pane, isSelected: true, isLive: machine.acceptsCommands,
-                    showsWholeTab: false
-                ))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                surface.view(for: context)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // The input box, under the terminal. See "The input box" in docs/ARCHITECTURE.md.
+                surface.composer(for: context)
             }
             .navigationTitle(title(pane: pane, tab: tab, machine: machine))
             .nyaSubtitle(workspace?.label)

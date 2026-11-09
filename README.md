@@ -27,6 +27,10 @@ menu (⌘N) or the plus in Settings on a Mac, and in Settings → Machines on iO
 list on iOS). On an iPhone a workspace opens straight at its terminal: the title's menu picks the tab and pane, and the "…" menu holds
 files, splits and closing. See "Decisions from the UI restructure" in `docs/ARCHITECTURE.md`.
 
+On iOS an input box sits under the terminal: what is written or dictated there is edited first and sent with Return by the arrow
+button, or without it from the button's menu. A tap on the terminal still types into it directly. See "The input box (iOS)" in
+`docs/ARCHITECTURE.md`.
+
 Clicks reach programs in a terminal on herdr 0.9.2 and later. On an older server, or one that was started before herdr was updated,
 the pane says so on the first click, and the machine's page shows "Mouse input: Unavailable". Restarting that server fixes it.
 

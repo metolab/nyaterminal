@@ -730,8 +730,10 @@ hub, so that flipping between tabs keeps the screen and the stream. `PlatformVie
 subclasses of the two platform views are not shared code and cannot be, since one has `scrollWheel` and the other gesture recognizers.
 They are at the bottom of the one file that may see libghostty, with everything they decide done by shared types (`ScrollAccumulator`,
 `TerminalLinks`, `TerminalPaste`).
-The same holds, for the same reason, for `TerminalDrop.swift` (UIKit's drop interaction and AppKit's dragging destination) and
-`KeyboardReturn.swift` (UIKit's key commands), and in `AppComposition` for `TransferBackgroundKeeper.swift` (UIKit's background task)
+The same holds, for the same reason, for `TerminalDrop.swift` (UIKit's drop interaction and AppKit's dragging destination),
+`KeyboardReturn.swift` (UIKit's key commands), `TerminalSurfaceResponder.swift` (the iOS surface as a UIKit responder: focus, key
+commands, the system's paste and the keyboard's bar, in an extension so that `GhosttySurface.swift` stays within its length) and
+`TerminalComposeBar.swift` (the input box, iOS only), and in `AppComposition` for `TransferBackgroundKeeper.swift` (UIKit's background task)
 and `LocalMachine.swift` (a target that exists only on macOS). Each guard is on the framework it needs, never on the platform's name.
 
 **On herdr's endpoint** (the default where `ping` advertises it, docs/BACKENDS.md), a pane's stream is a subscription to its tab's
@@ -958,7 +960,40 @@ Then one space, so that what is typed next is a new word.
 
 **What a paste says.** A paste into a pane that is not live is refused at once, with a notice, and uploads nothing: its path could not be pasted. A newer file paste replaces an older one still uploading, and only the newest one's progress and outcome show (a token per paste). An upload is bounded by progress as a transfer is (`ProgressBound`, `TransferLimits.stallTimeout`), and a `.part` of ours older than a day, as quitting during a paste leaves, is swept with the rest.
 
-**iOS bar.** `inputAccessoryView` is overridden to put libghostty's own bar in a container with a paste button at its end. Sticky modifiers and everything else stay libghostty's, and its own paste key stays out. The button is a circle of the bar's own glass, centred on libghostty's capsule, and the keys are drawn a little smaller than libghostty draws them, see "The phone" below.
+**iOS bar.** `inputAccessoryView` is overridden to put libghostty's own bar in a container with a paste button and the input box's button at its end. Sticky modifiers and everything else stay libghostty's, and its own paste key stays out. Each button is a circle of the bar's own glass, centred on libghostty's capsule, and the keys are drawn a little smaller than libghostty draws them, see "The phone" below.
+
+### The input box (iOS)
+
+Chosen 2026-11-09 from three options (an always-there bar, a switch inside the keyboard's bar, a sheet), after looking at Termius,
+Moshi, Collie, Warp, Termux, Blink, VibeTunnel, Termoso, ConnectBot and rootshell. Dictated text went straight into the terminal,
+through libghostty's text input, and could not be edited before it ran. The box is where a long prompt is written, dictated and
+corrected by hand first, with the system's own cursor, selection and editing.
+
+- **Where.** `TerminalComposeBar`, under the pane on a phone (`PaneScreen`) and under the tab on an iPad (`WorkspaceDetailView`), for
+  the selected pane, naming it when the tab has several. `FeatureWorkspace` places it through `PaneSurfaceBuilder`'s `composer`, as it
+  places the surface. None on a Mac. Every pane has it, so that the terminal's size does not change as an agent starts or exits.
+- **Two ways in.** A tap on the box is the box; a tap on the terminal, or the box's ⌨, gives the keyboard to the terminal as
+  before, for keys and shortcuts. While the terminal has a software keyboard the box stands aside (`surfaceHasKeyboard`, from the
+  surface's first responder), and the ✎ on the terminal's bar brings it back. With a hardware keyboard it stays, and ⇧⌘E goes from
+  either to the other.
+- **What Send sends** (`TerminalCompose`). Trimmed and sanitized as a paste is. One line of up to 800 characters with no tab goes as
+  keys, so that Claude Code takes a leading `/`, `!` or `@` as typed; anything else is one bracketed paste through `pasteText`'s
+  command. Return is its own `terminal.input`, `composeReturnDelay` (200 ms) later: Codex takes a Return within 120 ms of a burst of
+  typing for a line break, and Blink and Omnara wait 100 and 250 ms. Not yet measured against Claude Code and Codex in herdr.
+  Collie found that a long send through herdr's `pane.send_text`, which is not bracketed, lost most of its text in Claude Code;
+  this client's paste is bracketed already.
+- **No question.** Pressing Send is the yes, so the warning before a paste of several lines does not apply. A pane that is not live,
+  or text over one message, keeps the draft and says why where a paste would (`attachmentActivity`).
+- **Send, held,** offers the text without Return. ⌘↩ sends with Return. After a send a phone's keyboard goes, so the terminal has its
+  room back; with a hardware keyboard the box keeps it.
+- **Drafts** are the session's (`TerminalPaneSession.draft`), one per pane, kept while the session is.
+- **The text view** is UIKit's (`ComposeTextView`): smart quotes and dashes off so a command's `"` stays one, no autocorrection
+  or spelling (the owner's choice: it changed commands, paths and names), no capital at a line's start. Dictation and input
+  methods work as anywhere else. An input method's open composition is not written to the draft until it commits.
+- **The row of keys** under the box while it has the keyboard (esc, ⇧⇥, ⌃C, arrows, Return) goes straight to the terminal, as
+  rootshell's does, for answering an agent's menu or interrupting it without leaving the box. Cursor keys are normal-mode, as
+  libghostty's own bar sends them.
+- **Pulled up**, the box takes the room above it for a long text, and pulled down it is six lines again.
 
 ### `FeatureAlerts` (removed)
 

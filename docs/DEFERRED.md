@@ -111,6 +111,21 @@ The `terminal` scenario sends real key and mouse events through `NSApp.sendEvent
 3. **A pinch** for the font size.
 4. **A real background with the network cut**: pressing Home was tested. Leave it long enough for iOS to suspend the app, then come back.
 
+### The input box on iOS (2026-11-09)
+
+`testT8InputBoxSendsAndRuns` types into the box with `typeText`, which commits whole strings, and sends a line and two lines to a
+shell. By hand, on a device:
+
+1. **Dictation.** The system's and a third-party keyboard's voice input (WeChat, Doubao), a long passage with a correction in it:
+   it lands in the box, can be edited, and nothing reaches the terminal before Send.
+2. **Pinyin.** Type `nihao` and pick 你好: the placeholder never shows over the composition, and only 你好 is sent.
+3. **Claude Code and Codex over herdr.** A one-line prompt, a `/compact`, a `!ls`, and a long prompt of several lines, each sent
+   with Send: each is submitted once, and nothing is left in the agent's input. If a Return is taken as a line break, raise
+   `composeReturnDelay` (200 ms) and say so in "The input box (iOS)".
+4. **A hardware keyboard on an iPad.** ⌘↩ sends, Return makes a new line, ⇧⌘E goes from the box to the terminal and back. The box
+   stays under the panes while the terminal has the keyboard.
+5. **Pulling the box up** for a long text and down again, on a phone in portrait and landscape.
+
 ## 3. Real macOS screenshots
 
 `screencapture` needs Screen Recording permission (TCC). The Mac screenshots in `docs/screenshots/` (written by `--screenshots` runs, not committed) are rendered

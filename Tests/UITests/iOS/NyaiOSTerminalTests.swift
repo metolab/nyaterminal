@@ -189,6 +189,42 @@ extension NyaiOSUITests {
         waitGone("machine.startServer", timeout: 60)
     }
 
+    /// The input box under the terminal: written there, sent with Return, a line as keys and several lines as one paste. The ⌨
+    /// gives the keyboard to the terminal, and the ✎ on the terminal's bar brings it back to the box.
+    func testT8InputBoxSendsAndRuns() throws {
+        let pane = openTerminal(workspace: "t8")
+        require("compose.field", timeout: 10)
+        let field = element("compose.field")
+        field.tap()
+        require("compose.key.escape", timeout: 5)
+        field.typeText("echo nya-box-$((6*7))")
+        shootOnce("terminal-compose")
+        element("compose.send").tap()
+        waitForScreen(pane, "the line, run") { $0.contains("\nnya-box-42") }
+        XCTAssertEqual(field.value as? String ?? "", "", "the box empties once its text went")
+
+        field.tap()
+        field.typeText("echo line-one\necho line-two")
+        element("compose.send").tap()
+        waitForScreen(pane, "both lines, run") { $0.contains("\nline-one") && $0.contains("\nline-two") }
+
+        // The keyboard to the terminal itself: what is typed now goes straight there.
+        if !element("compose.keyboard").exists { field.tap() }
+        element("compose.keyboard").tap()
+        Thread.sleep(forTimeInterval: 1)
+        typeInto(pane, "echo nya-direct\n")
+        waitForScreen(pane, "typing into the terminal") { $0.contains("\nnya-direct") }
+        let compose = element("terminal.bar.compose")
+        if compose.waitForExistence(timeout: 3) {
+            compose.tap()
+            require("compose.key.escape", timeout: 5)
+            app.typeText("back-in-the-box")
+            XCTAssertTrue((element("compose.field").value as? String ?? "").contains("back-in-the-box"))
+        } else {
+            print("NOTE: no accessory bar on screen, a hardware keyboard is connected to the simulator")
+        }
+    }
+
     /// A phone's pane screen going straight to another pane, as from a notification or ⌘K: the same screen, another pane. The first
     /// pane's surface stayed, with the keyboard, under the second one's header, and typing went to the first.
     func testT7PaneToPaneShowsTheOtherSurface() throws {

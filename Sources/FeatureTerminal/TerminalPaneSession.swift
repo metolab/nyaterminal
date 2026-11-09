@@ -24,6 +24,12 @@ public final class TerminalPaneSession {
     public internal(set) var pendingPaste: PendingPaste?
     /// Files or an image on their way to the machine, or why they did not make it.
     public internal(set) var attachmentActivity: PasteAttachmentActivity?
+    /// What is written in the input box for this pane and not sent yet. One per pane, so that going to another keeps it.
+    public var draft = ""
+    /// Counts the times a person asked for the input box from the surface, for the box to take the keyboard.
+    public internal(set) var composeRequests = 0
+    /// Whether the surface has the keyboard, so that keys go straight to the terminal.
+    public internal(set) var surfaceHasKeyboard = false
 
     @ObservationIgnored private let dependencies: Dependencies
     @ObservationIgnored let router = TerminalInputRouter()
@@ -109,6 +115,7 @@ public final class TerminalPaneSession {
     func dropRenderer() {
         guard !runner.isRunning else { return }
         renderer = nil
+        surfaceHasKeyboard = false
     }
 
     /// What the screen says now. For tests and automation, and for finding a link under a finger.
@@ -314,6 +321,17 @@ public final class TerminalPaneSession {
     }
 }
 
+// MARK: For the input box
+
+/// In this file, so that it still sees what is private.
+extension TerminalPaneSession {
+    /// The keyboard to the terminal itself, a software keyboard included, as a tap on it does.
+    @discardableResult
+    public func focusForTyping() -> Bool { renderer?.focusForTyping() ?? false }
+
+    var returnDelay: Duration { dependencies.limits.composeReturnDelay }
+}
+
 // MARK: What the surface reports
 
 /// Out of the class's body, which is long enough, and in this file, so that it still sees what is private.
@@ -335,7 +353,12 @@ private extension TerminalPaneSession {
         let dependencies = dependencies
         let key = key
         events.onOpenURL = { dependencies.openURL($0) }
-        events.onFocus = { dependencies.focusGained(key) }
+        events.onFocus = { [weak self] in
+            self?.surfaceHasKeyboard = true
+            dependencies.focusGained(key)
+        }
+        events.onBlur = { [weak self] in self?.surfaceHasKeyboard = false }
+        events.onCompose = { [weak self] in self?.composeRequests += 1 }
         events.onFontSize = { dependencies.fontSizeChanged($0) }
         return events
     }

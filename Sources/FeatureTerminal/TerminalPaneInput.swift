@@ -75,7 +75,7 @@ extension TerminalPaneSession {
     }
 
     /// Nothing is pasted without saying so.
-    private func refused(_ error: any Error) {
+    func refused(_ error: any Error) {
         attachmentActivity = .failed(TerminalPasteRules.describe(error))
     }
 

@@ -166,14 +166,27 @@ public struct AppRootView: View {
         }
     }
 
-    /// What fills a pane: `FeatureTerminal`'s view. `FeatureWorkspace` knows nothing about it.
+    /// What fills a pane: `FeatureTerminal`'s view, and on iOS its input box. `FeatureWorkspace` knows nothing about either.
     private var paneSurface: PaneSurfaceBuilder {
-        PaneSurfaceBuilder { [terminals = graph.terminals] context in
-            TerminalPaneView(hub: terminals, context: TerminalPaneContext(
-                machine: context.machine, pane: context.pane, isSelected: context.isSelected, isLive: context.isLive,
-                showsWholeTab: context.showsWholeTab
-            ))
+        let terminals = graph.terminals
+        #if canImport(UIKit)
+        return PaneSurfaceBuilder({ context in
+            TerminalPaneView(hub: terminals, context: Self.terminalContext(context))
+        }, composer: { context, target in
+            TerminalComposeBar(hub: terminals, context: Self.terminalContext(context), target: target)
+        })
+        #else
+        return PaneSurfaceBuilder { context in
+            TerminalPaneView(hub: terminals, context: Self.terminalContext(context))
         }
+        #endif
+    }
+
+    private static func terminalContext(_ context: PaneSurfaceContext) -> TerminalPaneContext {
+        TerminalPaneContext(
+            machine: context.machine, pane: context.pane, isSelected: context.isSelected, isLive: context.isLive,
+            showsWholeTab: context.showsWholeTab
+        )
     }
 
     @ViewBuilder private var recoverySection: some View {

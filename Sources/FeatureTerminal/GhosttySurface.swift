@@ -134,6 +134,8 @@ final class GhosttyRenderer: TerminalRendering, TerminalSurfaceOpenURLDelegate, 
     @discardableResult
     func focus() -> Bool { view.takeFocus() }
 
+    func focusForTyping() -> Bool { view.focusForTyping() }
+
     func setVisible(_ visible: Bool) { view.setSurfaceVisible(visible) }
 
     func setFontSize(_ points: Float?) {
@@ -177,7 +179,10 @@ final class TerminalSurfaceView: TerminalView {
     private var wantsFocusInWindow = false
     private lazy var scroller = TerminalTouchScroller(view: self) { [weak self] delta in self?.scrolled(by: delta) }
     private lazy var clicker = TerminalTouchClicker(view: self) { [weak self] point in self?.tapped(at: point) }
-    private lazy var pasteBar = TerminalPasteBar { [weak self] in self?.paste(nil) }
+    /// See `TerminalSurfaceResponder.swift`, with the rest of what this view does as a responder.
+    lazy var pasteBar = TerminalPasteBar(
+        paste: { [weak self] in self?.paste(nil) }, compose: { [weak self] in self?.events.onCompose() }
+    )
     private lazy var keyboardReturn = KeyboardReturnWatch(view: self)
     private var dropTarget: TerminalDropTarget?
 
@@ -208,18 +213,15 @@ final class TerminalSurfaceView: TerminalView {
         return acquireProgrammaticFocus()
     }
 
+    /// A person asked to type into the terminal, from the input box: the software keyboard comes with it.
+    func focusForTyping() -> Bool { window != nil && acquireProgrammaticFocus() }
+
     /// A pane is selected before SwiftUI has put its surface in a window, and then asking had to wait.
     override func didMoveToWindow() {
         super.didMoveToWindow()
         guard window != nil, wantsFocusInWindow else { return }
         wantsFocusInWindow = false
         DispatchQueue.main.async { [weak self] in _ = self?.acquireProgrammaticFocus() }
-    }
-
-    override func becomeFirstResponder() -> Bool {
-        let became = super.becomeFirstResponder()
-        if became { events.onFocus() }
-        return became
     }
 
     /// libghostty's own scroll recognizers move a local scrollback that does not exist here. A pan with a selection up
@@ -230,16 +232,6 @@ final class TerminalSurfaceView: TerminalView {
             return selectionRegion != nil && super.gestureRecognizerShouldBegin(recognizer)
         }
         return super.gestureRecognizerShouldBegin(recognizer)
-    }
-
-    @IBAction override func paste(_ sender: Any?) {
-        TerminalPasteRouter.pasteFromSystem(to: events)
-    }
-
-    /// libghostty's bar, with a paste button beside it that goes through the seam. Its own paste key cannot be redirected.
-    override var inputAccessoryView: UIView? {
-        guard let bar = super.inputAccessoryView else { return nil }
-        return pasteBar.wrapping(bar)
     }
 
     override func touchMenuItems(for context: TerminalTouchMenuContext) -> [UIMenuElement] {
@@ -297,6 +289,8 @@ final class TerminalSurfaceView: TerminalView {
         }
         return acquireProgrammaticFocus()
     }
+
+    func focusForTyping() -> Bool { takeFocus() }
 
     /// A pane is selected before SwiftUI has put its surface in a window, and then asking had to wait.
     override func viewDidMoveToWindow() {

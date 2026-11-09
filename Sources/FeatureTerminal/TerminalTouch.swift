@@ -1,32 +1,47 @@
 #if canImport(UIKit)
 import UIKit
 
-/// libghostty's accessory bar, with a paste button at its end. Its own paste key pastes through libghostty, which would send
-/// unbracketed text, and it cannot be redirected. Everything else about the bar stays libghostty's, sticky modifiers included.
+/// libghostty's accessory bar, with a paste button and the input box's button at its end. Its own paste key pastes through
+/// libghostty, which would send unbracketed text, and it cannot be redirected. Everything else about the bar stays libghostty's,
+/// sticky modifiers included.
 @MainActor
 final class TerminalPasteBar: NSObject {
     private let paste: () -> Void
+    private let compose: () -> Void
     private var wrapper: UIView?
     private weak var wrapped: UIView?
 
-    init(paste: @escaping () -> Void) {
+    init(paste: @escaping () -> Void, compose: @escaping () -> Void) {
         self.paste = paste
+        self.compose = compose
     }
 
     func wrapping(_ bar: UIView) -> UIView {
         if let wrapper, wrapped === bar { return wrapper }
         TerminalBarKeys.compact(bar)
-        let button = UIButton(type: .system)
-        button.setImage(UIImage(systemName: "doc.on.clipboard"), for: .normal)
-        // The same size at every type size, as the keys beside it are.
-        button.setPreferredSymbolConfiguration(UIImage.SymbolConfiguration(pointSize: 17), forImageIn: .normal)
-        button.accessibilityLabel = L10n.text("menu.paste")
-        button.accessibilityIdentifier = "terminal.bar.paste"
-        button.addAction(UIAction { [weak self] _ in self?.paste() }, for: .primaryActionTriggered)
-        let container = TerminalBarContainer(bar: bar, button: button)
+        let pasteButton = Self.button(
+            symbol: "doc.on.clipboard", label: L10n.text("menu.paste"), identifier: "terminal.bar.paste"
+        ) { [weak self] in self?.paste() }
+        let composeButton = Self.button(
+            symbol: "square.and.pencil", label: L10n.text("compose.switchToBox"), identifier: "terminal.bar.compose"
+        ) { [weak self] in self?.compose() }
+        let container = TerminalBarContainer(bar: bar, buttons: [pasteButton, composeButton])
         wrapper = container
         wrapped = bar
         return container
+    }
+
+    private static func button(
+        symbol: String, label: String, identifier: String, action: @escaping () -> Void
+    ) -> UIButton {
+        let button = UIButton(type: .system)
+        button.setImage(UIImage(systemName: symbol), for: .normal)
+        // The same size at every type size, as the keys beside it are.
+        button.setPreferredSymbolConfiguration(UIImage.SymbolConfiguration(pointSize: 17), forImageIn: .normal)
+        button.accessibilityLabel = label
+        button.accessibilityIdentifier = identifier
+        button.addAction(UIAction { _ in action() }, for: .primaryActionTriggered)
+        return button
     }
 }
 
@@ -61,39 +76,49 @@ enum TerminalBarKeys {
     }
 }
 
-/// libghostty's bar with the paste button after it, the button in a circle of the bar's own glass and centred on the bar's capsule.
-/// libghostty floats its capsule at the top of a taller bar on iOS 26, so the button is placed by the capsule, not by the bar's height:
-/// centred on the bar, it sat below the keys.
+/// libghostty's bar with its buttons after it, each in a circle of the bar's own glass and centred on the bar's capsule. libghostty
+/// floats its capsule at the top of a taller bar on iOS 26, so the buttons are placed by the capsule, not by the bar's height:
+/// centred on the bar, they sat below the keys.
 private final class TerminalBarContainer: UIView {
     private let bar: UIView
     /// libghostty's capsule: 52 points from the bar's top, on every version.
     static let capsuleHeight: CGFloat = 52
     static let margin: CGFloat = 8
+    static let gap: CGFloat = 6
 
-    init(bar: UIView, button: UIButton) {
+    init(bar: UIView, buttons: [UIButton]) {
         self.bar = bar
         super.init(frame: CGRect(x: 0, y: 0, width: 320, height: bar.intrinsicContentSize.height))
         autoresizingMask = .flexibleHeight
-        let circle = Self.circle()
-        for view in [bar, circle, button] as [UIView] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(view)
-        }
-        let side = Self.capsuleHeight
-        NSLayoutConstraint.activate([
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(bar)
+        var constraints = [
             bar.leadingAnchor.constraint(equalTo: leadingAnchor),
             bar.topAnchor.constraint(equalTo: topAnchor),
-            bar.bottomAnchor.constraint(equalTo: bottomAnchor),
-            circle.leadingAnchor.constraint(equalTo: bar.trailingAnchor),
-            circle.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -Self.margin),
-            circle.widthAnchor.constraint(equalToConstant: side),
-            circle.heightAnchor.constraint(equalToConstant: side),
-            circle.centerYAnchor.constraint(equalTo: topAnchor, constant: side / 2),
-            button.leadingAnchor.constraint(equalTo: circle.leadingAnchor),
-            button.trailingAnchor.constraint(equalTo: circle.trailingAnchor),
-            button.topAnchor.constraint(equalTo: circle.topAnchor),
-            button.bottomAnchor.constraint(equalTo: circle.bottomAnchor)
-        ])
+            bar.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ]
+        let side = Self.capsuleHeight
+        var previous = bar.trailingAnchor
+        for (index, button) in buttons.enumerated() {
+            let circle = Self.circle()
+            for view in [circle, button] as [UIView] {
+                view.translatesAutoresizingMaskIntoConstraints = false
+                addSubview(view)
+            }
+            constraints += [
+                circle.leadingAnchor.constraint(equalTo: previous, constant: index == 0 ? 0 : Self.gap),
+                circle.widthAnchor.constraint(equalToConstant: side),
+                circle.heightAnchor.constraint(equalToConstant: side),
+                circle.centerYAnchor.constraint(equalTo: topAnchor, constant: side / 2),
+                button.leadingAnchor.constraint(equalTo: circle.leadingAnchor),
+                button.trailingAnchor.constraint(equalTo: circle.trailingAnchor),
+                button.topAnchor.constraint(equalTo: circle.topAnchor),
+                button.bottomAnchor.constraint(equalTo: circle.bottomAnchor)
+            ]
+            previous = circle.trailingAnchor
+        }
+        constraints.append(previous.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -Self.margin))
+        NSLayoutConstraint.activate(constraints)
     }
 
     /// The bar's glass on iOS 26, its material before.

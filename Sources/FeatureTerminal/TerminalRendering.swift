@@ -43,6 +43,10 @@ public struct TerminalRendererEvents: Sendable {
     public var onOpenURL: @MainActor @Sendable (URL) -> Void = { _ in }
     /// The surface took keyboard focus, as when a person clicked on it.
     public var onFocus: @MainActor @Sendable () -> Void = {}
+    /// The surface gave keyboard focus up, to the input box or to nothing.
+    public var onBlur: @MainActor @Sendable () -> Void = {}
+    /// A person asked for the input box from the surface: its bar's button, or ⇧⌘E.
+    public var onCompose: @MainActor @Sendable () -> Void = {}
     /// A pinch on the surface moved the font size.
     public var onFontSize: @MainActor @Sendable (Float) -> Void = { _ in }
 
@@ -56,6 +60,9 @@ public protocol TerminalRendering: AnyObject {
     var platformView: NyaPlatformView { get }
     /// Asks for the keyboard. `false` if it cannot have it yet.
     @discardableResult func focus() -> Bool
+    /// Takes the keyboard for typing straight into the terminal, a software keyboard included: a person asked for it. `focus` waits
+    /// for a tap on iOS without a hardware keyboard.
+    @discardableResult func focusForTyping() -> Bool
     /// Whether it should keep drawing. Parsing goes on either way.
     func setVisible(_ visible: Bool)
     func setFontSize(_ points: Float?)
@@ -66,6 +73,11 @@ public protocol TerminalRendering: AnyObject {
     func waitUntilParsed()
     /// Types a key as a person would, for the accessory bar and tests. `false` if it has no such key.
     @discardableResult func typeText(_ text: String) -> Bool
+}
+
+public extension TerminalRendering {
+    /// Where taking the keyboard needs nothing more than `focus`.
+    @discardableResult func focusForTyping() -> Bool { focus() }
 }
 
 /// Makes surfaces. One per app, holding the one `TerminalController`.

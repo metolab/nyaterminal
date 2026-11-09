@@ -165,7 +165,7 @@ elif [[ "$HAS_HERDR" -ne 1 ]]; then
 fi
 if [[ "$HAS_HERDR" -eq 1 && ( -z "${NYA_UI_ONLY:-}" || "${NYA_UI_ONLY:-}" == "terminal" ) ]]; then
     stage terminal testT1TypeAndSeeOutput testT2RotateResizes testT3ScrollbackAndKeys testT4SelectAndCopy \
-        testT5TakeoverAndForeground testT6ServerStopAndBack testT7PaneToPaneShowsTheOtherSurface
+        testT5TakeoverAndForeground testT6ServerStopAndBack testT7PaneToPaneShowsTheOtherSurface testT8InputBoxSendsAndRuns
 elif [[ "$HAS_HERDR" -ne 1 ]]; then
     echo "SKIPPED stage terminal: no local herdr"
 fi

@@ -118,6 +118,8 @@ struct WorkspaceDetailView: View {
         let hasNotice = machine.connection != .online || machine.refreshIsFailing
         // Up under the clear toolbar, but not with a notice above them, which stays below the buttons.
         let reachesTop = isMac && !showsTabs && !hasNotice
+        let inputBox = pane.flatMap { self.inputBox(machine: machine, tab: tab, pane: $0) }
+        let edges: Edge.Set = reachesTop ? [.top, .bottom] : inputBox == nil ? .bottom : []
         return VStack(spacing: 0) {
             if hasNotice {
                 MachineStateNotice(machine: machine, model: model).padding(Spacing.medium)
@@ -126,8 +128,10 @@ struct WorkspaceDetailView: View {
                 .opacity(machine.isStale ? 0.55 : 1)
                 .allowsHitTesting(!machine.isStale)
                 // An iPad's terminals go down to the screen's edge, under the home indicator, as the sidebar's bar does: stopping
-                // above it left a strip of nothing the height of a line. The keyboard still pushes them up.
-                .ignoresSafeArea(.container, edges: reachesTop ? [.top, .bottom] : .bottom)
+                // above it left a strip of nothing the height of a line. The keyboard still pushes them up. With the input box under
+                // them, the box's bar is what goes down there.
+                .ignoresSafeArea(.container, edges: edges)
+            inputBox
         }
         .background {
             // A Mac's header only: iOS has no tabs to spread.
@@ -181,6 +185,19 @@ struct WorkspaceDetailView: View {
 
     /// A Mac's header is its compact toolbar, iTerm2-like (`WorkspaceHeaderToolbar`). iOS keeps its navigation bar.
     private var isMac: Bool { PlatformTraits.isMac }
+
+    /// One input box for the tab, under its panes, for the selected one: the one with the keyboard's outline. Beside others, it says
+    /// which pane it sends to.
+    private func inputBox(machine: MachineSnapshot, tab: WorkspaceTab?, pane: Pane) -> AnyView? {
+        let isAlone = tab.map { (machine.session?.panes(in: $0.id).count ?? 0) <= 1 } ?? true
+        return surface.composer(
+            for: PaneSurfaceContext(
+                machine: machine.machine, pane: pane, isSelected: true, isLive: machine.acceptsCommands,
+                showsWholeTab: true
+            ),
+            target: isAlone ? nil : pane.displayTitle
+        )
+    }
 
     @ViewBuilder private func panes(machine: MachineSnapshot, tab: WorkspaceTab?) -> some View {
         // A phone shows a workspace's pane on a screen of its own (`PaneScreen`), so it is here only with no pane to show.

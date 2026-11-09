@@ -106,6 +106,10 @@ public struct TerminalLimits: Sendable {
     public var outboxByteLimit = 2 * 1024 * 1024
     /// How long a pane says that a click could not reach its application.
     public var mouseNoticeDuration: Duration = .seconds(6)
+    /// Between the input box's text and the Return after it, so that the program reads them apart. Codex takes a Return within
+    /// 120 ms of a burst of typing for a line break, and Blink and Omnara wait 100 and 250 ms. See "The input box" in
+    /// docs/ARCHITECTURE.md.
+    public var composeReturnDelay: Duration = .milliseconds(200)
 
     public init() {}
 

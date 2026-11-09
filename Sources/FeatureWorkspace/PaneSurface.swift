@@ -27,13 +27,31 @@ public struct PaneSurfaceContext: Hashable, Sendable {
 /// tab, so a view that holds a stream keeps it when the layout changes.
 public struct PaneSurfaceBuilder {
     private let build: @MainActor (PaneSurfaceContext) -> AnyView
+    private let buildComposer: (@MainActor (PaneSurfaceContext, String?) -> AnyView)?
 
     public init(_ build: @escaping @MainActor (PaneSurfaceContext) -> some View) {
         self.build = { AnyView(build($0)) }
+        buildComposer = nil
+    }
+
+    /// - Parameter composer: the input box for a pane, under its terminal. The text is the pane's name where the box sits under a
+    ///   tab of several panes and should say which it sends to.
+    public init(
+        _ build: @escaping @MainActor (PaneSurfaceContext) -> some View,
+        composer: @escaping @MainActor (PaneSurfaceContext, String?) -> some View
+    ) {
+        self.build = { AnyView(build($0)) }
+        buildComposer = { AnyView(composer($0, $1)) }
     }
 
     @MainActor
     func view(for context: PaneSurfaceContext) -> AnyView {
         build(context)
+    }
+
+    /// The input box, or `nil` where panes have none: a Mac.
+    @MainActor
+    func composer(for context: PaneSurfaceContext, target: String? = nil) -> AnyView? {
+        buildComposer?(context, target)
     }
 }
