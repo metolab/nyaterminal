@@ -6,8 +6,8 @@ import TerminalBackend
 /// stands there. The surface is told that bracketed paste is on (`modeOn`, fed with every chunk of output, as the server never
 /// passes `?2004` through), so whatever path inside libghostty pastes, today's (a drop, the text system's `insertText` outside a
 /// key press, dictation, a third-party keyboard's text with line ends) or a future one, its text arrives framed as
-/// `ESC[200~ ... ESC[201~`. That frame is taken out here and the text handed to the app's own paste, which asks first and sends
-/// one sanitized bracketed paste. A key press never encodes as `ESC[200~`, so keys pass untouched.
+/// `ESC[200~ ... ESC[201~`. That frame is taken out here and the text handed to the app's own paste, which sends one
+/// sanitized bracketed paste. A key press never encodes as `ESC[200~`, so keys pass untouched.
 ///
 /// libghostty writes a paste as three writes, opening, text, closing, with escapes in the text already made spaces. One write
 /// holding all three is handled too. Nothing of a paste ever goes out as keys: what is between the opening and a write that ends

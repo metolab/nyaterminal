@@ -17,6 +17,15 @@ extension TerminalSurfaceView {
         return resigned
     }
 
+    /// A tap brings no software keyboard: the input box, its ⌨ and the bar's ✎ are the ways to one, at the owner's request
+    /// (2026-11-09). It puts away one that is up, the terminal's or the box's, as a tap on a conversation does, and asks for its
+    /// pane, which focus did before. With a hardware keyboard there is none to bring, and libghostty's toggle goes on: the tap gives
+    /// the terminal the keys, or puts the bar away.
+    func tapWithoutHardwareKeyboard(puttingKeyboardAway: Bool) {
+        if puttingKeyboardAway { window?.endEditing(true) }
+        events.onSelect()
+    }
+
     /// ⇧⌘E goes to the input box, as its own ⇧⌘E comes back here.
     override var keyCommands: [UIKeyCommand]? {
         let compose = UIKeyCommand(

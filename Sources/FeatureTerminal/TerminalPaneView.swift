@@ -26,7 +26,6 @@ public struct TerminalPaneView: View {
             TerminalMouseNoticeView(gate: session.mouse)
             TerminalDebugText(session: session, pane: context.pane.id)
         }
-        .modifier(TerminalPasteConfirmation(session: session))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("pane.surface.\(context.pane.id.rawValue)")
         .onAppear {

@@ -43,6 +43,8 @@ public struct TerminalRendererEvents: Sendable {
     public var onOpenURL: @MainActor @Sendable (URL) -> Void = { _ in }
     /// The surface took keyboard focus, as when a person clicked on it.
     public var onFocus: @MainActor @Sendable () -> Void = {}
+    /// A person asked for the pane without the keyboard: a tap on iOS, which brings none.
+    public var onSelect: @MainActor @Sendable () -> Void = {}
     /// The surface gave keyboard focus up, to the input box or to nothing.
     public var onBlur: @MainActor @Sendable () -> Void = {}
     /// A person asked for the input box from the surface: its bar's button, or ⇧⌘E.
@@ -60,8 +62,8 @@ public protocol TerminalRendering: AnyObject {
     var platformView: NyaPlatformView { get }
     /// Asks for the keyboard. `false` if it cannot have it yet.
     @discardableResult func focus() -> Bool
-    /// Takes the keyboard for typing straight into the terminal, a software keyboard included: a person asked for it. `focus` waits
-    /// for a tap on iOS without a hardware keyboard.
+    /// Takes the keyboard for typing straight into the terminal, a software keyboard included: a person asked for it. On iOS
+    /// without a hardware keyboard `focus` brings none, and neither does a tap: this is the input box's ⌨.
     @discardableResult func focusForTyping() -> Bool
     /// Whether it should keep drawing. Parsing goes on either way.
     func setVisible(_ visible: Bool)

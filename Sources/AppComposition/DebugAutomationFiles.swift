@@ -261,13 +261,8 @@ extension AutomationRun {
         try require(true, "a pasted file is on the machine, and its path reached the shell")
         Clipboard.placeOnPrivatePasteboard(named: board, file: nil, text: "echo one\necho two\n")
         session.paste(Clipboard.content(named: board))
-        try await wait("the question") { session.pendingPaste?.lineCount == 2 }
-        try require(session.viewportText()?.contains("echo one") != true, "nothing was sent before the answer")
-        try await settle()
-        try await shoot("mac-30-paste-warning")
-        session.confirmPendingPaste(try unwrap(session.pendingPaste, "the paste"))
         try await wait("the lines") { session.viewportText()?.contains("echo two") == true }
-        try require(true, "several lines paste once a person says so")
+        try require(true, "several lines paste at once, with no question")
     }
 
     /// What an agent reports shows on its workspace, as herdr's own sidebar shows it, and a link from outside goes to its pane.

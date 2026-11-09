@@ -125,6 +125,9 @@ shell. By hand, on a device:
 4. **A hardware keyboard on an iPad.** ⌘↩ sends, Return makes a new line, ⇧⌘E goes from the box to the terminal and back. The box
    stays under the panes while the terminal has the keyboard.
 5. **Pulling the box up** for a long text and down again, on a phone in portrait and landscape.
+6. **A tap on the terminal** on a phone with no keyboard attached: no keyboard comes up, a click still reaches a program that
+   tracks the mouse, and a keyboard that is up, the box's or the terminal's, goes. With a hardware keyboard on an iPad a tap still
+   gives the terminal the keys.
 
 ## 3. Real macOS screenshots
 
@@ -164,7 +167,7 @@ Real pasteboards were not touched. On the Mac a private named pasteboard stood i
 
 1. Mac: copy a file in the Finder, ⌘V in a shell: its remote path, quoted, and the file on the machine under `~/.cache/nyaterminal/paste`.
 2. Mac: take a screenshot to the clipboard (⌃⇧⌘4), ⌘V. Whether macOS raises its pasteboard privacy notice is not known, as probing is not allowed.
-3. Copy two lines of text, ⌘V: the question, then one paste.
+3. Copy two lines of text, ⌘V: one paste, at once, with no question.
 4. iOS: the bar's paste button with a photo copied. iOS shows its own Allow Paste notice. Say what it does on Don't Allow: expected is that nothing happens.
 
 ## 7. The system pickers and drag and drop (M4)
@@ -270,8 +273,7 @@ The automation sends real events through the window, from inside the process. A 
 What the fixes after the independent review could not run here, and what a person should check:
 
 1. **Dropping onto a terminal by hand.** Tested at the level of the surface: libghostty's own text path and an `NSDraggingInfo` stand-in on a
-   real Mac surface (`SurfacePasteTests`). A real drag was not made. Mac: drag text from TextEdit onto a pane: the multi-line question,
-   then one paste. Drag a file from the Finder: it is uploaded, and its remote path pasted. iOS (iPad, Split View): drag text and a photo
+   real Mac surface (`SurfacePasteTests`). A real drag was not made. Mac: drag text from TextEdit onto a pane: one paste, with no question. Drag a file from the Finder: it is uploaded, and its remote path pasted. iOS (iPad, Split View): drag text and a photo
    from Photos or Files onto a pane: the same. **The iOS drop target (`TerminalDropTarget`) was only built, never run**: XCUITest cannot
    drag from another app.
 2. **fish as a login shell.** Not installed here. Every command line went through `/bin/sh`, bash, zsh, csh and tcsh (`LoginShellTests`);

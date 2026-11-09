@@ -25,7 +25,6 @@ public final class TerminalPreferences {
     private struct Stored: Codable {
         var fontSize: Float?
         var optionKey: OptionKeyPolicy?
-        var warnsOnMultilinePaste: Bool?
         var copiesOnSelect: Bool?
         /// Raw values, so that a font a later version added does not make the whole file unreadable here.
         var font: String?
@@ -45,11 +44,6 @@ public final class TerminalPreferences {
     }
 
     public var optionKey: OptionKeyPolicy {
-        didSet { save() }
-    }
-
-    /// Ask before pasting text of several lines. A program without bracketed paste would run each one.
-    public var warnsOnMultilinePaste: Bool {
         didSet { save() }
     }
 
@@ -82,7 +76,6 @@ public final class TerminalPreferences {
             .flatMap { try? JSONDecoder().decode(Stored.self, from: $0) }
         fontSize = stored?.fontSize
         optionKey = stored?.optionKey ?? .left
-        warnsOnMultilinePaste = stored?.warnsOnMultilinePaste ?? true
         copiesOnSelect = stored?.copiesOnSelect ?? false
         font = stored?.font.flatMap(TerminalFont.init(rawValue:)) ?? .default
         cjkFont = stored?.cjkFont.flatMap(TerminalCJKFont.init(rawValue:)) ?? .default
@@ -91,8 +84,8 @@ public final class TerminalPreferences {
     private func save() {
         guard let file else { return }
         let stored = Stored(
-            fontSize: fontSize, optionKey: optionKey, warnsOnMultilinePaste: warnsOnMultilinePaste,
-            copiesOnSelect: copiesOnSelect, font: font.rawValue, cjkFont: cjkFont.rawValue
+            fontSize: fontSize, optionKey: optionKey, copiesOnSelect: copiesOnSelect, font: font.rawValue,
+            cjkFont: cjkFont.rawValue
         )
         guard let data = try? JSONEncoder().encode(stored) else { return }
         // A preference that fails to save is not worth bothering anyone about.

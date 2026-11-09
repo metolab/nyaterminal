@@ -5,18 +5,6 @@ import SwiftUI
 import TerminalBackend
 import Transfers
 
-/// A paste of several lines, waiting for a person.
-public struct PendingPaste: Hashable, Sendable, Identifiable {
-    public let id = UUID()
-    public let text: String
-    public let lineCount: Int
-
-    init(text: String) {
-        self.text = TerminalPaste.sanitized(text)
-        lineCount = TerminalPasteRules.lineCount(text)
-    }
-}
-
 /// Files or an image on their way to a machine.
 public enum PasteAttachmentActivity: Hashable, Sendable {
     case uploading(fraction: Double)
@@ -50,20 +38,6 @@ public enum PasteRefusal: Error, Hashable, Sendable {
 }
 
 public enum TerminalPasteRules {
-    /// Whether any of it could run as a command the moment it lands: a line end anywhere, the last one included, as a program
-    /// without bracketed paste takes it for Return, and this client cannot see which programs have it. Judged on what is sent,
-    /// so after `TerminalPaste.sanitized`, which leaves line feed and carriage return as the only controls that can run a line.
-    static func needsConfirmation(_ text: String) -> Bool {
-        TerminalPaste.sanitized(text).unicodeScalars.contains { $0 == "\n" || $0 == "\r" }
-    }
-
-    /// Lines of what is sent. A line end at the very end does not start another.
-    static func lineCount(_ text: String) -> Int {
-        let lines = TerminalPaste.sanitized(text).replacingOccurrences(of: "\r\n", with: "\n")
-            .split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r" }
-        return lines.last?.isEmpty == true ? lines.count - 1 : lines.count
-    }
-
     static func describe(_ error: any Error) -> String {
         if let failure = error as? PasteFailure { return describe(failure) }
         switch error {
@@ -140,34 +114,6 @@ struct TerminalAttachmentOverlay: View {
                 .font(Typeface.caption)
                 .lineLimit(2)
                 .accessibilityIdentifier("terminal.paste.failed")
-        }
-    }
-}
-
-/// The question before a paste of several lines.
-struct TerminalPasteConfirmation: ViewModifier {
-    let session: TerminalPaneSession
-
-    private var isAsking: Binding<Bool> {
-        Binding(get: { session.pendingPaste != nil }, set: { if !$0 { session.cancelPendingPaste() } })
-    }
-
-    /// One line asks too, if it ends with a line end: that is Return to a program without bracketed paste.
-    private var title: String {
-        let count = session.pendingPaste?.lineCount ?? 0
-        guard count > 1 else { return L10n.text("paste.confirm.runs") }
-        let lines = String(count)
-        return L10n.text("paste.confirm.title \(lines)")
-    }
-
-    func body(content: Content) -> some View {
-        content.confirmationDialog(title, isPresented: isAsking, titleVisibility: .visible,
-            presenting: session.pendingPaste) { pending in
-            Button(L10n.text("paste.confirm.paste")) { session.confirmPendingPaste(pending) }
-                .accessibilityIdentifier("terminal.paste.confirm")
-            Button(L10n.text("paste.confirm.cancel"), role: .cancel) {}
-        } message: { pending in
-            Text(verbatim: String(pending.text.prefix(240)))
         }
     }
 }

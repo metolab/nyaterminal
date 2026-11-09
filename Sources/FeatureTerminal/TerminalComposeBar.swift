@@ -5,8 +5,9 @@ import SwiftUI
 import UIKit
 
 /// The input box under a pane's terminal on iOS: write or dictate there with the system's own editing, then send it to the pane
-/// with Return after it, or without. A tap on the terminal still gives the keyboard to the terminal itself, for keys and
-/// shortcuts; the box then stands aside, unless a hardware keyboard means there is no software keyboard to make room for. While
+/// with Return after it, or without. The box's ⌨ gives the keyboard to the terminal itself, for keys and shortcuts, and a tap on
+/// the terminal brings none; the box then stands aside, unless a hardware keyboard means there is no software keyboard to make
+/// room for. While
 /// the box has the keyboard, a row of keys under it goes straight to the terminal, for answering a menu or interrupting.
 /// See "The input box" in docs/ARCHITECTURE.md.
 public struct TerminalComposeBar: View {
@@ -20,7 +21,7 @@ public struct TerminalComposeBar: View {
     @State private var isComposing = false
     /// With a hardware keyboard there is no software keyboard to make room for. Followed by the notifications, not by
     /// `GCKeyboard.coalesced`, which can still name a keyboard that is going.
-    @State private var hasHardwareKeyboard = GCKeyboard.coalesced != nil
+    @State private var hasHardwareKeyboard = HardwareKeyboard.isAttached
 
     public init(hub: TerminalHub, context: TerminalPaneContext, target: String? = nil) {
         self.hub = hub
@@ -37,7 +38,7 @@ public struct TerminalComposeBar: View {
             }
         }
         .onChange(of: session.composeRequests) { isFocused = true }
-        .onReceive(Self.keyboardConnects) { _ in hasHardwareKeyboard = true }
+        .onReceive(Self.keyboardConnects) { _ in hasHardwareKeyboard = !HardwareKeyboard.isHiddenForTesting }
         .onReceive(Self.keyboardDisconnects) { _ in hasHardwareKeyboard = false }
         .layoutPriority(isExpanded ? 1 : 0)
         // Another pane is another box, with its own draft.

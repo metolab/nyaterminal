@@ -241,7 +241,7 @@ enum TerminalTouchMenu {
 }
 
 /// A tap, for applications that track the mouse. The server drops it for those that do not. libghostty's own handling of
-/// the same tap, the keyboard's toggle, goes on as well.
+/// the same tap goes on as well, see `TerminalSurfaceView.toggleSoftwareKeyboard`.
 @MainActor
 final class TerminalTouchClicker: NSObject, UIGestureRecognizerDelegate {
     private weak var view: UIView?

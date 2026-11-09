@@ -64,9 +64,8 @@ extension TerminalPaneSession {
     /// Whether the draft has anything to send.
     public var draftCanBeSent: Bool { TerminalCompose.hasText(draft) }
 
-    /// Sends the draft, with Return after it or not, and empties the box once it went. No question first: pressing Send is the
-    /// person's yes, as it is not for a paste. A pane that is not live, or text too long for one message, keeps the draft and says
-    /// why where a paste would.
+    /// Sends the draft, with Return after it or not, and empties the box once it went. No question first, as for a paste. A pane
+    /// that is not live, or text too long for one message, keeps the draft and says why where a paste would.
     /// - Returns: whether it went.
     @discardableResult
     public func sendDraft(pressingReturn: Bool) -> Bool {

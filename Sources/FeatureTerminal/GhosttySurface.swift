@@ -172,7 +172,7 @@ import GameController
 import UIKit
 
 /// Over UIKit: gestures go to the server's scrollback, and pasting and drops go through the seam. Selection, the edit menu and
-/// the software keyboard stay libghostty's.
+/// the software keyboard stay libghostty's, except that a tap never brings the keyboard.
 final class TerminalSurfaceView: TerminalView {
     var events = TerminalRendererEvents()
     var rows: Double = 0
@@ -198,14 +198,17 @@ final class TerminalSurfaceView: TerminalView {
         dropTarget = TerminalDropTarget(view: self) { [weak self] in self?.events ?? TerminalRendererEvents() }
     }
 
+    /// After a tap's click. See `tapWithoutHardwareKeyboard` for one with no hardware keyboard.
     override func toggleSoftwareKeyboard() {
-        if !keyboardReturn.holdsTap { super.toggleSoftwareKeyboard() }
+        let holds = keyboardReturn.holdsTap
+        guard HardwareKeyboard.isAttached else { return tapWithoutHardwareKeyboard(puttingKeyboardAway: !holds) }
+        if !holds { super.toggleSoftwareKeyboard() }
     }
 
     /// Selecting a pane takes the keyboard for one with a hardware keyboard. A software keyboard takes half the screen and
-    /// resizes the pane, so that waits for a tap.
+    /// resizes the pane, so that waits for a person to ask for it, from the input box.
     func takeFocus() -> Bool {
-        guard GCKeyboard.coalesced != nil else { return false }
+        guard HardwareKeyboard.isAttached else { return false }
         guard window != nil else {
             wantsFocusInWindow = true
             return false

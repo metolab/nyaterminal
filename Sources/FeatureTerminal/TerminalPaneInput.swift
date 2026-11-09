@@ -46,27 +46,10 @@ extension TerminalPaneSession {
         guard router.sendInput(command) else { throw PasteRefusal.notLive }
     }
 
-    /// Text from the system's paste: one paste, after asking if it could run as a command. A program that has not asked for
-    /// bracketed paste gets every line as if typed, and only the server knows which programs have.
+    /// Text from the system's paste: one paste, at once, whatever it holds. No question first, at the owner's request
+    /// (2026-11-09): a paste is the person's own act. A program that has not asked for bracketed paste gets every line as if typed.
     func paste(_ text: String) {
         guard acceptsPaste else { return refused(PasteRefusal.notLive) }
-        if TerminalPasteRules.needsConfirmation(text), dependenciesWantPasteWarnings {
-            pendingPaste = PendingPaste(text: text)
-        } else {
-            send(pasted: text)
-        }
-    }
-
-    public func confirmPendingPaste(_ pending: PendingPaste) {
-        pendingPaste = nil
-        send(pasted: pending.text)
-    }
-
-    public func cancelPendingPaste() {
-        pendingPaste = nil
-    }
-
-    private func send(pasted text: String) {
         do {
             try pasteText(text)
         } catch {

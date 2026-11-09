@@ -494,74 +494,6 @@
         }
       }
     },
-    "paste.confirm.cancel" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Cancel"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "取消"
-          }
-        }
-      }
-    },
-    "paste.confirm.paste" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Paste"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "粘贴"
-          }
-        }
-      }
-    },
-    "paste.confirm.runs" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Paste text that ends with a line break? A program may run it as soon as it arrives."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "粘贴以换行结尾的文本？程序可能会在收到时立即执行它。"
-          }
-        }
-      }
-    },
-    "paste.confirm.title %@" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Paste %@ lines?"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "粘贴 %@ 行？"
-          }
-        }
-      }
-    },
     "paste.dismiss" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -1010,30 +942,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "The font is for letters, digits and symbols, and the CJK font for Chinese, Japanese and Korean, which it does not have. Both follow your iCloud account, as do the Option key and the paste and copy choices. The size is kept on this device only: ⌘+ and ⌘− change it too, as does pinching a terminal."
+            "value" : "The font is for letters, digits and symbols, and the CJK font for Chinese, Japanese and Korean, which it does not have. Both follow your iCloud account, as do the Option key and the copy choice. The size is kept on this device only: ⌘+ and ⌘− change it too, as does pinching a terminal."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "“字体”用于字母、数字和符号，“中日韩字体”用于它没有的中文、日文和韩文。两者以及 Option 键、粘贴和复制的选项都会随 iCloud 账户同步。字号只保存在这台设备上，也可以用 ⌘+、⌘− 或在终端里双指缩放来调整。"
-          }
-        }
-      }
-    },
-    "settings.warnMultilinePaste" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ask before pasting several lines"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "粘贴多行内容前询问"
+            "value" : "“字体”用于字母、数字和符号，“中日韩字体”用于它没有的中文、日文和韩文。两者以及 Option 键和复制的选项都会随 iCloud 账户同步。字号只保存在这台设备上，也可以用 ⌘+、⌘− 或在终端里双指缩放来调整。"
           }
         }
       }

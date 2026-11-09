@@ -3,8 +3,8 @@ import XCTest
 /// Terminals on a simulator: real touches and keys, a real surface, real herdr behind the fixture sshd. Run after the workspace
 /// tests. A Metal view has no text of its own, so Debug builds publish what the screen says as `terminal.text.<pane>`.
 extension NyaiOSUITests {
-    private func openTerminal(workspace: String) -> String {
-        launch()
+    private func openTerminal(workspace: String, extra: [String: String] = [:]) -> String {
+        launch(extra: extra)
         openMachine("fixture")
         untilOnline()
         if element("machine.workspace.\(workspace)").waitForExistence(timeout: 2) {
@@ -41,11 +41,14 @@ extension NyaiOSUITests {
         XCTFail("\(what) never appeared. \(terminalInfo(pane)). Screen:\n\(screen(pane))", file: file, line: line)
     }
 
-    /// The surface takes the keyboard from a tap, and what is typed goes through its text input. A tap on a surface that
-    /// has the keyboard puts it away again.
+    /// The input box's ⌨ gives the surface the keyboard, and what is typed goes through its text input. A tap on the surface
+    /// brings none: it asks for the pane, and puts a keyboard that is up away, the box's included.
     func focusSurface(_ pane: String) {
-        if app.keyboards.firstMatch.exists { return }
+        if app.keyboards.firstMatch.exists, !element("compose.key.escape").exists { return }
         element("pane.surface.\(pane)").tap()
+        let keyboard = element("compose.keyboard")
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5), "no input box under the terminal")
+        keyboard.tap()
         Thread.sleep(forTimeInterval: 1)
     }
 
@@ -167,8 +170,8 @@ extension NyaiOSUITests {
         XCUIDevice.shared.press(.home)
         Thread.sleep(forTimeInterval: 4)
         app.activate()
-        // A tap straight away asks for a keyboard that is still on its way, and must not put it away. It takes XCUITest about
-        // 1.3 s to deliver, inside `KeyboardReturn.window`, so nothing may come before it.
+        // A tap straight away, on a keyboard that is still on its way back, must not put it away. It takes XCUITest about 1.3 s
+        // to deliver, inside `KeyboardReturn.window`, so nothing may come before it.
         element("pane.surface.\(pane)").tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "the keyboard came back")
         Thread.sleep(forTimeInterval: 2)
@@ -223,6 +226,36 @@ extension NyaiOSUITests {
         } else {
             print("NOTE: no accessory bar on screen, a hardware keyboard is connected to the simulator")
         }
+    }
+
+    /// A tap on the terminal brings no keyboard: the box and its ⌨ do. It puts one that is up away, the box's or the terminal's,
+    /// and its click still reaches the program. The terminal's bar is up exactly while the terminal has the keyboard, so it is what
+    /// is looked at: XCUITest's simulator has a hardware keyboard, which the app is told to ignore, and shows no software one.
+    func testT9TapBringsNoKeyboard() throws {
+        let pane = openTerminal(workspace: "t9", extra: ["NYA_TEST_NO_HARDWARE_KEYBOARD": "1"])
+        let surface = element("pane.surface.\(pane)")
+        let bar = element("terminal.bar.paste")
+        require("compose.field", timeout: 10)
+
+        surface.tap()
+        XCTAssertFalse(bar.waitForExistence(timeout: 2), "a tap on the terminal gave it the keyboard")
+        XCTAssertFalse(element("compose.key.escape").exists, "or gave the box the keyboard")
+
+        element("compose.field").tap()
+        require("compose.key.escape", timeout: 5)
+        surface.tap()
+        waitGone("compose.key.escape", timeout: 5)
+        XCTAssertFalse(bar.waitForExistence(timeout: 2), "the tap put the box's keyboard away, and gave none to the terminal")
+
+        element("compose.keyboard").tap()
+        require("terminal.bar.paste", timeout: 5)
+        XCTAssertFalse(element("compose.keyboard").exists, "the box stands aside while the terminal has a software keyboard")
+        typeInto(pane, "echo nya-tapped\n")
+        waitForScreen(pane, "typing after the ⌨") { $0.contains("\nnya-tapped") }
+        surface.tap()
+        waitGone("terminal.bar.paste", timeout: 5)
+        require("compose.keyboard", timeout: 5)
+        XCTAssertFalse(bar.waitForExistence(timeout: 2), "a second tap brought the keyboard back")
     }
 
     /// A phone's pane screen going straight to another pane, as from a notification or ⌘K: the same screen, another pane. The first

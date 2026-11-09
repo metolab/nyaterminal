@@ -47,7 +47,7 @@ extension NyaiOSUITests {
 
         let surface = first(prefix: "pane.surface.")
         XCTAssertTrue(surface.waitForExistence(timeout: 10), "the other pane is not on screen")
-        if !app.keyboards.firstMatch.exists { surface.tap() }
+        if !app.keyboards.firstMatch.exists { element("compose.keyboard").tap() }
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10))
         look("08-keyboard")
 

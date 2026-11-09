@@ -166,7 +166,6 @@ public final class TerminalHub {
             focusGained: { [weak self] in self?.surfaceTookFocus($0) },
             slotMayHaveChanged: { [weak self] in self?.replan($0.machine) },
             pasteUploader: pasteUploader,
-            warnsOnMultilinePaste: { [preferences] in preferences.warnsOnMultilinePaste },
             copy: { [weak self] in self?.copyToClipboard($0) }
         )
     }

@@ -816,13 +816,14 @@ this view's own size changes.
   fence stands there. The surface is told that bracketed paste is on, after every chunk of output, since the server never passes `?2004` through and so nothing it sends can turn
   it off. So any paste inside libghostty, a drop, the text system's `insertText` outside a key press (Services, dictation), a third-party keyboard's text with line ends, or a path
   added in a later version, arrives framed as `ESC[200~ ... ESC[201~` (libghostty writes those as three writes, with the escapes in the text already spaces). The fence takes the
-  frame out and hands the text to the app's paste, which asks if it could run and sends it sanitized; a key press never encodes as `ESC[200~`, so keys pass untouched. On top of
+  frame out and hands the text to the app's paste, which sends it sanitized; a key press never encodes as `ESC[200~`, so keys pass untouched. On top of
   that, the known ways in are cut off where they start: `keybind = clear`, `paste(_:)` overridden on both platforms, the iOS edit menu's item replaced, the drag handlers
   overridden on a Mac (`draggingEntered`, `draggingUpdated`, `performDragOperation`), and libghostty's `UIDropInteraction` replaced on iOS (`TerminalDropTarget`). A drop is a
-  paste: text through the same question and seam, files and images uploaded and their remote paths pasted, as a pasted file is. A file dropped on iOS is copied out of the drop
+  paste: text through the same seam, files and images uploaded and their remote paths pasted, as a pasted file is. A file dropped on iOS is copied out of the drop
   into a `LocalStaging.drop` directory, which the upload removes when it is done. The accessory bar's own paste key is left out, since it cannot be redirected.
 - **Touch:** libghostty's scroll recognizers are refused in `gestureRecognizerShouldBegin`, since they move a local scrollback that does not exist. A pan with a selection up stays theirs. Selecting
-  a pane takes the keyboard only with a hardware keyboard attached: a software keyboard takes half the screen and resizes the pane, so that waits for a tap.
+  a pane takes the keyboard only with a hardware keyboard attached: a software keyboard takes half the screen and resizes the pane, so that waits for a person to ask, from the
+  input box. A tap brings none, see "The input box (iOS)".
 
 #### Scrollback
 
@@ -956,7 +957,7 @@ What a paste holds decides the path, in `Clipboard.content`: file URLs first (co
 
 Then one space, so that what is typed next is a new word.
 
-**Pasted text that could run asks first.** M3 did not decide this. The server strips the brackets for a program without `?2004`, and this client cannot see which, so each line could run. **A line end anywhere counts, the last one too**: one line ending in a line end is Return to such a program (the classic copied `curl ... | sh` with a hidden newline). It used not to count. A setting turns the question off. The paste itself stays exactly one `terminal.input`. `pasteText` itself is the seam and does not ask.
+**Pasted text goes at once, with no question** (removed 2026-11-09 at the owner's request, with its setting). Until then text with a line end anywhere asked first, as the server strips the brackets for a program without `?2004` and this client cannot see which, so each line could run there. A paste is the person's own act, and the question stood in its way. The paste stays exactly one `terminal.input`, through `pasteText`, the seam.
 
 **What a paste says.** A paste into a pane that is not live is refused at once, with a notice, and uploads nothing: its path could not be pasted. A newer file paste replaces an older one still uploading, and only the newest one's progress and outcome show (a token per paste). An upload is bounded by progress as a transfer is (`ProgressBound`, `TransferLimits.stallTimeout`), and a `.part` of ours older than a day, as quitting during a paste leaves, is swept with the rest.
 
@@ -972,18 +973,25 @@ corrected by hand first, with the system's own cursor, selection and editing.
 - **Where.** `TerminalComposeBar`, under the pane on a phone (`PaneScreen`) and under the tab on an iPad (`WorkspaceDetailView`), for
   the selected pane, naming it when the tab has several. `FeatureWorkspace` places it through `PaneSurfaceBuilder`'s `composer`, as it
   places the surface. None on a Mac. Every pane has it, so that the terminal's size does not change as an agent starts or exits.
-- **Two ways in.** A tap on the box is the box; a tap on the terminal, or the box's ⌨, gives the keyboard to the terminal as
-  before, for keys and shortcuts. While the terminal has a software keyboard the box stands aside (`surfaceHasKeyboard`, from the
-  surface's first responder), and the ✎ on the terminal's bar brings it back. With a hardware keyboard it stays, and ⇧⌘E goes from
-  either to the other.
+- **Two ways in.** A tap on the box is the box; the box's ⌨ gives the keyboard to the terminal, for keys and shortcuts. While the
+  terminal has a software keyboard the box stands aside (`surfaceHasKeyboard`, from the surface's first responder), and the ✎ on
+  the terminal's bar brings it back. With a hardware keyboard it stays, and ⇧⌘E goes from either to the other.
+- **A tap on the terminal brings no keyboard** (the owner's request, 2026-11-09: it came up on every tap, now that the box is where
+  most text is written). Its click still reaches the program. It puts away a keyboard that is up, the terminal's or the box's, as a
+  tap on a conversation does, and asks for its pane (`onSelect`), which the surface's focus did before. libghostty's own tap calls
+  `toggleSoftwareKeyboard()` after the click, which the surface overrides for this. With a hardware keyboard nothing pops up, and
+  the tap goes on as libghostty's toggle: it gives the terminal the keys, or puts the bar away. `HardwareKeyboard.isAttached` is the
+  one place both the surface and the box ask. XCUITest's simulator has a hardware keyboard, so `testT9TapBringsNoKeyboard` launches
+  a Debug build with `NYA_TEST_NO_HARDWARE_KEYBOARD` to reach the software keyboard's path through real taps, and looks at the
+  terminal's bar, which is up exactly while the terminal has the keyboard.
 - **What Send sends** (`TerminalCompose`). Trimmed and sanitized as a paste is. One line of up to 800 characters with no tab goes as
   keys, so that Claude Code takes a leading `/`, `!` or `@` as typed; anything else is one bracketed paste through `pasteText`'s
   command. Return is its own `terminal.input`, `composeReturnDelay` (200 ms) later: Codex takes a Return within 120 ms of a burst of
   typing for a line break, and Blink and Omnara wait 100 and 250 ms. Not yet measured against Claude Code and Codex in herdr.
   Collie found that a long send through herdr's `pane.send_text`, which is not bracketed, lost most of its text in Claude Code;
   this client's paste is bracketed already.
-- **No question.** Pressing Send is the yes, so the warning before a paste of several lines does not apply. A pane that is not live,
-  or text over one message, keeps the draft and says why where a paste would (`attachmentActivity`).
+- **No question.** A pane that is not live, or text over one message, keeps the draft and says why where a paste would
+  (`attachmentActivity`).
 - **Send, held,** offers the text without Return. ⌘↩ sends with Return. After a send a phone's keyboard goes, so the terminal has its
   room back; with a hardware keyboard the box keeps it.
 - **Drafts** are the session's (`TerminalPaneSession.draft`), one per pane, kept while the session is.
@@ -1143,7 +1151,7 @@ As run (`TransferStallE2ETests`, a real `sshd`, bound 6 s): `sftp-server` stoppe
 
 **A Local Start Server lost its server about one time in 30.** `close` sent TERM to the process group when output had ended but the process had not been reported gone yet: a kernel closes descriptors first. The group held the server just started. `reconnectAfterAServerRestart`, `aPaneAcrossAServerCrash` and `aPaneAcrossACleanServerRestart` each failed by this now and then, with the machine in `serverNotRunning`. A stream that saw the end of its output now gives the process 1 s first. Link-level loop: 1 lost of 30 before, 0 of 60 after.
 
-**The keyboard coming back after the background.** It was not going away by itself: a surface keeps first responder, and the keyboard returned in under 0.3 s and stayed, 2 rounds of 2. A tap in that moment asks for a keyboard not yet seen, and the tap's toggle put it away, so it showed and went. `KeyboardReturn` makes a tap in the first 2 s after coming back leave the keyboard as it is. The click still reaches the terminal.
+**The keyboard coming back after the background.** It was not going away by itself: a surface keeps first responder, and the keyboard returned in under 0.3 s and stayed, 2 rounds of 2. A tap in that moment, on a keyboard not yet seen, put it away with the tap's toggle, so it showed and went. `KeyboardReturn` makes a tap in the first 2 s after coming back leave the keyboard as it is. The click still reaches the terminal.
 
 **A rotation test that failed 3 of 3 was the simulator.** Device orientation changed and no window rotated, Safari's neither, until `simctl shutdown` and boot of that device, after which the app rotated on every screen. The app's orientations were the same as M4's. Nothing in the app changed for it. `requireLandscape` in the tests now says so, and `testP4Landscape`, which had walked in portrait on that simulator and passed, now checks it is on its side.
 

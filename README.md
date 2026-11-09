@@ -28,7 +28,8 @@ list on iOS). On an iPhone a workspace opens straight at its terminal: the title
 files, splits and closing. See "Decisions from the UI restructure" in `docs/ARCHITECTURE.md`.
 
 On iOS an input box sits under the terminal: what is written or dictated there is edited first and sent with Return by the arrow
-button, or without it from the button's menu. A tap on the terminal still types into it directly. See "The input box (iOS)" in
+button, or without it from the button's menu. The box's keyboard button types into the terminal directly; a tap on the terminal
+brings no keyboard. See "The input box (iOS)" in
 `docs/ARCHITECTURE.md`.
 
 Clicks reach programs in a terminal on herdr 0.9.2 and later. On an older server, or one that was started before herdr was updated,

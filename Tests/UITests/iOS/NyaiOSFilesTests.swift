@@ -295,7 +295,8 @@ extension NyaiOSUITests {
         while Date() < deadline, !(element("terminal.text.\(pane)").value as? String ?? "").contains("%") {
             Thread.sleep(forTimeInterval: 0.3)
         }
-        element("pane.surface.\(pane)").tap()
+        // A tap on the terminal brings no keyboard: the input box's ⌨ does, with the bar above it.
+        element("compose.keyboard").tap()
         let bar = app.buttons["terminal.bar.paste"].firstMatch
         XCTAssertTrue(bar.waitForExistence(timeout: 15), "no paste button in the accessory bar")
         shoot("terminal-paste-bar")

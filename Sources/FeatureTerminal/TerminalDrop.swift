@@ -3,10 +3,10 @@ import Foundation
 import Transfers
 import UniformTypeIdentifiers
 
-// A drop onto a terminal is a paste, and goes the same way: text through `TerminalPasteRouter`, so one bracketed paste after asking
-// if it could run, and files or images to the machine first, then their remote paths. libghostty's own drop types the text
-// unbracketed with every line run, and gives paths on this device, which mean nothing on a remote machine. Its handlers are
-// overridden on a Mac and its interaction replaced on iOS, in `GhosttySurface.swift`, and `TerminalPasteFence` stands behind both.
+// A drop onto a terminal is a paste, and goes the same way: text through `TerminalPasteRouter`, so one bracketed paste, and files or
+// images to the machine first, then their remote paths. libghostty's own drop types the text unbracketed with every line run, and
+// gives paths on this device, which mean nothing on a remote machine. Its handlers are overridden on a Mac and its interaction
+// replaced on iOS, in `GhosttySurface.swift`, and `TerminalPasteFence` stands behind both.
 
 #if canImport(UIKit)
 import os

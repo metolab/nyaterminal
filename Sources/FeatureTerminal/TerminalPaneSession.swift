@@ -20,8 +20,6 @@ public final class TerminalPaneSession {
     public private(set) var scroll: PaneScroll?
     /// The last time a keystroke could not be queued, for saying so.
     public internal(set) var droppedInput = false
-    /// A paste of several lines, waiting for a person to say yes.
-    public internal(set) var pendingPaste: PendingPaste?
     /// Files or an image on their way to the machine, or why they did not make it.
     public internal(set) var attachmentActivity: PasteAttachmentActivity?
     /// What is written in the input box for this pane and not sent yet. One per pane, so that going to another keeps it.
@@ -64,7 +62,6 @@ public final class TerminalPaneSession {
     @ObservationIgnored var attachmentTask: Task<Void, Never>?
     @ObservationIgnored var attachmentToken: UUID?
     var pasteUploader: (any PasteUploading)? { dependencies.pasteUploader }
-    var dependenciesWantPasteWarnings: Bool { dependencies.warnsOnMultilinePaste() }
 
     struct Dependencies {
         let access: @Sendable (MachineID) async throws -> TerminalAccess
@@ -76,7 +73,6 @@ public final class TerminalPaneSession {
         /// A stream ended, or stopped being wanted: a slot may be free.
         let slotMayHaveChanged: @MainActor (TerminalPaneKey) -> Void
         var pasteUploader: (any PasteUploading)?
-        var warnsOnMultilinePaste: @MainActor () -> Bool = { false }
         /// Where a program's OSC 52 copy goes: the system's pasteboard.
         var copy: @MainActor (String) -> Void = { Clipboard.copy($0) }
     }
@@ -357,6 +353,7 @@ private extension TerminalPaneSession {
             self?.surfaceHasKeyboard = true
             dependencies.focusGained(key)
         }
+        events.onSelect = { dependencies.focusGained(key) }
         events.onBlur = { [weak self] in self?.surfaceHasKeyboard = false }
         events.onCompose = { [weak self] in self?.composeRequests += 1 }
         events.onFontSize = { dependencies.fontSizeChanged($0) }

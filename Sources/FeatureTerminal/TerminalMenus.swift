@@ -71,10 +71,6 @@ public struct TerminalSettingsSection: View {
                 Text(verbatim: L10n.text("settings.optionKey.none")).tag(OptionKeyPolicy.none)
             }
             .accessibilityIdentifier("settings.optionKey")
-            Toggle(isOn: $preferences.warnsOnMultilinePaste) {
-                Text(verbatim: L10n.text("settings.warnMultilinePaste"))
-            }
-            .accessibilityIdentifier("settings.warnMultilinePaste")
             Toggle(isOn: $preferences.copiesOnSelect) {
                 Text(verbatim: L10n.text("settings.copyOnSelect"))
             }

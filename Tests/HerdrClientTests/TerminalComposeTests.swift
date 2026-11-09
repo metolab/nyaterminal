@@ -104,8 +104,6 @@ import TerminalBackend
         try await eventually("the paste and its Return") {
             await inputs(stream).suffix(2) == ["\u{1b}[200~第一行\r第二行\u{1b}[201~", "\r"]
         }
-        // No question first: Send is the person's yes.
-        #expect(session.pendingPaste == nil)
         await rig.hub.stop()
     }
 
