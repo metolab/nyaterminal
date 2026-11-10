@@ -44,6 +44,7 @@ private struct PaneOne: View {
             defer: false
         )
         window.isReleasedWhenClosed = false
+        window.animationBehavior = .none  // see LabPane: off screen, it would hold a global queue thread for good
         window.contentView = hosting
         window.orderFrontRegardless()
         hosting.layoutSubtreeIfNeeded()

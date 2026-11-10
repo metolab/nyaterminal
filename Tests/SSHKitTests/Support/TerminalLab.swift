@@ -155,6 +155,10 @@ final class LabPane {
             styleMask: [.borderless], backing: .buffered, defer: false
         )
         window.isReleasedWhenClosed = false
+        // An off-screen window's own animation in or out never ends: AppKit keeps a global queue thread waiting on it for good,
+        // and at the process's 70 (kern.wq_max_constrained_threads) nothing sent to a global queue runs, a dial included. It is
+        // why check.sh hung on November 7 and 10, with every end-to-end test waiting.
+        window.animationBehavior = .none
         window.contentView = host
         window.orderFrontRegardless()
     }
