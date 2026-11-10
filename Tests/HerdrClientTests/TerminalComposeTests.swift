@@ -66,6 +66,14 @@ import TerminalBackend
         #expect(TerminalComposeKey.left.bytes == Data("\u{1b}[D".utf8))
         #expect(TerminalComposeKey.enter.bytes == Data([0x0D]))
     }
+
+    /// Left with a draft in it, the box is one line: the first with anything on it, and how many more.
+    @Test func aDraftAtRestIsItsFirstLineAndACount() {
+        #expect(TerminalCompose.collapsed("把这个函数改成异步的，\n顺便补上错误处理，\n然后跑一下测试") == ("把这个函数改成异步的，", 2))
+        #expect(TerminalCompose.collapsed("\n\n  fix the test  \n\n") == ("fix the test", 0))
+        #expect(TerminalCompose.collapsed("one long line that wraps on a phone") == ("one long line that wraps on a phone", 0))
+        #expect(TerminalCompose.collapsed(" \n ") == ("", 0))
+    }
 }
 
 /// The input box against a pane's stream: what goes out, in which messages, and what the draft does.

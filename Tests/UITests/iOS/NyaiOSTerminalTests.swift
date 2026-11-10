@@ -258,6 +258,75 @@ extension NyaiOSUITests {
         XCTAssertFalse(bar.waitForExistence(timeout: 2), "a second tap brought the keyboard back")
     }
 
+    /// The keyboard and the input box push the terminal up rather than resize it (the owner's request, 2026-11-10). With the box's
+    /// keys and a few lines in it, its grid is the one it had at rest, the server's tty says the same, and the surface keeps its
+    /// height with its bottom at its room's, its last rows just above the box. XCUITest's simulator shows no software keyboard, so
+    /// what takes the room here is the box's row of keys and its lines; a phone's own keyboard is in docs/DEFERRED.md.
+    func testT10KeyboardKeepsTheTerminalsSize() throws {
+        let pane = openTerminal(workspace: "t10", extra: ["NYA_TEST_NO_HARDWARE_KEYBOARD": "1"])
+        require("compose.field", timeout: 10)
+        let rest = settled(pane)
+        XCTAssertEqual(rest.top, 0, "at rest the surface fills its room: \(rest)")
+        XCTAssertEqual(rest.height, rest.room)
+
+        let field = element("compose.field")
+        field.tap()
+        require("compose.key.escape", timeout: 5)
+        field.typeText("echo t10-one\necho t10-two\necho t10-three\nstty size")
+        let held = settled(pane)
+        XCTAssertEqual(held.grid, rest.grid, "the box's keys and lines resized the terminal")
+        XCTAssertEqual(held.height, rest.height, "the surface shrank: \(held)")
+        XCTAssertLessThan(held.room, rest.room, "nothing took room from the terminal: \(held)")
+        XCTAssertEqual(held.top + held.height, held.room, "its last rows are not just above the box: \(held)")
+        if !isPad {
+            let room = element("pane.surface.\(pane)").frame
+            XCTAssertEqual(room.maxY, element("compose.bar").frame.minY, accuracy: 1, "the terminal's room ends at the box")
+        }
+
+        // Left with the lines in it, the box is one line again, and the terminal is as it was at rest; back in it, held again.
+        element("pane.surface.\(pane)").tap()
+        waitGone("compose.key.escape", timeout: 5)
+        let left = settled(pane)
+        XCTAssertEqual(left.grid, rest.grid, "a draft left in the box resized the terminal")
+        XCTAssertEqual(left.room, rest.room, "the box did not go back to one line: \(left)")
+        XCTAssertEqual(left.top, 0)
+        shootOnce("terminal-compose-draft-at-rest")
+        field.tap()
+        require("compose.key.escape", timeout: 5)
+        XCTAssertTrue((field.value as? String ?? "").contains("echo t10-three"), "the draft was lost")
+        XCTAssertEqual(settled(pane).grid, rest.grid, "going back into the draft resized the terminal")
+
+        element("compose.send").tap()
+        let size = rest.grid.split(separator: "x")
+        waitForScreen(pane, "the server's size, unchanged") { $0.contains("\(size[1]) \(size[0])") }
+        XCTAssertEqual(settled(pane).grid, rest.grid)
+
+        // The simulator's bar alone is shorter than the box that stands aside for it, so the terminal has more room here and fills
+        // it, as a held one does. A phone's keyboard is taller than the box, and is held: docs/DEFERRED.md.
+        element("compose.keyboard").tap()
+        require("terminal.bar.paste", timeout: 5)
+        let typing = settled(pane)
+        XCTAssertEqual(typing.top + typing.height, typing.room, "its last rows are not just above the bar: \(typing)")
+        element("pane.surface.\(pane)").tap()
+        waitGone("terminal.bar.paste", timeout: 5)
+        let back = settled(pane)
+        XCTAssertEqual(back.grid, rest.grid)
+        XCTAssertEqual(back.top, 0, "the surface did not take its room back: \(back)")
+    }
+
+    /// The grid and the surface's place once a resize would have come through, past its debounce and the label's polling.
+    private func settled(_ pane: String) -> (grid: String, top: Int, height: Int, room: Int) {
+        Thread.sleep(forTimeInterval: 1.2)
+        let info = terminalInfo(pane)
+        let grid = info.components(separatedBy: "grid=").last?.components(separatedBy: " ").first ?? ""
+        let place = (info.components(separatedBy: "place=").last ?? "").split(separator: ",").compactMap { Int($0) }
+        guard place.count == 3 else {
+            XCTFail("no place in \(info)")
+            return (grid, 0, 0, 0)
+        }
+        return (grid, place[0], place[1], place[2])
+    }
+
     /// A phone's pane screen going straight to another pane, as from a notification or ⌘K: the same screen, another pane. The first
     /// pane's surface stayed, with the keyboard, under the second one's header, and typing went to the first.
     func testT7PaneToPaneShowsTheOtherSurface() throws {

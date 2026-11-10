@@ -33,6 +33,15 @@ enum TerminalCompose {
         return [try TerminalPaste.command(for: clean)]
     }
 
+    /// What the box shows of a draft while it is not being written in: its first line with anything on it, and how many more
+    /// there are. The box is one line then, whatever the draft, so that the terminal above it keeps its size.
+    static func collapsed(_ draft: String) -> (first: String, more: Int) {
+        let lines = draft.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        return (lines.first ?? "", max(0, lines.count - 1))
+    }
+
     /// One line, no tab (Tab would complete in a shell), and short. Takes sanitized text.
     static func isTypedAsKeys(_ clean: String) -> Bool {
         clean.count <= typedLimit && !clean.unicodeScalars.contains { $0 == "\n" || $0 == "\r" || $0 == "\t" }

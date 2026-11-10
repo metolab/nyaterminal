@@ -128,6 +128,12 @@ shell. By hand, on a device:
 6. **A tap on the terminal** on a phone with no keyboard attached: no keyboard comes up, a click still reaches a program that
    tracks the mouse, and a keyboard that is up, the box's or the terminal's, goes. With a hardware keyboard on an iPad a tap still
    gives the terminal the keys.
+7. **The keyboard pushes the terminal up, and does not resize it** (2026-11-10). `testT10KeyboardKeepsTheTerminalsSize` has the
+   box's row of keys and the terminal's bar take the room, as the simulator shows no software keyboard. On a phone with none
+   attached, with Claude Code or Codex running: tap the box, type a few lines, switch to the terminal with ⌨ and back, send, and
+   tap the terminal. The agent never redraws for a new size, its input line stays in sight just above the box or the bar, and
+   the terminal takes its room back once the keyboard is all the way down. Also the emoji and Pinyin keyboards, which are
+   taller, the box pulled up, and an iPad's docked and floating keyboards.
 
 ## 3. Real macOS screenshots
 

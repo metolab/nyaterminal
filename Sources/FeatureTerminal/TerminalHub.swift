@@ -22,6 +22,9 @@ public final class TerminalHub {
     @ObservationIgnored public var copyToClipboard: @MainActor (String) -> Void = { Clipboard.copy($0) }
 
     public let preferences: TerminalPreferences
+    /// Keeps the terminals' size while someone writes on iOS: a keyboard or the input box pushes a terminal up rather than resizing
+    /// it. See "The input box" in docs/ARCHITECTURE.md.
+    @ObservationIgnored public let heightHold = HeightHold { TerminalHub.holdsHeight }
     /// How pasted files and images reach a machine. Without one, they are not offered.
     @ObservationIgnored public var pasteUploader: (any PasteUploading)?
 
@@ -164,6 +167,7 @@ public final class TerminalHub {
             openURL: { [weak self] in self?.openURL($0) },
             fontSizeChanged: { [weak self] in self?.setFontSize($0) },
             focusGained: { [weak self] in self?.surfaceTookFocus($0) },
+            heightHold: heightHold,
             slotMayHaveChanged: { [weak self] in self?.replan($0.machine) },
             pasteUploader: pasteUploader,
             copy: { [weak self] in self?.copyToClipboard($0) }

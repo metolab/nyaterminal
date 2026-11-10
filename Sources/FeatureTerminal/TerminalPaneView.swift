@@ -18,7 +18,7 @@ public struct TerminalPaneView: View {
     public var body: some View {
         let session = hub.session(for: context.key)
         ZStack(alignment: .top) {
-            PlatformViewHost(view: session.surfaceView(named: context.pane.id.rawValue))
+            PlatformViewHost(view: session.surfaceView(named: context.pane.id.rawValue), hold: hub.heightHold)
                 .accessibilityIdentifier("terminal.surface.\(context.pane.id.rawValue)")
             TerminalStatusOverlay(session: session) { hub.reattach(context.key) }
             TerminalAttachmentOverlay(session: session)
@@ -221,6 +221,7 @@ struct TerminalDebugText: View {
     let pane: PaneID
     #if DEBUG
     @State private var text = ""
+    @State private var place = ""
     #endif
 
     var body: some View {
@@ -230,11 +231,12 @@ struct TerminalDebugText: View {
             .allowsHitTesting(false)
             .accessibilityElement()
             .accessibilityIdentifier("terminal.text.\(pane.rawValue)")
-            .accessibilityLabel(Text(verbatim: statusLine))
+            .accessibilityLabel(Text(verbatim: "\(statusLine) \(place)"))
             .accessibilityValue(Text(verbatim: text))
             .task {
                 while !Task.isCancelled {
                     text = session.viewportText() ?? ""
+                    place = surfacePlace
                     try? await Task.sleep(for: .milliseconds(300))
                 }
             }
@@ -247,6 +249,15 @@ struct TerminalDebugText: View {
     private var statusLine: String {
         let grid = session.currentGrid.map { "\($0.columns)x\($0.rows)" } ?? "none"
         return "\(session.status) grid=\(grid) scroll=\(session.scroll?.offsetFromBottom ?? 0)"
+    }
+
+    /// Where the surface sits in its container, top and height, and the container's height: a held one is taller than its room,
+    /// with its bottom at the room's, which is what a person sees of it.
+    private var surfacePlace: String {
+        guard session.hasRenderer else { return "" }
+        let view = session.ensureRenderer().platformView
+        let room = view.superview?.bounds.height ?? 0
+        return "place=\(Int(view.frame.minY.rounded())),\(Int(view.frame.height.rounded())),\(Int(room.rounded()))"
     }
     #endif
 }

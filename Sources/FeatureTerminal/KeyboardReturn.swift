@@ -22,6 +22,18 @@ struct KeyboardReturn {
     }
 }
 
+extension TerminalHub {
+    /// Whether terminals keep their size while someone writes, on iOS with no hardware keyboard: one has no software keyboard to
+    /// make room for, and its bar stays up for as long as a terminal has the keys, which would never give a held one its room back.
+    @MainActor static var holdsHeight: Bool {
+        #if canImport(UIKit)
+        !HardwareKeyboard.isAttached
+        #else
+        false
+        #endif
+    }
+}
+
 #if canImport(UIKit)
 import GameController
 import UIKit

@@ -27,7 +27,7 @@ public final class TerminalPaneSession {
     /// Counts the times a person asked for the input box from the surface, for the box to take the keyboard.
     public internal(set) var composeRequests = 0
     /// Whether the surface has the keyboard, so that keys go straight to the terminal.
-    public internal(set) var surfaceHasKeyboard = false
+    public internal(set) var surfaceHasKeyboard = false { didSet { keysMoved(from: oldValue) } }
 
     @ObservationIgnored private let dependencies: Dependencies
     @ObservationIgnored let router = TerminalInputRouter()
@@ -70,6 +70,8 @@ public final class TerminalPaneSession {
         let openURL: @MainActor (URL) -> Void
         let fontSizeChanged: @MainActor (Float) -> Void
         let focusGained: @MainActor (TerminalPaneKey) -> Void
+        /// Told while the surface has the keys, as the input box tells it while it has them.
+        let heightHold: HeightHold
         /// A stream ended, or stopped being wanted: a slot may be free.
         let slotMayHaveChanged: @MainActor (TerminalPaneKey) -> Void
         var pasteUploader: (any PasteUploading)?
@@ -326,6 +328,12 @@ extension TerminalPaneSession {
     public func focusForTyping() -> Bool { renderer?.focusForTyping() ?? false }
 
     var returnDelay: Duration { dependencies.limits.composeReturnDelay }
+
+    /// The hold is told while the surface has the keys, as the input box tells it while it has them.
+    func keysMoved(from old: Bool) {
+        guard surfaceHasKeyboard != old else { return }
+        if surfaceHasKeyboard { dependencies.heightHold.began(key) } else { dependencies.heightHold.ended(key) }
+    }
 }
 
 // MARK: What the surface reports

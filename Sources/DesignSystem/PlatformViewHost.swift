@@ -16,9 +16,12 @@ import UIKit
 /// goes to the newest one left.
 public struct PlatformViewHost {
     private let view: NyaPlatformView
+    private let hold: HeightHold?
 
-    public init(view: NyaPlatformView) {
+    /// - Parameter hold: keeps the view's height while someone writes, on iOS. See `HeightHold`.
+    public init(view: NyaPlatformView, hold: HeightHold? = nil) {
         self.view = view
+        self.hold = hold
     }
 
     @MainActor
@@ -76,7 +79,10 @@ public struct PlatformViewHost {
         #if os(macOS)
         view.autoresizingMask = [.width, .height]
         #else
-        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        // A held view is placed by its container, and only there: resized on the way, it would shrink before being held.
+        let isHeld = (container as? HostContainerView)?.hold != nil
+        view.autoresizingMask = isHeld ? [] : [.flexibleWidth, .flexibleHeight]
+        if isHeld { container.setNeedsLayout() }
         #endif
         container.addSubview(view)
         guard hadKeyboard else { return }
@@ -154,7 +160,7 @@ extension PlatformViewHost: NSViewRepresentable {
 #else
 extension PlatformViewHost: UIViewRepresentable {
     public func makeUIView(context: Context) -> UIView {
-        let container = UIView()
+        let container = HostContainerView(hold: hold)
         adopt(by: container)
         return container
     }
@@ -165,6 +171,29 @@ extension PlatformViewHost: UIViewRepresentable {
 
     public static func dismantleUIView(_ container: UIView, coordinator: ()) {
         release(from: container)
+    }
+}
+
+/// The container on iOS. Given a hold, it places its view itself, as `SteadyHeight` says, and cuts off what is held past its top.
+final class HostContainerView: UIView {
+    let hold: HeightHold?
+    private var steady = SteadyHeight()
+
+    init(hold: HeightHold?) {
+        self.hold = hold
+        super.init(frame: .zero)
+        hold?.watch(self)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard let hold, let view = HostContainers.hosted(by: self), view.superview === self else { return }
+        let frame = steady.frame(in: bounds, holding: hold.isOn)
+        if view.frame != frame { view.frame = frame }
+        clipsToBounds = frame != bounds
     }
 }
 #endif

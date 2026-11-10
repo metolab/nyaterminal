@@ -822,7 +822,7 @@ this view's own size changes.
   paste: text through the same seam, files and images uploaded and their remote paths pasted, as a pasted file is. A file dropped on iOS is copied out of the drop
   into a `LocalStaging.drop` directory, which the upload removes when it is done. The accessory bar's own paste key is left out, since it cannot be redirected.
 - **Touch:** libghostty's scroll recognizers are refused in `gestureRecognizerShouldBegin`, since they move a local scrollback that does not exist. A pan with a selection up stays theirs. Selecting
-  a pane takes the keyboard only with a hardware keyboard attached: a software keyboard takes half the screen and resizes the pane, so that waits for a person to ask, from the
+  a pane takes the keyboard only with a hardware keyboard attached: a software keyboard takes half the screen and pushes the pane up, so that waits for a person to ask, from the
   input box. A tap brings none, see "The input box (iOS)".
 
 #### Scrollback
@@ -984,6 +984,20 @@ corrected by hand first, with the system's own cursor, selection and editing.
   one place both the surface and the box ask. XCUITest's simulator has a hardware keyboard, so `testT9TapBringsNoKeyboard` launches
   a Debug build with `NYA_TEST_NO_HARDWARE_KEYBOARD` to reach the software keyboard's path through real taps, and looks at the
   terminal's bar, which is up exactly while the terminal has the keyboard.
+- **The keyboard pushes the terminal up, and does not resize it** (the owner's request, 2026-11-10). While a software keyboard is
+  up, or the box or the surface has the keys, a terminal keeps the size it had at rest. What takes its room (the keyboard, the
+  box's row of keys, lines written in the box, the box pulled up, the terminal's bar) pushes it up instead: its bottom stays at its
+  room's, so its last rows are in sight just above, and its top rows go out of sight. The tty is not resized, so a program does not
+  redraw for it, and what is seen is the same as a resized terminal would show of its bottom. `HeightHold` (`DesignSystem`, one in
+  the hub) says when; `PlatformViewHost`'s container on iOS places the surface, as `SteadyHeight` says: off, it fills its room and
+  that size is kept; held, a room shorter at the same width gets the kept height at its bottom, clipped; another width, as on a
+  turned screen, or as much room or more, is filled. The box tells the hold before it takes the keys, so that its row of keys is
+  never laid out first and kept as the size; the surface tells it through `surfaceHasKeyboard`. The keyboard holds from
+  `keyboardWillShow` to `keyboardDidHide`, so a terminal is given its room back once the keyboard is all the way down. With a
+  hardware keyboard nothing is held: its bar stays up while a terminal
+  has the keys, and a held terminal would never get its room back. A prompt at the top of a cleared screen is out of sight while
+  held. `testT10KeyboardKeepsTheTerminalsSize` looks at the grid, the server's `stty size`, and where the surface sits (`place=`
+  in the Debug label).
 - **What Send sends** (`TerminalCompose`). Trimmed and sanitized as a paste is. One line of up to 800 characters with no tab goes as
   keys, so that Claude Code takes a leading `/`, `!` or `@` as typed; anything else is one bracketed paste through `pasteText`'s
   command. Return is its own `terminal.input`, `composeReturnDelay` (200 ms) later: Codex takes a Return within 120 ms of a burst of
@@ -1001,7 +1015,12 @@ corrected by hand first, with the system's own cursor, selection and editing.
 - **The row of keys** under the box while it has the keyboard (esc, ⇧⇥, ⌃C, arrows, Return) goes straight to the terminal, as
   rootshell's does, for answering an agent's menu or interrupting it without leaving the box. Cursor keys are normal-mode, as
   libghostty's own bar sends them.
-- **Pulled up**, the box takes the room above it for a long text, and pulled down it is six lines again.
+- **Pulled up**, the box takes the room above it for a long text, and pulled down it is six lines again. Left, it is put down.
+- **At rest the box is one line** (the owner's request, 2026-11-10), whatever is in it: the draft's first line with anything on it,
+  cut off at the end, and how many more (`TerminalCompose.collapsed`). So the terminal's size at rest never depends on the
+  draft, and leaving the box with lines in it resizes nothing. Before, it stayed as tall as its draft, up to six lines, and the
+  terminal shrank by as much once the keyboard was down, and grew back after the send. The line is only a picture over the text
+  view: a tap goes through to the text view, which takes the keys itself, so that the hold is told before the box grows.
 
 ### `FeatureAlerts` (removed)
 

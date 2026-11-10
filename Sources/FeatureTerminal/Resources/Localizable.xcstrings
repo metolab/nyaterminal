@@ -69,6 +69,23 @@
         }
       }
     },
+    "compose.collapsed.more %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ more"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "还有 %@ 行"
+          }
+        }
+      }
+    },
     "compose.expand" : {
       "extractionState" : "manual",
       "localizations" : {
