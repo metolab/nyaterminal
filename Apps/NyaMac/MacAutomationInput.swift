@@ -165,19 +165,24 @@ extension MacAutomationSurface {
               let view = Self.surfaceHost(in: root, suffix: suffix) else {
             throw AutomationClickFailure(suffix: suffix)
         }
+        guard Self.makeKey(window) else { throw AutomationNotKey() }
         // The view's coordinates start at the bottom. A row is about 17 points high.
         let point = view.convert(CGPoint(x: 30, y: view.bounds.height - 10), to: nil)
-        let flags: NSEvent.ModifierFlags = [.command]
-        let steps: [(NSEvent.EventType, (NSEvent) -> Void)] = [
-            (.mouseMoved, view.mouseMoved(with:)), (.leftMouseDown, view.mouseDown(with:)),
-            (.leftMouseUp, view.mouseUp(with:))
-        ]
-        for (type, send) in steps {
+        for type in [NSEvent.EventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
             guard let event = NSEvent.mouseEvent(
-                with: type, location: point, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+                with: type, location: point, modifierFlags: [.command], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1,
+                pressure: type == .leftMouseUp ? 0 : 1
             ) else { continue }
-            send(event)
+            // A move reaches a view through its tracking area, from the real pointer, which a made event does not go through. The
+            // press and release go through the window, as a person's do.
+            if type == .mouseMoved {
+                view.mouseMoved(with: event)
+            } else if MacAutomationBackground.isOn {
+                MacAutomationBackground.send(event, in: window)
+            } else {
+                window.sendEvent(event)
+            }
         }
     }
 

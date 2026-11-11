@@ -67,6 +67,7 @@ public struct FileBrowserView: View {
             ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity).accessibilityIdentifier("files.loading")
         } else {
             VStack(spacing: 0) {
+                if let miss = model.revealMiss { missNotice(miss) }
                 if model.isTruncated {
                     InlineNotice(severity: .warning, title: L10n.text("files.truncated"))
                         .padding(Spacing.small)
@@ -90,8 +91,42 @@ public struct FileBrowserView: View {
         }
     }
 
-    /// A table on a Mac, as the Finder's list view. A list on iOS, as the Files app's, where a tap opens and a swipe acts.
-    @ViewBuilder private var rows: some View {
+    /// A followed path that is not there, and what was looked for, which says where a relative one was taken from.
+    private func missNotice(_ miss: FileRevealMiss) -> some View {
+        let (asked, lookedFor) = (SafeName.display(miss.asked), SafeName.display(miss.lookedFor))
+        return InlineNotice(
+            severity: .warning, title: L10n.text("files.reveal.missing \(asked)"),
+            message: L10n.text("files.reveal.nearest \(lookedFor)")
+        ) {
+            Button(L10n.text("files.ok")) { model.revealMiss = nil }
+                .controlSize(.small)
+                .accessibilityIdentifier("files.reveal.dismiss")
+        }
+        .padding(Spacing.small)
+        .accessibilityIdentifier("files.reveal.missing")
+    }
+
+    /// A table on a Mac, as the Finder's list view. A list on iOS, as the Files app's, where a tap opens and a swipe acts. A row a
+    /// followed path selected is brought into view, once the rows that hold it are laid out.
+    private var rows: some View {
+        ScrollViewReader { proxy in
+            rowsByPlatform
+                .onAppear { scroll(to: model.scrollTarget, proxy) }
+                .onChange(of: model.scrollTarget) { _, target in scroll(to: target, proxy) }
+        }
+    }
+
+    /// After this update, when the rows are there, and once.
+    private func scroll(to target: FileScrollTarget?, _ proxy: ScrollViewProxy) {
+        guard let target else { return }
+        Task { @MainActor in
+            // Up and down only: a table wider than the panel would otherwise be moved to its middle, past the names.
+            proxy.scrollTo(target.rowID, anchor: .leading)
+            if model.scrollTarget == target { model.scrollTarget = nil }
+        }
+    }
+
+    @ViewBuilder private var rowsByPlatform: some View {
         if PlatformTraits.isMac {
             FileTable(model: model, download: beginDownload)
         } else {

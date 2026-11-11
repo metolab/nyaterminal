@@ -337,9 +337,47 @@ import Testing
     @Test func aLinkIsFoundByColumnWithWideCharactersCountedAsTwo() {
         let row = "看这里 https://example.com/x 结束"
         // 3 wide characters and a space are 7 columns.
-        #expect(TerminalLinks.link(inRow: row, atColumn: 8)?.host == "example.com")
+        #expect(TerminalLinks.link(inRow: row, atColumn: 8) == .web(URL(string: "https://example.com/x")!))
         #expect(TerminalLinks.link(inRow: row, atColumn: 1) == nil)
         #expect(TerminalLinks.link(inRow: row, atColumn: 60) == nil)
+    }
+
+    @Test func pathsAreLinksToFilesWithTheirLine() {
+        func path(_ text: String) -> TerminalPathLink? {
+            if case .path(let link) = TerminalLinks.classify(text) { return link }
+            return nil
+        }
+        #expect(path("Sources/Foo.swift:42") == TerminalPathLink(path: "Sources/Foo.swift", line: 42))
+        #expect(path("/home/me/a.swift:42:7") == TerminalPathLink(path: "/home/me/a.swift", line: 42))
+        #expect(path("./a/b.ts:3-9") == TerminalPathLink(path: "./a/b.ts", line: 3))
+        #expect(path("../x/y.md#L12-L20") == TerminalPathLink(path: "../x/y.md", line: 12))
+        #expect(path("~/notes/todo.txt.") == TerminalPathLink(path: "~/notes/todo.txt"), "a sentence's full stop")
+        #expect(path(".github/workflows/ci.yml") == TerminalPathLink(path: ".github/workflows/ci.yml"))
+        #expect(path("/srv/My Files/a.txt") == TerminalPathLink(path: "/srv/My Files/a.txt"), "libghostty keeps spaces")
+        for refused in ["$HOME/x", "~other/x", "notes.txt", "a.swift:12", "//net/share", "", "x-evil://a/b"] {
+            #expect(TerminalLinks.classify(refused) == nil, "\(refused)")
+        }
+    }
+
+    @Test func aFileLinkIsAPathOnThePanesMachineWhateverItsHost() {
+        #expect(TerminalLinks.classify("file:///home/me/a%20b.swift") == .path(TerminalPathLink(path: "/home/me/a b.swift")))
+        #expect(TerminalLinks.classify("file://build-box/srv/x.c#L9") == .path(TerminalPathLink(path: "/srv/x.c", line: 9)))
+        #expect(TerminalLinks.classify("file:/etc/hosts") == .path(TerminalPathLink(path: "/etc/hosts")))
+        #expect(TerminalLinks.classify("file://host") == nil)
+        #expect(TerminalLinks.classify("file:relative/x") == nil)
+        #expect(TerminalLinks.classify("https://example.com") == .web(URL(string: "https://example.com")!))
+    }
+
+    @Test func aFingerOnAPathFindsThePathNotASite() {
+        let row = "⏺ Read(scripts/check.sh) and see github.com"
+        // ⏺ is one column here, as the grid has it.
+        #expect(TerminalLinks.link(inRow: row, atColumn: 9) == .path(TerminalPathLink(path: "scripts/check.sh")))
+        #expect(TerminalLinks.link(inRow: row, atColumn: 2) == nil, "Read( is no link")
+        if case .web(let url) = TerminalLinks.link(inRow: row, atColumn: 38) {
+            #expect(url.host == "github.com")
+        } else {
+            Issue.record("an address with no scheme is still the system's to find")
+        }
     }
 
     @Test func everyStateThatNeedsWordsHasThemAndOnlyTheRightOnesOfferAButton() {

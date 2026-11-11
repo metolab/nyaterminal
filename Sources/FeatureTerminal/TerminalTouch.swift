@@ -220,12 +220,12 @@ final class TerminalTouchScroller: NSObject, UIGestureRecognizerDelegate {
     }
 }
 
-/// libghostty's long-press menus, with its paste going through the seam (its own pastes unbracketed text) and Open Link first
-/// when there is a link under the finger.
+/// libghostty's long-press menus, with its paste going through the seam (its own pastes unbracketed text), and Open Link or Show
+/// in Files first when there is a link or a path under the finger.
 @MainActor
 enum TerminalTouchMenu {
     static func items(
-        _ items: [UIMenuElement], link: URL?, events: TerminalRendererEvents, paste: @escaping () -> Void
+        _ items: [UIMenuElement], link: TerminalLink?, events: TerminalRendererEvents, paste: @escaping () -> Void
     ) -> [UIMenuElement] {
         var routed = items.map { element -> UIMenuElement in
             guard let action = element as? UIAction, action.identifier.rawValue == "terminal.paste" else {
@@ -233,8 +233,12 @@ enum TerminalTouchMenu {
             }
             return UIAction(title: action.title, image: action.image, identifier: action.identifier) { _ in paste() }
         }
-        if let link {
-            routed.insert(UIAction(title: L10n.text("menu.openLink")) { _ in events.onOpenURL(link) }, at: 0)
+        switch link {
+        case .web(let url):
+            routed.insert(UIAction(title: L10n.text("menu.openLink")) { _ in events.onOpenURL(url) }, at: 0)
+        case .path(let path):
+            routed.insert(UIAction(title: L10n.text("menu.showInFiles")) { _ in events.onOpenPath(path) }, at: 0)
+        case nil: break
         }
         return routed
     }

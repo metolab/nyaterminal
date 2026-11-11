@@ -16,6 +16,8 @@ import Transfers
 public final class TerminalHub {
     /// A hidden link to the app's way of opening things, set by whoever hosts the views.
     @ObservationIgnored public var openURL: @MainActor (URL) -> Void = { _ in }
+    /// Where a path followed in a pane goes: that machine's Files, set by whoever has them.
+    @ObservationIgnored public var openPath: @MainActor (TerminalPathRequest) -> Void = { _ in }
     /// A surface took the keyboard because a person clicked on it. Their selection should follow.
     @ObservationIgnored public var focusGained: @MainActor (TerminalPaneKey) -> Void = { _ in }
     /// Where a program's OSC 52 copy goes. Tests catch it here instead of on the pasteboard.
@@ -165,6 +167,7 @@ public final class TerminalHub {
             makeRenderer: { [renderers] in renderers.makeRenderer(events: $0) },
             limits: limits,
             openURL: { [weak self] in self?.openURL($0) },
+            openPath: { [weak self] in self?.openPath($0) },
             fontSizeChanged: { [weak self] in self?.setFontSize($0) },
             focusGained: { [weak self] in self?.surfaceTookFocus($0) },
             heightHold: heightHold,

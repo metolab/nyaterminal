@@ -121,7 +121,9 @@ struct FilePreviewSheet: View {
                 .nyaDetailTitle()
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button(L10n.text("files.done")) { dismiss() }.accessibilityIdentifier("files.preview.done")
+                        Button(L10n.text("files.done")) { dismiss() }
+                            .accessibilityIdentifier("files.preview.done")
+                            .nyaRecordsFrame("files.preview.done")
                     }
                     ToolbarItem(placement: .primaryAction) { menu }
                 }
@@ -136,7 +138,7 @@ struct FilePreviewSheet: View {
         case .loading:
             ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
         case .text(let text, let isCut):
-            CodePreview(text: text, fileName: model.row.name, isCut: isCut, wraps: wraps)
+            CodePreview(text: text, fileName: model.row.name, isCut: isCut, wraps: wraps, line: model.line)
         case .image(let image):
             ZoomableImage(image: image).background(Palette.insetSurface)
         case .tooLarge:

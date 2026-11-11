@@ -41,6 +41,8 @@ public struct TerminalRendererEvents: Sendable {
     /// Files or an image were pasted, not text. They go to the machine first, see `TerminalPasteRouter`.
     public var onPasteAttachments: @MainActor @Sendable ([PasteAttachment]) -> Void = { _ in }
     public var onOpenURL: @MainActor @Sendable (URL) -> Void = { _ in }
+    /// A path on the pane's machine was followed, to be shown in Files rather than opened.
+    public var onOpenPath: @MainActor @Sendable (TerminalPathLink) -> Void = { _ in }
     /// The surface took keyboard focus, as when a person clicked on it.
     public var onFocus: @MainActor @Sendable () -> Void = {}
     /// A person asked for the pane without the keyboard: a tap on iOS, which brings none.

@@ -27,6 +27,10 @@ menu (⌘N) or the plus in Settings on a Mac, and in Settings → Machines on iO
 list on iOS). On an iPhone a workspace opens straight at its terminal: the title's menu picks the tab and pane, and the "…" menu holds
 files, splits and closing. See "Decisions from the UI restructure" in `docs/ARCHITECTURE.md`.
 
+A path in a terminal, such as one Claude Code prints, opens in Files on that pane's machine: ⌘-click it on a Mac, or long-press it on
+iOS for Show in Files. A file is selected in its folder and previewed at the line the path gave. One that is not there shows the
+nearest folder that is, and says so. See "A path is a link to Files" in `docs/ARCHITECTURE.md`.
+
 On iOS an input box sits under the terminal: what is written or dictated there is edited first and sent with Return by the arrow
 button, or without it from the button's menu. The box's keyboard button types into the terminal directly; a tap on the terminal
 brings no keyboard. The keyboard pushes the terminal up rather than resizing it. See "The input box (iOS)" in

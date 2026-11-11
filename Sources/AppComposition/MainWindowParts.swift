@@ -116,7 +116,8 @@ struct FilesPanel: View {
         FileBrowserView(
             hub: graph.files, machine: machine,
             machineName: graph.workspace.fleet.machine(machine)?.name ?? L10n.text("files.unknownMachine"),
-            startPath: request?.path ?? paneDirectory
+            // A followed path's place is the browser's own, which neither the request nor the pane's directory may move.
+            startPath: request?.isFollowed == true ? nil : request?.path ?? paneDirectory
         )
         .id(machine)
         .onChange(of: request) { _, new in

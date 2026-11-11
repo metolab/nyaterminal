@@ -26,12 +26,15 @@ public final class FilePreviewModel: Identifiable {
 
     public nonisolated let id = UUID()
     public let row: FileRow
+    /// The line to open text at, from a path followed in a terminal.
+    public let line: Int?
     public private(set) var content: Content = .loading
     @ObservationIgnored private let provider: any FileSystemProviding
     @ObservationIgnored private let machine: MachineID
 
-    init(row: FileRow, provider: any FileSystemProviding, machine: MachineID) {
+    init(row: FileRow, provider: any FileSystemProviding, machine: MachineID, line: Int?) {
         self.row = row
+        self.line = line
         self.provider = provider
         self.machine = machine
     }

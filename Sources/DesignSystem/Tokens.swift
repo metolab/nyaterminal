@@ -52,6 +52,8 @@ public enum CodePalette {
     public static let attribute = Color.adaptive(light: RGB(0.51, 0.27, 0.11), dark: RGB(0.75, 0.52, 0.33))
     /// Line numbers, quieter than the text.
     public static let gutter = Color.secondary.opacity(0.7)
+    /// Behind the line a link pointed at.
+    public static let markedLine = Color.accentColor.opacity(0.16)
 }
 
 /// A color's sRGB components, from 0 to 1.

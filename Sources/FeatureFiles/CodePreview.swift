@@ -3,11 +3,13 @@ import SwiftUI
 
 /// Text as code: a line number beside each line and the language's colours, by the file's name. Long lines wrap on a phone, where
 /// scrolling sideways through every line is no way to read, and run on to the side on a wider screen; the preview's menu changes it.
+/// A line asked for, from a path followed in a terminal, is marked and scrolled to the middle.
 struct CodePreview: View {
     let text: String
     let fileName: String
     let isCut: Bool
     let wraps: Bool
+    let line: Int?
     @State private var lines: [SyntaxHighlighter.Line]?
     /// Where lines run on to the side, how wide the widest is, so that every row is that wide. A lazy stack in a scroll view that goes
     /// both ways has no width of its own, and rows of their own widths slid about as it laid them out.
@@ -36,20 +38,33 @@ struct CodePreview: View {
 
     private func content(_ lines: [SyntaxHighlighter.Line]) -> some View {
         let digits = String(lines.count).count
-        return ScrollView(wraps ? .vertical : [.vertical, .horizontal]) {
-            LazyVStack(alignment: .leading, spacing: 1) {
-                if isCut {
-                    InlineNotice(severity: .info, title: L10n.text("files.preview.cut"))
-                        .padding(.bottom, Spacing.medium)
-                }
-                ForEach(lines.indices, id: \.self) { index in
-                    CodeLine(number: index + 1, digits: digits, segments: lines[index], wraps: wraps)
-                        .frame(width: wraps ? nil : rowWidth, alignment: .leading)
+        // Past the end of text that was cut, the last line there is.
+        let marked = line.map { min(max($0, 1), lines.count) - 1 }
+        return ScrollViewReader { proxy in
+            // Rows at least as wide as what can be seen, so that the marked one is marked across it.
+            GeometryReader { geometry in
+                let width = max(rowWidth, geometry.size.width - Spacing.large)
+                ScrollView(wraps ? .vertical : [.vertical, .horizontal]) {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        if isCut {
+                            InlineNotice(severity: .info, title: L10n.text("files.preview.cut"))
+                                .padding(.bottom, Spacing.medium)
+                        }
+                        ForEach(lines.indices, id: \.self) { index in
+                            CodeLine(number: index + 1, digits: digits, segments: lines[index], wraps: wraps)
+                                .frame(width: wraps ? nil : width, alignment: .leading)
+                                .background(index == marked ? CodePalette.markedLine : .clear)
+                        }
+                    }
+                    .padding(.vertical, Spacing.medium)
+                    .padding(.trailing, Spacing.large)
+                    .background(alignment: .topLeading) { if !wraps { widest(lines, digits: digits) } }
                 }
             }
-            .padding(.vertical, Spacing.medium)
-            .padding(.trailing, Spacing.large)
-            .background(alignment: .topLeading) { if !wraps { widest(lines, digits: digits) } }
+            .onAppear {
+                guard let marked else { return }
+                Task { @MainActor in proxy.scrollTo(marked, anchor: .leading) }
+            }
         }
         // Rows measured for one way are not laid out again for the other.
         .id(wraps)

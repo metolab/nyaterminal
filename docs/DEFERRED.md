@@ -97,7 +97,9 @@ The `terminal` scenario sends real key and mouse events through `NSApp.sendEvent
 2. **A real input method.** The scenario calls the view's `setMarkedText` and `insertText` as an input method would. By hand: pick Pinyin, type `nihao`, see the marked text at the cursor, choose 你好, and check that only that was sent. Then escape from a composition.
 3. **Right Option.** The left one was sent as a real event. By hand: right Option-e then e types `é`, left Option-b moves back a word in a shell. Then each setting in Settings.
 4. **Dragging the window's real edge** for the size of a live resize. `setContentSize` was used.
-5. **Hover on a link, and a plain URL.** An OSC 8 link ⌘-clicked was run, and one to `file:` refused, with events sent to the view. By hand: move a real mouse over a plain URL with ⌘ held, see it underlined, click it.
+5. **Hover on a link, and a plain URL.** An OSC 8 link ⌘-clicked was run through the window, and a `file:` one and a path written out
+   opened in Files, never the system. By hand: move a real mouse over a plain URL and over a path Claude Code printed, with ⌘ held, see
+   each underlined, click it. In a narrow window, a long path that wrapped is a link only up to the wrap.
 6. **Selection by dragging.** The press and release were sent, not a drag. Also Shift-drag in `vim` with `:set mouse=a`.
 7. **Copy on select** (Settings, Terminal, 2026-11-05), for the same reason as 1: libghostty writes the general pasteboard
    itself. By hand: with it off, drag over text and ⌘V elsewhere: what was copied before. Turn it on, with a terminal open: drag
@@ -107,7 +109,8 @@ The `terminal` scenario sends real key and mouse events through `NSApp.sendEvent
 ### Terminals on iOS (M3)
 
 1. **A real device**, and a software keyboard with a real input method. The simulator's `typeText` commits whole strings.
-2. **Long-press Open Link** was not pressed. **An OSC 8 link whose text is not a URL cannot be opened on iOS at all**, since nothing hovers and the long-press looks at text only. Later: send libghostty a ⌘-click at that cell from the menu.
+2. **Long-press Open Link and Show in Files** were not pressed. On an iPhone, Show in Files presents the files sheet and then, for text,
+   the preview sheet over it as soon as the folder is listed; that order of presentations has not been seen on a device or a simulator. **An OSC 8 link whose text is not a URL cannot be opened on iOS at all**, since nothing hovers and the long-press looks at text only. Later: send libghostty a ⌘-click at that cell from the menu.
 3. **A pinch** for the font size.
 4. **A real background with the network cut**: pressing Home was tested. Leave it long enough for iOS to suspend the app, then come back.
 

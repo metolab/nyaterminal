@@ -850,8 +850,23 @@ answers OSC 10, 11, 4 and `?996n` from it while that viewer is in front. `COLORF
 
 #### Links
 
-Terminal output is untrusted, so only `http`, `https`, `mailto`, `ftp` and `ssh` can be opened, whether from an OSC 8 link or found in the text. On a Mac, hover and ⌘-click are libghostty's. On iOS nothing hovers: the long-press menu offers
+Terminal output is untrusted, so only `http`, `https`, `mailto`, `ftp` and `ssh` can be opened by the system, whether from an OSC 8 link or found in the text. On a Mac, hover and ⌘-click are libghostty's. On iOS nothing hovers: the long-press menu offers
 Open Link when the row under the finger has a URL there, counted in cells so wide characters do not throw it off. An OSC 8 link whose text is not a URL cannot be opened on iOS, see `docs/DEFERRED.md`.
+
+**A path is a link to Files** (2026-11-11). libghostty's own pattern for links (in `libghostty.a`) matches paths as well as addresses:
+`/abs`, `~/x`, `./x`, `../x` and `dir/name.ext`, with a `:12` after them. An agent such as Claude Code also wraps paths in OSC 8 `file://`
+links, which herdr passes through. Both reach `terminalDidRequestOpenURL`, and `TerminalLinks.classify` says which is which: a
+`file:` address is its path whatever host it names, since the program printed it on its own machine, and a line comes from `:12`,
+`:12:5`, `:12-20` or `#L12`. A path never goes to the system. It goes to `TerminalHub.openPath` with the pane's machine and the
+directory its program is in (`foreground_cwd`, else `cwd`), and `FileBrowserModel.reveal` shows it, which is only a listing and a
+preview and so runs nothing. A relative path is from that directory, or from home when the server has not said; `.` and `..` are taken
+out by name. A file is selected in its folder and brought into view, and text or an image is previewed at once, text at its line,
+marked. What only Quick Look shows is selected and not fetched. A path that is not there shows the nearest folder above it that is, with
+a notice of what was looked for, in full, until the browser goes elsewhere. On iOS the long-press menu has Show in Files for a path
+under the finger: the run of characters libghostty's pattern allows around the cell, before the system's detector, so that
+`scripts/check.sh` is a path and not a site. Limits: a path herdr wrapped onto a second row is a link only up to the wrap, since its
+frames address each row and libghostty never learns a row was wrapped. Text with no scheme and a slash, such as `github.com/x`, is
+taken as a path, and so shows a notice, as on a Mac it was nothing before. `$VAR/x` and `~user/x` are not followed.
 
 ### Measured
 
@@ -1366,7 +1381,9 @@ host, else the main window's machine, and open Settings, where the answer shows.
 
 **Files** is `FilesPanelState` in the main `SelectionStore`: open or not, and the latest ask to start somewhere (`FilesRequest`). It shows
 the selected machine's files, so it has no machine of its own, and is not shown where no machine is selected, such as when nothing is. A link or a pane's Files Here
-starts it at a path; otherwise it follows the selected pane's directory as the server reports it (`foreground_cwd`, else `cwd`). The
+starts it at a path; otherwise it follows the selected pane's directory as the server reports it (`foreground_cwd`, else `cwd`). A path
+followed in a terminal sends the browser itself (`FilesRequest.isFollowed`), and `start(at:)` does nothing while that is on its way: the
+⌘-click that followed it in another pane selected that pane too, and its directory came next. The
 browser has its own one-line header instead of a navigation stack and toolbar, so that as a column it adds nothing to the window's
 toolbar. On an iPhone it is a sheet, because a column beside a terminal does not fit a phone, and a push would take the terminal off
 screen when the point of the panel is having both. That sheet is the window root's own, not `.inspector`'s compact form: an inspector

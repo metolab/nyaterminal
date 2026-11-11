@@ -817,6 +817,40 @@
         }
       }
     },
+    "files.reveal.missing %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Couldn't find %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "找不到 %@"
+          }
+        }
+      }
+    },
+    "files.reveal.nearest %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Looked for %@. This is the nearest folder that exists."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "查找的是 %@，这里是离它最近的、存在的文件夹。"
+          }
+        }
+      }
+    },
     "files.selected %@" : {
       "extractionState" : "manual",
       "localizations" : {

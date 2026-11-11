@@ -24,7 +24,7 @@ public protocol AutomationSurface {
     /// A click in the middle of the pane's surface, found by the pane's id.
     func click(viewIdentifiedBy suffix: String) throws
     func setWindowSize(width: Double, height: Double)
-    /// ⌘-click near the top left of the pane's surface, on its first row.
+    /// ⌘-click near the top left of the pane's surface, on its first row, through the window.
     func commandClickFirstRow(viewIdentifiedBy suffix: String) throws
     /// Mouse events through `NSWindow.sendEvent`, as AppKit delivers a person's: hit testing and every gesture recognizer
     /// on the way. Calling a view's `mouseDown` directly skips both, which is how a tap gesture over the surface once

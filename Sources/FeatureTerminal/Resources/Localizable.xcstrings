@@ -477,6 +477,23 @@
         }
       }
     },
+    "menu.showInFiles" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show in Files"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在文件中显示"
+          }
+        }
+      }
+    },
     "menu.terminal" : {
       "extractionState" : "manual",
       "localizations" : {

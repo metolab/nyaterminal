@@ -2,15 +2,19 @@ import Domain
 import Foundation
 import Observation
 
-/// A place a machine's files were asked to start at: a link, or a pane's Files Here. Each ask is new, even to the same place.
+/// A place a machine's files were asked to start at: a link, a pane's Files Here, or a path followed in a terminal. Each ask is new,
+/// even to the same place.
 public struct FilesRequest: Hashable, Sendable {
     public let machine: MachineID
     public let path: String?
+    /// The browser was sent somewhere by itself, as to a path followed in a terminal, and stays where that took it.
+    public let isFollowed: Bool
     public let id = UUID()
 
-    public init(machine: MachineID, path: String?) {
+    public init(machine: MachineID, path: String?, isFollowed: Bool = false) {
         self.machine = machine
         self.path = path
+        self.isFollowed = isFollowed
     }
 }
 
@@ -65,6 +69,13 @@ public final class SelectionStore {
         default:
             self.route = route
         }
+    }
+
+    /// The panel for a machine whose browser was sent somewhere by itself: a path followed in one of its terminals.
+    public func showFollowedFiles(on machine: MachineID) {
+        filesPanel.request = FilesRequest(machine: machine, path: nil, isFollowed: true)
+        filesPanel.isOpen = true
+        if route?.liveMachine != machine { route = .machine(machine) }
     }
 
     /// Follows a link the app trusts, which goes at once whatever it does. Returns false, and changes nothing, if it is not understood.

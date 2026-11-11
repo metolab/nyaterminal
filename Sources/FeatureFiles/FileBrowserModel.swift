@@ -4,34 +4,6 @@ import HostLink
 import Observation
 import Transfers
 
-/// What the files feature needs. Tests hand it a fake file system. The last two are Debug-only ways past a system picker.
-public struct FilesDependencies: Sendable {
-    public let fileSystems: any FileSystemProviding
-    public let transfers: TransferCenter
-    /// Where a download goes when nobody chooses: on iOS, the app's documents. A Mac always asks, so `nil` there. Nothing makes it
-    /// until a download goes there.
-    public let downloads: URL?
-    public let directoryLimit: Int
-    public let testUploadFile: URL?
-    public let testDownloadDirectory: URL?
-    /// Where Quick Look's copies go while shown. Private to the app, and emptied as each preview closes.
-    public let quickLookCache: URL
-
-    public init(
-        fileSystems: any FileSystemProviding, transfers: TransferCenter, downloads: URL?, directoryLimit: Int = 100_000,
-        testUploadFile: URL? = nil, testDownloadDirectory: URL? = nil,
-        quickLookCache: URL = FileManager.default.temporaryDirectory.appendingPathComponent("nyaterminal-quicklook")
-    ) {
-        self.quickLookCache = quickLookCache
-        self.fileSystems = fileSystems
-        self.transfers = transfers
-        self.downloads = downloads
-        self.directoryLimit = directoryLimit
-        self.testUploadFile = testUploadFile
-        self.testDownloadDirectory = testDownloadDirectory
-    }
-}
-
 /// One machine's browser: where it is, what is there, and what was asked of it. Nothing here blocks the main actor: listing is on the
 /// connection, and sorting is on another thread.
 @MainActor
@@ -62,6 +34,10 @@ public final class FileBrowserModel {
     public var actionFailure: FileBrowserFailure?
     public var preview: FilePreviewModel?
     public var conflictPolicy: ConflictPolicy = .ask
+    /// A followed path that was not there, said above the nearest folder that is until the browser goes elsewhere.
+    public var revealMiss: FileRevealMiss?
+    /// The row a followed path selected, to be brought into view. The view clears it once it has.
+    public var scrollTarget: FileScrollTarget?
     /// Space on a file: the system's Quick Look, fetched first.
     public let quickLook: FileQuickLook
 
@@ -69,6 +45,8 @@ public final class FileBrowserModel {
     @ObservationIgnored private var entries: [RemoteDirectoryEntry] = []
     @ObservationIgnored private var loadToken = UUID()
     @ObservationIgnored private var loadTask: Task<Void, Never>?
+    /// The load a followed path is under, until it has shown where it went.
+    @ObservationIgnored private var revealToken: UUID?
 
     public init(machine: MachineID, dependencies: FilesDependencies) {
         self.machine = machine
@@ -90,14 +68,16 @@ public final class FileBrowserModel {
 
     public func permissionsText(_ row: FileRow) -> String { FileListing.permissionsText(row.permissions) }
 
-    private func fileSystem() async throws -> any RemoteFileSystem {
+    func fileSystem() async throws -> any RemoteFileSystem {
         try await dependencies.fileSystems.fileSystem(for: machine)
     }
 
     // MARK: Going places
 
-    /// Starts from where it was asked to, or stays where it is, or goes home.
+    /// Starts from where it was asked to, or stays where it is, or goes home. Not while a followed path is on its way: a click
+    /// that followed one in another pane also selected that pane, and its directory would come right after.
     public func start(at requested: String?) {
+        if let revealToken, revealToken == loadToken { return }
         if let requested, requested != path?.value {
             load(RemotePath(requested))
         } else if path == nil, !isLoading {
@@ -209,6 +189,7 @@ public final class FileBrowserModel {
         let token = UUID()
         loadToken = token
         loadTask?.cancel()
+        revealMiss = nil
         return token
     }
 
@@ -245,85 +226,46 @@ public final class FileBrowserModel {
 
     public var selectedRows: [FileRow] { rows.filter { selection.contains($0.id) } }
 
-    // MARK: Changing things
+    // MARK: A path followed in a terminal
 
-    public func beginNewFolder() {
-        nameEntry = FileNameEntry(purpose: .newFolder, text: "")
-    }
-
-    public func beginRename(_ row: FileRow) {
-        nameEntry = FileNameEntry(purpose: .rename(row), text: row.name)
-    }
-
-    public func commit(_ entry: FileNameEntry) async {
-        nameEntry = nil
-        guard FileListing.nameIssue(entry.text) == nil, let path else { return }
-        await act(on: path.value) { fileSystem in
-            switch entry.purpose {
-            case .newFolder:
-                try await fileSystem.makeDirectory(path.appending(entry.text), permissions: 0o755)
-            case .rename(let row):
-                guard entry.text != row.name else { return }
-                try await fileSystem.rename(row.path, to: path.appending(entry.text), overwrite: false)
+    /// Goes to a path a program wrote: to its folder with it selected, and text or an image open at once, at its line for text.
+    /// A path that is not there goes to the nearest folder that is, and says so. Only ever a listing and a preview, which run
+    /// nothing, so the terminal's untrusted output can ask for it.
+    public func reveal(_ target: FileReveal) {
+        let token = beginLoad()
+        revealToken = token
+        isLoading = true
+        failure = nil
+        selection = []
+        let limit = dependencies.directoryLimit
+        loadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let fileSystem = try await self.fileSystem()
+                let home: RemotePath
+                if let known = self.home { home = known } else { home = try await fileSystem.home() }
+                guard token == self.loadToken else { return }
+                self.home = home
+                let wanted = target.resolved(home: home)
+                let found = try await Self.nearest(wanted, on: fileSystem)
+                let directory = found.attributes.type == .directory ? found.path : found.path.parent
+                let listing = try await fileSystem.list(directory, limit: limit)
+                guard token == self.loadToken else { return }
+                await self.show(listing, at: directory, token: token)
+                guard token == self.loadToken else { return }
+                self.revealToken = nil
+                self.finishReveal(target, wanted: wanted, found: found)
+            } catch {
+                guard token == self.loadToken, !Task.isCancelled else { return }
+                self.revealToken = nil
+                self.isLoading = false
+                self.failure = FileBrowserFailure(error, path: target.path)
             }
         }
     }
 
-    public func requestDelete(_ rows: [FileRow]) {
-        guard !rows.isEmpty else { return }
-        pendingDelete = PendingFileDelete(rows: rows)
-    }
-
-    /// The dialog passes its value, since dismissing it clears `pendingDelete` first.
-    public func confirmDelete(_ target: PendingFileDelete) async {
-        pendingDelete = nil
-        await act(on: target.rows.first?.path.value ?? "") { fileSystem in
-            for row in target.rows { try await RemoteTree.remove(row.path, on: fileSystem) }
-        }
-    }
-
-    private func act(on path: String, _ body: @Sendable (any RemoteFileSystem) async throws -> Void) async {
-        do {
-            let fileSystem = try await fileSystem()
-            try await body(fileSystem)
-        } catch {
-            actionFailure = FileBrowserFailure(error, path: path)
-        }
-        reload()
-    }
-
-    // MARK: Transfers
-
-    public func upload(_ urls: [URL]) async {
-        guard let path else { return }
-        for url in urls {
-            await dependencies.transfers.enqueue(
-                .upload(local: url, toDirectory: path, policy: conflictPolicy), on: machine
-            )
-        }
-    }
-
-    /// To where this app keeps downloads, which exists from the first time it is needed, and not before.
-    public func downloadToAppFolder(_ rows: [FileRow], _ directory: URL) async {
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        } catch {
-            actionFailure = FileBrowserFailure(error, path: directory.path)
-            return
-        }
-        await download(rows, to: directory)
-    }
-
-    public func download(_ rows: [FileRow], to directory: URL) async {
-        for row in rows {
-            await dependencies.transfers.enqueue(
-                .download(remote: row.path, toDirectory: directory, policy: conflictPolicy), on: machine
-            )
-        }
-    }
-
     public func beginPreview(_ row: FileRow) {
-        preview = FilePreviewModel(row: row, provider: dependencies.fileSystems, machine: machine)
+        preview = FilePreviewModel(row: row, provider: dependencies.fileSystems, machine: machine, line: nil)
     }
 }
 

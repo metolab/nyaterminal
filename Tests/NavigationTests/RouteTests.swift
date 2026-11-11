@@ -50,6 +50,19 @@ import Testing
         store.show(.files(other, path: nil))
         #expect(store.route == .machine(other))
         #expect(store.filesPanel.request?.machine == other)
+        #expect(store.filesPanel.request?.isFollowed == false)
+    }
+
+    /// A path followed in a terminal: the browser went there itself, so the panel opens on it and keeps the window where it is.
+    @Test func aFollowedPathOpensThePanelWithNoPlaceOfItsOwn() {
+        let store = SelectionStore()
+        let machine = MachineID()
+        store.route = .workspace(machine, WorkspaceID("w1"))
+        store.showFollowedFiles(on: machine)
+        #expect(store.route == .workspace(machine, WorkspaceID("w1")))
+        #expect(store.filesPanel.isOpen)
+        #expect(store.filesPanel.request?.isFollowed == true)
+        #expect(store.filesPanel.request?.path == nil)
     }
 
     /// Hosts and keys are in Settings, which has a selection of its own. The main window stays where it was.

@@ -30,7 +30,7 @@ extension AutomationRun {
         try await reattachAfterServerStop(first, on: host.id)
     }
 
-    private func screen(_ pane: PaneID, on machine: MachineID) -> String {
+    func screen(_ pane: PaneID, on machine: MachineID) -> String {
         let text = graph.terminals.existingSession(for: TerminalPaneKey(machine: machine, pane: pane))?.viewportText()
         return (text ?? "").components(separatedBy: "\n")
             .map { line in
@@ -147,8 +147,8 @@ extension AutomationRun {
         try await settle()
     }
 
-    /// An OSC 8 link, ⌘-clicked, reaches the app's way of opening things, which here only remembers it. A link to a scheme
-    /// that is not on the list does not.
+    /// An OSC 8 link, ⌘-clicked, reaches the app's way of opening things, which here only remembers it. A path does not: it
+    /// goes to Files, see `fileLinks`.
     private func links(_ ref: TerminalRef) async throws {
         var opened: [URL] = []
         let realOpen = graph.terminals.openURL
@@ -165,11 +165,8 @@ extension AutomationRun {
         try surface.commandClickFirstRow(viewIdentifiedBy: ref.key.pane.rawValue)
         try await wait("the link to open") { opened.count == 1 }
         try require(opened.first?.absoluteString == "https://example.com/nya", "a ⌘-click opens an OSC 8 link")
-        show("file:///etc/hosts")
-        try await settle(.seconds(1))
-        try surface.commandClickFirstRow(viewIdentifiedBy: ref.key.pane.rawValue)
-        try await settle(.seconds(1))
-        try require(opened.count == 1, "a file link is not opened")
+        try await fileLinks(ref)
+        try require(opened.count == 1, "no path went to the system")
     }
 
     private func scrollback(_ ref: TerminalRef) async throws {

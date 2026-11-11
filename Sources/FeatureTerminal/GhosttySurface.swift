@@ -154,7 +154,11 @@ final class GhosttyRenderer: TerminalRendering, TerminalSurfaceOpenURLDelegate, 
     }
 
     func terminalDidRequestOpenURL(_ url: String, kind: TerminalOpenURLKind) {
-        if let openable = TerminalLinks.openable(url) { events.onOpenURL(openable) }
+        switch TerminalLinks.classify(url) {
+        case .web(let openable): events.onOpenURL(openable)
+        case .path(let path): events.onOpenPath(path)
+        case nil: break
+        }
     }
 
     /// The first report is a new surface settling at its size. After that, unless the app itself moved it, it was a pinch.
@@ -250,7 +254,7 @@ final class TerminalSurfaceView: TerminalView {
         }
     }
 
-    private func linkUnder(_ point: CGPoint) -> URL? {
+    private func linkUnder(_ point: CGPoint) -> TerminalLink? {
         guard let cell = viewportCell(at: point) else { return nil }
         guard case .inMemory(let session) = configuration.backend else { return nil }
         return TerminalLinks.link(inScreen: session.readViewportText(), row: cell.row, column: cell.column)

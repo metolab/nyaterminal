@@ -19,6 +19,7 @@ struct FileTable: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(Text(verbatim: row.displayName))
                 .accessibilityIdentifier("files.row.\(row.displayName)")
+                .nyaRecordsFrame("files.row.\(row.displayName)")
             }
             .width(min: 120, ideal: 220)
             .customizationID("name")

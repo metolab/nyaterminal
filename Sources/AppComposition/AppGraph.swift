@@ -113,9 +113,16 @@ public final class AppGraph {
 
     /// What one model tells another, once all of them exist.
     private func wireModels() {
-        let (workspace, fleet, selection) = (workspace, fleet, selection)
+        let (workspace, fleet, selection, files) = (workspace, fleet, selection, files)
         // A surface that took the keyboard from a click: the selection in the workspace follows it.
         terminals.focusGained = { [workspace] key in workspace.selectPane(key.pane, on: key.machine) }
+        // A path followed in a terminal: that machine's browser finds it, and the panel shows the browser.
+        terminals.openPath = { [files] request in
+            files.browser(for: request.machine).reveal(
+                FileReveal(path: request.link.path, directory: request.directory, line: request.link.line)
+            )
+            selection.showFollowedFiles(on: request.machine)
+        }
         // A key accepted in the connection test is the answer a machine in `attention` was waiting for.
         hosts.onConnectionTestPassed = { id in Task { await fleet.retry(id) } }
         // A machine added from the main window is where that window goes next.

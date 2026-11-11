@@ -68,6 +68,8 @@ public final class TerminalPaneSession {
         let makeRenderer: @MainActor (TerminalRendererEvents) -> any TerminalRendering
         let limits: TerminalLimits
         let openURL: @MainActor (URL) -> Void
+        /// A path followed in the pane, for Files on its machine.
+        let openPath: @MainActor (TerminalPathRequest) -> Void
         let fontSizeChanged: @MainActor (Float) -> Void
         let focusGained: @MainActor (TerminalPaneKey) -> Void
         /// Told while the surface has the keys, as the input box tells it while it has them.
@@ -357,6 +359,11 @@ private extension TerminalPaneSession {
         let dependencies = dependencies
         let key = key
         events.onOpenURL = { dependencies.openURL($0) }
+        // A relative path is from where the program is, which is the foreground process's directory when herdr knows it.
+        events.onOpenPath = { [weak self] link in
+            let directory = self?.pane.flatMap { $0.foregroundCWD ?? $0.cwd }
+            dependencies.openPath(TerminalPathRequest(machine: key.machine, link: link, directory: directory))
+        }
         events.onFocus = { [weak self] in
             self?.surfaceHasKeyboard = true
             dependencies.focusGained(key)
