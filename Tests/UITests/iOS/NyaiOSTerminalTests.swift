@@ -155,17 +155,16 @@ extension NyaiOSUITests {
         focusSurface(pane)
         typeInto(pane, "clear; echo before-takeover\n")
         waitForScreen(pane, "the marker") { $0.contains("before-takeover") }
-        // Another client, in the fixture. Its standard input is empty, so it takes over and leaves again.
+        // Another client, in the fixture. Its standard input is empty, so it takes over and leaves again. Over herdr's endpoint, the
+        // default on every server the app supports, this pane is a viewer of its tab, which nothing takes over: it stays live and
+        // takes keys. Losing a control stream to a takeover is in `TerminalE2EScenario.takeover`.
         let info = try fixtureHerdr(["pane", "get", pane])
         let terminal = try XCTUnwrap(info.components(separatedBy: "\"terminal_id\":\"").last?.components(separatedBy: "\"").first)
         try fixtureHerdr(["terminal", "session", "control", terminal, "--takeover"])
-        require("terminal.status.takenOver", timeout: 15)
-        shootOnce("terminal-taken-over")
         Thread.sleep(forTimeInterval: 4)
-        XCTAssertTrue(element("terminal.status.takenOver").exists, "and it stays that way, no retry")
-        element("terminal.reattach").tap()
-        waitGone("terminal.status.takenOver")
-        waitForScreen(pane, "the content after taking it back") { $0.contains("before-takeover") }
+        XCTAssertFalse(element("terminal.status.takenOver").exists, "a viewer is not taken over by another client")
+        typeInto(pane, "echo after-takeover\n")
+        waitForScreen(pane, "input after another client's takeover") { $0.contains("\nafter-takeover") }
         // To the background and back: the stream goes and returns by itself, with the content intact.
         XCUIDevice.shared.press(.home)
         Thread.sleep(forTimeInterval: 4)

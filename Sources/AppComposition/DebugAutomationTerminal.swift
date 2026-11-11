@@ -346,7 +346,10 @@ extension AutomationRun {
         return (line, column)
     }
 
-    /// Another client takes the pane, by `herdr --session nyatest` in the fixture's home. The pane says so and stays.
+    /// Another client takes the pane's terminal, by `herdr --session nyatest` in the fixture's home. Over herdr's endpoint, the default
+    /// on every server the app supports, the pane is a viewer of its tab, which nothing takes over: it stays live and its keys arrive,
+    /// while the other client holds the terminal and after it goes. On control streams (`herdrControlStreams`) the pane says it was
+    /// taken and stays so until Take Back.
     private func takeover(_ ref: TerminalRef, on machine: MachineID) async throws {
         let session = try session(ref)
         let access = try await graph.fleet.terminalAccess(for: machine)
@@ -354,6 +357,20 @@ extension AutomationRun {
             graph.workspace.fleet.machine(machine)?.session?.pane(ref.key.pane)?.terminalID?.rawValue, "a terminal id"
         )
         let other = try await access.link.exec(access.command(["terminal", "session", "control", target, "--takeover"]))
+        guard AppGraph.herdrTerminals == .controlStreams else {
+            try await settle(.seconds(3))
+            try require(session.status == .live && session.hasStream, "a viewer is not taken over by another client")
+            // The second pane has the keyboard since `realPrograms`: a click gives it back to this one.
+            try surface.click(viewIdentifiedBy: ref.key.pane.rawValue)
+            try await wait("this pane selected") { self.graph.workspace.position?.pane?.id == ref.key.pane }
+            try await settle()
+            surface.typeKeys("echo still-mine\r")
+            try await waitForText(ref, "\nstill-mine")
+            await other.close()
+            try await settle(.seconds(1))
+            try require(session.status == .live && session.hasStream, "nor by that client leaving")
+            return
+        }
         try await waitForStatus(ref, "the takeover shows") { $0 == .takenOver }
         try await settle(.seconds(3))
         try require(session.status == .takenOver && !session.hasStream, "no retry on a takeover")
