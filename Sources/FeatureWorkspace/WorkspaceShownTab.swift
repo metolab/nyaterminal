@@ -7,6 +7,23 @@ import Navigation
 /// same tab. Until herdr says so, the choice is kept here (`selectedTabs`), so that it shows at once and a slow or failed answer
 /// does not take it away.
 extension WorkspaceModel {
+    /// Where the window is, for the Files panel, which each tab has its own of: the tab shown, or with none, as on a machine's
+    /// page, the machine.
+    public var filesPlace: FilesPlace? {
+        guard let position else { return nil }
+        let machine = position.machine.machine
+        return position.tab.map { .tab(machine, $0.id) } ?? .machine(machine)
+    }
+
+    /// Whether a place the Files panel was at is still there: a tab closed is not, nor a machine removed. A machine that is stale,
+    /// or not heard from yet, proves nothing gone.
+    public func filesPlaceIsThere(_ place: FilesPlace) -> Bool {
+        guard let machine = fleet.machine(place.machine) else { return fleet.generation == 0 }
+        guard case .tab(_, let tab) = place, !machine.isStale, machine.connection == .online,
+              let session = machine.session else { return true }
+        return session.tab(tab) != nil
+    }
+
     /// Shows `tab`, and makes it herdr's active tab if it is not already. herdr's `tab.focus` also makes the workspace its active
     /// one, and a TUI on that server goes there: the owner's choice, on 2026-11-05. Nothing is sent for a workspace not known yet,
     /// as a new one just made, whose only tab is already its active one.

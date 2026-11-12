@@ -46,6 +46,7 @@ extension AutomationRun {
         try await settle()
         try require(true, "the header's buttons take a press")
         try await oneHeaderOverAFlatSidebar(chrome)
+        try await filesFollowTheTab()
         try await tabsCloseFromThePointerAndTheKeyboard()
     }
 
@@ -238,18 +239,18 @@ extension AutomationRun {
     /// stopped it for 250 to 450 ms on every opening. Three times each way, the middle one counted, since a single one varies with what
     /// the window server is doing; every one is printed.
     func filesInAndOutSmoothly() async throws {
-        let wasOpen = graph.selection.filesPanel.isOpen
+        let wasOpen = graph.selection.isFilesOpen
         var openings: [Duration] = []
         var closings: [Duration] = []
         for _ in 0..<3 {
             let opening = MainThreadStalls.watch(for: .milliseconds(700))
             try pressControl("files.toggle")
-            try await wait("the header's Files button") { self.graph.selection.filesPanel.isOpen != wasOpen }
+            try await wait("the header's Files button") { self.graph.selection.isFilesOpen != wasOpen }
             try await wait("the Files panel in") { self.panelIsIn() }
             openings.append(await opening.value)
             let closing = MainThreadStalls.watch(for: .milliseconds(700))
             try pressControl("files.toggle")
-            try await wait("the header's Files button again") { self.graph.selection.filesPanel.isOpen == wasOpen }
+            try await wait("the header's Files button again") { self.graph.selection.isFilesOpen == wasOpen }
             try await wait("the Files panel away") { self.panelIsOut() }
             closings.append(await closing.value)
         }
@@ -331,6 +332,30 @@ enum MainThreadStalls {
             }
             return longest
         }
+    }
+}
+
+/// What is above a Mac window's terminals: points from the window's top to the highest terminal, whether there is a toolbar, whether
+/// the traffic lights can be seen, and the window's size. Debug builds only.
+public struct AutomationChrome: Sendable {
+    public let gap: Double
+    public let hasToolbar: Bool
+    public let trafficLights: Bool
+    /// Whether the title bar draws nothing behind its controls, for what is under it to show.
+    public let titlebarIsClear: Bool
+    public let windowWidth: Double
+    public let windowHeight: Double
+
+    public init(
+        gap: Double, hasToolbar: Bool, trafficLights: Bool, titlebarIsClear: Bool,
+        windowWidth: Double, windowHeight: Double
+    ) {
+        self.gap = gap
+        self.hasToolbar = hasToolbar
+        self.trafficLights = trafficLights
+        self.titlebarIsClear = titlebarIsClear
+        self.windowWidth = windowWidth
+        self.windowHeight = windowHeight
     }
 }
 #endif

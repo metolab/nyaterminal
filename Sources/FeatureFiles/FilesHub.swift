@@ -1,16 +1,18 @@
 import Domain
 import Foundation
 import HostLink
+import Navigation
 import Observation
 import Transfers
 
-/// One browser per machine, kept so that going elsewhere and back finds it as it was, and the app's transfers as they stand.
+/// One browser for each place the Files panel is at: each tab its own, and a machine's page its own, kept so that going to another
+/// tab and back finds the panel where that tab left it, its folder already listed. And the app's transfers as they stand.
 @MainActor
 @Observable
 public final class FilesHub {
     public private(set) var transfers: [TransferRecord] = []
     @ObservationIgnored public let dependencies: FilesDependencies
-    @ObservationIgnored private var browsers: [MachineID: FileBrowserModel] = [:]
+    @ObservationIgnored private var browsers: [FilesPlace: FileBrowserModel] = [:]
     @ObservationIgnored private var follower: Task<Void, Never>?
 
     public init(dependencies: FilesDependencies) {
@@ -33,7 +35,9 @@ public final class FilesHub {
         transfers = records
         for record in records where record.state == .finished && previous[record.id] != .finished {
             guard case .upload(_, let directory, _) = record.request else { continue }
-            if let browser = browsers[record.machine], browser.path == directory { browser.reload() }
+            for browser in browsers.values where browser.machine == record.machine && browser.path == directory {
+                browser.reload()
+            }
         }
     }
 
@@ -42,11 +46,19 @@ public final class FilesHub {
         follower = nil
     }
 
-    public func browser(for machine: MachineID) -> FileBrowserModel {
-        if let browser = browsers[machine] { return browser }
-        let browser = FileBrowserModel(machine: machine, dependencies: dependencies)
-        browsers[machine] = browser
+    public func browser(for place: FilesPlace) -> FileBrowserModel {
+        if let browser = browsers[place] { return browser }
+        let browser = FileBrowserModel(machine: place.machine, dependencies: dependencies)
+        browsers[place] = browser
         return browser
+    }
+
+    /// Places that went, tabs closed, take their browsers with them, and anything a browser was showing.
+    public func keepBrowsers(where isKept: (FilesPlace) -> Bool) {
+        for (place, browser) in browsers where !isKept(place) {
+            browser.quickLook.end()
+            browsers[place] = nil
+        }
     }
 
     public func transfers(on machine: MachineID) -> [TransferRecord] {

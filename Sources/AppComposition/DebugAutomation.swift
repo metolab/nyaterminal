@@ -14,7 +14,7 @@ public protocol AutomationSurface {
     func capture(name: String, directory: URL) throws
     func pressMenu(title: String) -> Bool
     func quit(status: Int32)
-    /// Characters as key events to the key window, the way a keyboard's arrive.
+    /// Characters as key events to the key window, the way a keyboard's arrive: to Quick Look's panel while it is up.
     func typeKeys(_ text: String)
     func sendSpecialKey(_ key: AutomationKey)
     /// What an input method does: marks text in the first responder, then commits something else.
@@ -35,6 +35,14 @@ public protocol AutomationSurface {
     /// A press at this point of the window numbered `window`, in AppKit's window coordinates, through the window's hit testing as a
     /// person's. The window is named: with Settings restored at launch, the first window found was at times Settings.
     func press(atWindowPoint point: CGPoint, inWindow window: Int)
+    /// The same, as in the app a person is working in, which is active then: AppKit's table selects nothing on a press otherwise.
+    func pressInActiveApp(atWindowPoint point: CGPoint, inWindow window: Int)
+    /// The button titled so on the main window's sheet, clicked, so that AppKit ends the sheet itself. False with no such button.
+    func pressSheetButton(title: String) -> Bool
+    /// The identifiers of the menu a right click at this point would open, submenus' included, found as AppKit finds it.
+    func contextMenuItems(atWindowPoint point: CGPoint, inWindow window: Int) -> [String]
+    /// That menu's item with this identifier chosen, as a person's choice runs it. False with no such item.
+    func pressContextMenuItem(_ identifier: String, atWindowPoint point: CGPoint, inWindow window: Int) -> Bool
     /// A press at `from`, moved to `to` a few points at a time, and let go, in AppKit's coordinates of the window numbered `window`:
     /// every event to the view the press found, as AppKit sends a drag to the view it began in.
     /// `midway` is run before letting go.
@@ -50,33 +58,10 @@ public protocol AutomationSurface {
     func activate() -> Bool
 }
 
-/// What is above a Mac window's terminals: points from the window's top to the highest terminal, whether there is a toolbar, whether
-/// the traffic lights can be seen, and the window's size. Debug builds only.
-public struct AutomationChrome: Sendable {
-    public let gap: Double
-    public let hasToolbar: Bool
-    public let trafficLights: Bool
-    /// Whether the title bar draws nothing behind its controls, for what is under it to show.
-    public let titlebarIsClear: Bool
-    public let windowWidth: Double
-    public let windowHeight: Double
-
-    public init(
-        gap: Double, hasToolbar: Bool, trafficLights: Bool, titlebarIsClear: Bool,
-        windowWidth: Double, windowHeight: Double
-    ) {
-        self.gap = gap
-        self.hasToolbar = hasToolbar
-        self.trafficLights = trafficLights
-        self.titlebarIsClear = titlebarIsClear
-        self.windowWidth = windowWidth
-        self.windowHeight = windowHeight
-    }
-}
-
 /// The keys whose encoding the scenarios check. Debug builds only.
 public enum AutomationKey: Sendable {
     case leftOptionB, functionFive, arrowUp, controlA, controlC, commandD, commandW
+    case arrowDown, commandArrowDown, commandArrowUp, commandDelete
 }
 
 /// A pane's grid, for placing a pointer on a cell. Debug builds only.

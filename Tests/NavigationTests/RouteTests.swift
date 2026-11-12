@@ -41,7 +41,7 @@ import Testing
         store.route = .workspace(machine, WorkspaceID("w1"))
         store.show(.files(machine, path: "/tmp"))
         #expect(store.route == .workspace(machine, WorkspaceID("w1")))
-        #expect(store.filesPanel.isOpen)
+        #expect(store.isFilesOpen)
         #expect(store.filesPanel.request?.path == "/tmp")
         let first = store.filesPanel.request
         store.show(.files(machine, path: "/tmp"))
@@ -60,7 +60,7 @@ import Testing
         store.route = .workspace(machine, WorkspaceID("w1"))
         store.showFollowedFiles(on: machine)
         #expect(store.route == .workspace(machine, WorkspaceID("w1")))
-        #expect(store.filesPanel.isOpen)
+        #expect(store.isFilesOpen)
         #expect(store.filesPanel.request?.isFollowed == true)
         #expect(store.filesPanel.request?.path == nil)
     }

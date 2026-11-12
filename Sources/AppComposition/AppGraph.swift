@@ -111,6 +111,15 @@ public final class AppGraph {
         wireModels()
     }
 
+    /// Tabs closed and machines removed take their Files panels with them: open or not, and the browser with its folder.
+    func forgetGoneFilesPlaces() {
+        let workspace = workspace
+        files.keepBrowsers { workspace.filesPlaceIsThere($0) }
+        let open = selection.filesPanel.openPlaces
+        let kept = open.filter { workspace.filesPlaceIsThere($0) }
+        if kept != open { selection.filesPanel.openPlaces = kept }
+    }
+
     /// What one model tells another, once all of them exist.
     private func wireModels() {
         let (workspace, fleet, selection, files) = (workspace, fleet, selection, files)
@@ -118,10 +127,11 @@ public final class AppGraph {
         terminals.focusGained = { [workspace] key in workspace.selectPane(key.pane, on: key.machine) }
         // A path followed in a terminal: that machine's browser finds it, and the panel shows the browser.
         terminals.openPath = { [files] request in
-            files.browser(for: request.machine).reveal(
+            // The panel first, at the place it shows: the tab whose terminal the path was in. Its browser finds it.
+            selection.showFollowedFiles(on: request.machine)
+            files.browser(for: selection.filesPlace ?? .machine(request.machine)).reveal(
                 FileReveal(path: request.link.path, directory: request.directory, line: request.link.line)
             )
-            selection.showFollowedFiles(on: request.machine)
         }
         // A key accepted in the connection test is the answer a machine in `attention` was waiting for.
         hosts.onConnectionTestPassed = { id in Task { await fleet.retry(id) } }
@@ -266,6 +276,10 @@ public struct AppCommandActions {
 
     public var hasSelectedHost: Bool { host != nil }
     public var hasSelectedKey: Bool { graph.keys.selectedKey != nil }
+
+    /// What a Mac's Delete (⌘⌫) sends along the responder chain first: a Files list with the keyboard deletes its selected files, as
+    /// the Finder's ⌘⌫ does, and only otherwise is it the host's or key's (`deleteSelection`).
+    public static let deleteSelectedFiles = FileListActions.deleteSelectedFiles
 
     public func newHost() { graph.hosts.beginAdd(on: .window) }
 

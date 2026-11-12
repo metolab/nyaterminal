@@ -89,7 +89,7 @@ extension AutomationRun {
 
     private func filesBothWays(_ machine: MachineID) async throws {
         graph.selection.show(.files(machine, path: nil))
-        let browser = graph.files.browser(for: machine)
+        let browser = try shownBrowser()
         try await waitForBrowser(browser) { $0.path != nil }
         let work = try workDirectory
         let name = "walk-\(UUID().uuidString.prefix(6)).txt"

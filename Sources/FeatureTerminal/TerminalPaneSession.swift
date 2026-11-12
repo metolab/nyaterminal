@@ -125,6 +125,8 @@ public final class TerminalPaneSession {
     public func observeFrames(_ observer: (@Sendable (TerminalFrame) -> Void)?) { frames.set(observer) }
     public func waitUntilParsed() { renderer?.waitUntilParsed() }
     public var currentGrid: TerminalGrid? { resizer.latest }
+    /// How many times its surface's size changed: what a tab shown again must not change.
+    public var gridChanges: Int { resizer.changes }
     public var hasStream: Bool { runner.isRunning }
     var currentFontSize: Float? { renderer?.fontSize }
 

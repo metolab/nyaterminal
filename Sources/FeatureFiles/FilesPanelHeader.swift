@@ -2,8 +2,8 @@ import DesignSystem
 import SwiftUI
 import Transfers
 
-/// The Files panel's one line of chrome: whose files, and one menu of what can be done here. The panel is closed from the window's
-/// own Files button, or on a phone by pulling its sheet down.
+/// The Files panel's one line of chrome on iOS: whose files, and one menu of what can be done here. The panel is closed from the
+/// window's own Files button, or on a phone by pulling its sheet down. A Mac's has none: its list's empty part has the menu.
 struct FilesPanelHeader: View {
     let title: String
     let model: FileBrowserModel

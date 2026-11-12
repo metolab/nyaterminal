@@ -78,6 +78,19 @@ enum MacAutomationBackground {
         window.sendEvent(event)
     }
 
+    /// As in the active app a person works in. AppKit's table takes a press in an app that is not active as the press that makes it
+    /// active, and selects nothing, as a first click on another app's window does: a probe sending the same press through the window
+    /// selected a row only with `isActive` true. So for the length of `body` it says so, and nothing is made active.
+    static func asActive(_ body: () -> Void) {
+        let selector = #selector(getter: NSApplication.isActive)
+        guard let method = class_getInstanceMethod(NSApplication.self, selector) else { return body() }
+        let original = method_getImplementation(method)
+        let active: @convention(block) (NSApplication) -> Bool = { _ in true }
+        method_setImplementation(method, imp_implementationWithBlock(active))
+        defer { method_setImplementation(method, original) }
+        body()
+    }
+
     /// Once for each class, for the rest of the run: a view that accepts the click already, as each after the first of its class
     /// does, is left as it is.
     private static func acceptsFirstMouse(_ view: NSView) {

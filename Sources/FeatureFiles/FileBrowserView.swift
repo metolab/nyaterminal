@@ -1,6 +1,7 @@
 import DesignSystem
 import Domain
 import HostLink
+import Navigation
 import SwiftUI
 import Transfers
 import UniformTypeIdentifiers
@@ -17,19 +18,22 @@ public struct FileBrowserView: View {
     @State private var showsDownloadPicker = false
     @State private var downloadSubject: [FileRow] = []
 
+    /// The browser of `place`, a tab or a machine's page, which keeps its own folder.
     public init(
-        hub: FilesHub, machine: MachineID, machineName: String, startPath: String?
+        hub: FilesHub, place: FilesPlace, machineName: String, startPath: String?
     ) {
         self.hub = hub
-        self.machine = machine
+        machine = place.machine
         self.machineName = machineName
         self.startPath = startPath
-        model = hub.browser(for: machine)
+        model = hub.browser(for: place)
     }
 
     public var body: some View {
         VStack(spacing: 0) {
-            FilesPanelHeader(title: machineName, model: model, upload: beginUpload)
+            // A Mac's panel starts with its path: whose files the window shows already, and what the header's menu had is the
+            // list's own menu, a right click on its empty part, as the Finder's.
+            if !PlatformTraits.isMac { FilesPanelHeader(title: machineName, model: model, upload: beginUpload) }
             FilePathBar(model: model)
             Divider()
             content
@@ -45,10 +49,12 @@ public struct FileBrowserView: View {
         .nyaEditScope()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("files.browser")
-        .onAppear { model.start(at: startPath) }
+        // The first time only: a tab come back to has its browser where it was left, not at its pane's directory again.
+        .onAppear { if model.path == nil { model.start(at: startPath) } }
         .onChange(of: startPath) { _, new in model.start(at: new) }
         .filePresentations(model: model)
-        // Not ended in `onDisappear`: a view can be replaced by a new one of itself, and the old one's disappearing ended the fetch.
+        // iOS's. A Mac's table drives the panel. Not ended in `onDisappear`: a view can be replaced by a new one of itself, and the
+        // old one's disappearing ended the fetch.
         .nyaQuickLook(Binding(get: { model.quickLook.url }, set: { if $0 == nil { model.quickLook.end() } }))
         .fileImporter(
             isPresented: $showsUploadPicker, allowedContentTypes: [.item, .folder], allowsMultipleSelection: true
@@ -76,16 +82,19 @@ public struct FileBrowserView: View {
                 rows
                     .accessibilityIdentifier("files.list")
                     .nyaRecordsFrame("files.list")
-                    .modifier(FileListKeys(model: model))
                     .overlay {
                         if model.rows.isEmpty, !model.isLoading {
                             Text(verbatim: L10n.text("files.empty"))
                                 .foregroundStyle(.secondary)
                                 .accessibilityIdentifier("files.empty")
+                                // A right click on it is on the list's empty part, whose menu makes a folder here.
+                                .allowsHitTesting(false)
                         }
                     }
                     .overlay(alignment: .top) {
-                        if model.isLoading { ProgressView().controlSize(.small).padding(Spacing.small) }
+                        if model.isLoading {
+                            ProgressView().controlSize(.small).padding(Spacing.small).allowsHitTesting(false)
+                        }
                     }
             }
         }
@@ -106,13 +115,19 @@ public struct FileBrowserView: View {
         .accessibilityIdentifier("files.reveal.missing")
     }
 
-    /// A table on a Mac, as the Finder's list view. A list on iOS, as the Files app's, where a tap opens and a swipe acts. A row a
-    /// followed path selected is brought into view, once the rows that hold it are laid out.
-    private var rows: some View {
-        ScrollViewReader { proxy in
-            rowsByPlatform
-                .onAppear { scroll(to: model.scrollTarget, proxy) }
-                .onChange(of: model.scrollTarget) { _, target in scroll(to: target, proxy) }
+    /// A table on a Mac, as the Finder's list view, which has its own keys and brings a row into view itself. A list on iOS, as the
+    /// Files app's, where a tap opens and a swipe acts. A row a followed path selected is brought into view, once the rows that hold
+    /// it are laid out.
+    @ViewBuilder private var rows: some View {
+        if PlatformTraits.isMac {
+            FileTable(model: model, download: beginDownload, upload: beginUpload)
+        } else {
+            ScrollViewReader { proxy in
+                list
+                    .modifier(FileListKeys(model: model))
+                    .onAppear { scroll(to: model.scrollTarget, proxy) }
+                    .onChange(of: model.scrollTarget) { _, target in scroll(to: target, proxy) }
+            }
         }
     }
 
@@ -126,24 +141,20 @@ public struct FileBrowserView: View {
         }
     }
 
-    @ViewBuilder private var rowsByPlatform: some View {
-        if PlatformTraits.isMac {
-            FileTable(model: model, download: beginDownload)
-        } else {
-            List(selection: $model.selection) {
-                ForEach(model.rows) { row in
-                    FileRowView(row: row, permissions: model.permissionsText(row)) { model.open(row) }
-                        .tag(row.id)
-                        .contextMenu { FileRowMenu(rows: [row], model: model, download: beginDownload) }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) { swipeActions(for: row) }
-                        .onDrag { FileDragOut.provider(for: row, model: model) }
-                        .listRowInsets(EdgeInsets(top: 5, leading: Spacing.large, bottom: 5, trailing: Spacing.large))
-                }
+    private var list: some View {
+        List(selection: $model.selection) {
+            ForEach(model.rows) { row in
+                FileRowView(row: row, permissions: model.permissionsText(row)) { model.open(row) }
+                    .tag(row.id)
+                    .contextMenu { FileRowMenu(rows: [row], model: model, download: beginDownload) }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) { swipeActions(for: row) }
+                    .onDrag { FileDragOut.provider(for: row, model: model) }
+                    .listRowInsets(EdgeInsets(top: 5, leading: Spacing.large, bottom: 5, trailing: Spacing.large))
             }
-            .listStyle(.plain)
-            // As dense as the Files app's list: a row is its two short lines, not the system's 44-point minimum and more.
-            .environment(\.defaultMinListRowHeight, 36)
         }
+        .listStyle(.plain)
+        // As dense as the Files app's list: a row is its two short lines, not the system's 44-point minimum and more.
+        .environment(\.defaultMinListRowHeight, 36)
     }
 
     @ViewBuilder private func swipeActions(for row: FileRow) -> some View {

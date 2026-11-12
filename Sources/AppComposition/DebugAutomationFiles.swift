@@ -28,7 +28,7 @@ extension AutomationRun {
         let home = try fixtureHome
         try prepareRemoteFiles(in: home)
         graph.selection.show(.files(host.id, path: nil))
-        let browser = graph.files.browser(for: host.id)
+        let browser = try shownBrowser()
         try await waitForBrowser(browser) { $0.path?.value.hasSuffix("/home") == true }
         try require(browser.rows.contains { $0.name == "notes.txt" }, "the browser shows the machine's home")
         try require(!browser.rows.contains { $0.name == ".secret" }, "hidden files are hidden")
@@ -38,57 +38,21 @@ extension AutomationRun {
         try require(true, "the hidden files toggle works")
         browser.showHidden = false
         try await quickLook(browser)
+        try await finderKeys(browser, home: home)
+        try await pathBarLightsUnderThePointer(browser)
+        try await backgroundMenu(browser)
         try await changeThings(browser)
         try await transfers(browser, machine: host.id, home: home)
         try await previewAndDeletion(browser)
         try await bigAndFailing(browser, home: home)
     }
 
-    /// Space on a file in a focused list, as a person would: the file is fetched into the app's cache, the system's panel shows it, and
-    /// Space again closes it and removes the copy.
-    private func quickLook(_ browser: FileBrowserModel) async throws {
-        guard surface.activate() else {
-            throw AutomationFailure("the app could not become active: another app is in front, and Quick Look needs it")
-        }
-        let notes = try unwrap(browser.rows.first { $0.name == "notes.txt" }, "notes.txt")
-        browser.selection = [notes.id]
-        browser.toggleQuickLook()
-        try await wait("the file fetched for Quick Look") { browser.quickLook.url != nil }
-        let copy = try unwrap(browser.quickLook.url, "the copy")
-        let fetched = try Data(contentsOf: copy)
-        try require(fetched == Data("hello from the machine\n".utf8), "Quick Look has the machine's file")
-        try await wait("the Quick Look panel") { self.surface.quickLookIsVisible() }
-        try require(true, "Space shows the system's Quick Look")
-        try await shoot("mac-20-files-quicklook")
-        browser.toggleQuickLook()
-        do {
-            try await wait("the panel closed") { !self.surface.quickLookIsVisible() }
-        } catch {
-            throw AutomationFailure("\(error), with Quick Look \(String(describing: browser.quickLook.state))")
-        }
-        try require(!FileManager.default.fileExists(atPath: copy.path), "Space again closes it, and the copy is gone")
-        try await lookFollowsSelection(browser, from: notes)
-        browser.selection = []
-    }
-
-    /// As in the Finder: moving the selection while a look is up looks at what is selected now, and a folder ends it, along with
-    /// whatever was still coming down. Through the list's own `onChange`, so the view's wiring is what is tested.
-    private func lookFollowsSelection(_ browser: FileBrowserModel, from notes: FileRow) async throws {
-        let folder = try unwrap(browser.rows.first { $0.isDirectory }, "a folder in home")
-        browser.selection = [notes.id]
-        browser.toggleQuickLook()
-        try await wait("the file fetched again") { browser.quickLook.url != nil }
-        let copy = try unwrap(browser.quickLook.url, "the copy")
-        browser.selection = [folder.id]
-        try await wait("the look ended by selecting a folder") { browser.quickLook.state == nil }
-        try await wait("the panel closed again") { !self.surface.quickLookIsVisible() }
-        try require(
-            !FileManager.default.fileExists(atPath: copy.path), "selecting a folder ends the look, and its copy is gone"
-        )
-    }
-
     private func prepareRemoteFiles(in home: URL) throws {
         try Data("hello from the machine\n".utf8).write(to: home.appendingPathComponent("notes.txt"))
+        try Data("the one after\n".utf8).write(to: home.appendingPathComponent("second.txt"))
+        let docs = home.appendingPathComponent("docs")
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        try Data("inside\n".utf8).write(to: docs.appendingPathComponent("readme.md"))
         try Data("x".utf8).write(to: home.appendingPathComponent(".secret"))
         let many = home.appendingPathComponent("many")
         try FileManager.default.createDirectory(at: many, withIntermediateDirectories: true)
@@ -190,7 +154,7 @@ extension AutomationRun {
         browser.requestDelete([target])
         try await settle()
         try await shoot("mac-25-files-delete")
-        await browser.confirmDelete(try unwrap(browser.pendingDelete, "the confirmation"))
+        try await confirmDeleteSheet()
         try await waitForBrowser(browser) { !$0.rows.contains { $0.name == "pictures" } }
         try require(true, "a delete asks first, and then deletes")
     }

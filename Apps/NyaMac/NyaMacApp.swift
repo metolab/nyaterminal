@@ -245,10 +245,18 @@ struct NyaCommands: Commands {
                 .keyboardShortcut("e")
                 .disabled(!state.hasSelectedHost)
             Divider()
-            Button(L10n.text("menu.delete")) { actions.deleteSelection() }
+            Button(L10n.text("menu.delete")) { deleteWhatHasTheKeyboard() }
                 .accessibilityIdentifier("menu.delete")
                 .keyboardShortcut(.delete)
                 .disabled(!state.hasSelectedHost && !state.hasSelectedKey)
         }
+    }
+
+    /// A Files list with the keyboard deletes its files, as the Finder's ⌘⌫ does; otherwise the host or key Settings shows goes. From
+    /// the main window's first responder when nothing is key, as in a scripted run in the background.
+    private func deleteWhatHasTheKeyboard() {
+        let window = NSApp.keyWindow ?? NSApp.windows.first { $0.isVisible && $0.canBecomeMain }
+        if window?.firstResponder?.tryToPerform(AppCommandActions.deleteSelectedFiles, with: nil) == true { return }
+        actions.deleteSelection()
     }
 }

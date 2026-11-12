@@ -10,6 +10,8 @@ final class GridResizer {
     private let settledChanged: @MainActor () -> Void
     private var pending: Task<Void, Never>?
     private(set) var latest: TerminalGrid?
+    /// How many times the view's size changed, for a scripted run to see a surface laid out once and not twice.
+    private(set) var changes = 0
     /// The size once it has held still. An attach waits for this, or a view still being laid out starts the pane at a
     /// size nobody wants and resizes it straight after.
     private(set) var settled: TerminalGrid?
@@ -35,6 +37,7 @@ final class GridResizer {
     func viewReported(_ grid: TerminalGrid) {
         guard grid.isUsable, grid != latest else { return }
         latest = grid
+        changes += 1
         cancel()
         let delay = debounce
         pending = Task { [weak self] in

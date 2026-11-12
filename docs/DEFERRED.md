@@ -159,6 +159,26 @@ Escape, double click a folder, sort by each column, and show Kind from the heade
 clear, and counts as closed once it shows nothing, since a panel that is not drawn never finishes closing: `NYA_UI_FOREGROUND=1` checks
 it really goes.
 
+### Files as the Finder's list (Build 21)
+
+The Files list on a Mac is AppKit's own table (`FileTableView`), Quick Look's controller through the responder chain. A background
+run has no key window, so the panel never becomes key there and finds no controller: the run gives it its data directly, and sends
+the keys a person's would send to the panel straight to it. What only the front shows, by hand in a Debug build:
+
+1. Click a file, Space: the panel zooms out of the row's icon and is key (the Files selection turns grey). ↓ and ↑ move through the
+   list with it up, a folder shown as its icon, and Space closes it back into the icon. `log stream --predicate 'process == "Nya
+   Terminal"' | grep "no controller"` stays silent throughout.
+2. With the panel up, click the terminal: the panel closes. Click another file in the list instead: it shows that file.
+3. Return on a file: its name becomes a field with the part before the extension selected. Type, Return: renamed, still selected, the
+   list still has the keyboard. Escape instead: unchanged. A name with `/`: a beep, and the field stays.
+4. ⌘↓ on a folder opens it, ⌘↑ comes back with it selected, ⌘⌫ asks to delete (the menu bar's Delete, and the list's own key, whichever
+   AppKit gives it to first). Typing the start of a name selects it.
+5. Drag a file and a folder to the Desktop: both arrive whole. Right click a row outside the selection: the menu acts on that row.
+6. Hide a column from the header's menu, widen another, quit and relaunch: the table is as it was left.
+7. Move the pointer along the path bar: each item lights under it, darkens while pressed, and nothing stays lit once it leaves. A
+   long path keeps the folder shown whole at the end, the rest behind the leading •••, whose menu goes to any of them. Right click
+   the list's empty part: New Folder, Upload, Sort By, Show Hidden Files, If a File Exists, as the panel's old … menu had.
+
 ## 4. macOS Local Network permission
 
 The Mac scenarios connect only to loopback, which needs no permission. Connecting a Mac build to a machine on the

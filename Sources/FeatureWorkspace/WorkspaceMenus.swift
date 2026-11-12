@@ -25,7 +25,7 @@ public extension View {
             .onChange(of: model.canNavigate, initial: true) { state.canNavigate = $1 }
             .onChange(of: model.canReload, initial: true) { state.canReload = $1 }
             .onChange(of: model.canShowFiles, initial: true) { state.canShowFiles = $1 }
-            .onChange(of: model.selection.filesPanel.isOpen, initial: true) { state.filesShown = $1 }
+            .onChange(of: model.selection.isFilesOpen, initial: true) { state.filesShown = $1 }
     }
 }
 

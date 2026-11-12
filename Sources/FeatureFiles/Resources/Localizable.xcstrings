@@ -579,6 +579,23 @@
         }
       }
     },
+    "files.path" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enclosing Folders"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上层各文件夹"
+          }
+        }
+      }
+    },
     "files.preview" : {
       "extractionState" : "manual",
       "localizations" : {

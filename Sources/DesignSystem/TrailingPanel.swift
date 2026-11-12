@@ -9,10 +9,16 @@ import SwiftUI
 /// does the content make room, once, behind it; going, the content takes its room back first, behind it, and then it slides out.
 /// Animating a width resized the terminals on every frame, which redraw at once (libghostty's `waitUntilCompleted`), and had the window
 /// server make new surfaces for every frame's size: up to 370 ms of stalls on the way in.
+///
+/// Each place has its own (`place`, a tab): going to another, it is as that place has it at once, unanimated and in the same update,
+/// so that the terminals there are laid out at their own width the first time, and not at the other place's first and then again.
 public struct TrailingPanel<Content: View, Panel: View>: View {
     private let isShown: Bool
     /// Whether what it shows is there yet. The first opening waits for it, a moment at most, and then comes out anyway.
     private let isReady: Bool
+    private let place: AnyHashable?
+    /// The place `isIn` and `hasRoom` are for. Until they are this one's, the place's own is drawn.
+    @State private var settledPlace: AnyHashable?
     @AppStorage(ColumnWidths.panelKey) private var width = ColumnWidths.panelDefault
     /// Built and waiting to come out for the first time.
     @State private var waiting: Task<Void, Never>?
@@ -29,22 +35,28 @@ public struct TrailingPanel<Content: View, Panel: View>: View {
     public static var readyWait: Duration { .milliseconds(500) }
 
     public init(
-        isShown: Bool, isReady: Bool = true, @ViewBuilder content: () -> Content, @ViewBuilder panel: () -> Panel
+        isShown: Bool, isReady: Bool = true, place: AnyHashable? = nil, @ViewBuilder content: () -> Content,
+        @ViewBuilder panel: () -> Panel
     ) {
         self.isShown = isShown
         self.isReady = isReady
+        self.place = place
         self.content = content()
         self.panel = panel()
     }
 
     public var body: some View {
+        // Just come to another place: drawn as it has it, in this update, before the state below catches up.
+        let moved = place != settledPlace
+        let isIn = moved ? isShown : self.isIn
+        let hasRoom = moved ? isShown : self.hasRoom
         ZStack(alignment: .trailing) {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.trailing, hasRoom ? width + 1 : 0)
             HStack(spacing: 0) {
                 ColumnEdge(width: $width, grows: .leading, range: ColumnWidths.panel)
-                Group { if isBuilt { panel } else { Color.clear } }
+                Group { if isBuilt || (moved && isShown) { panel } else { Color.clear } }
                     .frame(width: width)
                     .frame(maxHeight: .infinity)
                     .background(Palette.terminalBackground)
@@ -56,11 +68,31 @@ public struct TrailingPanel<Content: View, Panel: View>: View {
             .allowsHitTesting(isIn)
             .accessibilityHidden(!isIn)
         }
+        // Whatever the change of place came with, a tab chosen with an animation say: nothing of this moves.
+        .transaction { if moved { $0.animation = nil } }
         // Not clipped: out past the trailing edge the panel is past the window's, which shows none of it. Clipped, the detail
         // was cut below the toolbar, and a terminal that goes up under a clear toolbar lost its top 40 points to the window.
-        .onChange(of: isShown, initial: true) { _, shown in move(shown) }
+        .onChange(of: place, initial: true) { _, place in settle(at: place) }
+        .onChange(of: isShown) { _, shown in
+            // A change of place brings its own, shown at once (`settle`).
+            if place == settledPlace { move(shown) }
+        }
         .onChange(of: isReady) { _, ready in
             if ready, waiting != nil { comeOut() }
+        }
+    }
+
+    /// At another place, as it has it, at once.
+    private func settle(at place: AnyHashable?) {
+        waiting?.cancel()
+        waiting = nil
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            if isShown { isBuilt = true }
+            isIn = isShown
+            hasRoom = isShown
+            settledPlace = place
         }
     }
 

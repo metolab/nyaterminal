@@ -6,6 +6,14 @@ import AppKit
 /// of it, takes the press, and the test fails.
 extension MacAutomationSurface {
     func press(atWindowPoint location: CGPoint, inWindow number: Int) {
+        press(atWindowPoint: location, inWindow: number, asActive: false)
+    }
+
+    func pressInActiveApp(atWindowPoint location: CGPoint, inWindow number: Int) {
+        press(atWindowPoint: location, inWindow: number, asActive: true)
+    }
+
+    private func press(atWindowPoint location: CGPoint, inWindow number: Int, asActive: Bool) {
         guard let window = NSApp.window(withWindowNumber: number) else { return }
         func event(_ type: NSEvent.EventType) -> NSEvent? {
             NSEvent.mouseEvent(
@@ -18,11 +26,79 @@ extension MacAutomationSurface {
         // A control tracks a press in a loop of its own until the release comes from the queue, as a person's does: so the release
         // is queued first, and the press sent. In the background too through the window (`MacAutomationBackground.send`).
         NSApp.postEvent(release, atStart: true)
-        if MacAutomationBackground.isOn {
+        if MacAutomationBackground.isOn, asActive {
+            MacAutomationBackground.asActive { MacAutomationBackground.send(press, in: window) }
+        } else if MacAutomationBackground.isOn {
             MacAutomationBackground.send(press, in: window)
         } else {
             window.sendEvent(press)
         }
+    }
+
+    /// A dialog's button, as a person's click ends it: AppKit closes the sheet first and SwiftUI hears of it after. One dismissed by
+    /// setting its state instead ended the sheet inside a layout pass, and now and then crashed there (`NSSheetMoveHelper closeSheet`).
+    func pressSheetButton(title: String) -> Bool {
+        guard let sheet = NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain })?.attachedSheet,
+              let button = Self.button(titled: title, in: sheet.contentView) else { return false }
+        button.performClick(nil)
+        return true
+    }
+
+    func contextMenuItems(atWindowPoint location: CGPoint, inWindow number: Int) -> [String] {
+        guard let menu = Self.contextMenu(at: location, inWindow: number) else { return [] }
+        return Self.identifiers(in: menu)
+    }
+
+    func pressContextMenuItem(_ identifier: String, atWindowPoint location: CGPoint, inWindow number: Int) -> Bool {
+        guard let menu = Self.contextMenu(at: location, inWindow: number),
+              let (parent, index) = Self.item(identifier, in: menu) else { return false }
+        parent.performActionForItem(at: index)
+        return true
+    }
+
+    /// As AppKit finds a right click's menu: the view under the point asked first, then each view it is in. Read, not opened: an open
+    /// menu runs a loop of its own until a person closes it. Brought up to date as opening it would.
+    private static func contextMenu(at location: CGPoint, inWindow number: Int) -> NSMenu? {
+        guard let window = NSApp.window(withWindowNumber: number),
+              let root = window.contentView?.superview ?? window.contentView,
+              let event = NSEvent.mouseEvent(
+                  with: .rightMouseDown, location: location, modifierFlags: [],
+                  timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: number, context: nil, eventNumber: 1,
+                  clickCount: 1, pressure: 1
+              ) else { return nil }
+        var view = root.hitTest(location)
+        while let current = view {
+            if let menu = current.menu(for: event) {
+                menu.delegate?.menuNeedsUpdate?(menu)
+                menu.update()
+                return menu
+            }
+            view = current.superview
+        }
+        return nil
+    }
+
+    private static func identifiers(in menu: NSMenu) -> [String] {
+        menu.items.flatMap { item in
+            [item.accessibilityIdentifier()].filter { !$0.isEmpty } + (item.submenu.map(identifiers) ?? [])
+        }
+    }
+
+    private static func item(_ identifier: String, in menu: NSMenu) -> (NSMenu, Int)? {
+        for (index, item) in menu.items.enumerated() {
+            if item.accessibilityIdentifier() == identifier { return (menu, index) }
+            if let submenu = item.submenu, let found = Self.item(identifier, in: submenu) { return found }
+        }
+        return nil
+    }
+
+    private static func button(titled title: String, in view: NSView?) -> NSButton? {
+        guard let view else { return nil }
+        if let button = view as? NSButton, button.title == title { return button }
+        for child in view.subviews {
+            if let found = button(titled: title, in: child) { return found }
+        }
+        return nil
     }
 
     /// A move from `previous` (nil: from outside the window), and the entering and leaving of the tracking areas it crosses, through

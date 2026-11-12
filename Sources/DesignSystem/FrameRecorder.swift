@@ -18,10 +18,16 @@ public final class FrameRecorder {
     /// update came after the new one's first: the one asked for is the one still in a window.
     private var views: [String: [Entry]] = [:]
 
-    func register(_ identifier: String, _ view: NSView) {
+    /// A view of AppKit's own can report itself, as a table's cells do.
+    public func register(_ identifier: String, _ view: NSView) {
         var entries = views[identifier, default: []].filter { $0.view != nil && $0.view !== view }
         entries.append(Entry(view: view))
         views[identifier] = entries
+    }
+
+    /// A view reused for something else, which no longer shows what it reported.
+    public func unregister(_ identifier: String, _ view: NSView) {
+        views[identifier] = views[identifier]?.filter { $0.view != nil && $0.view !== view }
     }
 
     /// Asked now, so that a control that went away is not there and one that moved is where it is.

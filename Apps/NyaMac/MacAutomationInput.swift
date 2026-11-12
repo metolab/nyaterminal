@@ -3,6 +3,7 @@ import AppComposition
 import AppKit
 import CoreImage
 import IOSurface
+import Quartz
 
 private struct AutomationClickFailure: Error, CustomStringConvertible {
     let suffix: String
@@ -31,6 +32,7 @@ extension MacAutomationSurface {
     }
 
     func sendSpecialKey(_ key: AutomationKey) {
+        if postListKey(key) { return }
         switch key {
         case .leftOptionB:
             // The raw bit says which Option key it was: `NX_DEVICELALTKEYMASK`.
@@ -38,8 +40,6 @@ extension MacAutomationSurface {
             post(characters: "∫", ignoringModifiers: "b", keyCode: 11, flags: flags)
         case .functionFive:
             post(characters: Self.functionKey(NSF5FunctionKey), keyCode: 96, flags: [.function])
-        case .arrowUp:
-            post(characters: Self.functionKey(NSUpArrowFunctionKey), keyCode: 126, flags: [.numericPad, .function])
         case .controlA:
             post(characters: "\u{1}", ignoringModifiers: "a", keyCode: 0, flags: [.control])
         case .controlC:
@@ -48,7 +48,32 @@ extension MacAutomationSurface {
             post(characters: "d", keyCode: 2, flags: [.command])
         case .commandW:
             post(characters: "w", keyCode: 13, flags: [.command])
+        case .arrowUp, .arrowDown, .commandArrowDown, .commandArrowUp, .commandDelete:
+            break
         }
+    }
+
+    /// The arrows, plain and with ⌘, and ⌘⌫: a list's keys. False for any other.
+    private func postListKey(_ key: AutomationKey) -> Bool {
+        let (down, up) = (Self.functionKey(NSDownArrowFunctionKey), Self.functionKey(NSUpArrowFunctionKey))
+        let arrow: NSEvent.ModifierFlags = [.numericPad, .function]
+        switch key {
+        case .arrowUp: post(characters: up, keyCode: 126, flags: arrow)
+        case .arrowDown: post(characters: down, keyCode: 125, flags: arrow)
+        case .commandArrowDown: post(characters: down, keyCode: 125, flags: arrow.union(.command))
+        case .commandArrowUp: post(characters: up, keyCode: 126, flags: arrow.union(.command))
+        case .commandDelete: post(characters: "\u{7F}", keyCode: 51, flags: [.command])
+        default: return false
+        }
+        return true
+    }
+
+    /// Where a person's keys would go: the key window, and with nothing key, as in the background, Quick Look's panel while it is up,
+    /// which is key then, or else the main window.
+    private func keyTarget() -> NSWindow? {
+        if let key = NSApp.keyWindow { return key }
+        if quickLookIsVisible(), let panel = QLPreviewPanel.shared() { return panel }
+        return Self.mainWindow
     }
 
     private static func functionKey(_ code: Int) -> String {
@@ -78,7 +103,7 @@ extension MacAutomationSurface {
     private func post(
         characters: String, ignoringModifiers: String? = nil, keyCode: UInt16, flags: NSEvent.ModifierFlags
     ) {
-        guard let window = Self.mainWindow else { return }
+        guard let window = keyTarget() else { return }
         if !flags.isEmpty, !Self.makeKey(window) {
             print("[automation] the window is not key for a key with modifiers")
         }

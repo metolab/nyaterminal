@@ -92,7 +92,7 @@ extension WorkspaceModel {
 
     public func toggleFiles() {
         guard canShowFiles else { return }
-        selection.filesPanel.isOpen.toggle()
+        selection.isFilesOpen.toggle()
     }
 
     public func retryCurrentMachine() {

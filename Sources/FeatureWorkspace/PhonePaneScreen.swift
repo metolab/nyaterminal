@@ -193,7 +193,7 @@ struct PhonePaneMenu: View, Equatable {
         Menu {
             Section {
                 Button {
-                    withAnimation(.snappy) { model.selection.filesPanel.isOpen = true }
+                    withAnimation(.snappy) { model.selection.isFilesOpen = true }
                 } label: {
                     Label { Text(verbatim: L10n.text("action.files")) } icon: { Image(systemName: "folder") }
                 }

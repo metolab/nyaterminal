@@ -733,8 +733,10 @@ They are at the bottom of the one file that may see libghostty, with everything 
 The same holds, for the same reason, for `TerminalDrop.swift` (UIKit's drop interaction and AppKit's dragging destination),
 `KeyboardReturn.swift` (UIKit's key commands), `TerminalSurfaceResponder.swift` (the iOS surface as a UIKit responder: focus, key
 commands, the system's paste and the keyboard's bar, in an extension so that `GhosttySurface.swift` stays within its length) and
-`TerminalComposeBar.swift` (the input box, iOS only), and in `AppComposition` for `TransferBackgroundKeeper.swift` (UIKit's background task)
-and `LocalMachine.swift` (a target that exists only on macOS). Each guard is on the framework it needs, never on the platform's name.
+`TerminalComposeBar.swift` (the input box, iOS only), in `FeatureFiles` for the Mac's file table (`FileTable*.swift`,
+`FileDragPromise.swift`: AppKit's table, Quick Look's panel and file promises, which iOS has no form of), and in `AppComposition` for
+`TransferBackgroundKeeper.swift` (UIKit's background task) and `LocalMachine.swift` (a target that exists only on macOS). Each guard is on
+the framework it needs, never on the platform's name.
 
 **On herdr's endpoint** (the default where `ping` advertises it, docs/BACKENDS.md), a pane's stream is a subscription to its tab's
 viewer, one client connection per tab shown rather than one exec per pane, and nothing below the hub changes: the rules here hold
@@ -954,6 +956,24 @@ Upload never trusts the remote size alone, as a dead connection's `sftp-server` 
 **A list holds rows and nothing else, and swipe buttons never say `role: .destructive`** (`DestructiveSwipeButton`). In `swipeActions` that role means "this row is going", and SwiftUI takes it out of the collection view at once, while the row is still in the data: every delete here asks first, or is answered later by a server. UIKit then throws "invalid number of items in section". Reproduced: with the role back, the first delete crashed on the iPhone and on the iPad simulator, with the same `_Bug_Detected_In_Client_Of_UICollectionView_Invalid_Number_Of_Items` as the crash reports of the day. Without it, 32 of 32 deletes on each. A rebuilt list per change (`listIdentity`), tried before this was understood, cost the scroll position and is gone.
 
 Sorting runs off the main actor, with a key computed once per row. 12,000 entries on `lyn`: listed in 5.3 s, longest main actor gap 9 ms. A directory is cut off at 100,000 entries and says so. Previews read at most 1 MiB of text or 32 MiB of image, decoded through ImageIO's thumbnail at 2048 pixels at most, so a small file claiming to be huge costs nothing. Nothing can run. Text with a NUL or more than 5% broken UTF-8 is not shown.
+
+**A Mac's list is AppKit's table, as the Finder's is** (`FileTableView`, Build 21). SwiftUI's `Table` hid its `NSTableView`, so
+Quick Look's panel found no controller in the responder chain ("called while the panel has no controller" in the log), and once the
+panel was key the keys went to it and stopped there: the arrows did nothing and Space could not close it, while a test that called
+the model passed. Now the table is the panel's controller (`acceptsPreviewPanelControl`), and `FileTableLook` its data source and
+delegate: keys the panel leaves come back to the table (`previewPanel(_:handle:)`; the panel takes Space itself and closes), so the
+arrows move the selection and the look goes with it; it zooms from the row's icon. While the next file comes down the one before
+stays up (`FileQuickLook.shown`), and a folder, or a file too big to fetch, is shown as its icon, drawn into the look's cache folder,
+as the Finder shows what it cannot preview. A click elsewhere that takes the panel's controller away ends the look, and so does the
+last list showing it going. The Finder's keys are the table's: Return renames in place, ⌘↓/⌘O opens, ⌘↑ goes up with the folder
+come out of selected, ⌘⌫ asks to delete; a typed name selects (`typeSelectString`). The menu bar's Delete (⌘⌫, the Host menu's)
+offers itself to the first responder first (`AppCommandActions.deleteSelectedFiles`), as AppKit may give the menu a key equivalent
+before the window. Rows drag out as file promises (`FileDragPromise`), downloaded as any drag out is and moved where they were
+dropped; `NSItemProvider` is no pasteboard writer for a table. Column widths, order and what is hidden are kept by the table's own
+autosave. In the narrow panel the name takes the room the other columns leave, and the date gives some up before the name gets
+cramped, written shorter the narrower it is ("Today at 11:30", then "Today"), as the Finder does: AppKit's table only ever widens its
+first column, and the size column was past the panel's edge. The Mac scenario `files` drives all of it with events, in the background: see `docs/DEFERRED.md` for what only the front
+shows.
 
 **Pickers.** Mac: `fileImporter` for both, which needs no permission. Download never defaults to `~/Downloads`, since touching that raises a TCC prompt. iOS: downloads go to the app's `Documents/Downloads`, made by the first download, visible in the Files app, with a share button on the finished row. Row menus also exist as swipe actions, which is also what the UI test uses: after a context menu XCUITest waits 60 seconds for an animation that never reports its end.
 
@@ -1379,13 +1399,28 @@ iOS's in the navigation bar. Removing asks first. Settings has **its own `Select
 open it: `openSettings` on a Mac, a sheet on iOS, which starts at its list each time it opens. Menus that act on a host act on Settings'
 host, else the main window's machine, and open Settings, where the answer shows.
 
-**Files** is `FilesPanelState` in the main `SelectionStore`: open or not, and the latest ask to start somewhere (`FilesRequest`). It shows
+**Files** is `FilesPanelState` in the main `SelectionStore`: where it is open, and the latest ask to start somewhere (`FilesRequest`).
+Open or not is each tab's own (`FilesPlace`: a tab, or a machine's page, which has none), as a browser's tab keeps its own sidebar;
+with one panel for the window, opening it in one tab resized the terminals of every other the next time it was shown. Which tab is
+shown only `WorkspaceModel` knows, so the store asks it (`placeOfFiles`) as it is read, in the body: a tab chosen has its panel in
+the same update. `TrailingPanel` takes the place, and going to another shows the panel as that place has it at once, with no slide and
+no animation the change came with, so that the terminals there are laid out once, at their own width (the `workspace` scenario
+counts their sizes: `gridChanges`). Opening and closing within a tab still slide. Where it is is each tab's own too: `FilesHub` keeps a
+browser for each place, and the panel is made anew for each (`.id(place)`), so a tab come back to has its browser where it was left,
+its folder listed already, and follows nothing on the way. Its pane's directory starts a browser the first time only; after that the
+pane's directory changing, a link or a pane's Files Here move it, as before. A link or a followed path is for the browser of the place
+it was asked at (`FilesRequest.place`). Tabs closed and machines removed take their browsers and their open state with them
+(`forgetGoneFilesPlaces`), but not on a stale machine's word. It shows
 the selected machine's files, so it has no machine of its own, and is not shown where no machine is selected, such as when nothing is. A link or a pane's Files Here
 starts it at a path; otherwise it follows the selected pane's directory as the server reports it (`foreground_cwd`, else `cwd`). A path
 followed in a terminal sends the browser itself (`FilesRequest.isFollowed`), and `start(at:)` does nothing while that is on its way: the
 ⌘-click that followed it in another pane selected that pane too, and its directory came next. The
-browser has its own one-line header instead of a navigation stack and toolbar, so that as a column it adds nothing to the window's
-toolbar. On an iPhone it is a sheet, because a column beside a terminal does not fit a phone, and a push would take the terminal off
+browser has its own chrome instead of a navigation stack and toolbar, so that as a column it adds nothing to the window's toolbar. On
+iOS a one-line header, the machine's name and a menu of what can be done; a Mac's panel starts with its path bar, as the machine is in
+the sidebar already, and the menu is the list's own, a right click on its empty part, as the Finder's (`fillBackground`). The path bar
+(`FilePathBar`) lights each item under the pointer and darkens it as it is pressed, one light for the whole bar so that an item made
+anew under the pointer keeps none, and lays its crumbs out from the end (`CrumbsLayout`): the folder shown, as many parents as fit,
+and before them a menu of the whole path. It used to scroll, and showed the path from its start, the folder itself cut at the edge. On an iPhone it is a sheet, because a column beside a terminal does not fit a phone, and a push would take the terminal off
 screen when the point of the panel is having both. That sheet is the window root's own, not `.inspector`'s compact form: an inspector
 presents from the detail column, and a link on a cold start pushed that column and asked for the sheet in the same update, and the sheet
 never came (`testF5ColdStartLink`). A swipe on its list scrolls the list rather than resizing the sheet (`testF6SwipeDeleteKeepsPlace`).

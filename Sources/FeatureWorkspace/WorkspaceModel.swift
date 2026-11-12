@@ -94,6 +94,8 @@ public final class WorkspaceModel {
     public init(dependencies: WorkspaceDependencies) {
         self.dependencies = dependencies
         selection = dependencies.selection
+        // The Files panel is each tab's own, and which tab is shown is known here.
+        selection.placeOfFiles = { [weak self] in self?.filesPlace }
     }
 
     // MARK: Following the fleet

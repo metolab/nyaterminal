@@ -47,6 +47,11 @@ public final class FileBrowserModel {
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     /// The load a followed path is under, until it has shown where it went.
     @ObservationIgnored private var revealToken: UUID?
+    /// A row to select once the listing being loaded is shown: the folder just come up out of, or a name just made or changed.
+    @ObservationIgnored var selectAfterLoad: RemotePath?
+    /// How many Mac lists show this browser, and with it Quick Look's panel. When the last goes and none takes its place, the look
+    /// ends with it.
+    @ObservationIgnored var lists = 0
 
     public init(machine: MachineID, dependencies: FilesDependencies) {
         self.machine = machine
@@ -149,9 +154,11 @@ public final class FileBrowserModel {
         load(crumb.path)
     }
 
+    /// To the enclosing folder, with the one come out of selected, as the Finder's ⌘↑ does.
     public func goUp() {
         guard let path, path.value != "/" else { return }
         load(path.parent)
+        selectAfterLoad = path
     }
 
     public func reload() {
@@ -190,6 +197,7 @@ public final class FileBrowserModel {
         loadToken = token
         loadTask?.cancel()
         revealMiss = nil
+        selectAfterLoad = nil
         return token
     }
 
@@ -203,6 +211,11 @@ public final class FileBrowserModel {
         rows = arranged
         isLoading = false
         selection = selection.intersection(arranged.map(\.id))
+        if let wanted = selectAfterLoad, let row = arranged.first(where: { $0.path == wanted }) {
+            selection = [row.id]
+            scrollTarget = FileScrollTarget(rowID: row.id)
+        }
+        selectAfterLoad = nil
     }
 
     private func rearrange() {

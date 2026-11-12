@@ -54,8 +54,11 @@ scenario, see `scripts/ui-test-mac.sh` below and the drag of build 5. The whole 
   called directly, which let build 5's drag in the sidebar pass a test and do nothing for a person, and kept the Files button
   shut. A window that is not key takes a first click for itself unless the view under it accepts one, so the view under each
   press is made to (`acceptsFirstMouse`, swapped on its class for the run), which is what a click in the key window gets. The app
-  is still never made active: a probe that blocked every activation call found none asked for. `NYA_UI_FOREGROUND=1` runs it
-  active and on screen, for watching a run.
+  is still never made active: a probe that blocked every activation call found none asked for. AppKit's own table goes further,
+  and takes a press in an app that is not active as the one that makes it active, selecting nothing: a press on the Files list
+  (`pressInActiveApp`) has `NSApp.isActive` say true for the length of the press, as it is for a person working in the app.
+  Quick Look's panel is never key in the background, so the keys a person's would send it are sent to it directly while it is up.
+  `NYA_UI_FOREGROUND=1` runs it active and on screen, for watching a run.
 - `scripts/ui-test-mac.sh [--screenshots]`: macOS end to end, about 6 minutes. The Debug app runs against a local
   fixture sshd through its real menus and models, and renders its own screenshots. Mouse events in the `terminal`
   scenario go through `NSWindow.sendEvent`, hit testing and gesture recognizers included, as a person's do: calling

@@ -11,7 +11,7 @@ extension AutomationRun {
     /// a line previews it at that line, which takes libghostty's own pattern for links. One that is not there shows the nearest
     /// folder that is, and says so. Each preview is closed by its own button, and the keyboard is the terminal's again after it.
     func fileLinks(_ ref: TerminalRef) async throws {
-        let browser = graph.files.browser(for: ref.key.machine)
+        let browser = try shownBrowser()
         surface.typeKeys(
             "cd ~ && mkdir -p nya-links/src && touch nya-links/src/f{10..70}.txt"
                 + " && printf 'one\\ntwo\\nthree\\n' > nya-links/src/target.txt\r"
@@ -21,7 +21,7 @@ extension AutomationRun {
         try await commandClick(ref, onFirstRow: "target-link")
         try await wait("the file link in Files") { browser.preview?.row.name == "target.txt" }
         let folder = try unwrap(browser.path, "the folder").value
-        let opened = folder.hasSuffix("/nya-links/src") && graph.selection.filesPanel.isOpen
+        let opened = folder.hasSuffix("/nya-links/src") && graph.selection.isFilesOpen
         try require(opened, "an OSC 8 file link opens its folder in Files")
         let target = try unwrap(browser.rows.first { $0.name == "target.txt" }, "the file's row")
         try require(browser.selection == [target.id], "with the file selected")
@@ -54,7 +54,7 @@ extension AutomationRun {
         try await shoot("mac-35-terminal-path-missing")
 
         surface.typeKeys("clear; rm -rf ~/nya-links\r")
-        graph.selection.filesPanel.isOpen = false
+        graph.selection.isFilesOpen = false
         try await wait("the panel to close") { self.panelIsOut() }
     }
 

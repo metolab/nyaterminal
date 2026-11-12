@@ -53,6 +53,7 @@ public struct AppRootView: View {
             graph.scene(sceneID, changedTo: phase)
         }
         .onDisappear { graph.scene(sceneID, changedTo: nil) }
+        .onChange(of: graph.workspace.fleet.generation) { graph.forgetGoneFilesPlaces() }
         .onChange(of: showsSettings || (isCompact && isFilesOpen), initial: true) { _, covered in
             graph.scene(sceneID, covered: covered)
         }
@@ -82,7 +83,7 @@ public struct AppRootView: View {
             SidebarSplit(isSidebarShown: $graph.sidebarShown) {
                 sidebar
             } detail: {
-                TrailingPanel(isShown: isFilesOpen, isReady: filesReady) {
+                TrailingPanel(isShown: isFilesOpen, isReady: filesReady, place: graph.selection.filesPlace) {
                     detail
                 } panel: {
                     filesPanel
@@ -137,24 +138,25 @@ public struct AppRootView: View {
     /// detail where there is room, a sheet on a phone.
     /// The panel is open and there is a machine whose files it shows.
     private var isFilesOpen: Bool {
-        graph.selection.filesPanel.isOpen && graph.selection.route?.liveMachine != nil
+        graph.selection.isFilesOpen && graph.selection.route?.liveMachine != nil
     }
 
     private func filesShown(when applies: Bool) -> Binding<Bool> {
         Binding(
             get: { applies && isFilesOpen },
-            set: { if applies { graph.selection.filesPanel.isOpen = $0 } }
+            set: { if applies { graph.selection.isFilesOpen = $0 } }
         )
     }
 
     /// Whether the selected machine's files have something to show, for the panel's first opening to wait for.
     private var filesReady: Bool {
-        graph.selection.route?.liveMachine.map { graph.files.browser(for: $0).hasSomethingToShow } ?? true
+        graph.selection.filesPlace.map { graph.files.browser(for: $0).hasSomethingToShow } ?? true
     }
 
+    /// The shown tab's own: going to another tab shows that tab's, where it was left.
     @ViewBuilder private var filesPanel: some View {
-        if let machine = graph.selection.route?.liveMachine {
-            FilesPanel(graph: graph, machine: machine)
+        if graph.selection.route?.liveMachine != nil, let place = graph.selection.filesPlace {
+            FilesPanel(graph: graph, place: place).id(place)
         }
     }
 

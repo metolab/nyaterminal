@@ -65,10 +65,10 @@ public struct FilesToggleButton: View {
     }
 
     public var body: some View {
-        let isOpen = selection.filesPanel.isOpen
+        let isOpen = selection.isFilesOpen
         Button {
             // In and out alike: unanimated, the panel came in at once and went out sliding.
-            withAnimation(.snappy) { selection.filesPanel.isOpen.toggle() }
+            withAnimation(.snappy) { selection.isFilesOpen.toggle() }
         } label: {
             Label {
                 Text(verbatim: L10n.text("action.files"))

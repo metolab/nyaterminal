@@ -96,35 +96,37 @@ struct EmptyDetail: View {
     }
 }
 
-/// The selected machine's files, beside what the window shows. It starts where it was asked to, by a link or a pane's Files
-/// Here, and otherwise follows the directory of the selected pane as the server reports it.
+/// The selected machine's files, beside what the window shows: the browser of the tab shown, which keeps its own folder. It starts
+/// where it was asked to, by a link or a pane's Files Here in that tab, and otherwise follows the directory of the selected pane as
+/// the server reports it. Made anew for each place (`.id`), so that going to another tab and back follows nothing on the way.
 struct FilesPanel: View {
     let graph: AppGraph
-    let machine: MachineID
+    let place: FilesPlace
+
+    private var browser: FileBrowserModel { graph.files.browser(for: place) }
 
     private var request: FilesRequest? {
-        graph.selection.filesPanel.request.flatMap { $0.machine == machine ? $0 : nil }
+        graph.selection.filesPanel.request.flatMap { $0.machine == place.machine && $0.place == place ? $0 : nil }
     }
 
     private var paneDirectory: String? {
-        guard let position = graph.workspace.position, position.machine.machine == machine,
+        guard let position = graph.workspace.position, position.machine.machine == place.machine,
               let pane = position.pane else { return nil }
         return pane.foregroundCWD ?? pane.cwd
     }
 
     var body: some View {
         FileBrowserView(
-            hub: graph.files, machine: machine,
-            machineName: graph.workspace.fleet.machine(machine)?.name ?? L10n.text("files.unknownMachine"),
+            hub: graph.files, place: place,
+            machineName: graph.workspace.fleet.machine(place.machine)?.name ?? L10n.text("files.unknownMachine"),
             // A followed path's place is the browser's own, which neither the request nor the pane's directory may move.
             startPath: request?.isFollowed == true ? nil : request?.path ?? paneDirectory
         )
-        .id(machine)
         .onChange(of: request) { _, new in
-            if let path = new?.path { graph.files.browser(for: machine).start(at: path) }
+            if let path = new?.path { browser.start(at: path) }
         }
         .onChange(of: paneDirectory) { _, new in
-            if let new { graph.files.browser(for: machine).start(at: new) }
+            if let new { browser.start(at: new) }
         }
         .inspectorColumnWidth(
             min: ColumnWidths.panel.lowerBound, ideal: ColumnWidths.panelDefault, max: ColumnWidths.panel.upperBound
