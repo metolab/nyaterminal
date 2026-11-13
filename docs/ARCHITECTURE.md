@@ -151,7 +151,10 @@ loopback `sshd`) unless noted. Evidence and commands are under `Spikes/`, record
 | `agents` | `terminal_id`, `agent`, `terminal_title`, `terminal_title_stripped`, `agent_status`, `workspace_id`, `tab_id`, `pane_id`, `focused`, `state_change_seq`, `cwd`, `foreground_cwd`, `revision` |
 
 `scroll` is `{"offset_from_bottom","max_offset_from_bottom","viewport_rows"}`. `agent_status` is one of
-`idle`, `working`, `blocked`, `done`, `unknown`. IDs look like `w1F:t1`, `w1F:p1`, `term_65f33350e72d230`;
+`idle`, `working`, `blocked`, `done`, `unknown`. `agent` is herdr's own lowercase id for what it detected, such as `claude`
+for Claude Code and `cursor` for cursor-agent; code that asks which agent it is compares this. A pane may also carry
+`display_agent`, a name such as `Claude` that an integration reported through `pane.report_metadata`. That is only for
+showing (`Pane.agentName`) and never replaces the id. Neither herdr 0.9.5 nor its built-in integrations set it. IDs look like `w1F:t1`, `w1F:p1`, `term_65f33350e72d230`;
 the workspace part is not purely decimal. Pane, tab and workspace IDs are scoped to one server. Always
 pair them with `MachineID`.
 

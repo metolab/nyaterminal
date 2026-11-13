@@ -24,8 +24,8 @@ extension WorkspaceModel {
             let title = currentPane(of: workspace, on: machine)?.displayTitle
             return title?.isEmpty == false ? title : nil
         case .agent:
-            let agent = machine.session?.panes.first { $0.workspaceID == workspace.id && $0.agent != nil }
-            return agent.flatMap { pane in pane.agent.map { "\($0) · \(pane.agentStatus.title.lowercased())" } }
+            let agent = machine.session?.panes.first { $0.workspaceID == workspace.id && $0.agentName != nil }
+            return agent.flatMap { pane in pane.agentName.map { "\($0) · \(pane.agentStatus.title.lowercased())" } }
         }
     }
 

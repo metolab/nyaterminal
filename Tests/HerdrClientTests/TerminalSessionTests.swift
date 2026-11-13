@@ -613,6 +613,12 @@ struct TerminalRig {
         let claude = Self.claude(rig.panes[0])
         await rig.fleet.change { $0.session = FakeTerminalFleet.session([claude]) }
         try await eventually("Claude Code on this Mac") { await MainActor.run { takes() } }
+        let named = { var pane = claude; pane.agentDisplayName = "Claude"; return pane }()
+        await rig.fleet.change { $0.session = FakeTerminalFleet.session([named]) }
+        try await eventually("the name an integration reported") {
+            await MainActor.run { rig.session().pane?.agentDisplayName == "Claude" }
+        }
+        #expect(takes(), "Claude Code under the name an integration reported for it")
         await rig.fleet.change { $0.isLocal = false }
         try await eventually("Claude Code on another machine") { await MainActor.run { !takes() } }
         await rig.hub.stop()

@@ -91,7 +91,7 @@ struct WirePane: Decodable, Sendable {
             id: PaneID(paneId), terminalID: terminalId.map(TerminalID.init(rawValue:)),
             workspaceID: WorkspaceID(workspaceId), tabID: TabID(tabId), isFocused: focused ?? false,
             cwd: cwd, foregroundCWD: foregroundCwd, label: label,
-            title: title ?? terminalTitleStripped ?? terminalTitle, agent: displayAgent ?? agent,
+            title: title ?? terminalTitleStripped ?? terminalTitle, agent: agent, agentDisplayName: displayAgent,
             agentStatus: AgentStatus(wireValue: agentStatus), scroll: scroll?.domain, revision: revision ?? 0
         )
     }

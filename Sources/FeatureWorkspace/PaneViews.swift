@@ -118,10 +118,10 @@ struct PaneHeader: View {
 
     var body: some View {
         HStack(spacing: Spacing.small) {
-            if pane.agent != nil { AgentStatusGlyph(status: pane.agentStatus) }
+            if pane.agentName != nil { AgentStatusGlyph(status: pane.agentStatus) }
             VStack(alignment: .leading, spacing: 0) {
                 Text(verbatim: pane.displayTitle).font(Typeface.caption).lineLimit(1)
-                if let agent = pane.agent {
+                if let agent = pane.agentName {
                     Text(verbatim: "\(agent) · \(pane.agentStatus.title)")
                         .font(Typeface.caption)
                         .foregroundStyle(.secondary)

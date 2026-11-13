@@ -148,8 +148,8 @@ public enum SessionReconciler {
             return [.changed, .needsResync]
         case .paneAgentDetected:
             return [.needsResync]
-        case .paneAgentStatusChanged(let id, let status, let agent, let title):
-            return applyStatus(id, status: status, agent: agent, title: title, to: &session)
+        case .paneAgentStatusChanged(let id, let status, let agent, let displayAgent, let title):
+            return applyStatus(id, status: status, agent: (agent, displayAgent), title: title, to: &session)
         case .paneScrollChanged(let id, let scroll):
             guard let index = session.panes.firstIndex(where: { $0.id == id }) else { return [.needsResync] }
             session.panes[index].scroll = scroll
@@ -168,15 +168,18 @@ public enum SessionReconciler {
         session.panes[index] = pane
         // A status or agent change moves the workspace and tab summaries, which only the server computes.
         let differs = previous.agentStatus != pane.agentStatus || previous.agent != pane.agent
+            || previous.agentDisplayName != pane.agentDisplayName
         return differs ? [.changed, .needsResync] : [.changed]
     }
 
     private static func applyStatus(
-        _ id: PaneID, status: AgentStatus, agent: String?, title: String?, to session: inout SessionSnapshot
+        _ id: PaneID, status: AgentStatus, agent: (id: String?, displayName: String?), title: String?,
+        to session: inout SessionSnapshot
     ) -> SessionEffect {
         guard let index = session.panes.firstIndex(where: { $0.id == id }) else { return [.needsResync] }
         session.panes[index].agentStatus = status
-        if let agent { session.panes[index].agent = agent }
+        if let agentID = agent.id { session.panes[index].agent = agentID }
+        if let displayName = agent.displayName { session.panes[index].agentDisplayName = displayName }
         if let title { session.panes[index].title = title }
         if let agentIndex = session.agents.firstIndex(where: { $0.paneID == id }) {
             session.agents[agentIndex].status = status

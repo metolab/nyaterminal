@@ -72,15 +72,24 @@ public struct Pane: Hashable, Sendable, Identifiable {
     public var label: String?
     /// The title to show, stripped of an agent's decorations.
     public var title: String?
+    /// herdr's id for the agent it found in the pane, such as `claude` or `cursor`. Code that asks which agent it is
+    /// compares this, never the name shown.
     public var agent: String?
+    /// The name an integration reported for the agent through `pane.report_metadata`, such as `Claude`. herdr itself sets
+    /// none, so most panes have none.
+    public var agentDisplayName: String?
     public var agentStatus: AgentStatus
     public var scroll: PaneScroll?
     public var revision: UInt64
 
+    /// The agent's name to show: the reported one, else herdr's id.
+    public var agentName: String? { agentDisplayName ?? agent }
+
     public init(
         id: PaneID, terminalID: TerminalID? = nil, workspaceID: WorkspaceID, tabID: TabID, isFocused: Bool = false,
         cwd: String? = nil, foregroundCWD: String? = nil, label: String? = nil, title: String? = nil,
-        agent: String? = nil, agentStatus: AgentStatus = .unknown, scroll: PaneScroll? = nil, revision: UInt64 = 0
+        agent: String? = nil, agentDisplayName: String? = nil, agentStatus: AgentStatus = .unknown,
+        scroll: PaneScroll? = nil, revision: UInt64 = 0
     ) {
         self.id = id
         self.terminalID = terminalID
@@ -92,6 +101,7 @@ public struct Pane: Hashable, Sendable, Identifiable {
         self.label = label
         self.title = title
         self.agent = agent
+        self.agentDisplayName = agentDisplayName
         self.agentStatus = agentStatus
         self.scroll = scroll
         self.revision = revision

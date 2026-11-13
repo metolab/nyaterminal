@@ -110,7 +110,7 @@ struct PaneTitleChoices: Equatable {
     /// Its place in the tab, since panes are often named alike, and what it runs or where.
     private static func detail(of pane: Pane, number: Int) -> String {
         let place = (pane.foregroundCWD ?? pane.cwd).map(short)
-        let what = pane.agent.map { "\($0) · \(pane.agentStatus.title)" } ?? place
+        let what = pane.agentName.map { "\($0) · \(pane.agentStatus.title)" } ?? place
         return [String(number), what].compactMap { $0 }.joined(separator: " · ")
     }
 

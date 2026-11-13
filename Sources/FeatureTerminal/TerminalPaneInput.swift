@@ -32,7 +32,7 @@ extension TerminalPaneSession {
             && pane?.agent == Self.selectingAgent
     }
 
-    /// herdr's name for Claude Code, in `pane.agent`.
+    /// herdr's id for Claude Code, in `pane.agent`. An integration's name for it, such as `Claude`, is in `agentDisplayName`.
     static let selectingAgent = "claude"
 
     /// Whether a paste would get anywhere now: keys and pastes go only to a live pane.

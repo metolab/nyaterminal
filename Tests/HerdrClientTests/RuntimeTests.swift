@@ -755,6 +755,22 @@ import Testing
         #expect(SessionReconciler.apply(.paneUpdated(update), to: &session).contains(.needsResync))
     }
 
+    /// A pane shows the name an integration reported for its agent, and keeps herdr's id for code that asks which agent it is.
+    @Test func aReportedAgentNameIsShownAndHerdrsIDKept() throws {
+        let created = #"{"event":"pane_created","data":{"pane":{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"w1:t1","agent":"claude","display_agent":"Claude","agent_status":"idle"}}}"#
+        var session = SessionSnapshot()
+        _ = SessionReconciler.apply(HerdrEvent.decode(line: Data(created.utf8)), to: &session)
+        var pane = try #require(session.pane(PaneID("w1:p1")))
+        #expect(pane.agent == "claude")
+        #expect(pane.agentName == "Claude")
+        let status = HerdrEvent.paneAgentStatusChanged(
+            PaneID("w1:p1"), status: .working, agent: "claude", displayAgent: nil, title: nil
+        )
+        _ = SessionReconciler.apply(status, to: &session)
+        pane = try #require(session.pane(PaneID("w1:p1")))
+        #expect(pane.agent == "claude" && pane.agentName == "Claude", "a status change without a name keeps the reported one")
+    }
+
     @Test func aSnapshotOlderThanAPaneUpdateDoesNotTakeItBack() {
         let workspace = WorkspaceID("w1")
         let tab = TabID("w1:t1")

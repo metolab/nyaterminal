@@ -25,7 +25,8 @@ public enum HerdrEvent: Hashable, Sendable {
     case paneMoved(from: PaneID, to: Pane)
     case paneExited(PaneID)
     case paneAgentDetected(PaneID, agent: String?)
-    case paneAgentStatusChanged(PaneID, status: AgentStatus, agent: String?, title: String?)
+    /// `agent` is herdr's id and `displayAgent` an integration's name for it, as on `Pane`.
+    case paneAgentStatusChanged(PaneID, status: AgentStatus, agent: String?, displayAgent: String?, title: String?)
     case paneScrollChanged(PaneID, PaneScroll)
     case layoutUpdated(TabLayout)
     /// An event this build does not know. Newer servers may send these, and they do no harm.
@@ -158,7 +159,7 @@ private let paneParsers: [String: EventParser] = [
     "pane_agent_status_changed": parser {
         .paneAgentStatusChanged(
             try $0.paneID, status: AgentStatus(wireValue: $0.agentStatus),
-            agent: $0.displayAgent ?? $0.agent, title: $0.title
+            agent: $0.agent, displayAgent: $0.displayAgent, title: $0.title
         )
     },
     "pane_scroll_changed": parser { .paneScrollChanged(try $0.paneID, try $0.required($0.scroll, "scroll").domain) }

@@ -214,9 +214,9 @@ public final class SwitcherModel: Identifiable {
             list += session.panes.map { pane in
                 Entry(
                     machine: machine.machine, destination: .pane(pane.id), title: pane.displayTitle,
-                    subtitle: [pane.agent, session.workspace(pane.workspaceID)?.label, machine.name]
+                    subtitle: [pane.agentName, session.workspace(pane.workspaceID)?.label, machine.name]
                         .compactMap { $0 }.joined(separator: " · "),
-                    status: pane.agent == nil ? nil : pane.agentStatus
+                    status: pane.agentName == nil ? nil : pane.agentStatus
                 )
             }
             return list
