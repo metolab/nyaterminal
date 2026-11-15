@@ -19,6 +19,9 @@ struct ComposeTextView: UIViewRepresentable {
     let onLeave: () -> Void
 
     static let insets = UIEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
+    /// The box's corners, which the text view clips to itself. Its own clip is a rectangle, so a line scrolled to the edge and the
+    /// scroll indicator showed in the corners, outside the rounded box that SwiftUI draws around it.
+    static let cornerRadius: CGFloat = 19
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -30,6 +33,14 @@ struct ComposeTextView: UIViewRepresentable {
         view.backgroundColor = .clear
         view.textContainerInset = Self.insets
         view.textContainer.lineFragmentPadding = 0
+        view.layer.cornerRadius = Self.cornerRadius
+        view.layer.cornerCurve = .continuous
+        view.clipsToBounds = true
+        view.showsHorizontalScrollIndicator = false
+        // Off the border and clear of the corners, where the clip would cut the indicator's ends.
+        view.verticalScrollIndicatorInsets = UIEdgeInsets(
+            top: Self.cornerRadius / 2, left: 0, bottom: Self.cornerRadius / 2, right: 2
+        )
         view.autocapitalizationType = .none
         view.autocorrectionType = .no
         view.spellCheckingType = .no
@@ -64,14 +75,14 @@ struct ComposeTextView: UIViewRepresentable {
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: ComposeUITextView, context: Context) -> CGSize? {
         let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 280
-        let content = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
-        let line = (uiView.font ?? .preferredFont(forTextStyle: .body)).lineHeight
-        let one = ceil(line + Self.insets.top + Self.insets.bottom)
+        // Rounded up as the text view rounds its content size: 38.3 here against 39 there left every short draft scrolling by 0.7.
+        let content = ceil(uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
+        let one = uiView.height(ofLines: 1, width: width)
         guard let maxLines else {
             let offered = proposal.height.flatMap { $0.isFinite ? $0 : nil }
             return CGSize(width: width, height: max(offered ?? content, one))
         }
-        let most = ceil(line * CGFloat(maxLines) + Self.insets.top + Self.insets.bottom)
+        let most = uiView.height(ofLines: maxLines, width: width)
         return CGSize(width: width, height: min(max(content, one), most))
     }
 
@@ -87,6 +98,7 @@ struct ComposeTextView: UIViewRepresentable {
             // An open composition is not text yet: the binding gets it when the input method commits.
             let composing = textView.markedTextRange != nil
             if parent.isComposing != composing { parent.isComposing = composing }
+            (textView as? ComposeUITextView)?.textDidChange()
             guard !composing else { return }
             parent.text = textView.text
         }
@@ -110,6 +122,50 @@ final class ComposeUITextView: UITextView {
     var wantsFocus = false
     var heightHold: HeightHold?
     private var writer: AnyHashable { ObjectIdentifier(self) }
+    /// Measures lines as this view lays them out.
+    private let sizer = UITextView()
+    private var laidOutHeight: CGFloat = 0
+    private var caretWanted = false
+
+    /// The height of so many lines here, measured as TextKit lays them out rather than from the font: a line of the body font is
+    /// 22 pt laid out and 20.3 by its `lineHeight`, so six lines from the font showed five and a half, the top one cut.
+    func height(ofLines lines: Int, width: CGFloat) -> CGFloat {
+        sizer.font = font
+        sizer.textContainerInset = textContainerInset
+        sizer.textContainer.lineFragmentPadding = textContainer.lineFragmentPadding
+        sizer.text = String(repeating: "\n", count: max(lines, 1) - 1)
+        return ceil(sizer.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
+    }
+
+    /// After every change, an open composition's included. SwiftUI measures the box again, which it would otherwise do only as
+    /// the binding changes, and the binding does not have a composition: the box stayed short and scrolled while one was open. The
+    /// caret is kept in sight once the change is laid out.
+    func textDidChange() {
+        invalidateIntrinsicContentSize()
+        caretWanted = true
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        // A box that grew or shrank, by a line or by being pulled up or down, keeps its caret in sight as well.
+        if bounds.height != laidOutHeight {
+            laidOutHeight = bounds.height
+            if isFirstResponder { caretWanted = true }
+        }
+        guard caretWanted else { return }
+        caretWanted = false
+        keepCaretInSight()
+    }
+
+    /// UIKit scrolls only as far as the caret, which left a last line on the box's bottom edge with its margin out of sight, as if
+    /// it would not scroll to the end. The margin comes into sight with it.
+    private func keepCaretInSight() {
+        guard let end = selectedTextRange?.end else { return }
+        let caret = caretRect(for: end)
+        guard !caret.isNull, !caret.isInfinite else { return }
+        scrollRectToVisible(caret.insetBy(dx: 0, dy: -textContainerInset.bottom), animated: false)
+    }
 
     func takeFocusSoon() {
         guard window != nil else { return }

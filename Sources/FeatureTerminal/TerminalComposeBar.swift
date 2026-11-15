@@ -228,7 +228,7 @@ public struct TerminalComposeBar: View {
     static let collapsedLines = 6
     static let control: CGFloat = 44
     static let sendSide: CGFloat = 32
-    static let fieldShape = RoundedRectangle(cornerRadius: 19, style: .continuous)
+    static let fieldShape = RoundedRectangle(cornerRadius: ComposeTextView.cornerRadius, style: .continuous)
     static let pull: CGFloat = 24
 }
 
