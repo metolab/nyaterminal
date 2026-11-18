@@ -13,7 +13,7 @@ import AppKit
 @MainActor @Observable
 public final class RowReorder {
     /// The row being dragged.
-    public private(set) var dragged: AnyHashable?
+    private(set) var dragged: Key?
     /// Where letting go would put it, and the line that shows it, in the container's coordinates from its top. `nil` while letting
     /// go would leave it where it is.
     private(set) var target: Target?
@@ -24,16 +24,23 @@ public final class RowReorder {
         let line: CGRect
     }
 
+    /// A row by its id and the row it belongs to. Siblings' ids need only differ from each other's, and herdr's workspace ids are a
+    /// server's own: two machines both have a `w1`. Found by its id alone, a workspace's row was as often the other machine's, and
+    /// the line went to the first or the last of its machine's workspaces, or among the other machine's.
+    struct Key: Hashable {
+        let parent: AnyHashable?
+        let id: AnyHashable
+    }
+
     #if os(macOS)
     private struct Entry {
         weak var view: NSView?
-        let parent: AnyHashable?
     }
 
     /// Every view a row reported, since SwiftUI can make a row's replacement before the old one goes, and the old one's last update
     /// came after the new one's first, as `FrameRecorder` found: the one asked for is the one still in a window. A moved machine's
     /// row was the old one, out of the window, and could not be dragged again.
-    @ObservationIgnored private var rows: [AnyHashable: [Entry]] = [:]
+    @ObservationIgnored private var rows: [Key: [Entry]] = [:]
     @ObservationIgnored weak var container: NSView?
     #endif
 
@@ -42,17 +49,17 @@ public final class RowReorder {
     #if os(macOS)
     /// A row's view, under the row it belongs to if any: a machine's workspaces belong to it, and the line after the last machine goes
     /// under its workspaces. A list reuses its rows' views, so a view is only ever one row's.
-    func register(_ view: NSView, as id: AnyHashable, under parent: AnyHashable?) {
-        for (other, entries) in rows where other != id && entries.contains(where: { $0.view === view }) {
+    func register(_ view: NSView, as key: Key) {
+        for (other, entries) in rows where other != key && entries.contains(where: { $0.view === view }) {
             rows[other] = entries.filter { $0.view !== view }
         }
-        var entries = rows[id, default: []].filter { $0.view != nil && $0.view !== view }
-        entries.append(Entry(view: view, parent: parent))
-        rows[id] = entries
+        var entries = rows[key, default: []].filter { $0.view != nil && $0.view !== view }
+        entries.append(Entry(view: view))
+        rows[key] = entries
     }
 
-    private func frame(of id: AnyHashable) -> CGRect? {
-        rows[id]?.reversed().lazy.compactMap { $0.view.flatMap(Self.frame) }.first
+    private func frame(of key: Key) -> CGRect? {
+        rows[key]?.reversed().lazy.compactMap { $0.view.flatMap(Self.frame) }.first
     }
 
     /// In the window's coordinates, which go up. `nil` for a view not in a window now.
@@ -61,11 +68,11 @@ public final class RowReorder {
         return view.convert(view.bounds, to: nil)
     }
 
-    /// The row `id`, one of `siblings` in their order, pressed at `start` in its own coordinates and dragged by `translation`.
-    func drag(_ id: AnyHashable, among siblings: [AnyHashable], from start: CGPoint, by translation: CGSize) {
-        guard let from = siblings.firstIndex(of: id), let row = frame(of: id),
+    /// The row `key`, one of `siblings` in their order, pressed at `start` in its own coordinates and dragged by `translation`.
+    func drag(_ key: Key, among siblings: [Key], from start: CGPoint, by translation: CGSize) {
+        guard let from = siblings.firstIndex(of: key), let row = frame(of: key),
               let box = container.flatMap(Self.frame) else { return }
-        if dragged != id { dragged = id }
+        if dragged != key { dragged = key }
         // The gesture's coordinates go down from the row's top, the window's up.
         let pointer = CGPoint(x: row.minX + start.x + translation.width, y: row.maxY - start.y - translation.height)
         let gap = siblings.firstIndex { frame(of: $0).map { $0.midY < pointer.y } ?? false } ?? siblings.count
@@ -80,12 +87,12 @@ public final class RowReorder {
     }
 
     /// Along the top of the row at `gap`, or under the last row and what belongs to it. `minY` is the line's height in the window.
-    private func line(at gap: Int, among siblings: [AnyHashable]) -> CGRect? {
+    private func line(at gap: Int, among siblings: [Key]) -> CGRect? {
         if siblings.indices.contains(gap), let next = frame(of: siblings[gap]) {
             return CGRect(x: next.minX, y: next.maxY, width: next.width, height: 0)
         }
         guard let last = siblings.last, let frame = frame(of: last) else { return nil }
-        let under = rows.filter { $0.value.last?.parent == last }.keys.compactMap(self.frame(of:))
+        let under = rows.keys.filter { $0.parent == last.id }.compactMap(self.frame(of:))
         let bottom = ([frame] + under).map(\.minY).min() ?? frame.minY
         return CGRect(x: frame.minX, y: bottom, width: frame.width, height: 0)
     }
@@ -99,11 +106,11 @@ public final class RowReorder {
 
     /// A row's view went. If it was the dragged row's last, as when its machine lost its connection or was folded, the drag ends with
     /// it: its gesture will not say so, and the line stayed.
-    func viewWent(_ id: AnyHashable) {
+    func viewWent(_ key: Key) {
         #if os(macOS)
         // After this turn, when its replacement, if any, is in the window.
         DispatchQueue.main.async {
-            if self.dragged == id, self.frame(of: id) == nil { self.cancel() }
+            if self.dragged == key, self.frame(of: key) == nil { self.cancel() }
         }
         #endif
     }
@@ -131,8 +138,8 @@ public extension View {
         onMove: @escaping (IndexSet, Int) -> Void
     ) -> some View {
         modifier(ReorderRow(
-            id: AnyHashable(id), siblings: siblings.map(AnyHashable.init), parent: parent, isEnabled: isEnabled,
-            onMove: onMove
+            key: RowReorder.Key(parent: parent, id: id),
+            siblings: siblings.map { RowReorder.Key(parent: parent, id: $0) }, isEnabled: isEnabled, onMove: onMove
         ))
     }
 }
@@ -176,9 +183,8 @@ private struct InsertionLine: View {
 }
 
 private struct ReorderRow: ViewModifier {
-    let id: AnyHashable
-    let siblings: [AnyHashable]
-    let parent: AnyHashable?
+    let key: RowReorder.Key
+    let siblings: [RowReorder.Key]
     let isEnabled: Bool
     let onMove: (IndexSet, Int) -> Void
     @Environment(\.nyaRowReorder) private var reorder
@@ -188,12 +194,12 @@ private struct ReorderRow: ViewModifier {
         #if os(macOS)
         if let reorder {
             content
-                .background { RowReporter(id: id, parent: parent, reorder: reorder) }
-                .opacity(reorder.dragged == id ? 0.4 : 1)
+                .background { RowReporter(key: key, reorder: reorder) }
+                .opacity(reorder.dragged == key ? 0.4 : 1)
                 // Over the row's own tap, and only once the pointer has moved: a click still chooses the row.
                 .highPriorityGesture(drag(reorder), including: isEnabled ? .all : .subviews)
                 // A drag the system took away ends without `onEnded`.
-                .onChange(of: isDragging) { _, now in if !now, reorder.dragged == id { reorder.cancel() } }
+                .onChange(of: isDragging) { _, now in if !now, reorder.dragged == key { reorder.cancel() } }
         } else {
             content
         }
@@ -207,7 +213,7 @@ private struct ReorderRow: ViewModifier {
         DragGesture(minimumDistance: 4)
             .updating($isDragging) { _, state, _ in state = true }
             .onChanged { value in
-                reorder.drag(id, among: siblings, from: value.startLocation, by: value.translation)
+                reorder.drag(key, among: siblings, from: value.startLocation, by: value.translation)
             }
             .onEnded { _ in
                 if let move = reorder.drop() { onMove(IndexSet(integer: move.from), move.to) }
@@ -223,34 +229,33 @@ private final class PassThroughView: NSView {
 }
 
 private struct RowReporter: NSViewRepresentable {
-    let id: AnyHashable
-    let parent: AnyHashable?
+    let key: RowReorder.Key
     let reorder: RowReorder
 
     func makeNSView(context: Context) -> PassThroughView {
         let view = PassThroughView()
-        reorder.register(view, as: id, under: parent)
+        reorder.register(view, as: key)
         return view
     }
 
     func updateNSView(_ view: PassThroughView, context: Context) {
-        reorder.register(view, as: id, under: parent)
+        reorder.register(view, as: key)
     }
 
     static func dismantleNSView(_ view: PassThroughView, coordinator: Coordinator) {
-        coordinator.reorder?.viewWent(coordinator.id)
+        coordinator.reorder?.viewWent(coordinator.key)
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(id: id, reorder: reorder)
+        Coordinator(key: key, reorder: reorder)
     }
 
     final class Coordinator {
-        let id: AnyHashable
+        let key: RowReorder.Key
         weak var reorder: RowReorder?
 
-        init(id: AnyHashable, reorder: RowReorder) {
-            self.id = id
+        init(key: RowReorder.Key, reorder: RowReorder) {
+            self.key = key
             self.reorder = reorder
         }
     }

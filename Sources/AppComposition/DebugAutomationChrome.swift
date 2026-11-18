@@ -74,17 +74,24 @@ extension AutomationRun {
         try pressControl("tab.current.close")
         try await wait("the close button asks first") { self.graph.workspace.pendingClose != nil }
         try require(graph.workspace.pendingClose?.id == asked.id, "the close button asks to close that tab")
-        graph.workspace.pendingClose = nil
+        try await answerCloseQuestion("Cancel")
         surface.hover(from: over, to: away, inWindow: window)
         try await wait("the close button away with the pointer") { !closeShown() }
         try await settle()
         surface.sendSpecialKey(.commandW)
         try await wait("⌘W asks to close the tab") { self.graph.workspace.pendingClose != nil }
         try require(graph.workspace.pendingClose?.id == asked.id, "⌘W closes the current tab, not the window")
-        graph.workspace.pendingClose = nil
+        try await answerCloseQuestion("Cancel")
         try await settle()
         try require(graph.workspace.position?.tab?.id == current.id && surface.chromeAboveTerminals(pane: nil) != nil,
             "and the window and its tab are still there")
+    }
+
+    /// The close question's button, pressed as a person presses it (`pressSheetButton`). Cleared by setting `pendingClose`, the
+    /// question's sheet ended inside a layout pass and now and then crashed there (`NSSheetMoveHelper closeSheet`), as Files' did.
+    func answerCloseQuestion(_ button: String) async throws {
+        try await wait("the question's \(button) pressed") { self.surface.pressSheetButton(title: button) }
+        try await wait("the question gone") { self.graph.workspace.pendingClose == nil }
     }
 
     /// Going from one workspace with tabs to another, by its row, on the same machine and on another, the tabs keep their width,

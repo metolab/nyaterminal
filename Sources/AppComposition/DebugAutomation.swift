@@ -135,7 +135,11 @@ final class AutomationRun {
     let graph: AppGraph
     let surface: any AutomationSurface
     let environment: [String: String]
-    private(set) var steps: [String] = []
+    /// Each also goes to the app's log as it passes: the report is written at the end, and a run that crashed left none, so nothing
+    /// said how far it got.
+    private(set) var steps: [String] = [] {
+        didSet { if let step = steps.last { FileHandle.standardError.write(Data("    ok  \(step)\n".utf8)) } }
+    }
 
     init(graph: AppGraph, surface: any AutomationSurface, environment: [String: String]) {
         self.graph = graph

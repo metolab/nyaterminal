@@ -251,8 +251,8 @@ extension AutomationRun {
         try await wait("the confirmation") { self.graph.workspace.pendingClose != nil }
         try await settle()
         try await shoot("mac-26-close-confirm")
-        let target = try unwrap(graph.workspace.pendingClose, "what to close")
-        await graph.workspace.confirmClose(target)
+        try await answerCloseQuestion("Close")
+        try? await wait("the pane closed") { self.machine(id)?.session?.panes(in: tab.id).count == 2 }
         let left = machine(id)?.session?.panes(in: tab.id).count
         let tabs = (machine(id)?.session?.tabs(in: workspace) ?? []).map(\.label)
         let active = machine(id)?.session?.workspace(workspace)?.activeTabID
@@ -269,20 +269,51 @@ extension AutomationRun {
     /// the first shown again.
     private func workspacesMoveInTheSidebar(on id: MachineID) async throws {
         let shown = graph.selection.route
-        graph.selection.route = .machine(id)
-        try await settle()
-        try await press("New Workspace…")
-        try await wait("the name sheet") { self.graph.workspace.nameEntry != nil }
-        graph.workspace.nameEntry?.text = "beta"
-        await graph.workspace.nameEntry?.confirm()
-        try await waitFor("the second workspace") { self.machine(id)?.session?.workspaces.count == 2 }
+        try await newWorkspace("beta", on: id)
+        let elsewhere = try await sameIDsElsewhere(as: id)
         try await dragWorkspaces(on: id)
+        try await dragWorkspaces(on: elsewhere)
         let snapshot = try unwrap(machine(id), "the machine")
         let beta = try unwrap(snapshot.session?.workspaces.first { $0.label == "beta" }, "the second workspace")
         await graph.workspace.confirmClose(.workspace(beta, on: snapshot))
         try await waitFor("the second workspace closed") { self.machine(id)?.session?.workspaces.count == 1 }
+        let other = try unwrap(machine(elsewhere), "the other machine")
+        let made = (other.session?.workspaces ?? []).filter { Self.sameIDLabels.contains($0.label) }
+        for workspace in made { await graph.workspace.confirmClose(.workspace(workspace, on: other)) }
+        try await waitFor("the other machine's closed") {
+            (self.machine(elsewhere)?.session?.workspaces ?? []).allSatisfy { !Self.sameIDLabels.contains($0.label) }
+        }
         graph.selection.route = shown
         try await settle()
+    }
+
+    private func newWorkspace(_ label: String, on id: MachineID) async throws {
+        graph.selection.route = .machine(id)
+        try await settle()
+        try await press("New Workspace…")
+        try await wait("the name sheet") { self.graph.workspace.nameEntry != nil }
+        graph.workspace.nameEntry?.text = label
+        await graph.workspace.nameEntry?.confirm()
+        try await waitFor("the workspace \(label)") {
+            self.machine(id)?.session?.workspaces.contains { $0.label == label } == true
+        }
+    }
+
+    private static let sameIDLabels: Set<String> = ["epsilon", "zeta"]
+
+    /// herdr's workspace ids are a server's own, so another machine has the same ones: two made there for it. Found by its id alone,
+    /// a dragged workspace's row, or those it passed, was as often the other machine's, and the line went to the first or the last of
+    /// its own machine's workspaces, or among the other machine's.
+    private func sameIDsElsewhere(as id: MachineID) async throws -> MachineID {
+        let online = graph.workspace.fleet.machines.filter { $0.connection == .online }.map(\.machine)
+        let other = try unwrap(online.first { $0 != id }, "another machine online")
+        for label in Self.sameIDLabels.sorted() { try await newWorkspace(label, on: other) }
+        let here = Set((machine(id)?.session?.workspaces ?? []).map(\.id.rawValue))
+        let there = Set((machine(other)?.session?.workspaces ?? []).map(\.id.rawValue))
+        try require(!here.isDisjoint(with: there),
+            "the other machine's workspaces have ids this one's have (\(here.sorted()) and \(there.sorted()))")
+        try await settle()
+        return other
     }
 
     private func dragWorkspaces(on id: MachineID) async throws {
