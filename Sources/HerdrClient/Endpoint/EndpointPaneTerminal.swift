@@ -24,13 +24,36 @@ struct EndpointPaneTerminal: PaneTerminalStream {
         case .release:
             await viewer.release(id)
         default:
-            guard let event = Self.inputEvent(for: command) else { return }
             do {
-                try await session.send(.paneInput(paneID: pane.rawValue, events: [event]))
+                for event in Self.inputEvents(for: command) {
+                    try await session.send(.paneInput(paneID: pane.rawValue, events: [event]))
+                }
             } catch {
                 throw EndpointTabViewer.streamFailure(error)
             }
         }
+    }
+
+    /// herdr's `MAX_INPUT_EVENT_BATCH`: one `pane_input` may come to no more events than this, and a scroll is one event per
+    /// line. herdr closes the connection over a message past it (`pane_input_event_limit` in `src/server/client_transport.rs`),
+    /// which is what the way back from thousands of lines up did before it went in parts.
+    static let maxEventsPerMessage: UInt16 = 4096
+
+    /// What herdr is told for a command, one message each. A scroll longer than one message may say goes as several that add up
+    /// to it: herdr moves its history by each in one step, so the parts land where the whole would have.
+    static func inputEvents(for command: TerminalCommand) -> [EndpointInputEvent] {
+        guard let event = inputEvent(for: command) else { return [] }
+        guard case .mouse(var mouse) = event, mouse.kind == .scrollUp || mouse.kind == .scrollDown,
+            mouse.lines > maxEventsPerMessage
+        else { return [event] }
+        var parts: [EndpointInputEvent] = []
+        var remaining = mouse.lines
+        while remaining > 0 {
+            mouse.lines = min(remaining, maxEventsPerMessage)
+            parts.append(.mouse(mouse))
+            remaining -= mouse.lines
+        }
+        return parts
     }
 
     func failureDetail() async -> String { "" }

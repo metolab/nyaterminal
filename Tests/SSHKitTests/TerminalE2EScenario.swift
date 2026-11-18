@@ -204,6 +204,13 @@ struct TerminalScenario {
         try await pane.waitForScrollPosition("200 up") { $0?.offsetFromBottom == 200 }
         pane.session.jumpToBottom()
         try await pane.waitForScrollPosition("the bottom by the button") { $0?.offsetFromBottom == 0 }
+        // Past herdr's 4096 events in one `pane_input`, over which its endpoint closes the connection: both ways, in parts.
+        pane.type("seq 1 6000\r")
+        try await pane.waitForScreen("the longer output") { $0.contains("\n6000") }
+        pane.session.scroll(.older, lines: 5000)
+        try await pane.waitForScrollPosition("5000 up") { $0?.offsetFromBottom == 5000 }
+        pane.session.jumpToBottom()
+        try await pane.waitForScrollPosition("the bottom from far up") { $0?.offsetFromBottom == 0 }
         try await finishWorkspace(of: pane)
     }
 

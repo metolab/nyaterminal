@@ -140,9 +140,14 @@ extension TerminalPaneSession {
         send(.scroll(direction, lines: lines, cell: nil))
     }
 
-    /// Back to the live end of the output.
+    /// Back to the live end of the output, however far: a scroll says at most `UInt16.max` lines, and herdr's 10 MB of history
+    /// can be more, so a longer way goes as several.
     public func jumpToBottom() {
-        guard let offset = scroll?.offsetFromBottom, offset > 0 else { return }
-        send(.scroll(.newer, lines: UInt16(min(offset, UInt64(UInt16.max))), cell: nil))
+        guard var offset = scroll?.offsetFromBottom, offset > 0 else { return }
+        while offset > 0 {
+            let lines = UInt16(min(offset, UInt64(UInt16.max)))
+            send(.scroll(.newer, lines: lines, cell: nil))
+            offset -= UInt64(lines)
+        }
     }
 }

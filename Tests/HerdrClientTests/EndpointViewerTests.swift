@@ -91,6 +91,28 @@ import Testing
         #expect(event == .mouse(EndpointMouse(kind: .scrollUp, column: 4, row: 2, lines: 3)))
     }
 
+    /// herdr closes the connection over a `pane_input` of more than 4096 scrolled lines: the jump back from thousands of lines
+    /// up went as one, and the phone reconnected where it was.
+    @Test func aLongScrollGoesInPartsHerdrTakes() {
+        let cell = TerminalCell(column: 4, row: 2)
+        let events = EndpointPaneTerminal.inputEvents(for: .scroll(.newer, lines: 10_000, cell: cell))
+        #expect(events == [4096, 4096, 1808].map {
+            .mouse(EndpointMouse(kind: .scrollDown, column: 4, row: 2, lines: $0))
+        })
+        let most = EndpointPaneTerminal.inputEvents(for: .scroll(.older, lines: .max))
+        #expect(most.count == 16)
+        #expect(most.allSatisfy {
+            guard case .mouse(let mouse) = $0 else { return false }
+            return mouse.kind == .scrollUp && mouse.lines <= EndpointPaneTerminal.maxEventsPerMessage
+        })
+    }
+
+    @Test func aScrollHerdrTakesWholeGoesWhole() {
+        let events = EndpointPaneTerminal.inputEvents(for: .scroll(.newer, lines: 4096))
+        #expect(events == [.mouse(EndpointMouse(kind: .scrollDown, column: 0, row: 0, lines: 4096))])
+        #expect(EndpointPaneTerminal.inputEvents(for: .release).isEmpty)
+    }
+
     @Test func aDragKeepsItsButtonAndModifiers() {
         let event = EndpointPaneTerminal.inputEvent(
             for: .mouse(.drag, button: .right, cell: TerminalCell(column: 1, row: 9), modifiers: [.shift, .alt])

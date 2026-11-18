@@ -286,6 +286,10 @@ Only a viewer someone looks at resizes or asks for a layout: those make herdr pu
 - **Paste** goes without its brackets as `Paste`; herdr brackets it for a program that asked.
 - **The wheel and the mouse** go in the pane's cells; herdr decides whether a wheel scrolls its history or reaches the program,
   and encodes a click for the program's mouse mode. History stays herdr's, as it already was (`scrollback-limit = 0`).
+- **A scroll goes in parts of at most 4096 lines.** herdr counts a scroll as one event per line, and over 4096 events in one
+  `pane_input` (`MAX_INPUT_EVENT_BATCH`) it closes the connection rather than refuse the message. The way back from thousands
+  of lines up did that on a phone left in the background: it reconnected where it was, and only a key brought it to the end
+  (`EndpointPaneTerminal.inputEvents`). Control streams have no such bound below `lines`' 65535.
 
 ### What comes back
 
