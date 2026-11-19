@@ -107,12 +107,11 @@ extension TerminalScenario {
         let created = try await lab.fleet.perform(.createTab(start.workspaceID, label: "big"), on: lab.machine)
         let bigID = try #require(created.pane)
         let bigPane = try #require(await lab.snapshot()?.session?.pane(bigID))
-        let log = "/tmp/nyatest/winch-\(UUID().uuidString.prefix(6))"
         var big = lab.show(bigPane, size: CGSize(width: 900, height: 560), offset: 80)
         try await big.waitForPrompt()
-        big.type("mkdir -p /tmp/nyatest; trap 'echo w >> \(log)' WINCH; while :; do sleep 0.1; done\r")
+        let log = try await logSizes(in: big)
         try await Task.sleep(for: .seconds(1))
-        let settled = try await winches(log)
+        let settled = try await resizes(log)
         for round in 0..<4 {
             // To the split tab, and back to the big one, as a person choosing tabs in one window.
             _ = try await lab.fleet.perform(.focusTab(start.tabID), on: lab.machine)
@@ -129,9 +128,9 @@ extension TerminalScenario {
             try await big.waitForStatus("live, round \(round)") { $0 == .live }
             try await Task.sleep(for: .milliseconds(700))
         }
-        let after = try await winches(log)
-        #expect(after == settled, "the big tab's program was resized \(after - settled) times while only tabs changed")
-        print("[terminal-e2e] endpoint tab switches: \(after - settled) resizes of a tab whose view never changed")
+        let after = try await resizes(log)
+        #expect(after == settled, "the big tab's program was resized while only tabs changed: \(after.dropFirst(settled.count))")
+        print("[terminal-e2e] endpoint tab switches: \(after.count - settled.count) resizes of a tab whose view never changed")
         big.type("\u{3}")
         lab.hide(big)
         try await lab.fleet.perform(.closeWorkspace(start.workspaceID), on: lab.machine)
@@ -148,10 +147,9 @@ extension TerminalScenario {
         let rightPane = try #require(await lab.snapshot()?.session?.pane(rightID))
         var right = lab.show(rightPane, size: small, offset: 40)
         try await right.waitForPrompt()
-        let log = "/tmp/nyatest/winch-\(UUID().uuidString.prefix(6))"
-        left.type("mkdir -p /tmp/nyatest; trap 'echo w >> \(log)' WINCH; while :; do sleep 0.1; done\r")
+        let log = try await logSizes(in: left)
         try await Task.sleep(for: .seconds(1.5))
-        let settled = try await winches(log)
+        let settled = try await resizes(log)
         var shown = [left, right]
         for round in 0..<2 {
             for pane in shown { lab.hide(pane) }
@@ -162,18 +160,100 @@ extension TerminalScenario {
             for pane in shown { try await pane.waitForStatus("live, round \(round)") { $0 == .live } }
             try await Task.sleep(for: .seconds(1))
         }
-        let after = try await winches(log)
-        #expect(after == settled, "a split tab shown again resized its programs \(after - settled) times")
+        let after = try await resizes(log)
+        #expect(after == settled, "a split tab shown again resized its programs: \(after.dropFirst(settled.count))")
         shown[0].type("\u{3}")
         for pane in shown { lab.hide(pane) }
         try await lab.fleet.perform(.closeWorkspace(leftPane.workspaceID), on: lab.machine)
     }
 
-    private func winches(_ log: String) async throws -> Int {
+    /// Two tabs in views of one size, a program on the alternate screen in one and on the main screen in the other, as Claude
+    /// Code and Cursor are: choosing one and the other, within the hidden grace and past it, and showing each again after every
+    /// viewer went, as after another machine's tab, resizes neither program. herdr keeps a scroll bar's column beside a
+    /// terminal on the main screen only, and lays every tab out at its one client's size while it has one.
+    func endpointScreensKeepSizes() async throws {
+        let size = CGSize(width: 700, height: 420)
+        let alternate = try await openPane(label: "ep-screens", size: size)
+        let alternatePane = try #require(await lab.snapshot()?.session?.pane(alternate.key.pane))
+        let created = try await lab.fleet.perform(.createTab(alternatePane.workspaceID, label: "main"), on: lab.machine)
+        let mainID = try #require(created.pane)
+        let mainPane = try #require(await lab.snapshot()?.session?.pane(mainID))
+        let alternateLog = try await logSizes(in: alternate, alternateScreen: true)
+        var shown = alternate
+        // As a person choosing a tab: herdr is told, the view of the tab left goes and the chosen one's comes.
+        func choose(_ pane: Pane) async throws {
+            _ = try await lab.fleet.perform(.focusTab(pane.tabID), on: lab.machine)
+            lab.hide(shown)
+            shown = lab.show(pane, size: size)
+            try await shown.waitForStatus("live") { $0 == .live }
+        }
+        try await choose(mainPane)
+        try await shown.waitForPrompt()
+        let mainLog = try await logSizes(in: shown)
+        try await Task.sleep(for: .seconds(1.5))
+        let settled = (alternate: try await resizes(alternateLog), main: try await resizes(mainLog))
+        // Within the grace, both viewers are there; past it and the viewer's linger, the one shown is herdr's only client.
+        for pause in [Duration.milliseconds(800), .seconds(6)] {
+            try await choose(alternatePane)
+            try await Task.sleep(for: pause)
+            try await choose(mainPane)
+            try await Task.sleep(for: pause)
+        }
+        // No viewer left, as while another machine's tab is shown, then each tab shown again by a viewer that is new.
+        for pane in [alternatePane, mainPane] {
+            lab.hide(shown)
+            try await Task.sleep(for: .seconds(6))
+            shown = lab.show(pane, size: size)
+            try await shown.waitForStatus("live") { $0 == .live }
+            try await Task.sleep(for: .seconds(1.5))
+        }
+        let after = (alternate: try await resizes(alternateLog), main: try await resizes(mainLog))
+        #expect(after.alternate == settled.alternate, "the alternate screen's program went \(after.alternate.dropFirst(settled.alternate.count))")
+        #expect(after.main == settled.main, "the main screen's program went \(after.main.dropFirst(settled.main.count))")
+        // And at the right size: the view's on the alternate screen, a column less on the main, where herdr keeps its scroll bar.
+        let grid = try #require(shown.session.currentGrid)
+        let now = (alternate: try await currentSize(alternateLog), main: try await currentSize(mainLog))
+        #expect(now.alternate == "\(grid.rows) \(grid.columns)", "in a view of \(grid.rows) \(grid.columns)")
+        #expect(now.main == "\(grid.rows) \(grid.columns - 1)", "in a view of \(grid.rows) \(grid.columns)")
+        print(
+            "[terminal-e2e] endpoint screens: \(after.alternate.count - settled.alternate.count) and "
+                + "\(after.main.count - settled.main.count) resizes, at \(now.alternate ?? "?") and \(now.main ?? "?")"
+        )
+        shown.type("\u{3}")
+        lab.hide(shown)
+        try await lab.fleet.perform(.closeWorkspace(alternatePane.workspaceID), on: lab.machine)
+    }
+
+    /// Starts `size-log.pl` in a pane, which writes its size to a file of its own at the start and each time it changes, and
+    /// waits for the first. A program in the foreground, since a shell's trap round `sleep` misses nearly every SIGWINCH.
+    private func logSizes(in pane: LabPane, alternateScreen: Bool = false) async throws -> String {
+        let program = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../Fixtures/programs/size-log.pl").standardized.path
+        let log = "/tmp/nyatest/sizes-\(UUID().uuidString.prefix(6))"
+        pane.type("mkdir -p /tmp/nyatest; perl \(program) \(log)\(alternateScreen ? " alternate" : "")\r")
+        let start = ContinuousClock.now
+        while try await sizeLog(log).first?.hasPrefix("start") != true {
+            guard ContinuousClock.now - start < .seconds(10) else { throw LabTimeout(description: "size-log never started") }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        return log
+    }
+
+    /// The sizes a pane's program was given after it started, as `rows cols`.
+    private func resizes(_ log: String) async throws -> [String] {
+        Array(try await sizeLog(log).dropFirst())
+    }
+
+    /// The program's size now: the last it was given, or the one it started at.
+    private func currentSize(_ log: String) async throws -> String? {
+        try await sizeLog(log).last.map { $0.hasPrefix("start ") ? String($0.dropFirst(6)) : $0 }
+    }
+
+    private func sizeLog(_ log: String) async throws -> [String] {
         let stream = try await lab.outside.exec(RemoteCommand(loginShellLine: "cat '\(log)' 2>/dev/null; true"))
         let text = String(decoding: try await stream.readToEnd(), as: UTF8.self)
         await stream.close()
-        return text.split(separator: "\n").count
+        return text.split(separator: "\n").map(String.init)
     }
 
     /// OSC 52 from a program reaches this device, which herdr gives only to its own kind of client.
@@ -304,14 +384,16 @@ extension TerminalScenario {
 }
 
 extension LabPane {
-    /// Until the program in the pane sees the size of the pane's view: herdr lays the tab out after the views report theirs.
+    /// Until the shell in the pane sees the size of the pane's view, less the column herdr keeps for its scroll bar beside a
+    /// terminal on the main screen (`EndpointSizing`): herdr lays the tab out after the views report theirs.
     func waitForProgramSize(within limit: Duration = .seconds(15)) async throws {
         let start = ContinuousClock.now
         while ContinuousClock.now - start < limit {
             let grid = try #require(session.currentGrid)
+            let size = "\(grid.rows) \(grid.columns - 1)"
             type("clear; stty size\r")
             try await Task.sleep(for: .milliseconds(700))
-            if screen.contains("\n\(grid.rows) \(grid.columns)") || screen.hasPrefix("\(grid.rows) \(grid.columns)") { return }
+            if screen.contains("\n\(size)") || screen.hasPrefix(size) { return }
         }
         throw LabTimeout(description: "the program never saw \(String(describing: session.currentGrid)). Screen:\n\(screen)")
     }
@@ -413,6 +495,13 @@ struct LocalEndpointE2ETests {
         try await withLocalLab(terminals: .endpointWhereAvailable, grace: .seconds(20)) { scenario, _ in
             try await scenario.endpointTabSwitchStays()
             try await scenario.endpointTabSwitchKeepsSizes()
+        }
+    }
+
+    /// With a short grace, so that a hidden tab's viewer goes within the test.
+    @Test func switchingScreens() async throws {
+        try await withLocalLab(terminals: .endpointWhereAvailable) { scenario, _ in
+            try await scenario.endpointScreensKeepSizes()
         }
     }
 

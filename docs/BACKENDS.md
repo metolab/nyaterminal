@@ -267,9 +267,15 @@ in front with nothing over its detail, `SceneActivity.anyDetailInFront`), shows 
 against the phone's pane screen, `PaneSurfaceContext.showsWholeTab`), and the colours it is drawn in. Control streams drop it.
 The viewer of a tab:
 
-- **sizes the surface** so that each pane shown gets no more cells than its view has (`EndpointSizing`): a pane alone gets its grid
-  plus herdr's border (3 columns, 2 rows on 0.9.5); several get the size their shares of the last surface say, which converges in
-  one step for an even split. The E2E checks `stty size` against each view's grid.
+- **sizes the surface** so that each pane shown gets no more cells than its view has (`EndpointSizing`): a pane alone in its tab
+  gets its grid, one beside others its grid plus herdr's border (2 columns, 2 rows on 0.9.5); several get the size their shares of
+  the last surface say, which converges in one step for an even split. Never with the scroll bar's column: herdr keeps it beside a
+  terminal on the main screen and gives it to a program on the alternate one, so a surface sized with it depends on the program,
+  and herdr lays **every** tab out at its one client's size while it has one (`resize_shell_tab_geometry_to_target`), as when a
+  hidden tab's viewer has gone. Sized with it, Claude Code's tab and Cursor's in one window wanted surfaces a column apart and
+  each was resized to the other's at every switch. A shell on the main screen is a column narrower than its view, which stays
+  blank. The E2E checks `stty size` against each view's grid, and `size-log.pl`, a program in the foreground, counts resizes:
+  a shell's `trap … WINCH` round `sleep` misses them, the signal going to sleep's process group.
 - **asks for the layout it shows**: one pane alone has herdr `pane.zoom` it, the whole tab unzooms, the selected pane gets
   `pane.focus` so herdr draws its cursor there.
 - **says whether it is looked at** with `ClientShellFocus`, which is what herdr's `done` is made of (below).

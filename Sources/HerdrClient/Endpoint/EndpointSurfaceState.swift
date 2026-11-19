@@ -73,12 +73,19 @@ struct EndpointGrid: Sendable, Hashable {
 /// Which surface size to ask for, so that each pane shown gets no more cells than its view has, and as close to that as herdr's
 /// layout allows. herdr lays the tab out in the surface and draws a border round each pane; a pane's terminal is its inner rect.
 /// A pure function of what the panes want and what the last surface gave them, for the tests.
+///
+/// Sized without the scroll bar's column. herdr keeps that column beside a terminal on the main screen and gives it to the
+/// program on the alternate one (`terminal_inner_rect`), so with it two tabs in views of one size wanted surfaces a column
+/// apart, Claude Code's fullscreen view on the alternate screen and Cursor on the main. And herdr lays every tab out at the size
+/// of its one client while it has one: each time a tab's viewer was the one left, the other tab got its size, and was resized
+/// again when shown, a reflow at every switch. A program on the main screen gets a column less than its view, which stays blank.
 enum EndpointSizing {
-    /// A pane's border and scroll bar, as herdr 0.9.5 draws them beside others: a column each side and one more, a row above
-    /// and below.
-    static let defaultChrome = EndpointGrid(cols: 3, rows: 2)
-    /// A pane alone in its tab has no border, only the scroll bar's column.
-    static let aloneChrome = EndpointGrid(cols: 1, rows: 0)
+    /// A pane's border as herdr 0.9.5 draws it beside others: a column each side, a row above and below.
+    static let defaultChrome = EndpointGrid(cols: 2, rows: 2)
+    /// A pane alone in its tab has no border.
+    static let aloneChrome = EndpointGrid(cols: 0, rows: 0)
+    /// The scroll bar's column, beside a terminal on the main screen and not on the alternate one.
+    static let scrollBarColumn: UInt16 = 1
 
     /// - Parameters:
     ///   - wants: each pane shown, and the grid its view has.
@@ -124,15 +131,16 @@ enum EndpointSizing {
             return surface(for: wants, current: nil, aloneInTab: (layout?.panes.count ?? 0) <= 1)
         }
         var panes: [String: EndpointPane] = [:]
-        for frame in layout.panes where frame.rect.width > Int(defaultChrome.cols) && frame.rect.height > 2 {
+        // As herdr lays a pane out on the main screen: its border and the scroll bar's column.
+        let chrome = EndpointGrid(cols: defaultChrome.cols + scrollBarColumn, rows: defaultChrome.rows)
+        for frame in layout.panes where frame.rect.width > Int(chrome.cols) && frame.rect.height > Int(chrome.rows) {
             let rect = EndpointRect(
                 x: UInt16(clamping: frame.rect.column - layout.area.column),
                 y: UInt16(clamping: frame.rect.row - layout.area.row),
                 width: UInt16(clamping: frame.rect.width), height: UInt16(clamping: frame.rect.height)
             )
             let inner = EndpointRect(
-                x: rect.x + 1, y: rect.y + 1, width: rect.width - defaultChrome.cols,
-                height: rect.height - defaultChrome.rows
+                x: rect.x + 1, y: rect.y + 1, width: rect.width - chrome.cols, height: rect.height - chrome.rows
             )
             panes[frame.pane.rawValue] = EndpointPane(
                 paneID: frame.pane.rawValue, contentRevision: 0, rect: rect, innerRect: inner, scrollbarRect: nil,
@@ -155,12 +163,14 @@ enum EndpointSizing {
         return result
     }
 
+    /// The border herdr drew round a pane: its rect less its terminal, less the scroll bar's column on the main screen. On a
+    /// server without scroll bars (`pane_scrollbars = false`), a pane beside others gets a column less than its view.
     private static func chromeOf(_ pane: EndpointPane?) -> EndpointGrid? {
         guard let pane, pane.rect.width >= pane.innerRect.width, pane.rect.height >= pane.innerRect.height else {
             return nil
         }
-        return EndpointGrid(
-            cols: pane.rect.width - pane.innerRect.width, rows: pane.rect.height - pane.innerRect.height
-        )
+        var cols = pane.rect.width - pane.innerRect.width
+        if !pane.alternateScreenActive, cols >= scrollBarColumn { cols -= scrollBarColumn }
+        return EndpointGrid(cols: cols, rows: pane.rect.height - pane.innerRect.height)
     }
 }

@@ -6,45 +6,66 @@ import TerminalBackend
 import Testing
 
 @Suite struct EndpointSizingTests {
-    private func pane(_ id: String, x: UInt16, width: UInt16, height: UInt16 = 45, chrome: (UInt16, UInt16) = (3, 2)) -> EndpointPane {
+    /// A pane as herdr lays it out: by default beside others on the main screen, a border round it and the scroll bar's column.
+    private func pane(
+        _ id: String, x: UInt16, width: UInt16, height: UInt16 = 45, chrome: (UInt16, UInt16) = (3, 2), alternate: Bool = false
+    ) -> EndpointPane {
         EndpointPane(
             paneID: id, contentRevision: 0, rect: EndpointRect(x: x, y: 0, width: width, height: height),
             innerRect: EndpointRect(x: x + 1, y: 1, width: width - chrome.0, height: height - chrome.1),
             scrollbarRect: nil, scroll: nil, focused: false, mouseReporting: false, sgrPixelMouse: false,
-            alternateScreenActive: false, pixelWidth: 0, pixelHeight: 0
+            alternateScreenActive: alternate, pixelWidth: 0, pixelHeight: 0
         )
     }
 
     @Test func onePaneGetsItsGridAndTheBorder() {
         let size = EndpointSizing.surface(for: ["p1": EndpointGrid(cols: 47, rows: 28)], current: nil)
-        #expect(size == EndpointGrid(cols: 50, rows: 30))
+        #expect(size == EndpointGrid(cols: 49, rows: 30))
     }
 
-    @Test func aPaneAloneInItsTabHasOnlyTheScrollBar() {
+    @Test func aPaneAloneInItsTabGetsItsGrid() {
         let size = EndpointSizing.surface(for: ["p1": EndpointGrid(cols: 104, rows: 30)], current: nil, aloneInTab: true)
-        #expect(size == EndpointGrid(cols: 105, rows: 30))
+        #expect(size == EndpointGrid(cols: 104, rows: 30))
     }
 
     @Test func onePaneUsesTheBorderHerdrDrew() {
-        let current = (size: EndpointGrid(cols: 60, rows: 30), panes: ["p1": pane("p1", x: 0, width: 60, height: 30, chrome: (2, 2))])
+        // Alone, with nothing round it but the scroll bar's column: not the border a pane beside others has.
+        let current = (size: EndpointGrid(cols: 60, rows: 30), panes: ["p1": pane("p1", x: 0, width: 60, height: 30, chrome: (1, 0))])
         let size = EndpointSizing.surface(for: ["p1": EndpointGrid(cols: 70, rows: 20)], current: current)
-        #expect(size == EndpointGrid(cols: 72, rows: 22))
+        #expect(size == EndpointGrid(cols: 70, rows: 20))
+    }
+
+    /// Claude Code's fullscreen view and Cursor, each alone in a tab of one window: herdr gives the scroll bar's column to a
+    /// program on the alternate screen, and keeps it beside one on the main. Both tabs want the same surface, so that herdr,
+    /// which lays every tab out at the size of its one client, resizes neither for the other.
+    @Test func theScrollBarsColumnDoesNotChangeTheSurface() {
+        let grid = EndpointGrid(cols: 187, rows: 61)
+        let onMain = (size: EndpointGrid(cols: 187, rows: 61), panes: ["m": pane("m", x: 0, width: 187, height: 61, chrome: (1, 0))])
+        let onAlternate = (
+            size: EndpointGrid(cols: 187, rows: 61),
+            panes: ["a": pane("a", x: 0, width: 187, height: 61, chrome: (0, 0), alternate: true)]
+        )
+        let main = EndpointSizing.surface(for: ["m": grid], current: onMain, aloneInTab: true)
+        let alternate = EndpointSizing.surface(for: ["a": grid], current: onAlternate, aloneInTab: true)
+        #expect(main == grid)
+        #expect(alternate == grid)
+        #expect(EndpointSizing.initial(for: ["a": grid], layout: nil) == grid, "a new viewer's hello")
     }
 
     @Test func twoPanesSideBySideScaleByTheirShare() {
-        // Laid out at 80 wide, 40 each; each view has 77 columns.
+        // Laid out at 80 wide, 40 each; each view has 77 columns, and each program on the main screen gets 76.
         let current = (size: EndpointGrid(cols: 80, rows: 45), panes: [
             "a": pane("a", x: 0, width: 40), "b": pane("b", x: 40, width: 40),
         ])
         let wants = ["a": EndpointGrid(cols: 77, rows: 43), "b": EndpointGrid(cols: 77, rows: 43)]
-        #expect(EndpointSizing.surface(for: wants, current: current) == EndpointGrid(cols: 160, rows: 45))
+        #expect(EndpointSizing.surface(for: wants, current: current) == EndpointGrid(cols: 158, rows: 45))
     }
 
     @Test func onePaneOfALayoutKeepsItsShareWhileTheOtherIsAway() {
         let current = (size: EndpointGrid(cols: 126, rows: 19), panes: [
             "a": pane("a", x: 0, width: 63, height: 19), "b": pane("b", x: 63, width: 63, height: 19),
         ])
-        let wants = ["a": EndpointGrid(cols: 60, rows: 17)]
+        let wants = ["a": EndpointGrid(cols: 61, rows: 17)]
         #expect(EndpointSizing.surface(for: wants, current: current) == EndpointGrid(cols: 126, rows: 19))
         #expect(
             EndpointSizing.surface(for: wants, current: current, inLayout: false) == EndpointGrid(cols: 63, rows: 19),
@@ -58,12 +79,12 @@ import Testing
         ])
         let wants = ["a": EndpointGrid(cols: 77, rows: 43), "b": EndpointGrid(cols: 70, rows: 43)]
         let size = EndpointSizing.surface(for: wants, current: current)
-        #expect(size == EndpointGrid(cols: 146, rows: 45))
+        #expect(size == EndpointGrid(cols: 144, rows: 45))
     }
 
     @Test func panesNotLaidOutYetStartFromTheLargest() {
         let wants = ["a": EndpointGrid(cols: 77, rows: 43), "b": EndpointGrid(cols: 60, rows: 20)]
-        #expect(EndpointSizing.surface(for: wants, current: nil) == EndpointGrid(cols: 80, rows: 45))
+        #expect(EndpointSizing.surface(for: wants, current: nil) == EndpointGrid(cols: 79, rows: 45))
     }
 
     @Test func overflowSaysWhichWay() {
