@@ -179,9 +179,11 @@ sub check_file {
         if ($line =~ /\btrustOnFirstUse\b/ && $target ne 'SSHHostLink') {
             fail("$at: trustOnFirstUse is not allowed outside SSHHostLink");
         }
-        # The app has no notifications. Asking for their permission raises a system prompt, so it stays out entirely.
-        if ($line =~ /\.requestAuthorization\s*\(/ || $line =~ /\bimport\s+UserNotifications\b/) {
-            fail("$at: no notifications: requestAuthorization and UserNotifications are not allowed");
+        # The system's notifications are a Mac's alone, and posted from one file. Asking for their permission raises a system
+        # prompt, so nothing else may: see "Agent notifications (Mac)" in docs/ARCHITECTURE.md.
+        if (($line =~ /\.requestAuthorization\s*\(/ || $line =~ /\bimport\s+UserNotifications\b/)
+            && $rel !~ m{^Apps/NyaMac/MacNotifications\.swift$}) {
+            fail("$at: notifications: requestAuthorization and UserNotifications only in Apps/NyaMac/MacNotifications.swift");
         }
         if ($line =~ /\btry!/) { fail("$at: try! is not allowed") }
         if ($line =~ /\bas!/) { fail("$at: as! is not allowed") }
@@ -249,7 +251,7 @@ my %allowed = (
 my @runtime = qw(MachineRuntime Fleet Transfers Navigation HostCatalog CloudSync);
 # Features see backends only through TerminalBackend: which one runs is the composition's choice. See docs/BACKENDS.md.
 my @base = qw(Domain Vault DesignSystem HostLink TerminalBackend);
-$allowed{$_} = [@base, @runtime] for qw(FeatureHosts FeatureKeys FeatureWorkspace FeatureTerminal FeatureFiles);
+$allowed{$_} = [@base, @runtime] for qw(FeatureHosts FeatureKeys FeatureWorkspace FeatureTerminal FeatureFiles FeatureNotifications);
 push @{ $allowed{FeatureTerminal} }, 'GhosttyTerminal';
 
 if (-f "$root/Package.swift") {

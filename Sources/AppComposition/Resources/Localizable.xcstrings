@@ -919,6 +919,23 @@
         }
       }
     },
+    "settings.page.notifications" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Notifications"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "通知"
+          }
+        }
+      }
+    },
     "settings.page.sidebar" : {
       "extractionState" : "manual",
       "localizations" : {

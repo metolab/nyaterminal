@@ -25,6 +25,12 @@ extension WorkspaceModel {
         }
     }
 
+    /// Whether a person is looking at the tab now: a window in front shows it, with nothing over it. What is shown then is seen.
+    public func isShowing(tab: TabID, on machine: MachineID) -> Bool {
+        guard isLookedAt, nameEntry == nil, switcher == nil, let position else { return false }
+        return position.machine.machine == machine && position.tab?.id == tab
+    }
+
     /// herdr calls an agent that finished in a tab no herdr TUI showed `done`, and turns it `idle` when a TUI goes to that tab. A
     /// person who read it here should not have to: the shown tab is marked seen on the server, once for each finish in it.
     private func markShownTabSeen() {

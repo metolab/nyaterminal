@@ -185,10 +185,19 @@ The Mac scenarios connect only to loopback, which needs no permission. Connectin
 local network can raise the Local Network prompt. To verify: add a host on your LAN in a Debug build and test
 it. Expect one prompt, with the text from `NSLocalNetworkUsageDescription`, then success.
 
-## 5. Notifications (M4)
+## 5. Agent notifications on the Mac (November 24)
 
-Removed with the notifications feature in November: nothing to verify. The app has no notifications, and
-`scripts/check-boundaries.pl` refuses `requestAuthorization` and `import UserNotifications`.
+Unit tests cover what is told and when (`FeatureNotificationsTests`). Scripted runs post to `SilentNoticePoster`, so the system's
+center, its prompt, a banner and opening one were not run. In a signed Debug build, on a machine with an agent:
+
+1. Settings › Notifications says Not asked yet. Leave it, and give an agent in a tab you are not looking at a task. When it
+   finishes, expect the system's prompt once; allow it, and the banner shows: "claude finished", "machine · workspace", the task.
+2. With the app in front on another tab, an agent asking for permission shows a banner at once. Answer it in the pane: the
+   notification leaves Notification Center.
+3. An agent in the tab you are looking at, with the app in front: no banner.
+4. Click a banner with the app behind another: the app comes to the front at that pane. Again with the main window closed: it
+   opens there.
+5. Turn notifications off in System Settings: Settings › Notifications says Off, with Open System Settings… going to the app's page.
 
 ## 6. The clipboard with files and images (M4)
 

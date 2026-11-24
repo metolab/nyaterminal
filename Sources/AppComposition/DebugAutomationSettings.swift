@@ -13,7 +13,7 @@ extension AutomationRun {
         try await settle()
         var rowTops: [String: CGFloat] = [:]
         var heights: [String: String] = [:]
-        for page in SettingsPage.allCases {
+        for page in SettingsPage.allCases where page != .notifications || graph.notices != nil {
             graph.automationSettingsPage = page
             try await settle(.milliseconds(800))
             rowTops[page.rawValue] = try sidebarTop(on: page.rawValue)

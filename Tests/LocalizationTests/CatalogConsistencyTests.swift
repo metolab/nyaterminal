@@ -14,6 +14,7 @@ import Testing
         ("Sources/FeatureWorkspace", "Sources/FeatureWorkspace/Resources"),
         ("Sources/FeatureTerminal", "Sources/FeatureTerminal/Resources"),
         ("Sources/FeatureFiles", "Sources/FeatureFiles/Resources"),
+        ("Sources/FeatureNotifications", "Sources/FeatureNotifications/Resources"),
         ("Sources/AppComposition", "Sources/AppComposition/Resources"),
         ("Apps/NyaMac", "Apps/NyaMac"),
     ]

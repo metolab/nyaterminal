@@ -38,6 +38,7 @@ UI_SCENARIOS = {
     "FeatureFiles": ["files"],
     "FeatureHosts": ["settings", "changed"],
     "FeatureKeys": ["settings"],
+    "FeatureNotifications": ["settings"],
     "DesignSystem": ["screens"],
     "Navigation": ["screens"],
     "AppComposition": ["screens"],

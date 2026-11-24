@@ -66,6 +66,9 @@ targets:
         product: FeatureWorkspace
       - package: NyaTerminalPackage
         product: FeatureTerminal
+      # Agent notifications: the Mac posts them through the system's notification center, see Apps/NyaMac/MacNotifications.swift.
+      - package: NyaTerminalPackage
+        product: FeatureNotifications
   NyaiOS:
     type: application
     platform: iOS

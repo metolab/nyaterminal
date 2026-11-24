@@ -25,16 +25,21 @@ final class MenuState: ObservableObject {
 
 @main
 struct NyaMacApp: App {
-    @State private var graph = AppGraph()
+    @State private var graph: AppGraph
     @StateObject private var menuState = MenuState()
+    /// Made with the app, as the system's notification center wants its delegate before launching ends.
+    private let notices: MacNotifications
 
     init() {
         SettingsWindow.forgetFramesOffEveryScreen()
+        let notices = MacNotifications()
+        self.notices = notices
+        _graph = State(initialValue: AppGraph(notices: notices))
     }
 
     var body: some Scene {
         Window(Text(verbatim: "Nya Terminal"), id: "main") {
-            MainWindow(graph: graph, menuState: menuState)
+            MainWindow(graph: graph, menuState: menuState, notices: notices)
                 .task { await runAutomationIfRequested() }
         }
         .defaultSize(width: 1040, height: 760)
@@ -83,6 +88,7 @@ struct NyaMacApp: App {
 struct MainWindow: View {
     let graph: AppGraph
     let menuState: MenuState
+    let notices: MacNotifications
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -101,6 +107,8 @@ struct MainWindow: View {
             .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
                 graph.connectivityMayHaveChanged()
             }
+            // A notice opened: this window, in front, or open again if it was closed. The action outlives the window.
+            .onAppear { [openWindow] in notices.showMainWindow = { openWindow(id: "main") } }
     }
 }
 

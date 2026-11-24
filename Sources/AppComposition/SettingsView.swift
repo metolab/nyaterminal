@@ -1,6 +1,7 @@
 import DesignSystem
 import FeatureHosts
 import FeatureKeys
+import FeatureNotifications
 import FeatureTerminal
 import FeatureWorkspace
 import Navigation
@@ -8,7 +9,7 @@ import SwiftUI
 
 /// A page of Settings, as the Settings app has them: a row in the sidebar, each with its icon on a tile of colour.
 enum SettingsPage: String, CaseIterable, Hashable {
-    case machines, keys, terminal, sidebar, cloud, about
+    case machines, keys, terminal, sidebar, notifications, cloud, about
 
     var title: String {
         switch self {
@@ -16,6 +17,7 @@ enum SettingsPage: String, CaseIterable, Hashable {
         case .keys: L10n.text("settings.keys")
         case .terminal: L10n.text("settings.page.terminal")
         case .sidebar: L10n.text("settings.page.sidebar")
+        case .notifications: L10n.text("settings.page.notifications")
         case .cloud: L10n.text("settings.page.cloud")
         case .about: L10n.text("settings.page.about")
         }
@@ -27,6 +29,7 @@ enum SettingsPage: String, CaseIterable, Hashable {
         case .keys: "key.fill"
         case .terminal: "apple.terminal.fill"
         case .sidebar: "sidebar.left"
+        case .notifications: "bell.badge.fill"
         case .cloud: "icloud.fill"
         case .about: "info"
         }
@@ -38,6 +41,7 @@ enum SettingsPage: String, CaseIterable, Hashable {
         case .keys: .gray
         case .terminal: Color(white: 0.2)
         case .sidebar: .indigo
+        case .notifications: .red
         case .cloud: .cyan
         case .about: .gray
         }
@@ -106,6 +110,8 @@ struct SettingsView: View {
             Section {
                 row(.terminal)
                 row(.sidebar)
+                // A Mac's alone: the app that posts them gives the graph its notifier.
+                if graph.notices != nil { row(.notifications) }
                 row(.cloud, detail: cloudDetail)
             }
             Section {
@@ -196,6 +202,10 @@ struct SettingsView: View {
             form(.terminal) { TerminalSettingsSection(hub: graph.terminals) }
         case .sidebar:
             form(.sidebar) { SidebarSettingsSection() }
+        case .notifications:
+            if let notices = graph.notices {
+                form(.notifications) { NotificationSettingsSection(notifier: notices) }
+            }
         case .cloud:
             form(.cloud) { CloudSettingsSection(cloud: graph.cloud) }
         case .about:

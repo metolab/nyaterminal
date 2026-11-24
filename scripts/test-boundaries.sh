@@ -37,8 +37,9 @@ allow() { # name, relative path, swift source
     fi
 }
 
-expect prompt-anywhere    Sources/Fleet/A.swift            'func f() { center.requestAuthorization(options: []) }' 'no notifications'
-expect notifications      Sources/AppComposition/A.swift   'import UserNotifications'              'no notifications'
+expect prompt-anywhere    Sources/Fleet/A.swift            'func f() { center.requestAuthorization(options: []) }' 'only in Apps/NyaMac/MacNotifications.swift'
+expect notifications      Sources/AppComposition/A.swift   'import UserNotifications'              'only in Apps/NyaMac/MacNotifications.swift'
+expect notifications-mac  Apps/NyaMac/A.swift              'import UserNotifications'              'only in Apps/NyaMac/MacNotifications.swift'
 expect libssh2-outside   Sources/Fleet/A.swift            'import CLibSSH2'                       'only allowed in SSHKit'
 expect openssl-outside   Sources/HerdrClient/A.swift      'import COpenSSL'                       'only allowed in SSHKit'
 expect ghostty-outside   Sources/Domain/A.swift           'import GhosttyTerminal'                'only allowed in FeatureTerminal'
@@ -66,6 +67,7 @@ allow link-factory       Sources/AppComposition/A.swift   'let a = SSHHostLink.f
 allow link-inside        Sources/SSHHostLink/A.swift      'let a = SSHHostLink(host: h)'
 allow unchecked-ok       Sources/SSHKit/A.swift           $'// libssh2 access is confined to one executor.\nfinal class A: @unchecked Sendable {}'
 allow if-os-ok           Sources/DesignSystem/A.swift     $'#if os(iOS)\n#endif'
+allow notifications-ok    Apps/NyaMac/MacNotifications.swift $'import UserNotifications\nfunc f() { center.requestAuthorization(options: []) }'
 allow text-in-string     Sources/Fleet/A.swift            'let a = "try! fatalError(x) import CLibSSH2 #if os(iOS)"'
 allow text-in-comment    Sources/Fleet/A.swift            '// as! try! import COpenSSL'
 allow guard-else-free    Sources/Fleet/A.swift            $'func f() {\nif a {\nfor b in c {\nwhile d {\nguard e else { return }\n}\n}\n}\n}'

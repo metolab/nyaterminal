@@ -14,6 +14,8 @@ let package = Package(
         .library(name: "AppComposition", targets: ["AppComposition"]),
         .library(name: "FeatureWorkspace", targets: ["FeatureWorkspace"]),
         .library(name: "FeatureTerminal", targets: ["FeatureTerminal"]),
+        // The Mac shell posts what this decides through the system's notification center, which only it may import.
+        .library(name: "FeatureNotifications", targets: ["FeatureNotifications"]),
     ],
     dependencies: [
         // 2.2.YYYYMMDDNN release tags are immutable. Bump deliberately and re-run spike-ghostty in Spikes.
@@ -79,6 +81,11 @@ let package = Package(
             dependencies: ["Domain", "DesignSystem", "HostLink", "Transfers", "Navigation"],
             resources: [.process("Resources")]
         ),
+        .target(
+            name: "FeatureNotifications",
+            dependencies: ["Domain", "DesignSystem", "MachineRuntime", "Fleet", "Navigation"],
+            resources: [.process("Resources")]
+        ),
 
         // Composition. LocalHostLink never builds for iOS, because this condition is its only edge.
         .target(
@@ -87,7 +94,7 @@ let package = Package(
                 "Domain", "Vault", "DesignSystem", "HostLink", "SSHHostLink",
                 .target(name: "LocalHostLink", condition: .when(platforms: [.macOS])),
                 "HerdrClient", "TerminalBackend", "MachineRuntime", "Fleet", "Transfers", "Navigation", "HostCatalog", "CloudSync",
-                "FeatureHosts", "FeatureKeys", "FeatureWorkspace", "FeatureTerminal", "FeatureFiles",
+                "FeatureHosts", "FeatureKeys", "FeatureWorkspace", "FeatureTerminal", "FeatureFiles", "FeatureNotifications",
             ],
             resources: [.process("Resources")]
         ),
@@ -125,6 +132,10 @@ let package = Package(
             name: "FeatureFilesTests", dependencies: ["FeatureFiles", "Transfers", "HostLink", "Domain", "Navigation"]
         ),
         .testTarget(
+            name: "FeatureNotificationsTests",
+            dependencies: ["FeatureNotifications", "Fleet", "MachineRuntime", "Domain", "Navigation"]
+        ),
+        .testTarget(
             // The herdr stack: client, runtime, fleet and the workspace feature's models. One target, because
             // they share the fake server and test targets cannot depend on each other.
             name: "HerdrClientTests",
@@ -136,7 +147,7 @@ let package = Package(
             exclude: [
                 "DomainTests", "SSHKitTests", "VaultTests", "HostLinkTests", "HostCatalogTests", "NavigationTests",
                 "FeatureHostsTests", "FeatureKeysTests", "LocalizationTests", "UITests", "TransfersTests", "FeatureFilesTests",
-                "LocalHostLinkTests", "AppCompositionTests", "CloudSyncTests",
+                "LocalHostLinkTests", "AppCompositionTests", "CloudSyncTests", "FeatureNotificationsTests",
             ],
             sources: ["HerdrClientTests"],
             resources: [.copy("Fixtures")]

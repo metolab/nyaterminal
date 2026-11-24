@@ -4,6 +4,7 @@ import Domain
 import FeatureFiles
 import FeatureHosts
 import FeatureKeys
+import FeatureNotifications
 import FeatureTerminal
 import FeatureWorkspace
 import Fleet
@@ -38,6 +39,8 @@ public final class AppGraph {
     public let files: FilesHub
     public let secrets: SecretsBackend
     public let cloud: CloudSyncController
+    /// A Mac's notifications of agents that finish or wait. `nil` where the app gave no way to post them: on iOS.
+    public let notices: AgentNotifier?
     public let dataDirectory: URL
     #if DEBUG
     /// Where the controls that report it are, for scripted runs to press them. See `FrameRecorder`.
@@ -56,11 +59,12 @@ public final class AppGraph {
     @ObservationIgnored private let backgroundKeeper = TransferBackgroundKeeper(time: SystemBackgroundTime())
     @ObservationIgnored private var transferFollower: Task<Void, Never>?
 
-    public convenience init() {
-        self.init(launch: .current())
+    /// `notices` is the system's notification center, which only the Mac app gives.
+    public convenience init(notices: (any AgentNoticePosting)? = nil) {
+        self.init(launch: .current(), notices: notices)
     }
 
-    init(launch: LaunchSettings) {
+    init(launch: LaunchSettings, notices poster: (any AgentNoticePosting)? = nil) {
         dataDirectory = launch.dataDirectory
         let backend = SecretsBackend.make(directory: launch.dataDirectory)
         secrets = backend
@@ -108,7 +112,32 @@ public final class AppGraph {
         self.transfers = transfers
         files = FilesHub(dependencies: LaunchSettings.filesDependencies(fileSystems, transfers, launch: launch))
         terminals.pasteUploader = PasteUploader(provider: fileSystems)
+        notices = Self.agentNotifier(poster: poster, fleet: fleet, workspace: workspace)
         wireModels()
+    }
+
+    /// Follows the fleet, and asks the workspace what a person is looking at. A scripted run gets a stand-in that reaches nothing.
+    private static func agentNotifier(
+        poster: (any AgentNoticePosting)?, fleet: Fleet, workspace: WorkspaceModel
+    ) -> AgentNotifier? {
+        guard var poster else { return nil }
+        #if DEBUG
+        let environment = ProcessInfo.processInfo.environment
+        if environment[TestHookEnvironment.dataDirectory] != nil { poster = SilentNoticePoster() }
+        #endif
+        return AgentNotifier(dependencies: AgentNotifierDependencies(
+            updates: { await fleet.updates() }, poster: poster,
+            isShown: { [workspace] machine, tab in workspace.isShowing(tab: tab, on: machine) }
+        ))
+    }
+
+    /// A notice a person opened: the pane its agent is in.
+    private func openNotice(_ route: AppRoute) {
+        if case .pane(let machine, let pane) = route {
+            workspace.open(pane: pane, on: machine)
+        } else {
+            selection.show(route)
+        }
     }
 
     /// Tabs closed and machines removed take their Files panels with them: open or not, and the browser with its folder.
@@ -140,6 +169,7 @@ public final class AppGraph {
             if surface == .window { selection.route = .machine(id) }
         }
         selection.onSettingsRoute = { [weak self] route in self?.showSettings(route) }
+        notices?.onOpen = { [weak self] route in self?.openNotice(route) }
     }
 
     /// Opens Settings, at a host or key if given.
@@ -213,6 +243,7 @@ public final class AppGraph {
                     await cloud.start { [weak self] event in await self?.cloudChanged(event) }
                 }
                 workspace.start()
+                notices?.start()
                 terminals.start()
                 files.start()
                 followMachines()

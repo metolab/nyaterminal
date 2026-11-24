@@ -25,7 +25,9 @@ In scope:
   scrollback through herdr.
 - Files: SFTP browser, upload and download with progress, cancel and conflict handling. Paste
   files or images to a pane.
-- No notifications: removed at the owner's request (November). An agent's state shows on its workspace in the sidebar, as in herdr.
+- Agent notifications, on a Mac only: the system's notification when an agent finishes or waits for a person, on any machine,
+  while the app is open (added back on November 24; see "Agent notifications (Mac)"). No alerts list: an agent's state shows on
+  its workspace in the sidebar, as in herdr.
 - macOS only: a Local machine that talks to the local herdr.
 
 Out of scope: Tailscale or tailcat, Claude history, remote probes or stats, starting agents from
@@ -38,9 +40,8 @@ Mac App Store, because the App Sandbox would take away the Local machine (it sta
 open source notices are in Settings › About (`Resources/Acknowledgements.txt` in AppComposition). The steps a person runs are in
 `docs/DEFERRED.md`, "Before TestFlight and a release".
 
-Platform differences are limited to: iOS has no Local machine, iOS notifies only in or shortly
-after foreground, and each platform has its own shell (navigation, menus, keyboard, gestures,
-file pickers). Everything else is shared code.
+Platform differences are limited to: iOS has no Local machine and no notifications, and each platform has its own shell
+(navigation, menus, keyboard, gestures, file pickers, the Mac's notification center). Everything else is shared code.
 
 ## Layers
 
@@ -51,7 +52,7 @@ only on the layers below it, plus the same-layer edges drawn here: `SSHHostLink 
 ```
 Apps       Apps/NyaMac, Apps/NyaiOS      scenes, menus, thin entry points
 Compose    AppComposition                builds the dependency graph
-Features   FeatureHosts FeatureKeys FeatureWorkspace FeatureTerminal FeatureFiles
+Features   FeatureHosts FeatureKeys FeatureWorkspace FeatureTerminal FeatureFiles FeatureNotifications
 Runtime    MachineRuntime Fleet Transfers Navigation HostCatalog CloudSync
 Protocol   HerdrClient -> TerminalBackend
 Transport  SSHHostLink LocalHostLink (macOS only) -> SSHKit -> CLibSSH2, COpenSSL
@@ -1063,7 +1064,8 @@ corrected by hand first, with the system's own cursor, selection and editing.
 ### `FeatureAlerts` (removed)
 
 **Removed in November at the owner's request**, with its notifications, its list, its sidebar section and the `.alerts` route.
-`scripts/check-boundaries.pl` now refuses `requestAuthorization` and `import UserNotifications` anywhere. What follows is history.
+What follows is history. Notifications came back on a Mac, without the list: see "Agent notifications (Mac)", which keeps the
+rules below that a resync cannot fire again.
 
 | Type | Does |
 | --- | --- |
@@ -1091,6 +1093,40 @@ Relaunching starts from nothing, so what finished while the app was not running 
 **Jumping.** A row goes to the pane its terminal is in by now. A notification carries `nyaterminal://pane/...`, or `nyaterminal://alerts` for a summary. The route is taken before anything is known: `settleRoute` drops it only once a host list has been seen, and until the machine has a session its screen is what shows. Links can only go somewhere. `files/<uuid>?path=` opens a listing, and nothing else in a link does anything.
 
 **iOS** tells the system in the foreground and for as long as the system lets it run after that. There is no background mode and no push. A transfer in the background may be cut, and it retries on foreground.
+
+### Agent notifications (Mac)
+
+Added on November 24 at the owner's request: a Mac tells the system when an agent finishes or waits for a person, on any machine,
+including for another tab while the app is in front. No list, no iOS, nothing while the app is not running.
+
+| Type | Where | Does |
+| --- | --- | --- |
+| `AgentChanges` | `FeatureNotifications` | Fleet snapshots in, `finished`, `blocked` and `over` out, each once. Pure |
+| `AgentNotifier` | `FeatureNotifications` | Follows the fleet, holds a finish, leaves out the tab in front, sends and takes back |
+| `AgentNoticePosting` | `FeatureNotifications` | The port. `MacNotifications` in `Apps/NyaMac`, or `SilentNoticePoster` under test |
+| `NotificationSettingsSection` | `FeatureNotifications` | Settings › Notifications, listed only where the app gave a poster |
+
+**What counts.** Done from working, blocked or idle is a finish: herdr's `done` is a finish nobody has seen, and `UnseenFinishes`
+already makes one in herdr's active tab `done`. Anything to blocked is a question. Leaving done or blocked, or the pane closing, is
+`over`. The rules against a resync firing again are those of `FeatureAlerts` above: the first look at a machine or a pane only
+learns, only an online machine with a fresh session counts, what is known outlives a disconnect so a finish during it is told once,
+and `unknown` overwrites nothing. An agent is its terminal where herdr gives one, so a pane moved to another tab is the same agent.
+
+**When.** A finish holds 1.5 s, and is dropped if it is over by then. A question goes at once. Nothing is raised for the tab a
+person is looking at, `WorkspaceModel.isShowing`, the same test as marking it seen: the app in front, the window showing that tab,
+no sheet, switcher or name field over it. Each setting, finishes and questions, is this device's (`notifications.finished`,
+`notifications.blocked`), on by default.
+
+**One per agent.** A notice's id is its agent's, so a newer one takes the place of the last, and `over` takes it out of
+Notification Center. Notices group by workspace.
+
+**Permission.** The system asks the first time there is something to show, or from Settings › Notifications › Turn On. Never at
+launch. `requestAuthorization` and `import UserNotifications` are allowed only in `Apps/NyaMac/MacNotifications.swift`
+(`scripts/check-boundaries.pl`). Under `NYA_TEST_DATA_DIR` the notifier gets `SilentNoticePoster`, which reaches neither.
+
+**Opening one.** `MacNotifications` is the center's delegate from launch, and shows notices while the app is in front too. A notice
+opened goes to the pane its agent is in by now, else the pane in its link, through `WorkspaceModel.open(pane:on:)`, and brings the
+main window to the front, or opens it again.
 
 ### Keys and routes
 

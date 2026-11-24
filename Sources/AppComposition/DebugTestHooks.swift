@@ -1,3 +1,4 @@
+import FeatureNotifications
 import Foundation
 
 #if DEBUG
@@ -64,6 +65,24 @@ extension AppGraph {
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
         try? (((try? Data(contentsOf: file)) ?? Data()) + line).write(to: file)
     }
+}
+/// What a scripted run posts notices to: it keeps them, and reaches neither the system nor its prompt.
+@MainActor
+final class SilentNoticePoster: AgentNoticePosting {
+    private(set) var posted: [AgentNotice] = []
+    private var answer = NoticePermission.undecided
+    var onOpen: (@MainActor (String, URL?) -> Void)?
+
+    func permission() async -> NoticePermission { answer }
+
+    func requestPermission() async -> NoticePermission {
+        answer = .allowed
+        return answer
+    }
+
+    func post(_ notice: AgentNotice) async { posted.append(notice) }
+
+    func withdraw(_ ids: [String]) async { posted.removeAll { ids.contains($0.id) } }
 }
 #else
 extension AppGraph {
