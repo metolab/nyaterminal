@@ -103,41 +103,35 @@ jobs:
   build-macos:
     needs: verify-version
     runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - rust_target: aarch64-apple-darwin
-            arch: aarch64
-          - rust_target: x86_64-apple-darwin
-            arch: x86_64
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build macOS nyaterminald
-        run: cargo build --release --target ${{ matrix.rust_target }} -p nyaterminald
+      - name: Build macOS nyaterminald (arm64 & x86_64)
+        run: |
+          cargo build --release --target aarch64-apple-darwin -p nyaterminald
+          cargo build --release --target x86_64-apple-darwin -p nyaterminald
 
-      - name: Package macOS archive
+      - name: Package macOS archives
         env:
           TAG: ${{ needs.verify-version.outputs.tag }}
-          ARCH: ${{ matrix.arch }}
-          TARGET: ${{ matrix.rust_target }}
         run: |
           set -euo pipefail
-          file "target/${TARGET}/release/nyaterminald"
+          file target/aarch64-apple-darwin/release/nyaterminald
+          file target/x86_64-apple-darwin/release/nyaterminald
           mkdir -p dist
-          tar -C "target/${TARGET}/release" -czf "dist/nyaterminald-${TAG}-darwin-${ARCH}.tar.gz" nyaterminald
+          tar -C target/aarch64-apple-darwin/release -czf "dist/nyaterminald-${TAG}-darwin-aarch64.tar.gz" nyaterminald
+          tar -C target/x86_64-apple-darwin/release -czf "dist/nyaterminald-${TAG}-darwin-x86_64.tar.gz" nyaterminald
           ls -lh dist/
 
       - uses: actions/upload-artifact@v4
         with:
-          name: darwin-${{ matrix.arch }}
+          name: darwin-all
           path: dist/*.tar.gz
 
   publish:
