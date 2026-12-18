@@ -626,6 +626,8 @@ pub enum LocalIpcRequest {
     Upgrade {
         binary_path: Option<String>,
     },
+    /// Gracefully shut down the running `nyaterminald` daemon (and its supervisor, if any).
+    Shutdown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

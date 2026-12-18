@@ -83,6 +83,7 @@ pub struct RunningDaemon {
     pub generation: u64,
     pub manager: HostManager,
     pub upgrade_rx: mpsc::Receiver<UpgradeRequest>,
+    pub shutdown_rx: mpsc::Receiver<()>,
     _socket_lock: std::fs::File,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -207,10 +208,13 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
     }
 
     // Retry direct TCP bind briefly in case an in-place execv upgrade is releasing the socket.
+    // If a non-zero default port is still busy (e.g. shared-network containers or multiple users),
+    // fall back cleanly to an ephemeral port instead of crash-looping.
     let mut direct_server = {
         let mut last_err = None;
         let mut bound = None;
-        for _ in 0..20 {
+        let attempts = if is_restoring { 20 } else { 4 };
+        for _ in 0..attempts {
             match DirectServer::bind(opts.listen_addr).await {
                 Ok(srv) => {
                     bound = Some(srv);
@@ -222,7 +226,18 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
                 }
             }
         }
-        bound.ok_or_else(|| anyhow::anyhow!("direct bind failed: {:?}", last_err))?
+        match bound {
+            Some(srv) => srv,
+            None if opts.listen_addr.port() != 0 => {
+                let fallback = SocketAddr::new(opts.listen_addr.ip(), 0);
+                warn!(
+                    "direct TCP port {} busy ({:?}); falling back to ephemeral port on {}",
+                    opts.listen_addr, last_err, fallback
+                );
+                DirectServer::bind(fallback).await?
+            }
+            None => anyhow::bail!("direct bind failed: {:?}", last_err),
+        }
     };
 
     let direct_addr = direct_server.local_addr();
@@ -254,16 +269,18 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         carrier: None,
     }));
     let (upgrade_tx, upgrade_rx) = mpsc::channel::<UpgradeRequest>(4);
+    let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(4);
 
     let mut tasks = Vec::new();
 
-    // 1. Local Unix socket acceptor (IPC reports/status/upgrade + local direct Apple/CLI clients)
+    // 1. Local Unix socket acceptor (IPC reports/status/upgrade/shutdown + local direct Apple/CLI clients)
     {
         let mgr = manager.clone();
         let nid = node_id.clone();
         let lan = lan_endpoints.clone();
         let rstat = relay_status.clone();
         let upg_tx = upgrade_tx.clone();
+        let sht_tx = shutdown_tx.clone();
         tasks.push(tokio::spawn(async move {
             loop {
                 match unix_listener.accept().await {
@@ -273,9 +290,12 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
                         let lan = lan.clone();
                         let rstat = rstat.clone();
                         let upg_tx = upg_tx.clone();
+                        let sht_tx = sht_tx.clone();
                         tokio::spawn(async move {
-                            handle_unix_conn(stream, mgr, nid, generation, lan, rstat, upg_tx)
-                                .await;
+                            handle_unix_conn(
+                                stream, mgr, nid, generation, lan, rstat, upg_tx, sht_tx,
+                            )
+                            .await;
                         });
                     }
                     Err(e) => {
@@ -343,6 +363,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         generation,
         manager,
         upgrade_rx,
+        shutdown_rx,
         _socket_lock: socket_lock,
         tasks,
     })
@@ -357,6 +378,7 @@ async fn handle_unix_conn(
     lan_endpoints: Vec<String>,
     relay_status: Arc<RwLock<RelayRuntimeStatus>>,
     upgrade_tx: mpsc::Sender<UpgradeRequest>,
+    shutdown_tx: mpsc::Sender<()>,
 ) {
     let mut magic = [0u8; 1];
     if stream.read_exact(&mut magic).await.is_err() {
@@ -368,6 +390,7 @@ async fn handle_unix_conn(
                 return;
             };
             let mut trigger_upgrade: Option<Option<PathBuf>> = None;
+            let mut trigger_shutdown = false;
             let resp = match decode_wire::<LocalIpcRequest>(&req_bytes) {
                 Ok(LocalIpcRequest::ReportAgent {
                     window_id,
@@ -407,6 +430,10 @@ async fn handle_unix_conn(
                         Err(e) => LocalIpcResponse::Error(e.to_string()),
                     }
                 }
+                Ok(LocalIpcRequest::Shutdown) => {
+                    trigger_shutdown = true;
+                    LocalIpcResponse::Ok
+                }
                 Err(e) => LocalIpcResponse::Error(e.to_string()),
             };
             if let Ok(b) = encode_wire(&resp) {
@@ -417,6 +444,8 @@ async fn handle_unix_conn(
                 let _ = upgrade_tx
                     .send(UpgradeRequest { binary_path: bin })
                     .await;
+            } else if trigger_shutdown {
+                let _ = shutdown_tx.send(()).await;
             }
         }
         UNIX_MAGIC_CLIENT => {

@@ -19,6 +19,7 @@ INSTALL_DIR="${NYATERMINAL_INSTALL_DIR:-}"
 CONFIG_DIR="${NYATERMINAL_CONFIG_DIR:-}"
 INSECURE="${NYATERMINAL_INSECURE:-$DEFAULT_INSECURE}"
 NO_SERVICE="${NYATERMINAL_NO_SERVICE:-0}"
+FORCE_BACKGROUND="${NYATERMINAL_BACKGROUND:-0}"
 FORCE_UPGRADE=0
 
 log() {
@@ -55,7 +56,8 @@ Options:
   --download-base-url <URL>   Override release download base URL (default: ${DEFAULT_DOWNLOAD_BASE})
   --mirror <URL_PREFIX>       Prepend a GitHub mirror prefix to download URLs
   --insecure                  Skip TLS certificate verification (dev / self-signed relay)
-  --no-service                Skip systemd/launchd service installation
+  --background                Run as a detached supervised background daemon (skip systemd/launchd)
+  --no-service                Skip service manager setup and automatic background start
   -h, --help                  Show this help message
 EOF
 }
@@ -103,6 +105,10 @@ while [ $# -gt 0 ]; do
             ;;
         --upgrade)
             FORCE_UPGRADE=1
+            shift
+            ;;
+        --background)
+            FORCE_BACKGROUND=1
             shift
             ;;
         --no-service)
@@ -305,6 +311,69 @@ else
     log "Installed ${NEW_VERSION} -> ${BIN_PATH}"
 fi
 
+install_container_autostart_hook() {
+    init_file="${HOME}/init.sh"
+    if [ ! -f "$init_file" ] || [ ! -w "$init_file" ]; then
+        return 1
+    fi
+    start_cmd="\"${BIN_PATH}\""
+    if [ -n "$CONFIG_DIR" ]; then
+        start_cmd="${start_cmd} --config-dir \"${CONFIG_DIR}\""
+    fi
+    start_cmd="${start_cmd} serve --daemon --supervise >/dev/null 2>&1 || true"
+    begin_mark="# >>> nyaterminald autostart >>>"
+    end_mark="# <<< nyaterminald autostart <<<"
+
+    if grep -Fqx "$begin_mark" "$init_file" && grep -Fqx "$start_cmd" "$init_file"; then
+        log "Container autostart hook already up to date in ${init_file}."
+        return 0
+    fi
+
+    tmp_init="${TMP_DIR}/init.sh.new"
+    awk -v b="$begin_mark" -v e="$end_mark" '
+        $0 == b { skip=1; next }
+        $0 == e { skip=0; next }
+        !skip { print }
+    ' "$init_file" > "$tmp_init"
+    {
+        printf '%s\n' "$begin_mark"
+        printf '%s\n' "$start_cmd"
+        printf '%s\n' "$end_mark"
+    } >> "$tmp_init"
+    cp "$tmp_init" "$init_file"
+    log "Updated container autostart hook in ${init_file} (survives container restarts)."
+    return 0
+}
+
+start_detached_background() {
+    log "Starting detached background daemon with crash-recovery supervisor..."
+    run_daemon serve --daemon --supervise
+    if ! install_container_autostart_hook; then
+        cmd_hint="${BIN_PATH} serve --daemon --supervise"
+        if [ -n "$CONFIG_DIR" ]; then
+            cmd_hint="${BIN_PATH} --config-dir ${CONFIG_DIR} serve --daemon --supervise"
+        fi
+        log "Container/non-systemd tip: to auto-start after container recreation, add to your entrypoint: ${cmd_hint}"
+    fi
+}
+
+has_active_service_manager() {
+    if [ "$FORCE_BACKGROUND" = "1" ]; then
+        return 1
+    fi
+    if [ "$OS" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
+        if [ "$(id -u)" -eq 0 ] && [ -d /run/systemd/system ]; then
+            return 0
+        fi
+        if systemctl --user show-environment >/dev/null 2>&1; then
+            return 0
+        fi
+    elif [ "$OS" = "darwin" ] && command -v launchctl >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
 install_or_restart_service() {
     action="$1" # "install" or "restart_if_present"
     if [ "$NO_SERVICE" = "1" ]; then
@@ -312,7 +381,7 @@ install_or_restart_service() {
         return 0
     fi
 
-    if [ "$OS" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
+    if [ "$FORCE_BACKGROUND" != "1" ] && [ "$OS" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
         exec_cmd="\"${BIN_PATH}\""
         if [ -n "$CONFIG_DIR" ]; then
             exec_cmd="\"${BIN_PATH}\" --config-dir \"${CONFIG_DIR}\""
@@ -371,11 +440,8 @@ EOF
             fi
             log "systemd user service active (${unit_path})."
             return 0
-        else
-            warn "systemd is not running in this environment; start manually with: ${BIN_PATH} serve"
-            return 0
         fi
-    elif [ "$OS" = "darwin" ] && command -v launchctl >/dev/null 2>&1; then
+    elif [ "$FORCE_BACKGROUND" != "1" ] && [ "$OS" = "darwin" ] && command -v launchctl >/dev/null 2>&1; then
         plist_dir="${HOME}/Library/LaunchAgents"
         plist_path="${plist_dir}/moe.lyn.nyaterminald.plist"
         if [ "$action" = "restart_if_present" ] && [ ! -f "$plist_path" ]; then
@@ -418,9 +484,9 @@ EOF
         return 0
     fi
 
-    if [ "$action" = "install" ]; then
-        warn "No supported service manager detected; start manually with: ${BIN_PATH} serve"
-    fi
+    # Container / non-systemd fallback (or explicit --background):
+    # automatically launch detached supervised background daemon so SSH disconnect never kills it.
+    start_detached_background
 }
 
 if [ "$MODE" = "install" ]; then
@@ -440,6 +506,8 @@ if [ "$MODE" = "install" ]; then
         if ! run_daemon upgrade --binary "$BIN_PATH"; then
             warn "Hot upgrade failed; restarting service..."
             install_or_restart_service install
+        elif [ "$NO_SERVICE" != "1" ] && ! has_active_service_manager; then
+            install_container_autostart_hook || true
         fi
     else
         install_or_restart_service install
@@ -450,6 +518,9 @@ else
         log "Performing zero-downtime hot upgrade (preserving all live PTYs)..."
         if run_daemon upgrade --binary "$BIN_PATH"; then
             run_daemon status || true
+            if [ "$NO_SERVICE" != "1" ] && ! has_active_service_manager; then
+                install_container_autostart_hook || true
+            fi
         else
             warn "Hot upgrade did not succeed; falling back to service restart..."
             install_or_restart_service restart_if_present

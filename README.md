@@ -39,6 +39,13 @@ curl -fsSL https://relay.example.com/install.sh | NYATERMINAL_JOIN_TOKEN=ntk_xxx
 
 # Zero-downtime upgrade on any existing host (preserves all live PTYs & AI agents; no token needed)
 curl -fsSL https://relay.example.com/install.sh | sh -s -- --upgrade
+
+# In containers / environments without systemd, install.sh automatically starts a detached
+# supervised background daemon (and appends an idempotent hook to ~/init.sh if present).
+# Manual background control:
+nyaterminald serve --daemon --supervise
+nyaterminald status
+nyaterminald stop
 ```
 
 ### 4. Report explicit AI agent states inside managed PTYs (L1 hook)

@@ -13,11 +13,12 @@ use nyaterminald::daemon::{
 };
 use nyaterminald::UpgradeHandoffState;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Parser)]
 #[command(
@@ -45,9 +46,25 @@ enum Command {
         relay: Option<String>,
         #[arg(long, default_value_t = false)]
         insecure: bool,
+        /// Detach into the background (`setsid`), write logs to `--log-file`, and wait until ready.
+        /// Idempotent: exits 0 cleanly if `nyaterminald` is already running.
+        #[arg(short = 'd', long, default_value_t = false)]
+        daemon: bool,
+        /// Run a lightweight supervisor that restarts `nyaterminald` on unexpected crashes.
+        /// Compatible with zero-downtime `upgrade` (`execv`) and graceful `stop`.
+        #[arg(long, default_value_t = false)]
+        supervise: bool,
+        /// Log file path used with `--daemon` (defaults to `<config_dir>/nyaterminald.log`).
+        #[arg(long)]
+        log_file: Option<PathBuf>,
         /// Internal flag used during zero-downtime `execv` hot upgrade handoff.
         #[arg(long, hide = true)]
         restore_state: Option<PathBuf>,
+    },
+    /// Gracefully stop the locally running `nyaterminald` daemon (and its supervisor, if any).
+    Stop {
+        #[arg(long)]
+        socket: Option<PathBuf>,
     },
     /// Authorize this host into a `nyaterminal-relay` trust mesh using a server-issued join token.
     Join {
@@ -108,8 +125,46 @@ async fn main() -> Result<()> {
             socket,
             relay,
             insecure,
+            daemon,
+            supervise,
+            log_file,
             restore_state,
         } => {
+            if daemon {
+                let effective_sock = socket
+                    .clone()
+                    .unwrap_or_else(|| default_socket_path(&cfg_dir));
+                let effective_log = log_file
+                    .clone()
+                    .unwrap_or_else(|| cfg_dir.join("nyaterminald.log"));
+                return spawn_detached_daemon(
+                    &cfg_dir,
+                    &effective_sock,
+                    &effective_log,
+                    listen,
+                    socket.as_ref(),
+                    relay.as_deref(),
+                    insecure,
+                    supervise,
+                )
+                .await;
+            }
+
+            if supervise && restore_state.is_none() {
+                let effective_sock = socket
+                    .clone()
+                    .unwrap_or_else(|| default_socket_path(&cfg_dir));
+                return run_supervisor(
+                    &cfg_dir,
+                    &effective_sock,
+                    listen,
+                    socket.as_ref(),
+                    relay.as_deref(),
+                    insecure,
+                )
+                .await;
+            }
+
             let identity = NodeIdentity::load_or_create(&identity_path)?;
             let stored = DaemonStoredConfig::load(&config_path);
 
@@ -127,8 +182,8 @@ async fn main() -> Result<()> {
                 .or_else(|| restored.as_ref().map(|s| PathBuf::from(&s.socket_path)))
                 .unwrap_or_else(|| default_socket_path(&cfg_dir));
             let relay_url = relay
-                .or_else(|| restored.as_ref().and_then(|s| s.relay_url.clone()))
-                .or(stored.relay_url);
+                .or(stored.relay_url)
+                .or_else(|| restored.as_ref().and_then(|s| s.relay_url.clone()));
             let insecure_tls = insecure
                 || restored
                     .as_ref()
@@ -177,6 +232,7 @@ async fn main() -> Result<()> {
                     #[cfg(not(unix))]
                     { std::future::pending::<()>().await; }
                 } => ExitReason::Shutdown,
+                Some(()) = running.shutdown_rx.recv() => ExitReason::Shutdown,
                 Some(req) = running.upgrade_rx.recv() => ExitReason::Upgrade(req.binary_path),
                 _ = async {
                     #[cfg(unix)]
@@ -194,6 +250,24 @@ async fn main() -> Result<()> {
                 ExitReason::Upgrade(bin) => {
                     running.execute_hot_upgrade(bin).await?;
                 }
+            }
+        }
+        Command::Stop { socket } => {
+            let sock = socket.unwrap_or_else(|| default_socket_path(&cfg_dir));
+            match send_ipc(&sock, &LocalIpcRequest::Shutdown).await {
+                Ok(LocalIpcResponse::Ok) => {
+                    for _ in 0..30 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        if send_ipc(&sock, &LocalIpcRequest::Status).await.is_err() {
+                            println!("nyaterminald stopped.");
+                            return Ok(());
+                        }
+                    }
+                    anyhow::bail!("timed out waiting for nyaterminald to shut down");
+                }
+                Ok(LocalIpcResponse::Error(e)) => anyhow::bail!(e),
+                Ok(_) => println!("nyaterminald stopped."),
+                Err(_) => println!("nyaterminald is not running."),
             }
         }
         Command::Upgrade { binary, socket } => {
@@ -401,6 +475,268 @@ async fn send_ipc(sock: &PathBuf, req: &LocalIpcRequest) -> Result<LocalIpcRespo
     write_length_prefixed(&mut stream, &bytes).await?;
     let resp_bytes = read_length_prefixed(&mut stream).await?;
     Ok(decode_wire(&resp_bytes)?)
+}
+
+fn resolve_stable_exe_path() -> Result<PathBuf> {
+    let cur = std::env::current_exe()?;
+    let s = cur.to_string_lossy();
+    if let Some(stripped) = s.strip_suffix(" (deleted)") {
+        return Ok(PathBuf::from(stripped));
+    }
+    Ok(cur)
+}
+
+fn build_serve_child_args(
+    cfg_dir: &Path,
+    listen: Option<SocketAddr>,
+    socket: Option<&PathBuf>,
+    relay: Option<&str>,
+    insecure: bool,
+    supervise: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "--config-dir".to_string(),
+        cfg_dir.to_string_lossy().to_string(),
+        "serve".to_string(),
+    ];
+    if let Some(addr) = listen {
+        args.push("--listen".into());
+        args.push(addr.to_string());
+    }
+    if let Some(sock) = socket {
+        args.push("--socket".into());
+        args.push(sock.to_string_lossy().to_string());
+    }
+    if let Some(r) = relay {
+        args.push("--relay".into());
+        args.push(r.to_string());
+    }
+    if insecure {
+        args.push("--insecure".into());
+    }
+    if supervise {
+        args.push("--supervise".into());
+    }
+    args
+}
+
+fn open_rotated_log_file(log_path: &Path) -> Result<std::fs::File> {
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
+    if let Ok(meta) = std::fs::metadata(log_path) {
+        if meta.len() >= MAX_LOG_BYTES {
+            let backup = PathBuf::from(format!("{}.1", log_path.display()));
+            let _ = std::fs::rename(log_path, backup);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        Ok(std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(log_path)?)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)?)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_detached_daemon(
+    cfg_dir: &Path,
+    effective_sock: &PathBuf,
+    log_path: &Path,
+    listen: Option<SocketAddr>,
+    socket: Option<&PathBuf>,
+    relay: Option<&str>,
+    insecure: bool,
+    supervise: bool,
+) -> Result<()> {
+    // Idempotent check: if already running on target socket, report status and exit 0.
+    if let Ok(LocalIpcResponse::Status {
+        node_id,
+        pid,
+        generation,
+        version,
+        ..
+    }) = send_ipc(effective_sock, &LocalIpcRequest::Status).await
+    {
+        println!(
+            "nyaterminald is already running (node_id={node_id}, pid={pid}, gen={generation}, v{version})"
+        );
+        return Ok(());
+    }
+
+    let exe = resolve_stable_exe_path()?;
+    let log_out = open_rotated_log_file(log_path)?;
+    let log_err = log_out.try_clone()?;
+
+    let args = build_serve_child_args(cfg_dir, listen, socket, relay, insecure, supervise);
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_out))
+        .stderr(Stdio::from(log_err));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Detach into a brand-new session without controlling TTY so SSH exit never sends SIGHUP,
+        // while keeping SIGHUP=SIG_DFL intact for PTY child shells.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = cmd.spawn()?;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(LocalIpcResponse::Status {
+            node_id,
+            pid,
+            generation,
+            version,
+            ..
+        }) = send_ipc(effective_sock, &LocalIpcRequest::Status).await
+        {
+            println!(
+                "nyaterminald started in background (node_id={node_id}, pid={pid}, gen={generation}, v{version}, supervised={supervise}, log={})",
+                log_path.display()
+            );
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            let tail = std::fs::read_to_string(log_path)
+                .ok()
+                .map(|s| {
+                    s.lines()
+                        .rev()
+                        .take(15)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            anyhow::bail!(
+                "nyaterminald exited immediately ({status}); log {}:\n{tail}",
+                log_path.display()
+            );
+        }
+    }
+
+    anyhow::bail!(
+        "timed out waiting for nyaterminald socket '{}' (see log: {})",
+        effective_sock.display(),
+        log_path.display()
+    )
+}
+
+async fn run_supervisor(
+    cfg_dir: &Path,
+    effective_sock: &PathBuf,
+    listen: Option<SocketAddr>,
+    socket: Option<&PathBuf>,
+    relay: Option<&str>,
+    insecure: bool,
+) -> Result<()> {
+    if send_ipc(effective_sock, &LocalIpcRequest::Status)
+        .await
+        .is_ok()
+    {
+        info!("supervisor: nyaterminald is already running on {}; exiting", effective_sock.display());
+        return Ok(());
+    }
+
+    let exec_path = resolve_stable_exe_path()?;
+    let args = build_serve_child_args(cfg_dir, listen, socket, relay, insecure, false);
+    let mut backoff_secs: u64 = 2;
+
+    #[cfg(unix)]
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
+    loop {
+        let started_at = Instant::now();
+        let mut child = tokio::process::Command::new(&exec_path)
+            .args(&args)
+            .stdin(Stdio::null())
+            .spawn()?;
+        let child_pid = child.id();
+        info!(
+            "supervisor (pid={}) spawned nyaterminald (pid={:?})",
+            std::process::id(),
+            child_pid
+        );
+
+        enum SuperEvent {
+            Exited(std::io::Result<std::process::ExitStatus>),
+            StopSignal,
+        }
+
+        let ev = tokio::select! {
+            res = child.wait() => SuperEvent::Exited(res),
+            _ = tokio::signal::ctrl_c() => SuperEvent::StopSignal,
+            _ = async {
+                #[cfg(unix)]
+                { sigterm.recv().await; }
+                #[cfg(not(unix))]
+                { std::future::pending::<()>().await; }
+            } => SuperEvent::StopSignal,
+        };
+
+        match ev {
+            SuperEvent::StopSignal => {
+                info!("supervisor received stop signal; terminating nyaterminald");
+                #[cfg(unix)]
+                if let Some(pid) = child_pid {
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                    }
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+                return Ok(());
+            }
+            SuperEvent::Exited(Ok(status)) if status.success() => {
+                info!("supervisor: nyaterminald exited cleanly; stopping supervisor");
+                return Ok(());
+            }
+            SuperEvent::Exited(res) => {
+                if started_at.elapsed() >= Duration::from_secs(30) {
+                    backoff_secs = 2;
+                }
+                warn!(
+                    "supervisor: nyaterminald exited unexpectedly ({:?}); restarting in {}s",
+                    res, backoff_secs
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    _ = tokio::signal::ctrl_c() => return Ok(()),
+                    _ = async {
+                        #[cfg(unix)]
+                        { sigterm.recv().await; }
+                        #[cfg(not(unix))]
+                        { std::future::pending::<()>().await; }
+                    } => return Ok(()),
+                }
+                backoff_secs = (backoff_secs * 2).min(30);
+            }
+        }
+    }
 }
 
 fn default_hostname() -> String {

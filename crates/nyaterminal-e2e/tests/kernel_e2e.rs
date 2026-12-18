@@ -1901,3 +1901,451 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
     gh_task.abort();
     relay.shutdown();
 }
+
+/// 11. CONTAINER / NON-SYSTEMD MODE E2E:
+/// - `install.sh --background` automatically launches detached supervised `nyaterminald` in background
+/// - Writes idempotent autostart hook to `$HOME/init.sh` (without duplicating across upgrades)
+/// - Verifies `serve --daemon --supervise` idempotency (re-running init.sh keeps exact same PID)
+/// - Verifies crash auto-recovery (`kill -9` daemon -> supervisor respawns automatically)
+/// - Verifies zero-downtime `install.sh --upgrade --background` under supervisor (preserves live PTY & PID)
+/// - Verifies `nyaterminald stop` gracefully shuts down BOTH daemon and supervisor without respawning
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_11_container_background_daemon_supervise_init_hook_upgrade_and_stop() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::process::Command as AsyncCommand;
+
+    let tmp = TempDirGuard::new("ctr");
+    let built_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("target/debug/nyaterminald");
+    assert!(
+        built_bin.exists(),
+        "build nyaterminald binary first (`cargo build -p nyaterminald`)"
+    );
+
+    let os = if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        panic!("unsupported test OS")
+    };
+    let arch = if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        panic!("unsupported test arch")
+    };
+
+    let tag = format!("v{APP_VERSION}");
+    let archive_name = format!("nyaterminald-{tag}-{os}-{arch}.tar.gz");
+    let pkg_dir = tmp.path().join("pkg");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    let archive_path = pkg_dir.join(&archive_name);
+    let tar_status = Command::new("tar")
+        .args([
+            "-C",
+            built_bin.parent().unwrap().to_str().unwrap(),
+            "-czf",
+            archive_path.to_str().unwrap(),
+            "nyaterminald",
+        ])
+        .status()
+        .unwrap();
+    assert!(tar_status.success());
+
+    let archive_bytes = std::fs::read(&archive_path).unwrap();
+    let archive_sha = hex::encode(Sha256::digest(&archive_bytes));
+    let checksums_text = format!("{archive_sha}  {archive_name}\n");
+
+    let mut routes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    routes.insert(format!("/{tag}/{archive_name}"), archive_bytes);
+    routes.insert(
+        format!("/{tag}/SHA256SUMS.txt"),
+        checksums_text.into_bytes(),
+    );
+    let routes = std::sync::Arc::new(routes);
+
+    let gh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gh_addr = gh_listener.local_addr().unwrap();
+    let gh_base = format!("http://{gh_addr}");
+    let gh_routes = routes.clone();
+    let gh_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = gh_listener.accept().await else {
+                break;
+            };
+            let routes = gh_routes.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if let Some(body) = routes.get(path) {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                } else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found")
+                        .await;
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let db = RelayDb::open(&tmp.path().join("relay.sqlite")).unwrap();
+    let relay = start_relay_server(
+        db.clone(),
+        RelayConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            public_url: None,
+            rp_id: Some("localhost".into()),
+            enable_tls: true,
+            tls_cert_pem: None,
+            tls_key_pem: None,
+            github_repo: Some("metolab/nyaterminal".into()),
+            daemon_version: None,
+            download_base_url: Some(gh_base),
+        },
+    )
+    .await
+    .unwrap();
+    let relay_url = format!("https://127.0.0.1:{}", relay.local_addr.port());
+
+    let http = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    let script_body = http
+        .get(format!("{relay_url}/install.sh"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let script_file = tmp.path().join("install.sh");
+    std::fs::write(&script_file, &script_body).unwrap();
+
+    let fake_home = tmp.path().join("home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let init_sh = fake_home.join("init.sh");
+    std::fs::write(&init_sh, "# This file will run once during system startup.\n").unwrap();
+
+    let install_dir = tmp.path().join("bin");
+    let cfg_dir = tmp.path().join("cfg");
+    let installed_bin = install_dir.join("nyaterminald");
+    let sock = cfg_dir.join("nyaterminald.sock");
+
+    // Ensure background daemon is stopped even if an assertion panics
+    struct StopDaemonOnDrop {
+        bin: PathBuf,
+        cfg: PathBuf,
+    }
+    impl Drop for StopDaemonOnDrop {
+        fn drop(&mut self) {
+            if self.bin.exists() {
+                let _ = Command::new(&self.bin)
+                    .args(["--config-dir", self.cfg.to_str().unwrap(), "stop"])
+                    .output();
+            }
+        }
+    }
+    let _stop_guard = StopDaemonOnDrop {
+        bin: installed_bin.clone(),
+        cfg: cfg_dir.clone(),
+    };
+
+    let (plain_token, _) = db
+        .create_join_token(
+            "container-test".into(),
+            Some("ctr-host-01".into()),
+            BTreeMap::new(),
+            vec![],
+            1,
+            600,
+        )
+        .unwrap();
+
+    // 11a. Fresh install in container/background mode -> installs, authorizes, starts supervised daemon, writes ~/init.sh
+    let install_out = AsyncCommand::new("sh")
+        .args([
+            script_file.to_str().unwrap(),
+            "--background",
+            "--install-dir",
+            install_dir.to_str().unwrap(),
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+        ])
+        .env("HOME", &fake_home)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env("NYATERMINAL_JOIN_TOKEN", &plain_token)
+        .output()
+        .await
+        .unwrap();
+    let inst_stdout = String::from_utf8_lossy(&install_out.stdout);
+    let inst_stderr = String::from_utf8_lossy(&install_out.stderr);
+    assert!(
+        install_out.status.success(),
+        "container install failed:\nstdout={inst_stdout}\nstderr={inst_stderr}"
+    );
+    assert!(inst_stdout.contains("started in background"));
+    assert!(cfg_dir.join("nyaterminald.log").exists());
+
+    // Verify ~/init.sh hook written cleanly
+    let init_content = std::fs::read_to_string(&init_sh).unwrap();
+    assert!(init_content.contains("# >>> nyaterminald autostart >>>"));
+    assert!(init_content.contains("serve --daemon --supervise"));
+
+    // Helper to query live PID and generation via `nyaterminald status`
+    let query_status = |bin: PathBuf, cfg: PathBuf| async move {
+        let out = AsyncCommand::new(&bin)
+            .args(["--config-dir", cfg.to_str().unwrap(), "status"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "status failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let pid_line = text
+            .lines()
+            .find(|l| l.contains("PID / Gen:"))
+            .unwrap();
+        let pid: u32 = pid_line
+            .split("PID / Gen:")
+            .nth(1)
+            .unwrap()
+            .trim()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        (pid, text)
+    };
+
+    let (pid_1, _) = query_status(installed_bin.clone(), cfg_dir.clone()).await;
+
+    // Wait for node online in Relay directory
+    let mut online_ok = false;
+    for _ in 0..60 {
+        let dir = relay.hub.build_directory().await;
+        if dir.iter().any(|n| n.display_name == "ctr-host-01" && n.online) {
+            online_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(online_ok, "background daemon did not connect online to relay");
+
+    // 11b. Re-running ~/init.sh is strictly idempotent (same PID, no duplicate daemon)
+    let rerun_init = AsyncCommand::new("sh")
+        .arg(&init_sh)
+        .env("HOME", &fake_home)
+        .output()
+        .await
+        .unwrap();
+    assert!(rerun_init.status.success());
+    let (pid_after_init, _) = query_status(installed_bin.clone(), cfg_dir.clone()).await;
+    assert_eq!(pid_1, pid_after_init, "init.sh rerun must be idempotent");
+
+    // 11c. Crash auto-recovery: kill -9 the daemon process -> supervisor automatically respawns it!
+    unsafe {
+        libc::kill(pid_1 as libc::pid_t, libc::SIGKILL);
+    }
+    let mut respawned_pid = None;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let out = AsyncCommand::new(&installed_bin)
+            .args(["--config-dir", cfg_dir.to_str().unwrap(), "status"])
+            .output()
+            .await
+            .unwrap();
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(pid_line) = text.lines().find(|l| l.contains("PID / Gen:")) {
+                if let Ok(p) = pid_line
+                    .split("PID / Gen:")
+                    .nth(1)
+                    .unwrap()
+                    .trim()
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<u32>()
+                {
+                    if p != pid_1 {
+                        respawned_pid = Some(p);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let pid_2 = respawned_pid.expect("supervisor did not respawn nyaterminald after SIGKILL");
+
+    // 11d. Zero-downtime upgrade under supervisor preserves live PTY + PID + single init.sh hook!
+    let (ev_tx, _) = tokio::sync::mpsc::channel(32);
+    let client = PeerClient::connect_local_unix(&sock, NodeId("local".into()), ev_tx)
+        .await
+        .unwrap();
+    let win = client
+        .create_window(90, 24, None, Some(vec!["/bin/sh".into()]), BTreeMap::new())
+        .await
+        .unwrap();
+    let mut rx = client
+        .attach_terminal(win.window_id.clone(), 90, 24, None, None, true)
+        .await
+        .unwrap();
+    let mut vt = vt100::Parser::new(
+        NonZeroU16::new(24).unwrap(),
+        NonZeroU16::new(90).unwrap(),
+        2000,
+    );
+    client
+        .send_input(
+            win.window_id.clone(),
+            b"export CTR_SECRET=supervised_execv_ok\nprintf 'C%s=%s %s%s\\n' PID \"$$\" OK _DONE\n"
+                .to_vec(),
+        )
+        .await
+        .unwrap();
+    assert!(wait_for_text(&mut rx, &mut vt, "OK_DONE", Duration::from_secs(4)).await);
+    let shell_pid = vt
+        .screen()
+        .contents()
+        .lines()
+        .find(|l| l.contains("CPID="))
+        .unwrap()
+        .split("CPID=")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    drop(rx);
+    drop(client);
+
+    let upg = AsyncCommand::new("sh")
+        .args([
+            script_file.to_str().unwrap(),
+            "--upgrade",
+            "--background",
+            "--install-dir",
+            install_dir.to_str().unwrap(),
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+        ])
+        .env("HOME", &fake_home)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env_remove("NYATERMINAL_JOIN_TOKEN")
+        .output()
+        .await
+        .unwrap();
+    let upg_stdout = String::from_utf8_lossy(&upg.stdout);
+    let upg_stderr = String::from_utf8_lossy(&upg.stderr);
+    assert!(
+        upg.status.success(),
+        "supervised upgrade failed:\nstdout={upg_stdout}\nstderr={upg_stderr}"
+    );
+    assert!(
+        upg_stdout.contains(&format!("pid={pid_2}"))
+            && upg_stdout.contains("generation 1 -> 2")
+            && upg_stdout.contains("live_windows=1"),
+        "expected supervised hot upgrade with exact pid={pid_2}, got:\n{upg_stdout}"
+    );
+
+    // Ensure init.sh hook was NOT duplicated!
+    let init_after = std::fs::read_to_string(&init_sh).unwrap();
+    assert_eq!(
+        init_after.matches("# >>> nyaterminald autostart >>>").count(),
+        1,
+        "init.sh autostart block must not duplicate:\n{init_after}"
+    );
+
+    // Verify PTY shell survived supervised upgrade intact
+    let (ev_tx2, _) = tokio::sync::mpsc::channel(32);
+    let client2 = PeerClient::connect_local_unix(&sock, NodeId("local2".into()), ev_tx2)
+        .await
+        .unwrap();
+    let mut rx2 = client2
+        .attach_terminal(win.window_id.clone(), 90, 24, None, None, true)
+        .await
+        .unwrap();
+    let mut vt2 = vt100::Parser::new(
+        NonZeroU16::new(24).unwrap(),
+        NonZeroU16::new(90).unwrap(),
+        2000,
+    );
+    client2
+        .send_input(
+            win.window_id.clone(),
+            b"printf 'AFTER=%s PID=%s\\n' \"$CTR_SECRET\" \"$$\"\n".to_vec(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        wait_for_text(
+            &mut rx2,
+            &mut vt2,
+            &format!("AFTER=supervised_execv_ok PID={shell_pid}"),
+            Duration::from_secs(4),
+        )
+        .await,
+        "PTY did not survive supervised upgrade:\n{}",
+        vt2.screen().contents()
+    );
+    drop(rx2);
+    drop(client2);
+
+    // 11e. `nyaterminald stop` cleanly shuts down BOTH daemon AND supervisor (must NOT respawn!)
+    let stop_out = AsyncCommand::new(&installed_bin)
+        .args(["--config-dir", cfg_dir.to_str().unwrap(), "stop"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        stop_out.status.success(),
+        "nyaterminald stop failed: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let status_after_stop = AsyncCommand::new(&installed_bin)
+        .args(["--config-dir", cfg_dir.to_str().unwrap(), "status"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !status_after_stop.status.success(),
+        "supervisor must NOT respawn nyaterminald after graceful `stop`"
+    );
+
+    gh_task.abort();
+    relay.shutdown();
+}
