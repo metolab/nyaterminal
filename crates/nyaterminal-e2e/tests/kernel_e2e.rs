@@ -1769,17 +1769,17 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
     client
         .send_input(
             win.window_id.clone(),
-            b"export SCRIPT_UPG_VAR=survived_script_upgrade\nprintf 'S%s=%s\\n' PID \"$$\"\n"
+            b"export SCRIPT_UPG_VAR=survived_script_upgrade\nprintf 'S%s=%s %s%s\\n' PID \"$$\" OK _MARK\n"
                 .to_vec(),
         )
         .await
         .unwrap();
-    assert!(wait_for_text(&mut rx, &mut vt, "SPID=", Duration::from_secs(4)).await);
+    assert!(wait_for_text(&mut rx, &mut vt, "OK_MARK", Duration::from_secs(4)).await);
     let shell_pid = vt
         .screen()
         .contents()
         .lines()
-        .find(|l| l.starts_with("SPID="))
+        .find(|l| l.contains("SPID="))
         .unwrap()
         .split("SPID=")
         .nth(1)
