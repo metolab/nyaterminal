@@ -1,0 +1,876 @@
+import Foundation
+import GhosttyTerminal
+import NyaCore
+import os
+import SwiftUI
+
+#if canImport(AppKit)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
+
+/// Curated Light & Dark terminal palettes matching legacy NyaTerminal.
+private struct NyaTerminalPalette {
+    let background: String
+    let foreground: String
+    let cursor: String
+    let selection: String
+    let minimumContrast: Double
+    let ansi: [String]
+
+    static let light = NyaTerminalPalette(
+        background: "FBFBFA",
+        foreground: "1F2328",
+        cursor: "1F6FEB",
+        selection: "C8DAF8",
+        minimumContrast: 3,
+        ansi: [
+            "#24292F", "#B3261E", "#2A7D2E", "#946100", "#0B5CAD", "#7A3E9D", "#0A7A8C", "#6E7781",
+            "#57606A", "#D1242F", "#3A9A3F", "#B58105", "#1F6FEB", "#A347BA", "#118EA3", "#8C959F",
+        ]
+    )
+
+    static let dark = NyaTerminalPalette(
+        background: "1C1E22",
+        foreground: "D8DADD",
+        cursor: "D8DADD",
+        selection: "3A4A63",
+        minimumContrast: 3,
+        ansi: [
+            "#32363C", "#F0716B", "#7FC97F", "#E5C07B", "#6CB0F2", "#C792EA", "#6CCFD8", "#C9CDD2",
+            "#5C6370", "#FF8A84", "#98DB98", "#F2D08A", "#8AC2F7", "#D6A8F0", "#8ADDE5", "#F2F3F4",
+        ]
+    )
+
+    func makeConfiguration() -> TerminalConfiguration {
+        TerminalConfiguration { b in
+            b.withBackground(background)
+            b.withForeground(foreground)
+            b.withCursorColor(cursor)
+            b.withSelectionBackground(selection)
+            b.withMinimumContrast(minimumContrast)
+            for (idx, color) in ansi.enumerated() {
+                b.withPalette(idx, color: color)
+            }
+        }
+    }
+}
+
+/// Shared Ghostty `TerminalController` managing Metal pipelines, bundled fonts, palettes,
+/// live macOS `NSApp.appearance` sync, and live preference updates.
+@MainActor
+public final class SharedGhosttyController {
+    public static let shared = SharedGhosttyController()
+
+    public let controller: TerminalController
+    private var activeSessions: [WeakSessionBox] = []
+    private var hasAppliedInitialPrefs = false
+
+    private struct WeakSessionBox {
+        weak var value: GhosttyWindowSession?
+    }
+
+    private init() {
+        // Register bundled programming & CJK fonts with CoreText BEFORE Ghostty loads its config.
+        BundledFonts.register()
+
+        // Keep font-family out of baseConfig because Ghostty appends repeated font-family entries;
+        // `apply(_:)` sets the exact ordered [primary, cjk] font list cleanly.
+        // Note: `super+v` is intentionally omitted here so `NyaMacTerminalView` can upload clipboard
+        // screenshots & remote Finder files cleanly and delegate normal text paste to Ghostty's
+        // `paste_from_clipboard` (preserving bracketed paste).
+        let baseConfig = TerminalConfiguration(startingFrom: .default) { builder in
+            builder.withCursorStyleBlink(false)
+            builder.withWindowPaddingX(4)
+            builder.withWindowPaddingY(2)
+            // Native 120fps local GPU scrollback hydrated from nyaterminald on cold attach.
+            builder.withCustom("scrollback-limit", "10000")
+            builder.withCustom("keybind", "clear")
+            builder.withCustom("keybind", "super+c=copy_to_clipboard")
+            builder.withCustom("keybind", "super+a=select_all")
+        }
+        let theme = TerminalTheme(
+            light: NyaTerminalPalette.light.makeConfiguration(),
+            dark: NyaTerminalPalette.dark.makeConfiguration()
+        )
+        self.controller = TerminalController(configuration: baseConfig, theme: theme)
+    }
+
+    public func ensureApplied(_ preferences: AppPreferences) {
+        if !hasAppliedInitialPrefs {
+            apply(preferences)
+        }
+    }
+
+    public func register(_ session: GhosttyWindowSession, preferences: AppPreferences) {
+        activeSessions.removeAll { $0.value == nil }
+        activeSessions.append(WeakSessionBox(value: session))
+        apply(preferences)
+    }
+
+    public func apply(_ preferences: AppPreferences) {
+        BundledFonts.register()
+        hasAppliedInitialPrefs = true
+
+        #if canImport(AppKit)
+        switch preferences.appearance {
+        case .system:
+            if NSApp.appearance != nil { NSApp.appearance = nil }
+        case .dark:
+            let dark = NSAppearance(named: .darkAqua)
+            if NSApp.appearance?.name != .darkAqua { NSApp.appearance = dark }
+        case .light:
+            let light = NSAppearance(named: .aqua)
+            if NSApp.appearance?.name != .aqua { NSApp.appearance = light }
+        }
+        #endif
+
+        let primary = BundledFonts.resolvedPrimaryFamily(preferences.fontFamily)
+        let cjk = BundledFonts.resolvedCJKFamily(preferences.cjkFontFamily)
+
+        let overrides = TerminalConfiguration { builder in
+            builder.withCustom("macos-option-as-alt", preferences.optionKey.ghosttyValue)
+            builder.withCustom("copy-on-select", preferences.copyOnSelect ? "clipboard" : "false")
+            builder.withFontFamily(primary)
+            if let cjk, cjk != primary {
+                builder.withFontFamily(cjk)
+            }
+        }
+        controller.setTerminalConfiguration(overrides)
+        activeSessions.removeAll { $0.value == nil }
+        for box in activeSessions {
+            box.value?.applyFontSize(preferences.fontSize)
+        }
+    }
+}
+
+#if canImport(AppKit)
+/// macOS `TerminalView` subclass adding native file/image drag-and-drop, smart `⌘V` interception
+/// (uploading clipboard screenshots/Finder files to remote hosts while preserving bracketed text paste),
+/// and deferred programmatic focus replay when attached to a window.
+public final class NyaMacTerminalView: TerminalView {
+    var onDroppedURLs: (([URL]) -> Void)?
+    var onDroppedImageData: ((Data, String) -> Void)?
+    /// Returns `true` if clipboard contained files or image handled natively; `false` falls back to Ghostty text paste.
+    var onSmartPaste: (() -> Bool)?
+
+    private var pendingFocus = false
+
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL, .png, .tiff])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public func requestFocusWhenReady() {
+        if window != nil {
+            pendingFocus = false
+            _ = acquireProgrammaticFocus()
+        } else {
+            pendingFocus = true
+        }
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil && pendingFocus {
+            pendingFocus = false
+            DispatchQueue.main.async { [weak self] in
+                _ = self?.acquireProgrammaticFocus()
+            }
+        }
+    }
+
+    public override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown,
+           window?.firstResponder === self {
+            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "v" {
+                handleSmartPaste()
+                return true
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    @objc public override func paste(_ sender: Any?) {
+        handleSmartPaste()
+    }
+
+    private func handleSmartPaste() {
+        if onSmartPaste?() == true {
+            return
+        }
+        // Normal text paste → Ghostty's native `paste_from_clipboard` (preserves bracketed paste).
+        performBindingAction("paste_from_clipboard")
+    }
+
+    public override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        let pb = sender.draggingPasteboard
+        if pb.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) {
+            return .copy
+        }
+        if pb.data(forType: .png) != nil || pb.data(forType: .tiff) != nil {
+            return .copy
+        }
+        return super.draggingEntered(sender)
+    }
+
+    public override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        let pb = sender.draggingPasteboard
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            onDroppedURLs?(urls)
+            return true
+        }
+        if let png = pb.data(forType: .png) {
+            let name = "drop-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).png"
+            onDroppedImageData?(png, name)
+            return true
+        }
+        if let tiff = pb.data(forType: .tiff),
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            let name = "drop-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).png"
+            onDroppedImageData?(png, name)
+            return true
+        }
+        return super.performDragOperation(sender)
+    }
+}
+#endif
+
+/// Manages one live `libghostty` surface attached to a persistent `nyaterminald` window
+/// via our zero-overhead C-ABI fast path.
+@MainActor
+public final class GhosttyWindowSession: NSObject, ObservableObject, TerminalSurfaceOpenURLDelegate {
+    public let nodeId: String
+    public let windowId: String
+    public let session: InMemoryTerminalSession
+    #if canImport(AppKit)
+    public let surfaceView: NyaMacTerminalView
+    #else
+    public let surfaceView: TerminalView
+    #endif
+
+    @Published public private(set) var remoteCols: UInt16 = 0
+    @Published public private(set) var remoteRows: UInt16 = 0
+    @Published public private(set) var activeController: String?
+    @Published public private(set) var isClosed: Bool = false
+    @Published public private(set) var lastExitCode: Int32?
+    @Published public private(set) var dropStatusMessage: String?
+    @Published public private(set) var dropErrorMessage: String?
+    @Published public private(set) var attachErrorMessage: String?
+
+    private weak var store: FleetStore?
+    private let fastPathBox = OSAllocatedUnfairLock<TerminalFastPathBridge?>(initialState: nil)
+    private let streamTokenBox = OSAllocatedUnfairLock<UInt64?>(initialState: nil)
+    private var attachTask: Task<Void, Never>?
+    private var attachGeneration: UInt64 = 0
+    private var errorDismissTask: Task<Void, Never>?
+    private var myLocalControllerId: String?
+    private var awaitingOwnController: Bool = true
+    private var localCols: UInt16 = 100
+    private var localRows: UInt16 = 30
+    private var resizeDebounceTask: Task<Void, Never>?
+    private var onOpenPath: ((String, Int?) -> Void)?
+
+    public init(
+        store: FleetStore,
+        nodeId: String,
+        windowId: String,
+        onOpenPath: ((String, Int?) -> Void)? = nil
+    ) {
+        self.store = store
+        self.nodeId = nodeId
+        self.windowId = windowId
+        self.onOpenPath = onOpenPath
+
+        let fpBox = self.fastPathBox
+        let resizeRef = OSAllocatedUnfairLock<((UInt16, UInt16) -> Void)?>(initialState: nil)
+
+        let memSession = InMemoryTerminalSession(
+            write: { data in
+                fpBox.withLock { $0 }?.writeInput(data)
+            },
+            resize: { viewport in
+                let cols = UInt16(clamping: viewport.columns)
+                let rows = UInt16(clamping: viewport.rows)
+                resizeRef.withLock { $0 }?(cols, rows)
+            },
+            suppressesPixelOnlyResizes: true
+        )
+        self.session = memSession
+
+        #if canImport(AppKit)
+        let view = NyaMacTerminalView(frame: CGRect(x: 0, y: 0, width: 760, height: 500))
+        #else
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 760, height: 500))
+        view.inputAccessoryItems = [
+            .esc, .ctrl, .alt, .tab, .divider,
+            .arrowLeft, .arrowUp, .arrowDown, .arrowRight, .divider,
+            .symbol("|"), .symbol("/"), .symbol("~"), .symbol("-"),
+        ]
+        #endif
+        SharedGhosttyController.shared.ensureApplied(store.preferences)
+        view.controller = SharedGhosttyController.shared.controller
+        view.configuration = TerminalSurfaceOptions(
+            backend: .inMemory(memSession),
+            fontSize: store.preferences.fontSize
+        )
+        self.surfaceView = view
+
+        super.init()
+        view.delegate = self
+
+        #if canImport(AppKit)
+        view.onDroppedURLs = { [weak self] urls in
+            self?.handleDroppedFiles(urls)
+        }
+        view.onDroppedImageData = { [weak self] png, name in
+            self?.handleDroppedImage(png: png, fileName: name)
+        }
+        view.onSmartPaste = { [weak self] in
+            self?.tryHandleClipboardFileOrImage() ?? false
+        }
+        #endif
+
+        resizeRef.withLock {
+            $0 = { [weak self] cols, rows in
+                Task { @MainActor [weak self] in
+                    self?.handleLocalViewportResize(cols: cols, rows: rows)
+                }
+            }
+        }
+
+        // Wire Ghostty backpressure watermarks directly into Rust's pause-aware credit replenishment!
+        memSession.setOutputBacklogHandler(highWater: 256 * 1024, lowWater: 64 * 1024) { backlogged in
+            fpBox.withLock { $0 }?.setPaused(backlogged)
+        }
+
+        SharedGhosttyController.shared.register(self, preferences: store.preferences)
+        attach()
+    }
+
+    public var isAttached: Bool {
+        streamTokenBox.withLock { $0 != nil }
+    }
+
+    public var isControlledByOther: Bool {
+        guard let ctrl = activeController, !ctrl.isEmpty else { return false }
+        // Match our own client node ID (remote peers)
+        if let local = store?.localNodeId, !local.isEmpty, (ctrl == local || ctrl.hasPrefix(local)) {
+            return false
+        }
+        // Match our own local Unix socket controller ID (daemon uses `<daemon_node_id>-local-<sub_id>`)
+        if nodeId == "local" {
+            if let mine = myLocalControllerId, ctrl == mine {
+                return false
+            }
+            if let daemonId = store?.localDaemonStatus?.nodeId, !daemonId.isEmpty, ctrl.hasPrefix("\(daemonId)-local-") {
+                return false
+            }
+            if ctrl.contains("-local-") {
+                return false
+            }
+        }
+        // Only show banner if another device genuinely holds a different viewport size
+        guard remoteCols > 0, remoteRows > 0 else { return false }
+        return remoteCols != localCols || remoteRows != localRows
+    }
+
+    public func reattach() {
+        detach()
+        isClosed = false
+        lastExitCode = nil
+        attachErrorMessage = nil
+        awaitingOwnController = true
+        attach()
+    }
+
+    public func applyFontSize(_ points: Float) {
+        surfaceView.performBindingAction("set_font_size:\(points)")
+    }
+
+    public func sendRawText(_ text: String) {
+        guard let data = text.data(using: .utf8) else { return }
+        fastPathBox.withLock { $0 }?.writeInput(data)
+    }
+
+    public func takeSizeControl() {
+        guard let token = streamTokenBox.withLock({ $0 }) else { return }
+        awaitingOwnController = true
+        store?.resizeTerminal(streamToken: token, cols: localCols, rows: localRows, takeControl: true)
+    }
+
+    public func focusTerminal() {
+        #if canImport(AppKit)
+        surfaceView.requestFocusWhenReady()
+        #else
+        _ = surfaceView.acquireProgrammaticFocus()
+        #endif
+    }
+
+    public func viewportText() -> String? {
+        session.waitForPendingOutput()
+        return session.readViewportText()
+    }
+
+    private func showDropError(_ message: String) {
+        dropErrorMessage = message
+        errorDismissTask?.cancel()
+        errorDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            if !Task.isCancelled {
+                self?.dropErrorMessage = nil
+            }
+        }
+    }
+
+    #if canImport(AppKit)
+    /// Handles files dragged onto the terminal: pastes local paths for local host, or uploads
+    /// via native File RPC and pastes escaped remote paths for remote hosts.
+    public func handleDroppedFiles(_ urls: [URL]) {
+        guard let store, !urls.isEmpty else { return }
+        if nodeId == "local" {
+            let escaped = urls.map { shellQuotePath($0.path) }.joined(separator: " ")
+            sendRawText(escaped)
+            return
+        }
+
+        dropErrorMessage = nil
+        dropStatusMessage = "Uploading \(urls.count) file(s)…"
+        let targetNode = nodeId
+        Task { @MainActor [weak self] in
+            var remotePaths: [String] = []
+            var failures: [String] = []
+            for url in urls {
+                let remoteDest = "/tmp/nyaterminal-drops/\(url.lastPathComponent)"
+                do {
+                    let res = try await store.uploadFile(
+                        nodeId: targetNode,
+                        localPath: url.path,
+                        remotePath: remoteDest,
+                        policy: "rename"
+                    )
+                    remotePaths.append(shellQuotePath(res.finalPath))
+                } catch {
+                    failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                }
+            }
+            if !remotePaths.isEmpty {
+                self?.sendRawText(remotePaths.joined(separator: " "))
+            }
+            self?.dropStatusMessage = nil
+            if let firstErr = failures.first {
+                self?.showDropError("Upload failed — \(firstErr)")
+            }
+        }
+    }
+
+    private func handleDroppedImage(png: Data, fileName: String) {
+        guard let store else { return }
+        if nodeId == "local" {
+            let dir = URL(fileURLWithPath: "/tmp/nyaterminal-drops", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let fileURL = dir.appendingPathComponent(fileName)
+                try png.write(to: fileURL)
+                sendRawText(shellQuotePath(fileURL.path))
+            } catch {
+                showDropError("Could not save image: \(error.localizedDescription)")
+            }
+            return
+        }
+
+        dropErrorMessage = nil
+        dropStatusMessage = "Uploading image…"
+        let remoteDest = "/tmp/nyaterminal-drops/\(fileName)"
+        let targetNode = nodeId
+        Task { @MainActor [weak self] in
+            do {
+                let res = try await store.uploadBytes(
+                    nodeId: targetNode,
+                    data: png,
+                    fileName: fileName,
+                    remotePath: remoteDest,
+                    policy: "rename"
+                )
+                self?.sendRawText(shellQuotePath(res.finalPath))
+            } catch {
+                self?.showDropError("Image upload failed: \(error.localizedDescription)")
+            }
+            self?.dropStatusMessage = nil
+        }
+    }
+
+    /// Checks whether the clipboard holds Finder file URLs or an image (screenshot).
+    /// Returns `true` if handled (uploading if remote), `false` if normal text should be pasted.
+    private func tryHandleClipboardFileOrImage() -> Bool {
+        let pb = NSPasteboard.general
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            handleDroppedFiles(urls)
+            return true
+        }
+        // Only treat clipboard as image when there isn't plain text (apps like Pages/browsers put
+        // both text and preview TIFF on the pasteboard when copying text).
+        let hasString = !(pb.string(forType: .string)?.isEmpty ?? true)
+        if !hasString,
+           let image = NSImage(pasteboard: pb),
+           let tiff = image.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            let fileName = "clipboard-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).png"
+            handleDroppedImage(png: png, fileName: fileName)
+            return true
+        }
+        return false
+    }
+
+    /// Menu command (⇧⌘V): explicitly pastes clipboard files or image (uploading if remote),
+    /// or delegates plain text to Ghostty's native bracketed paste.
+    public func pasteClipboardFileOrImage() {
+        let pb = NSPasteboard.general
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            handleDroppedFiles(urls)
+            return
+        }
+        if let image = NSImage(pasteboard: pb),
+           let tiff = image.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            let fileName = "clipboard-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).png"
+            handleDroppedImage(png: png, fileName: fileName)
+            return
+        }
+        surfaceView.performBindingAction("paste_from_clipboard")
+    }
+    #endif
+
+    private func attach() {
+        guard let store else { return }
+        attachGeneration &+= 1
+        let gen = attachGeneration
+        attachTask?.cancel()
+        attachErrorMessage = nil
+
+        let nid = nodeId
+        let wid = windowId
+        let cols = localCols
+        let rows = localRows
+
+        attachTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let token = try await store.attachTerminal(
+                    nodeId: nid,
+                    windowId: wid,
+                    cols: cols,
+                    rows: rows,
+                    takeControl: true
+                )
+                // Guard against detach/reattach racing while `attachTerminal` was in flight!
+                guard !Task.isCancelled, self.attachGeneration == gen else {
+                    store.detachTerminal(streamToken: token)
+                    return
+                }
+
+                self.streamTokenBox.withLock { $0 = token }
+                let ghosttySession = self.session
+                let bridge = TerminalFastPathBridge(
+                    streamToken: token,
+                    onBytes: { data, _, _ in
+                        ghosttySession.receive(data)
+                    },
+                    onResize: { [weak self] c, r, ctrl in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.remoteCols = c
+                            self.remoteRows = r
+                            self.activeController = ctrl
+                            if self.awaitingOwnController, self.nodeId == "local", let ctrl, ctrl.contains("-local-") {
+                                self.myLocalControllerId = ctrl
+                                self.awaitingOwnController = false
+                            }
+                        }
+                    },
+                    onClosed: { [weak self] code in
+                        Task { @MainActor [weak self] in
+                            self?.isClosed = true
+                            self?.lastExitCode = code
+                        }
+                    }
+                )
+                self.fastPathBox.withLock { $0 = bridge }
+                store.acknowledgeAgent(nodeId: nid, windowId: wid)
+            } catch {
+                guard !Task.isCancelled, self.attachGeneration == gen else { return }
+                self.attachErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func handleLocalViewportResize(cols: UInt16, rows: UInt16) {
+        guard cols >= 10, rows >= 4 else { return }
+        localCols = cols
+        localRows = rows
+        resizeDebounceTask?.cancel()
+        resizeDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            guard let self, !Task.isCancelled, let token = self.streamTokenBox.withLock({ $0 }) else { return }
+            if !self.isControlledByOther {
+                self.store?.resizeTerminal(streamToken: token, cols: cols, rows: rows, takeControl: false)
+            }
+        }
+    }
+
+    public func detach() {
+        attachGeneration &+= 1
+        attachTask?.cancel()
+        attachTask = nil
+        resizeDebounceTask?.cancel()
+        resizeDebounceTask = nil
+        errorDismissTask?.cancel()
+        errorDismissTask = nil
+
+        let bridge = fastPathBox.withLock { val -> TerminalFastPathBridge? in
+            let prev = val
+            val = nil
+            return prev
+        }
+        bridge?.invalidate()
+        let token = streamTokenBox.withLock { val -> UInt64? in
+            let prev = val
+            val = nil
+            return prev
+        }
+        if let token {
+            store?.detachTerminal(streamToken: token)
+        }
+    }
+
+    deinit {
+        attachTask?.cancel()
+        resizeDebounceTask?.cancel()
+        errorDismissTask?.cancel()
+        let bridge = fastPathBox.withLock { val -> TerminalFastPathBridge? in
+            let prev = val
+            val = nil
+            return prev
+        }
+        bridge?.invalidate()
+        let token = streamTokenBox.withLock { val -> UInt64? in
+            let prev = val
+            val = nil
+            return prev
+        }
+        if let token, let storeRef = store {
+            Task { @MainActor in
+                storeRef.detachTerminal(streamToken: token)
+            }
+        }
+    }
+
+    // MARK: - TerminalSurfaceOpenURLDelegate
+
+    public func terminalDidRequestOpenURL(_ url: String, kind: TerminalOpenURLKind) {
+        if url.hasPrefix("http://") || url.hasPrefix("https://"), let parsed = URL(string: url) {
+            #if canImport(AppKit)
+            NSWorkspace.shared.open(parsed)
+            #elseif canImport(UIKit)
+            UIApplication.shared.open(parsed)
+            #endif
+            return
+        }
+        let cwd = store?.nodes
+            .first(where: { $0.nodeId == nodeId })?
+            .windows.first(where: { $0.windowId == windowId })?
+            .cwd
+        let (path, line) = Self.parseFilePathAndLine(url, relativeTo: cwd)
+        onOpenPath?(path, line)
+    }
+
+    public static func parseFilePathAndLine(_ raw: String, relativeTo cwd: String?) -> (String, Int?) {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("file://") {
+            if let parsed = URL(string: cleaned), !parsed.path.isEmpty {
+                cleaned = parsed.path
+            } else {
+                cleaned = cleaned.replacingOccurrences(of: "file://", with: "")
+                cleaned = cleaned.removingPercentEncoding ?? cleaned
+            }
+        }
+        // Parse trailing `:line` or `:line:col` cleanly while preserving colons earlier in paths.
+        var pathPart = cleaned
+        var lineNum: Int?
+        let parts = cleaned.split(separator: ":", omittingEmptySubsequences: false)
+        if parts.count >= 3, let col = Int(parts[parts.count - 1]), col >= 0,
+           let line = Int(parts[parts.count - 2]), line > 0 {
+            pathPart = parts.dropLast(2).joined(separator: ":")
+            lineNum = line
+        } else if parts.count >= 2, let line = Int(parts[parts.count - 1]), line > 0 {
+            pathPart = parts.dropLast().joined(separator: ":")
+            lineNum = line
+        }
+        if !pathPart.hasPrefix("/") && !pathPart.hasPrefix("~"), let cwd, !cwd.isEmpty {
+            let normalized = pathPart.hasPrefix("./") ? String(pathPart.dropFirst(2)) : pathPart
+            pathPart = URL(fileURLWithPath: cwd).appendingPathComponent(normalized).path
+        }
+        return (pathPart, lineNum)
+    }
+}
+
+#if canImport(AppKit)
+private struct GhosttyPlatformRepresentable: NSViewRepresentable {
+    let view: NyaMacTerminalView
+
+    func makeNSView(context: Context) -> NyaMacTerminalView {
+        view
+    }
+
+    func updateNSView(_ nsView: NyaMacTerminalView, context: Context) {}
+}
+#elseif canImport(UIKit)
+private struct GhosttyPlatformRepresentable: UIViewRepresentable {
+    let view: TerminalView
+
+    func makeUIView(context: Context) -> TerminalView {
+        view
+    }
+
+    func updateUIView(_ uiView: TerminalView, context: Context) {}
+}
+#endif
+
+/// Full-bleed terminal container combining the Metal `libghostty` view, bottom floating overlays
+/// (multi-screen Active-Writer-Wins takeover, upload status/errors, exited/retry actions — never
+/// colliding with traffic lights or top-right toolbar buttons), and iOS Compose Bar.
+public struct NyaTerminalSurface: View {
+    @ObservedObject private var session: GhosttyWindowSession
+    private let onCloseWindow: (() -> Void)?
+    private let onNewWindow: (() -> Void)?
+    #if os(iOS)
+    @State private var showComposeBar: Bool = true
+    #endif
+
+    public init(
+        session: GhosttyWindowSession,
+        onCloseWindow: (() -> Void)? = nil,
+        onNewWindow: (() -> Void)? = nil
+    ) {
+        self.session = session
+        self.onCloseWindow = onCloseWindow
+        self.onNewWindow = onNewWindow
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            ZStack(alignment: .bottom) {
+                GhosttyPlatformRepresentable(view: session.surfaceView)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                VStack(spacing: 8) {
+                    if let dropErr = session.dropErrorMessage {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(dropErr)
+                                .font(.caption)
+                                .lineLimit(2)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                    } else if let dropMsg = session.dropStatusMessage {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text(dropMsg).font(.caption)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                    }
+
+                    if let attachErr = session.attachErrorMessage {
+                        HStack(spacing: 8) {
+                            Image(systemName: "wifi.exclamationmark")
+                                .foregroundStyle(.orange)
+                            Text("Attach failed: \(attachErr)")
+                                .font(.caption)
+                                .lineLimit(1)
+                            Button("Retry") {
+                                session.reattach()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                    } else if session.isClosed {
+                        HStack(spacing: 8) {
+                            Text("Process exited (\(session.lastExitCode ?? 0))")
+                                .font(.caption.monospaced())
+                            if let onCloseWindow {
+                                Button("Close", action: onCloseWindow)
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                            }
+                            if let onNewWindow {
+                                Button("New Window", action: onNewWindow)
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.mini)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                    } else if session.isControlledByOther {
+                        HStack(spacing: 8) {
+                            Image(systemName: "rectangle.on.rectangle")
+                                .foregroundStyle(.secondary)
+                            Text("Sized by another device (\(session.remoteCols)×\(session.remoteRows))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Button("Fit This Screen") {
+                                session.takeSizeControl()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                    }
+                }
+                .padding(.bottom, 12)
+                .padding(.horizontal, 12)
+            }
+
+            #if os(iOS)
+            if showComposeBar {
+                IOSComposeBar(
+                    onSend: { text, withReturn in
+                        session.sendRawText(withReturn ? text + "\r" : text)
+                    },
+                    onDirectKeyboard: {
+                        session.focusTerminal()
+                    }
+                )
+            }
+            #endif
+        }
+        .onAppear {
+            #if os(macOS)
+            session.focusTerminal()
+            #endif
+        }
+    }
+}

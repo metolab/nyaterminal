@@ -1,0 +1,22 @@
+[package]
+name = "nyaterminal-transport"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nyaterminal-proto.workspace = true
+nyaterminal-crypto.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+futures.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+rcgen.workspace = true
+webpki-roots.workspace = true
+if-addrs.workspace = true
+rand.workspace = true
+serde.workspace = true
+chrono.workspace = true

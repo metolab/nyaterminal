@@ -1,0 +1,23 @@
+[package]
+name = "nyaterminal-core"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["lib", "staticlib"]
+
+[dependencies]
+nyaterminal-proto.workspace = true
+nyaterminal-crypto.workspace = true
+nyaterminal-transport.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+hex.workspace = true
+dirs.workspace = true
+uniffi.workspace = true

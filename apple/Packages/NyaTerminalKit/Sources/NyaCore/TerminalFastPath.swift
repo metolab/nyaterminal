@@ -1,0 +1,104 @@
+import Foundation
+import nyaterminal_coreFFI
+
+/// Zero-overhead C-ABI fast-path bridge connecting a Rust terminal stream token
+/// straight into a native `libghostty` surface without UniFFI byte serialization overhead.
+///
+/// Ownership & thread safety:
+/// - `SinkBox` ownership is transferred to Rust via `Unmanaged.passRetained(box).toOpaque()`.
+/// - Rust's `RegisteredSink::drop` invokes the `onDrop` trampoline strictly AFTER all in-flight
+///   callbacks have drained and the sink is permanently unreachable, guaranteeing zero UAF.
+public final class TerminalFastPathBridge: @unchecked Sendable {
+    public let streamToken: UInt64
+
+    private final class SinkBox {
+        let onBytes: (Data, Bool, Bool) -> Void
+        let onResize: (UInt16, UInt16, String?) -> Void
+        let onClosed: (Int32) -> Void
+
+        init(
+            onBytes: @escaping (Data, Bool, Bool) -> Void,
+            onResize: @escaping (UInt16, UInt16, String?) -> Void,
+            onClosed: @escaping (Int32) -> Void
+        ) {
+            self.onBytes = onBytes
+            self.onResize = onResize
+            self.onClosed = onClosed
+        }
+    }
+
+    private var invalidated = false
+    private let lock = NSLock()
+
+    public init(
+        streamToken: UInt64,
+        onBytes: @escaping (Data, Bool, Bool) -> Void,
+        onResize: @escaping (UInt16, UInt16, String?) -> Void,
+        onClosed: @escaping (Int32) -> Void
+    ) {
+        self.streamToken = streamToken
+        let box = SinkBox(onBytes: onBytes, onResize: onResize, onClosed: onClosed)
+        let unmanaged = Unmanaged.passRetained(box)
+
+        nyaterminal_register_stream_sink(
+            streamToken,
+            unmanaged.toOpaque(),
+            { ctx, ptr, len, isSnapshot, resync in
+                guard let ctx, let ptr, len > 0 else { return }
+                let sink = Unmanaged<SinkBox>.fromOpaque(ctx).takeUnretainedValue()
+                let data = Data(bytes: ptr, count: len)
+                sink.onBytes(data, isSnapshot, resync)
+            },
+            { ctx, cols, rows, controllerPtr in
+                guard let ctx else { return }
+                let sink = Unmanaged<SinkBox>.fromOpaque(ctx).takeUnretainedValue()
+                let controller = controllerPtr.map { String(cString: $0) }
+                sink.onResize(cols, rows, controller)
+            },
+            { ctx, exitCode in
+                guard let ctx else { return }
+                let sink = Unmanaged<SinkBox>.fromOpaque(ctx).takeUnretainedValue()
+                sink.onClosed(exitCode)
+            },
+            { ctx in
+                guard let ctx else { return }
+                Unmanaged<SinkBox>.fromOpaque(ctx).release()
+            }
+        )
+    }
+
+    @discardableResult
+    public func writeInput(_ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self), raw.count > 0 else {
+                return false
+            }
+            return nyaterminal_write_input(streamToken, base, raw.count)
+        }
+    }
+
+    @discardableResult
+    public func addCredits(_ credits: UInt32) -> Bool {
+        nyaterminal_add_credits(streamToken, credits)
+    }
+
+    /// Signals Ghostty backlog state to Rust's `pump_task` so credit replenishment pauses
+    /// while backlogged and flushes immediately once Ghostty drains below lowWater.
+    public func setPaused(_ paused: Bool) {
+        nyaterminal_set_stream_paused(streamToken, paused)
+    }
+
+    public func invalidate() {
+        lock.lock()
+        let already = invalidated
+        invalidated = true
+        lock.unlock()
+
+        guard !already else { return }
+        nyaterminal_unregister_stream_sink(streamToken)
+    }
+
+    deinit {
+        invalidate()
+    }
+}

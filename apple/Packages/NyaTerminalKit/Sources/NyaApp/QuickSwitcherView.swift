@@ -1,0 +1,357 @@
+import NyaCore
+import SwiftUI
+
+#if canImport(AppKit)
+import AppKit
+#endif
+
+public struct QuickSwitcherItem: Identifiable {
+    public enum Kind {
+        case window(node: CoreNodeInfo, window: CoreWindowInfo)
+        case newWindowOnNode(node: CoreNodeInfo)
+        case action(id: String)
+    }
+
+    public let id: String
+    public let title: String
+    public let subtitle: String
+    public let icon: String
+    public let tint: Color
+    public let badge: String?
+    public let kind: Kind
+}
+
+public struct QuickSwitcherView: View {
+    @Bindable var store: FleetStore
+    let onOpenSettings: () -> Void
+    let onDismiss: () -> Void
+
+    @State private var query: String = ""
+    @State private var selectedIndex: Int = 0
+    @FocusState private var searchFocused: Bool
+    #if canImport(AppKit)
+    @State private var keyMonitor: Any?
+    #endif
+
+    public init(
+        store: FleetStore,
+        onOpenSettings: @escaping () -> Void,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.store = store
+        self.onOpenSettings = onOpenSettings
+        self.onDismiss = onDismiss
+    }
+
+    private var items: [QuickSwitcherItem] {
+        Self.buildItems(store: store, query: query)
+    }
+
+    public static func buildItems(store: FleetStore, query: String) -> [QuickSwitcherItem] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var results: [QuickSwitcherItem] = []
+
+        // 1. Windows across all nodes (identical unified order to Sidebar & ⌘[ / ⌘])
+        for node in store.orderedNodes() {
+            for win in store.orderedWindows(for: node) {
+                let title = displayTitle(for: win)
+                let subtitleParts = [
+                    node.displayName,
+                    compactDisplayPath(win.cwd) ?? win.foregroundProcess,
+                ].compactMap { $0 }
+                let subtitle = subtitleParts.joined(separator: " · ")
+
+                if !q.isEmpty {
+                    let hay = "\(title) \(win.title) \(subtitle) \(win.foregroundProcess ?? "")".lowercased()
+                    if !hay.contains(q) { continue }
+                }
+
+                let badge: String? = switch win.agent.status {
+                case "working": "Working"
+                case "waiting": "Waiting"
+                case "done" where win.agent.unread: "Done"
+                default: nil
+                }
+                let tint: Color = switch win.agent.status {
+                case "waiting": .orange
+                case "done" where win.agent.unread: .green
+                case "working": .blue
+                default: .secondary
+                }
+                results.append(
+                    QuickSwitcherItem(
+                        id: "win:\(node.nodeId):\(win.windowId)",
+                        title: title,
+                        subtitle: subtitle,
+                        icon: win.labels[LabelKey.pinned] == "true" ? "pin.fill" : "terminal",
+                        tint: tint,
+                        badge: badge,
+                        kind: .window(node: node, window: win)
+                    )
+                )
+            }
+        }
+
+        // 2. Online hosts → Quick New Window
+        for node in store.orderedNodes() where node.connected {
+            let title = "New Window on \(node.displayName)"
+            let subtitle = node.nodeId == "local" ? "This Mac" : "Remote host"
+            if q.isEmpty || title.lowercased().contains(q) || node.displayName.lowercased().contains(q) {
+                results.append(
+                    QuickSwitcherItem(
+                        id: "new:\(node.nodeId)",
+                        title: title,
+                        subtitle: subtitle,
+                        icon: node.nodeId == "local" ? "laptopcomputer" : "plus.rectangle.on.rectangle",
+                        tint: .secondary,
+                        badge: nil,
+                        kind: .newWindowOnNode(node: node)
+                    )
+                )
+            }
+        }
+
+        // 3. Built-in workspace actions
+        var actions: [(String, String, String, String)] = [
+            ("toggle_files", "Toggle Files Browser", "Show or hide right-hand remote file browser (⌥⌘F)", "folder"),
+            ("toggle_sidebar", "Toggle Sidebar", "Show or hide machine and window sidebar (⌃⌘S)", "sidebar.left"),
+            ("open_settings", "Open Settings", "Configure Relay, Passkey, Terminal font, and Sidebar (⌘,)", "gearshape"),
+        ]
+        #if os(macOS)
+        if store.localSocketPath != nil {
+            actions.append((
+                "hot_upgrade_local",
+                "Hot Upgrade Local nyaterminald",
+                "Zero-downtime execv upgrade keeping all local shells alive",
+                "arrow.triangle.2.circlepath"
+            ))
+        }
+        #endif
+
+        for (id, title, subtitle, icon) in actions {
+            if q.isEmpty || title.lowercased().contains(q) || subtitle.lowercased().contains(q) {
+                results.append(
+                    QuickSwitcherItem(
+                        id: "act:\(id)",
+                        title: title,
+                        subtitle: subtitle,
+                        icon: icon,
+                        tint: .secondary,
+                        badge: nil,
+                        kind: .action(id: id)
+                    )
+                )
+            }
+        }
+
+        return results
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            // Search input header
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                    .font(.title3)
+                TextField("Go anywhere — windows, machines, actions…", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.title3)
+                    .focused($searchFocused)
+                    .onSubmit { activateSelected() }
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+
+            Divider()
+
+            // Result rows
+            if items.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                    Text("No matches for \"\(query)\"")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 2) {
+                            ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                                row(item, selected: idx == selectedIndex)
+                                    .id(item.id)
+                                    .onTapGesture {
+                                        selectedIndex = idx
+                                        activate(item)
+                                    }
+                            }
+                        }
+                        .padding(8)
+                    }
+                    .onChange(of: selectedIndex) { _, next in
+                        if items.indices.contains(next) {
+                            proxy.scrollTo(items[next].id, anchor: .center)
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            // Key hint bar
+            HStack(spacing: 14) {
+                Label("Navigate", systemImage: "arrow.up.arrow.down")
+                Label("Select", systemImage: "return")
+                Label("Close", systemImage: "escape")
+                Spacer()
+                Text("\(items.count) items")
+                    .monospacedDigit()
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(.bar)
+        }
+        #if os(macOS)
+        .frame(width: 560, height: 420)
+        #endif
+        .onAppear {
+            selectedIndex = 0
+            searchFocused = true
+            #if canImport(AppKit)
+            installKeyMonitor()
+            #endif
+        }
+        .onDisappear {
+            #if canImport(AppKit)
+            removeKeyMonitor()
+            #endif
+        }
+        .onChange(of: query) { _, _ in
+            selectedIndex = 0
+        }
+        .onChange(of: items.count) { _, newCount in
+            if newCount == 0 {
+                selectedIndex = 0
+            } else if selectedIndex >= newCount {
+                selectedIndex = newCount - 1
+            }
+        }
+    }
+
+    #if canImport(AppKit)
+    private func installKeyMonitor() {
+        removeKeyMonitor()
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            guard mods.isEmpty else { return event }
+            switch event.keyCode {
+            case 126: // Up arrow
+                let count = items.count
+                if count > 0 {
+                    selectedIndex = (selectedIndex - 1 + count) % count
+                }
+                return nil
+            case 125: // Down arrow
+                let count = items.count
+                if count > 0 {
+                    selectedIndex = (selectedIndex + 1) % count
+                }
+                return nil
+            case 53: // Escape
+                onDismiss()
+                return nil
+            default:
+                return event
+            }
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+    }
+    #endif
+
+    private func row(_ item: QuickSwitcherItem, selected: Bool) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: item.icon)
+                .foregroundStyle(selected ? .white : item.tint)
+                .frame(width: 20)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(selected ? .white : .primary)
+                    .lineLimit(1)
+                Text(item.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(selected ? .white.opacity(0.8) : .secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            if let badge = item.badge {
+                Text(badge)
+                    .font(.caption2.monospaced())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        selected ? Color.white.opacity(0.22) : Color.secondary.opacity(0.14),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(selected ? .white : .secondary)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(selected ? Color.accentColor : Color.clear)
+        )
+        .contentShape(Rectangle())
+    }
+
+    private func activateSelected() {
+        guard items.indices.contains(selectedIndex) else { return }
+        activate(items[selectedIndex])
+    }
+
+    private func activate(_ item: QuickSwitcherItem) {
+        onDismiss()
+        switch item.kind {
+        case .window(let node, let win):
+            store.selection = WindowSelection(nodeId: node.nodeId, windowId: win.windowId)
+        case .newWindowOnNode(let node):
+            Task { _ = try? await store.createWindow(on: node.nodeId) }
+        case .action(let id):
+            switch id {
+            case "toggle_files":
+                store.filesShown.toggle()
+            case "toggle_sidebar":
+                store.sidebarShown.toggle()
+            case "open_settings":
+                onOpenSettings()
+            case "hot_upgrade_local":
+                #if os(macOS)
+                Task { try? await store.upgradeLocalDaemon() }
+                #endif
+            default:
+                break
+            }
+        }
+    }
+}

@@ -1,0 +1,124 @@
+name: NyaTerminal
+options:
+  bundleIdPrefix: moe.lyn
+  createIntermediateGroups: true
+  developmentLanguage: en
+  deploymentTarget:
+    macOS: "14.0"
+    iOS: "18.0"
+packages:
+  NyaTerminalKit:
+    path: Packages/NyaTerminalKit
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    GENERATE_INFOPLIST_FILE: YES
+    CURRENT_PROJECT_VERSION: 1
+    MARKETING_VERSION: 0.2.0
+    DEVELOPMENT_TEAM: 69SRA4N9BH
+    CODE_SIGN_STYLE: Automatic
+targets:
+  NyaTerminalMac:
+    type: application
+    platform: macOS
+    sources:
+      - Apps/NyaTerminalMac
+    entitlements:
+      path: Apps/NyaTerminalMac/NyaTerminalMac.entitlements
+      properties:
+        com.apple.security.network.client: true
+        com.apple.security.network.server: true
+    info:
+      path: Apps/NyaTerminalMac/Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleDisplayName: NyaTerminal Next
+        LSApplicationCategoryType: public.app-category.developer-tools
+        CFBundleURLTypes:
+          - CFBundleURLName: moe.lyn.nyaterminal.v2.link
+            CFBundleURLSchemes: [nyaterminal-v2]
+    settings:
+      base:
+        PRODUCT_NAME: NyaTerminal Next
+        # Distinct Bundle ID from legacy moe.lyn.nyaterminal
+        PRODUCT_BUNDLE_IDENTIFIER: moe.lyn.nyaterminal.v2
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connects directly to your nyaterminald hosts on the local network.
+        ENABLE_HARDENED_RUNTIME: YES
+    dependencies:
+      - package: NyaTerminalKit
+        product: NyaApp
+      - package: NyaTerminalKit
+        product: NyaCore
+      - package: NyaTerminalKit
+        product: NyaTerminalUI
+      - package: NyaTerminalKit
+        product: NyaFilesUI
+    postCompileScripts:
+      - name: Embed Local nyaterminald Binary
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/nyaterminald
+        script: |
+          set -e
+          DEST="${TARGET_BUILD_DIR}/${EXECUTABLE_FOLDER_PATH}/nyaterminald"
+          SRC=""
+          if [ "${CONFIGURATION}" = "Debug" ] && [ -x "${SRCROOT}/../target/debug/nyaterminald" ]; then
+            SRC="${SRCROOT}/../target/debug/nyaterminald"
+          elif [ -x "${SRCROOT}/../target/release/nyaterminald" ]; then
+            SRC="${SRCROOT}/../target/release/nyaterminald"
+          elif [ -x "${SRCROOT}/../target/debug/nyaterminald" ]; then
+            SRC="${SRCROOT}/../target/debug/nyaterminald"
+          fi
+          if [ -n "$SRC" ]; then
+            rm -f "$DEST"
+            cp "$SRC" "$DEST"
+            chmod +x "$DEST"
+            if [ -n "${EXPANDED_CODE_SIGN_IDENTITY}" ] && [ "${EXPANDED_CODE_SIGN_IDENTITY}" != "-" ]; then
+              /usr/bin/codesign --force --sign "${EXPANDED_CODE_SIGN_IDENTITY}" --options runtime --timestamp=none "$DEST"
+            else
+              /usr/bin/codesign --force --sign - "$DEST"
+            fi
+          fi
+  NyaTerminalIOS:
+    type: application
+    platform: iOS
+    sources:
+      - Apps/NyaTerminalIOS
+    info:
+      path: Apps/NyaTerminalIOS/Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleDisplayName: NyaTerminal Next
+        ITSAppUsesNonExemptEncryption: false
+        CFBundleURLTypes:
+          - CFBundleURLName: moe.lyn.nyaterminal.v2.ios.link
+            CFBundleURLSchemes: [nyaterminal-v2]
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+    settings:
+      base:
+        PRODUCT_NAME: NyaTerminalNext
+        PRODUCT_BUNDLE_IDENTIFIER: moe.lyn.nyaterminal.v2.ios
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connects directly to your nyaterminald hosts on the local network.
+        TARGETED_DEVICE_FAMILY: "1,2"
+    dependencies:
+      - package: NyaTerminalKit
+        product: NyaApp
+      - package: NyaTerminalKit
+        product: NyaCore
+schemes:
+  NyaTerminalMac:
+    build:
+      targets:
+        NyaTerminalMac: all
+  NyaTerminalIOS:
+    build:
+      targets:
+        NyaTerminalIOS: all

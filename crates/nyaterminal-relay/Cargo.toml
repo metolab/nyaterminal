@@ -1,0 +1,40 @@
+[package]
+name = "nyaterminal-relay"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nyaterminal-proto.workspace = true
+nyaterminal-crypto.workspace = true
+nyaterminal-transport.workspace = true
+tokio.workspace = true
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+rusqlite.workspace = true
+rust-embed.workspace = true
+mime_guess.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+hex.workspace = true
+rand.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+p256.workspace = true
+subtle.workspace = true
+ciborium.workspace = true
+ed25519-dalek.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+futures.workspace = true
+dirs.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true

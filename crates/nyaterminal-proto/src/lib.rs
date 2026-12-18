@@ -1,0 +1,704 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use thiserror::Error;
+
+pub const PROTOCOL_VERSION: u16 = 1;
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DEFAULT_DAEMON_PORT: u16 = 7740;
+pub const FILE_CHUNK_SIZE: usize = 16 * 1024; // 16KB chunks to avoid blocking P0 on TCP fallback
+
+pub const LABEL_GROUP: &str = "nyaterminal.group";
+pub const LABEL_ORDER: &str = "nyaterminal.order";
+pub const LABEL_COLOR: &str = "nyaterminal.color";
+pub const LABEL_PINNED: &str = "nyaterminal.pinned";
+
+pub const ENV_WINDOW_ID: &str = "NYATERMINAL_WINDOW_ID";
+pub const ENV_LOCAL_SOCK: &str = "NYATERMINAL_LOCAL_SOCK";
+
+#[derive(Debug, Error, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub enum ProtoError {
+    #[error("codec error: {0}")]
+    Codec(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+    #[error("already exists: {0}")]
+    AlreadyExists(String),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NodeId(pub String);
+
+impl NodeId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct WindowId(pub String);
+
+impl WindowId {
+    pub fn new() -> Self {
+        Self(ulid::Ulid::new().to_string())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for WindowId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Display for WindowId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Platform {
+    Linux,
+    MacOS,
+    IOS,
+    Unknown,
+}
+
+impl Platform {
+    pub fn current() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::Linux
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOS
+        }
+        #[cfg(target_os = "ios")]
+        {
+            Self::IOS
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+        {
+            Self::Unknown
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Capabilities {
+    pub host: bool,
+    pub client: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeInfo {
+    pub node_id: NodeId,
+    pub display_name: String,
+    pub ed25519_pubkey: [u8; 32],
+    pub x25519_pubkey: [u8; 32],
+    pub platform: Platform,
+    pub capabilities: Capabilities,
+    pub online: bool,
+    pub last_seen_unix: i64,
+    pub lan_endpoints: Vec<String>,
+    pub public_endpoints: Vec<String>,
+    pub labels: BTreeMap<String, String>,
+    pub relay_carrier: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelPatch {
+    pub set: BTreeMap<String, String>,
+    pub remove: Vec<String>,
+}
+
+impl LabelPatch {
+    pub fn apply(&self, target: &mut BTreeMap<String, String>) {
+        for key in &self.remove {
+            target.remove(key);
+        }
+        for (k, v) in &self.set {
+            target.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalSize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Default for TerminalSize {
+    fn default() -> Self {
+        Self { cols: 80, rows: 24 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentStatus {
+    Idle,
+    Working,
+    Waiting,
+    Done,
+}
+
+impl Default for AgentStatus {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AgentInfo {
+    pub status: AgentStatus,
+    pub agent_name: Option<String>,
+    pub summary: Option<String>,
+    pub updated_at: i64,
+    pub unread: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub window_id: WindowId,
+    pub node_id: NodeId,
+    pub title: String,
+    pub cwd: Option<String>,
+    pub foreground_process: Option<String>,
+    pub size: TerminalSize,
+    pub active_controller: Option<NodeId>,
+    pub agent: AgentInfo,
+    pub exited: bool,
+    pub exit_code: Option<i32>,
+    pub created_at: i64,
+    pub last_activity_at: i64,
+    pub labels: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: FileKind,
+    pub size: u64,
+    pub modified_unix: i64,
+    pub mode: u32,
+    pub symlink_target: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListDirResult {
+    pub requested_path: String,
+    pub resolved_path: String,
+    pub exists: bool,
+    pub entries: Vec<FileEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadFileResult {
+    pub path: String,
+    pub offset: u64,
+    pub total_size: u64,
+    pub data: Vec<u8>,
+    pub eof: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConflictPolicy {
+    Overwrite,
+    Rename,
+    Skip,
+    Fail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadResult {
+    pub final_path: String,
+    pub bytes_written: u64,
+    pub skipped: bool,
+}
+
+/// Logical lane ID separating traffic classes and driving strict 4-level priority
+/// queuing (P0 > P1 > P2 > P3) on WSS and direct TCP carriers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct LaneId(pub u16);
+
+impl LaneId {
+    pub const HANDSHAKE: Self = Self(0);
+    pub const CONTROL: Self = Self(1);
+    pub const EVENTS: Self = Self(2);
+    pub const TERMINAL_BASE: u16 = 16;
+    pub const TERMINAL_SLOTS: u16 = 240; // lanes 16..255
+    pub const FILE_BASE: u16 = 256;
+    pub const FILE_SLOTS: u16 = 256; // lanes 256..511
+
+    pub fn for_window(window_id: &WindowId) -> Self {
+        let mut h: u32 = 2166136261;
+        for b in window_id.0.as_bytes() {
+            h ^= *b as u32;
+            h = h.wrapping_mul(16777619);
+        }
+        Self(Self::TERMINAL_BASE + (h as u16 % Self::TERMINAL_SLOTS))
+    }
+
+    pub fn for_transfer(transfer_id: u64) -> Self {
+        Self(Self::FILE_BASE + (transfer_id as u16 % Self::FILE_SLOTS))
+    }
+
+    /// Lower number = higher priority on TCP/WSS priority queues.
+    pub fn priority(&self) -> u8 {
+        match self.0 {
+            0 | 1 => 0,     // P0: Handshake, Control RPC, Keyboard Input
+            16..=255 => 1,  // P1: Terminal Output Streams
+            2..=15 => 2,    // P2: State Event Stream
+            _ => 3,         // P3: File Transfers
+        }
+    }
+}
+
+/// L2 Wire messages exchanged between a Node and `nyaterminal-relay`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum RelayWire {
+    AuthHello {
+        protocol_version: u16,
+        node_id: NodeId,
+        ed25519_pubkey: [u8; 32],
+        x25519_pubkey: [u8; 32],
+        timestamp: i64,
+        signature: Vec<u8>,
+        lan_endpoints: Vec<String>,
+        capabilities: Capabilities,
+        platform: Platform,
+        carrier: String,
+        #[serde(default)]
+        version: String,
+    },
+    AuthAck {
+        ok: bool,
+        error: Option<String>,
+        directory: Vec<NodeInfo>,
+    },
+    DirectoryUpdate {
+        nodes: Vec<NodeInfo>,
+    },
+    NodeRevoked {
+        node_id: NodeId,
+    },
+    UpdateEndpoints {
+        lan_endpoints: Vec<String>,
+    },
+    PatchNodeLabels {
+        node_id: NodeId,
+        patch: LabelPatch,
+    },
+    Ping {
+        nonce: u64,
+        ts_ms: u64,
+    },
+    Pong {
+        nonce: u64,
+        ts_ms: u64,
+    },
+    /// Blind E2EE forwarding envelope. Relay reads only routing header and lane priority.
+    RelayEnvelope {
+        src_node: NodeId,
+        dst_node: NodeId,
+        lane: LaneId,
+        payload: Vec<u8>,
+    },
+    RelayDeliveryError {
+        dst_node: NodeId,
+        reason: String,
+    },
+}
+
+/// L3 End-to-End Encrypted Session packet (node <-> node, opaque to relay).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum E2eePacket {
+    HandshakeInit {
+        session_id: u64,
+        initiator_node: NodeId,
+        noise_msg: Vec<u8>,
+    },
+    HandshakeResp {
+        session_id: u64,
+        responder_node: NodeId,
+        noise_msg: Vec<u8>,
+    },
+    /// Ciphertext produced by Noise StatelessTransportState using explicit `nonce`.
+    Cipher {
+        session_id: u64,
+        nonce: u64,
+        ciphertext: Vec<u8>,
+    },
+    /// Keepalive / path probe for seamless Direct <-> Relay migration.
+    SessionPing {
+        session_id: u64,
+        nonce: u64,
+    },
+    SessionPong {
+        session_id: u64,
+        nonce: u64,
+    },
+}
+
+/// Plaintext payload inside `E2eePacket::Cipher`, carrying per-lane reliability metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaneFrame {
+    pub lane: LaneId,
+    pub lane_seq: u64,
+    pub lane_ack: u64,
+    pub body: LaneBody,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum LaneBody {
+    AckOnly,
+    App(AppMessage),
+}
+
+/// L4 Application-layer messages exchanged between a Client and a `nyaterminald` Host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum AppMessage {
+    RpcRequest {
+        req_id: u64,
+        op: RpcOp,
+    },
+    RpcResponse {
+        req_id: u64,
+        result: Result<RpcValue, ProtoError>,
+    },
+    TerminalAttach {
+        window_id: WindowId,
+        cols: u16,
+        rows: u16,
+        last_seq: Option<u64>,
+        resume_epoch: Option<u64>,
+        take_control: bool,
+    },
+    TerminalDetach {
+        window_id: WindowId,
+    },
+    TerminalInput {
+        window_id: WindowId,
+        data: Vec<u8>,
+    },
+    TerminalResize {
+        window_id: WindowId,
+        cols: u16,
+        rows: u16,
+        take_control: bool,
+    },
+    TerminalCredit {
+        window_id: WindowId,
+        credits: u32,
+    },
+    TerminalSnapshot {
+        window_id: WindowId,
+        epoch: u64,
+        seq: u64,
+        resize_gen: u64,
+        cols: u16,
+        rows: u16,
+        active_controller: Option<NodeId>,
+        init_vt_bytes: Vec<u8>,
+        resync: bool,
+    },
+    TerminalData {
+        window_id: WindowId,
+        epoch: u64,
+        seq_start: u64,
+        seq_end: u64,
+        bytes: Vec<u8>,
+    },
+    TerminalResizeMarker {
+        window_id: WindowId,
+        epoch: u64,
+        seq: u64,
+        resize_gen: u64,
+        cols: u16,
+        rows: u16,
+        active_controller: Option<NodeId>,
+    },
+    TerminalClosed {
+        window_id: WindowId,
+        exit_code: Option<i32>,
+    },
+    EventPush(HostEvent),
+    FileChunk {
+        transfer_id: u64,
+        offset: u64,
+        data: Vec<u8>,
+        eof: bool,
+    },
+    FileAbort {
+        transfer_id: u64,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum RpcOp {
+    Ping,
+    ListWindows,
+    CreateWindow {
+        cols: u16,
+        rows: u16,
+        cwd: Option<String>,
+        command: Option<Vec<String>>,
+        labels: BTreeMap<String, String>,
+    },
+    CloseWindow {
+        window_id: WindowId,
+    },
+    PatchWindowLabels {
+        window_id: WindowId,
+        patch: LabelPatch,
+    },
+    AcknowledgeAgent {
+        window_id: WindowId,
+    },
+    ReadHistory {
+        window_id: WindowId,
+        before_line: Option<usize>,
+        max_lines: usize,
+    },
+    ListDir {
+        path: String,
+    },
+    ReadFileRange {
+        path: String,
+        offset: u64,
+        length: u32,
+    },
+    StartUpload {
+        transfer_id: u64,
+        path: String,
+        total_size: u64,
+        policy: ConflictPolicy,
+    },
+    FinishUpload {
+        transfer_id: u64,
+    },
+    StartDownload {
+        transfer_id: u64,
+        path: String,
+        offset: u64,
+    },
+    CancelTransfer {
+        transfer_id: u64,
+    },
+    SubscribeEvents,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum RpcValue {
+    Pong,
+    Windows(Vec<WindowInfo>),
+    Window(WindowInfo),
+    Ok,
+    History {
+        lines: Vec<String>,
+        total_lines: usize,
+    },
+    Dir(ListDirResult),
+    FileData(ReadFileResult),
+    Upload(UploadResult),
+    DownloadStarted {
+        total_size: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum HostEvent {
+    WindowSnapshot { windows: Vec<WindowInfo> },
+    WindowUpserted(WindowInfo),
+    WindowRemoved { window_id: WindowId },
+    AgentUpdated { window_id: WindowId, agent: AgentInfo },
+}
+
+/// HTTP Enrollment API payloads (shared between relay, nyaterminald, CLI, and Apple apps).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnrollRequest {
+    pub node_id: NodeId,
+    pub display_name: String,
+    pub ed25519_pubkey_hex: String,
+    pub x25519_pubkey_hex: String,
+    pub platform: Platform,
+    pub capabilities: Capabilities,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnrollResponse {
+    pub enrollment_id: String,
+    pub verification_code: String,
+    pub approve_url: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnrollStatusKind {
+    Pending,
+    Approved,
+    Rejected,
+    Expired,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnrollStatusResponse {
+    pub status: EnrollStatusKind,
+    pub node: Option<NodeInfo>,
+}
+
+/// Pre-authorized token enrollment payload used by server-generated `nyaterminald` install scripts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenEnrollRequest {
+    pub token: String,
+    pub node_id: NodeId,
+    pub display_name: String,
+    pub ed25519_pubkey_hex: String,
+    pub x25519_pubkey_hex: String,
+    pub platform: Platform,
+    pub capabilities: Capabilities,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenEnrollResponse {
+    pub approved: bool,
+    pub node: NodeInfo,
+}
+
+/// Public version & release metadata exposed by `nyaterminal-relay` (`GET /api/version`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayVersionInfo {
+    pub relay_version: String,
+    pub recommended_daemon_version: String,
+    pub protocol_version: u16,
+    pub github_repo: String,
+    pub download_base_url: String,
+}
+
+/// Local IPC request sent by `nyaterminald report`, `status`, or `upgrade` over Unix socket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum LocalIpcRequest {
+    ReportAgent {
+        window_id: WindowId,
+        status: AgentStatus,
+        agent_name: Option<String>,
+        summary: Option<String>,
+    },
+    Status,
+    /// Trigger zero-downtime in-place `execv` upgrade preserving all live PTYs and child processes.
+    Upgrade {
+        binary_path: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum LocalIpcResponse {
+    Ok,
+    Status {
+        node_id: NodeId,
+        pid: u32,
+        generation: u64,
+        version: String,
+        window_count: usize,
+        lan_endpoints: Vec<String>,
+        relay_connected: bool,
+        relay_carrier: Option<String>,
+    },
+    Error(String),
+}
+
+pub fn encode_wire<T: Serialize>(value: &T) -> Result<Vec<u8>, ProtoError> {
+    postcard::to_allocvec(value).map_err(|e| ProtoError::Codec(e.to_string()))
+}
+
+pub fn decode_wire<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, ProtoError> {
+    postcard::from_bytes(bytes).map_err(|e| ProtoError::Codec(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_relay_wire_and_lane_priority() {
+        let win = WindowId::new();
+        let lane = LaneId::for_window(&win);
+        assert_eq!(lane.priority(), 1);
+        assert_eq!(LaneId::CONTROL.priority(), 0);
+        assert_eq!(LaneId::EVENTS.priority(), 2);
+        assert_eq!(LaneId::for_transfer(42).priority(), 3);
+
+        let msg = RelayWire::RelayEnvelope {
+            src_node: NodeId("ntn_a".into()),
+            dst_node: NodeId("ntn_b".into()),
+            lane,
+            payload: vec![1, 2, 3, 4],
+        };
+        let encoded = encode_wire(&msg).unwrap();
+        let decoded: RelayWire = decode_wire(&encoded).unwrap();
+        match decoded {
+            RelayWire::RelayEnvelope {
+                src_node,
+                dst_node,
+                lane: d_lane,
+                payload,
+            } => {
+                assert_eq!(src_node.0, "ntn_a");
+                assert_eq!(dst_node.0, "ntn_b");
+                assert_eq!(d_lane, lane);
+                assert_eq!(payload, vec![1, 2, 3, 4]);
+            }
+            _ => panic!("unexpected variant"),
+        }
+    }
+
+    #[test]
+    fn label_patch_semantics() {
+        let mut labels = BTreeMap::new();
+        labels.insert(LABEL_GROUP.into(), "old".into());
+        labels.insert("extra".into(), "1".into());
+        let mut patch = LabelPatch::default();
+        patch.set.insert(LABEL_GROUP.into(), "backend".into());
+        patch.remove.push("extra".into());
+        patch.apply(&mut labels);
+        assert_eq!(labels.get(LABEL_GROUP).map(String::as_str), Some("backend"));
+        assert!(!labels.contains_key("extra"));
+    }
+}

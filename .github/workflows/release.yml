@@ -1,0 +1,171 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to verify & build (e.g. v0.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify-version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Git tag matches Cargo.toml workspace version
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          CARGO_VER="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/[ "]/,"",$3); print $3; exit}' Cargo.toml)"
+          EXPECTED="v${CARGO_VER}"
+          if [ "$TAG" != "$EXPECTED" ]; then
+            echo "ERROR: Release tag '${TAG}' does not match Cargo.toml workspace version '${EXPECTED}'." >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Verified lockstep release tag: ${TAG}"
+
+  build-linux:
+    needs: verify-version
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            rust_target: x86_64-unknown-linux-musl
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-musl
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build embedded React admin UI
+        run: cd web && npm ci && npm run build
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build static Linux binaries
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo build --release --target ${{ matrix.rust_target }} -p nyaterminald -p nyaterminal-relay
+
+      - name: Package release archives
+        env:
+          TAG: ${{ needs.verify-version.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          file "target/${TARGET}/release/nyaterminald"
+          file "target/${TARGET}/release/nyaterminal-relay"
+          mkdir -p dist
+          tar -C "target/${TARGET}/release" -czf "dist/nyaterminald-${TAG}-linux-${ARCH}.tar.gz" nyaterminald
+          tar -C "target/${TARGET}/release" -czf "dist/nyaterminal-relay-${TAG}-linux-${ARCH}.tar.gz" nyaterminal-relay
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*.tar.gz
+
+  build-macos:
+    needs: verify-version
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rust_target: aarch64-apple-darwin
+            arch: aarch64
+          - rust_target: x86_64-apple-darwin
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build macOS nyaterminald
+        run: cargo build --release --target ${{ matrix.rust_target }} -p nyaterminald
+
+      - name: Package macOS archive
+        env:
+          TAG: ${{ needs.verify-version.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          file "target/${TARGET}/release/nyaterminald"
+          mkdir -p dist
+          tar -C "target/${TARGET}/release" -czf "dist/nyaterminald-${TAG}-darwin-${ARCH}.tar.gz" nyaterminald
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: darwin-${{ matrix.arch }}
+          path: dist/*.tar.gz
+
+  publish:
+    needs: [verify-version, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.verify-version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "NyaTerminal ${TAG}" \
+              --generate-notes
+          fi

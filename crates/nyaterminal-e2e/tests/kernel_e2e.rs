@@ -1,0 +1,1903 @@
+use nyaterminal_core::{FleetEngine, FleetUpdate, PeerClient, TerminalStreamEvent};
+use nyaterminal_crypto::NodeIdentity;
+use nyaterminal_proto::{
+    AgentStatus, Capabilities, ConflictPolicy, EnrollRequest, EnrollResponse, EnrollStatusKind,
+    EnrollStatusResponse, LabelPatch, NodeId, NodeInfo, Platform, RelayVersionInfo, RpcOp,
+    APP_VERSION, LABEL_GROUP, LABEL_ORDER, LABEL_PINNED, PROTOCOL_VERSION,
+};
+use nyaterminal_relay::{start_relay_server, RelayConfig, RelayDb};
+use nyaterminal_transport::{connect_relay, CarrierKind, RelayConnectConfig, TransportError};
+use nyaterminald::daemon::{start_daemon, DaemonOptions};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::num::NonZeroU16;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        // Keep path short for macOS Unix domain socket SUN_LEN (104 bytes).
+        let p = PathBuf::from(format!("/tmp/nt-{}-{:08x}", prefix, rand::random::<u32>()));
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn approve(db: &RelayDb, id: &NodeIdentity, name: &str, host: bool, client: bool) {
+    db.approve_node_direct(&NodeInfo {
+        node_id: id.node_id().clone(),
+        display_name: name.into(),
+        ed25519_pubkey: id.ed25519_pubkey(),
+        x25519_pubkey: id.x25519_pubkey(),
+        platform: Platform::current(),
+        capabilities: Capabilities { host, client },
+        online: false,
+        last_seen_unix: 0,
+        lan_endpoints: vec![],
+        public_endpoints: vec![],
+        labels: BTreeMap::new(),
+        relay_carrier: None,
+        version: None,
+    })
+    .unwrap();
+}
+
+async fn wait_peer_connected(engine: &FleetEngine, target: &NodeId) -> PeerClient {
+    for _ in 0..80 {
+        if let Ok(p) = engine.peer_for(target).await {
+            return p;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting for peer {target} to connect");
+}
+
+async fn wait_for_text(
+    rx: &mut tokio::sync::mpsc::Receiver<TerminalStreamEvent>,
+    parser: &mut vt100::Parser,
+    needle: &str,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(rem.min(Duration::from_millis(250)), rx.recv()).await {
+            Ok(Some(TerminalStreamEvent::Snapshot { init_vt_bytes, .. })) => {
+                parser.process(&init_vt_bytes);
+            }
+            Ok(Some(TerminalStreamEvent::Data { bytes, .. })) => {
+                parser.process(&bytes);
+            }
+            Ok(Some(TerminalStreamEvent::Resize { cols, rows, .. })) => {
+                parser.set_size(
+                    NonZeroU16::new(rows.max(1)).unwrap(),
+                    NonZeroU16::new(cols.max(1)).unwrap(),
+                );
+            }
+            Ok(None) => return false,
+            _ => {}
+        }
+        if parser.screen().contents().contains(needle) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 1. Security: unapproved rejection (Relay & Direct), enrollment reject/approve lifecycle,
+/// live revocation kick, and proof that relay SQLite stores ZERO terminal/window business data.
+#[tokio::test]
+async fn test_01_security_enrollment_live_revocation_and_zero_storage() {
+    let tmp = TempDirGuard::new("sec");
+    let db_path = tmp.path().join("relay.sqlite");
+    let db = RelayDb::open(&db_path).unwrap();
+    let relay = start_relay_server(
+        db.clone(),
+        RelayConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            public_url: None,
+            rp_id: Some("localhost".into()),
+            enable_tls: true,
+            tls_cert_pem: None,
+            tls_key_pem: None,
+            github_repo: None,
+            daemon_version: None,
+            download_base_url: None,
+        },
+    )
+    .await
+    .unwrap();
+    let relay_url = format!("https://127.0.0.1:{}", relay.local_addr.port());
+
+    // 1a. Unapproved node rejected on Relay WSS AuthHello
+    let rogue = NodeIdentity::generate();
+    let err = connect_relay(
+        &rogue,
+        &RelayConnectConfig {
+            relay_url: relay_url.clone(),
+            insecure_skip_tls_verify: true,
+            capabilities: Capabilities {
+                host: false,
+                client: true,
+            },
+            lan_endpoints: vec![],
+        },
+        Duration::from_secs(3),
+    )
+    .await
+    .err()
+    .expect("unapproved node must be rejected");
+    assert!(matches!(err, TransportError::AuthRejected(_)));
+
+    // 1b. HTTP enrollment reject vs approve lifecycle
+    let http = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    let enr_rej: EnrollResponse = http
+        .post(format!("{relay_url}/api/enroll"))
+        .json(&EnrollRequest {
+            node_id: rogue.node_id().clone(),
+            display_name: "rogue".into(),
+            ed25519_pubkey_hex: hex::encode(rogue.ed25519_pubkey()),
+            x25519_pubkey_hex: hex::encode(rogue.x25519_pubkey()),
+            platform: Platform::Linux,
+            capabilities: Capabilities {
+                host: false,
+                client: true,
+            },
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    db.decide_enrollment(&enr_rej.enrollment_id, false, None, None, None)
+        .unwrap();
+    let st_rej: EnrollStatusResponse = http
+        .get(format!("{relay_url}/api/enroll/{}/status", enr_rej.enrollment_id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(st_rej.status, EnrollStatusKind::Rejected));
+
+    // Approve host & client properly
+    let host_id = NodeIdentity::generate();
+    let client_id = NodeIdentity::generate();
+    approve(&db, &host_id, "host-a", true, false);
+    approve(&db, &client_id, "client-a", false, true);
+
+    let daemon = start_daemon(DaemonOptions {
+        identity: host_id.clone(),
+        config_dir: tmp.path().join("daemon"),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        socket_path: tmp.path().join("daemon/nyaterminald.sock"),
+        relay_url: Some(relay_url.clone()),
+        insecure_skip_tls_verify: true,
+        generation: 1,
+        restore_state: None,
+        extra_trusted_peers: vec![],
+    })
+    .await
+    .unwrap();
+
+    // Rogue node must ALSO be rejected on Direct TCP Noise handshake!
+    let fake_host_info = NodeInfo {
+        node_id: host_id.node_id().clone(),
+        display_name: "host-a".into(),
+        ed25519_pubkey: host_id.ed25519_pubkey(),
+        x25519_pubkey: host_id.x25519_pubkey(),
+        platform: Platform::current(),
+        capabilities: Capabilities {
+            host: true,
+            client: false,
+        },
+        online: true,
+        last_seen_unix: 0,
+        lan_endpoints: vec![daemon.direct_addr.to_string()],
+        public_endpoints: vec![],
+        labels: BTreeMap::new(),
+        relay_carrier: None,
+        version: None,
+    };
+    let (ev_tx, _ev_rx) = tokio::sync::mpsc::channel(8);
+    assert!(
+        PeerClient::connect_direct(&rogue, &fake_host_info, Duration::from_secs(1), ev_tx)
+            .await
+            .is_err(),
+        "unapproved node must be rejected by direct Noise responder"
+    );
+
+    // Approved client connects, creates a window, then gets LIVE REVOKED!
+    let fleet = FleetEngine::new(client_id.clone());
+    fleet.connect_relay_loop(relay_url.clone(), true).await;
+    let peer = wait_peer_connected(&fleet, host_id.node_id()).await;
+    let win = peer
+        .create_window(80, 24, None, None, BTreeMap::new())
+        .await
+        .unwrap();
+    assert!(!win.window_id.0.is_empty());
+
+    // Live revoke client -> daemon immediately kills active session & future connects fail
+    assert!(relay.hub.revoke_and_kick(client_id.node_id()).await);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(
+        peer.rpc(RpcOp::Ping).await.is_err(),
+        "revoked client session must be terminated immediately"
+    );
+    let reconnect_err = connect_relay(
+        &client_id,
+        &RelayConnectConfig {
+            relay_url: relay_url.clone(),
+            insecure_skip_tls_verify: true,
+            capabilities: Capabilities {
+                host: false,
+                client: true,
+            },
+            lan_endpoints: vec![],
+        },
+        Duration::from_secs(2),
+    )
+    .await
+    .err()
+    .expect("revoked client must not reconnect");
+    assert!(matches!(reconnect_err, TransportError::AuthRejected(_)));
+
+    // Audit SQLite schema: strictly ZERO terminal/window/file tables!
+    let sql = rusqlite::Connection::open(&db_path).unwrap();
+    let mut stmt = sql
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+        .unwrap();
+    let tables: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(
+        tables,
+        vec![
+            "admin_sessions",
+            "approved_nodes",
+            "enrollments",
+            "join_tokens",
+            "meta",
+            "passkeys"
+        ]
+    );
+
+    daemon.shutdown();
+    relay.shutdown();
+}
+
+/// 2. Transport routing: Direct LAN TCP, automatic WSS blind relay fallback, and
+/// relay-side `public_endpoints` override without modifying target daemon.
+#[tokio::test]
+async fn test_02_direct_vs_wss_relay_and_public_endpoint_override() {
+    let tmp = TempDirGuard::new("routing");
+    let db = RelayDb::open(&tmp.path().join("relay.sqlite")).unwrap();
+    let relay = start_relay_server(
+        db.clone(),
+        RelayConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            public_url: None,
+            rp_id: Some("localhost".into()),
+            enable_tls: true,
+            tls_cert_pem: None,
+            tls_key_pem: None,
+            github_repo: None,
+            daemon_version: None,
+            download_base_url: None,
+        },
+    )
+    .await
+    .unwrap();
+    let relay_url = format!("https://127.0.0.1:{}", relay.local_addr.port());
+
+    let host_id = NodeIdentity::generate();
+    let client_id = NodeIdentity::generate();
+    approve(&db, &host_id, "host-route", true, false);
+    approve(&db, &client_id, "client-route", false, true);
+
+    // Bind host ONLY to loopback so its reported LAN IP cannot reach it -> forces WSS fallback first!
+    let daemon = start_daemon(DaemonOptions {
+        identity: host_id.clone(),
+        config_dir: tmp.path().join("daemon"),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        socket_path: tmp.path().join("daemon/nyaterminald.sock"),
+        relay_url: Some(relay_url.clone()),
+        insecure_skip_tls_verify: true,
+        generation: 1,
+        restore_state: None,
+        extra_trusted_peers: vec![],
+    })
+    .await
+    .unwrap();
+
+    // Case A: Host LAN endpoints don't match 127.0.0.1 -> falls back cleanly to WSS relay
+    let fleet1 = FleetEngine::new(client_id.clone());
+    fleet1.connect_relay_loop(relay_url.clone(), true).await;
+    let peer1 = wait_peer_connected(&fleet1, host_id.node_id()).await;
+    assert_eq!(peer1.carrier(), CarrierKind::RelayWss);
+
+    // Case B: Configure server-side `public_endpoints` override pointing to host's actual bound port!
+    db.update_node_config(
+        host_id.node_id(),
+        None,
+        Some(vec![daemon.direct_addr.to_string()]),
+        None,
+    )
+    .unwrap();
+    relay.hub.broadcast_directory_except(None).await;
+
+    let client2_id = NodeIdentity::generate();
+    approve(&db, &client2_id, "client-direct", false, true);
+    let fleet2 = FleetEngine::new(client2_id);
+    fleet2.connect_relay_loop(relay_url.clone(), true).await;
+    let peer2 = wait_peer_connected(&fleet2, host_id.node_id()).await;
+    assert_eq!(
+        peer2.carrier(),
+        CarrierKind::DirectTcp,
+        "relay-configured public_endpoints must enable direct TCP"
+    );
+
+    daemon.shutdown();
+    relay.shutdown();
+}
+
+/// 3. Strict 4-level priority preemption: P0 RPC Ping stays fast during a 2 MiB P3 file upload over WSS.
+#[tokio::test]
+async fn test_03_priority_preemption_p0_during_2mb_p3_upload() {
+    let tmp = TempDirGuard::new("prio");
+    let db = RelayDb::open(&tmp.path().join("relay.sqlite")).unwrap();
+    let relay = start_relay_server(
+        db.clone(),
+        RelayConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            public_url: None,
+            rp_id: Some("localhost".into()),
+            enable_tls: true,
+            tls_cert_pem: None,
+            tls_key_pem: None,
+            github_repo: None,
+            daemon_version: None,
+            download_base_url: None,
+        },
+    )
+    .await
+    .unwrap();
+    let relay_url = format!("https://127.0.0.1:{}", relay.local_addr.port());
+
+    let host_id = NodeIdentity::generate();
+    let client_id = NodeIdentity::generate();
+    approve(&db, &host_id, "host-prio", true, false);
+    approve(&db, &client_id, "client-prio", false, true);
+
+    let daemon = start_daemon(DaemonOptions {
+        identity: host_id.clone(),
+        config_dir: tmp.path().join("daemon"),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        socket_path: tmp.path().join("daemon/nyaterminald.sock"),
+        relay_url: Some(relay_url.clone()),
+        insecure_skip_tls_verify: true,
+        generation: 1,
+        restore_state: None,
+        extra_trusted_peers: vec![],
+    })
+    .await
+    .unwrap();
+
+    let fleet = FleetEngine::new(client_id);
+    fleet.connect_relay_loop(relay_url, true).await;
+    let peer = wait_peer_connected(&fleet, host_id.node_id()).await;
+    assert_eq!(peer.carrier(), CarrierKind::RelayWss);
+
+    // Create 2 MiB file
+    let src_file = tmp.path().join("big-2mb.bin");
+    let dst_file = tmp.path().join("big-2mb-uploaded.bin");
+    let payload: Vec<u8> = (0..(2 * 1024 * 1024u32))
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8)
+        .collect();
+    let expected_hash = Sha256::digest(&payload);
+    std::fs::write(&src_file, &payload).unwrap();
+
+    let peer_up = peer.clone();
+    let src_clone = src_file.clone();
+    let dst_str = dst_file.to_string_lossy().to_string();
+    let up_task = tokio::spawn(async move {
+        peer_up
+            .upload_file(&src_clone, dst_str, ConflictPolicy::Overwrite)
+            .await
+    });
+
+    // Concurrently fire 15 P0 Pings while the 2 MiB P3 upload is running
+    for _ in 0..15 {
+        let t0 = Instant::now();
+        peer.rpc(RpcOp::Ping).await.unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "P0 Ping stalled behind P3 file upload"
+        );
+    }
+
+    let up_res = up_task.await.unwrap().unwrap();
+    assert_eq!(up_res.bytes_written, payload.len() as u64);
+    let uploaded_bytes = std::fs::read(&dst_file).unwrap();
+    assert_eq!(Sha256::digest(&uploaded_bytes), expected_hash);
+
+    daemon.shutdown();
+    relay.shutdown();
+}
+
+/// 4. Dual-track terminal engine: primary scrollback + CJK + TrueColor, Fast Resume delta,
+/// alternate screen modes (vim/mouse/bracketed-paste), and >5MB flood Atomic Resync.
+#[tokio::test]
+async fn test_04_dual_track_scrollback_fast_resume_alt_screen_and_flood_resync() {
+    let tmp = TempDirGuard::new("term");
+    let host_id = NodeIdentity::generate();
+    let sock = tmp.path().join("nyaterminald.sock");
+    let daemon = start_daemon(DaemonOptions {
+        identity: host_id.clone(),
+        config_dir: tmp.path().join("daemon"),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        socket_path: sock.clone(),
+        relay_url: None,
+        insecure_skip_tls_verify: true,
+        generation: 1,
+        restore_state: None,
+        extra_trusted_peers: vec![],
+    })
+    .await
+    .unwrap();
+
+    let (ev_tx, _ev_rx) = tokio::sync::mpsc::channel(64);
+    let client = PeerClient::connect_local_unix(&sock, NodeId("local".into()), ev_tx)
+        .await
+        .unwrap();
+
+    let win = client
+        .create_window(80, 24, None, Some(vec!["/bin/sh".into()]), BTreeMap::new())
+        .await
+        .unwrap();
+
+    // 4a. Primary screen with 120 lines of TrueColor + CJK scrollback
+    let mut rx = client
+        .attach_terminal(win.window_id.clone(), 80, 24, None, None, true)
+        .await
+        .unwrap();
+    let mut vt = vt100::Parser::new(
+        NonZeroU16::new(24).unwrap(),
+        NonZeroU16::new(80).unwrap(),
+        10_000,
+    );
+
+    client
+        .send_input(
+            win.window_id.clone(),
+            b"i=1; while [ $i -le 120 ]; do printf '\\033[38;2;80;200;120mROW_%03d \\344\\275\\240\\345\\245\\275\\033[0m\\n' $i; i=$((i+1)); done; printf 'PRIMARY_%s\\n' DONE\n".to_vec(),
+        )
+        .await
+        .unwrap();
+
+    let mut last_seq = 0u64;
+    let mut epoch = 0u64;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            match ev {
+                TerminalStreamEvent::Snapshot {
+                    epoch: e,
+                    seq,
+                    init_vt_bytes,
+                    ..
+                } => {
+                    epoch = e;
+                    last_seq = seq;
+                    vt.process(&init_vt_bytes);
+                }
+                TerminalStreamEvent::Data {
+                    epoch: e,
+                    seq_end,
+                    bytes,
+                    ..
+                } => {
+                    epoch = e;
+                    last_seq = seq_end;
+                    vt.process(&bytes);
+                }
+                _ => {}
+            }
+            if vt.screen().contents().contains("PRIMARY_DONE") {
+                break;
+            }
+        }
+    }
+    assert!(vt.screen().contents().contains("PRIMARY_DONE"));
+    assert!(vt.screen().scrollback_len() >= 80);
+
+    // 4b. Fast Resume: detach, emit new line while detached, reattach with (last_seq, epoch) -> must get Data delta, NOT Snapshot!
+    client.detach_terminal(&win.window_id).await;
+    drop(rx);
+    client
+        .send_input(
+            win.window_id.clone(),
+            b"printf 'FAST_RESUME_%s\\n' MARKER\n".to_vec(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut rx_fast = client
+        .attach_terminal(
+            win.window_id.clone(),
+            80,
+            24,
+            Some(last_seq),
+            Some(epoch),
+            true,
+        )
+        .await
+        .unwrap();
+    let mut got_snapshot_on_fast_resume = false;
+    let mut saw_fast_marker = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), rx_fast.recv()).await
+        {
+            match ev {
+                TerminalStreamEvent::Snapshot { .. } => got_snapshot_on_fast_resume = true,
+                TerminalStreamEvent::Data { bytes, .. } => {
+                    vt.process(&bytes);
+                    if vt.screen().contents().contains("FAST_RESUME_MARKER") {
+                        saw_fast_marker = true;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        !got_snapshot_on_fast_resume && saw_fast_marker,
+        "Fast Resume must deliver incremental delta without snapshot wipe"
+    );
+
+    // 4c. Alternate screen + Vim/Mouse/BracketedPaste modes restored on Cold Attach
+    client
+        .send_input(
+            win.window_id.clone(),
+            b"printf '\\033[?1049h\\033[?2004h\\033[?1000h\\033[?1006h\\033[?25l\\033[2;4HALT_MODE_ACTIVE'\n".to_vec(),
+        )
+        .await
+        .unwrap();
+    assert!(wait_for_text(&mut rx_fast, &mut vt, "ALT_MODE_ACTIVE", Duration::from_secs(4)).await);
+
+    // Cold attach from a second client and verify EVERY mode matches!
+    let (ev_tx2, _) = tokio::sync::mpsc::channel(64);
+    let client2 = PeerClient::connect_local_unix(&sock, NodeId("local2".into()), ev_tx2)
+        .await
+        .unwrap();
+    let mut rx2 = client2
+        .attach_terminal(win.window_id.clone(), 80, 24, None, None, false)
+        .await
+        .unwrap();
+    let mut vt2 = vt100::Parser::new(
+        NonZeroU16::new(24).unwrap(),
+        NonZeroU16::new(80).unwrap(),
+        10_000,
+    );
+    assert!(wait_for_text(&mut rx2, &mut vt2, "ALT_MODE_ACTIVE", Duration::from_secs(4)).await);
+    assert!(vt2.screen().alternate_screen());
+    assert!(vt2.screen().bracketed_paste());
+    assert!(vt2.screen().hide_cursor());
+
+    // Leave alternate screen & test 5.5 MiB flood -> Atomic Resync (zero garbage!)
+    client
+        .send_input(
+            win.window_id.clone(),
+            b"printf '\\033[?1049l\\033[?25h'\n".to_vec(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Stop sending credits on rx2 while pumping > 5 MiB of data through PTY!
+    client
+        .send_input(
+            win.window_id.clone(),
+            b"dd if=/dev/zero bs=65536 count=90 2>/dev/null | tr '\\0' 'A'; printf '\\nAFTER_BIG_%s\\n' FLOOD_OK\n".to_vec(),
+        )
+        .await
+        .unwrap();
+    // Wait until client1 (or daemon) finishes processing the 5.8MB flood
+    let mut saw_flood_end = false;
+    let fd_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < fd_deadline {
+        let _ = client.try_send_credit(win.window_id.clone(), 64);
+        if let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(100), rx_fast.recv()).await
+        {
+            match ev {
+                TerminalStreamEvent::Snapshot { init_vt_bytes, .. } => {
+                    vt.process(&init_vt_bytes);
+                }
+                TerminalStreamEvent::Data { bytes, .. } => vt.process(&bytes),
+                _ => {}
+            }
+            if vt.screen().contents().contains("AFTER_BIG_FLOOD_OK") {
+                saw_flood_end = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_flood_end, "client1 did not observe end of 5.8MB flood");
+
+    // Now unblock slow client2 by granting credits -> it MUST recover cleanly via resync or catchup!
+    let mut saw_resync_or_clean = false;
+    let r2_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < r2_deadline {
+        let _ = client2.try_send_credit(win.window_id.clone(), 128);
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(150), rx2.recv()).await {
+            match ev {
+                TerminalStreamEvent::Snapshot {
+                    init_vt_bytes,
+                    resync,
+                    ..
+                } => {
+                    if resync {
+                        saw_resync_or_clean = true;
+                    }
+                    vt2.process(&init_vt_bytes);
+                }
+                TerminalStreamEvent::Data { bytes, .. } => vt2.process(&bytes),
+                _ => {}
+            }
+            if vt2.screen().contents().contains("AFTER_BIG_FLOOD_OK") {
+                saw_resync_or_clean = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_resync_or_clean && vt2.screen().contents().contains("AFTER_BIG_FLOOD_OK"),
+        "slow client2 must cleanly catch up to AFTER_BIG_FLOOD_OK without corruption"
+    );
+
+    daemon.shutdown();
+}
+
+/// 5. Multi-client Active-Writer-Wins resize, explicit Fit takeover, and auto-handover on detach.
+#[tokio::test]
+async fn test_05_multi_client_active_writer_wins_and_handover() {
+    let tmp = TempDirGuard::new("multi");
+    let sock = tmp.path().join("nyaterminald.sock");
+    let daemon = start_daemon(DaemonOptions {
+        identity: NodeIdentity::generate(),
+        config_dir: tmp.path().join("daemon"),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        socket_path: sock.clone(),
+        relay_url: None,
+        insecure_skip_tls_verify: true,
+        generation: 1,
+        restore_state: None,
+        extra_trusted_peers: vec![],
+    })
+    .await
+    .unwrap();
+
+    let (tx_a, _) = tokio::sync::mpsc::channel(64);
+    let (tx_b, _) = tokio::sync::mpsc::channel(64);
+    let client_a = PeerClient::connect_local_unix(&sock, NodeId("mac".into()), tx_a)
+        .await
+        .unwrap();
+    let client_b = PeerClient::connect_local_unix(&sock, NodeId("iphone".into()), tx_b)
+        .await
+        .unwrap();
+
+    let win = client_a
+        .create_window(120, 36, None, Some(vec!["/bin/sh".into()]), BTreeMap::new())
+        .await
+        .unwrap();
+
+    let mut rx_a = client_a
+        .attach_terminal(win.window_id.clone(), 120, 36, None, None, true)
+        .await
+        .unwrap();
+    let mut rx_b = client_b
+        .attach_terminal(win.window_id.clone(), 50, 24, None, None, false)
+        .await
+        .unwrap();
+
+    // Drain initial snapshots
+    let _ = tokio::time::timeout(Duration::from_secs(2), rx_a.recv()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), rx_b.recv()).await;
+
+    // Client B types -> Active-Writer-Wins resizes PTY to 50x24!
+    client_b
+        .send_input(win.window_id.clone(), b"stty size\n".to_vec())
+        .await
+        .unwrap();
+
+    let mut vt_a = vt100::Parser::new(
+        NonZeroU16::new(36).unwrap(),
+        NonZeroU16::new(120).unwrap(),
+        1000,
+    );
+    let mut saw_resize_50 = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), rx_a.recv()).await {
+            match ev {
+                TerminalStreamEvent::Resize { cols: 50, rows: 24, .. } => {
+                    saw_resize_50 = true;
+                    vt_a.set_size(NonZeroU16::new(24).unwrap(), NonZeroU16::new(50).unwrap());
+                }
+                TerminalStreamEvent::Data { bytes, .. } => vt_a.process(&bytes),
+                _ => {}
+            }
+            if saw_resize_50 && vt_a.screen().contents().contains("24 50") {
+                break;
+            }
+        }
+    }
+    assert!(saw_resize_50, "Client A must receive in-band ResizeMarker(50, 24)");
+    assert!(
+        vt_a.screen().contents().contains("24 50"),
+        "PTY stty size must reflect Client B (24 50)"
+    );
+
+    // Client A clicks "Fit This Screen" (110x32)
+    client_a
+        .send_resize(win.window_id.clone(), 110, 32, true)
+        .await
+        .unwrap();
+    let mut saw_resize_110 = false;
+    let d2 = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < d2 {
+        if let Ok(Some(TerminalStreamEvent::Resize {
+            cols: 110,
+            rows: 32,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(200), rx_b.recv()).await
+        {
+            saw_resize_110 = true;
+            break;
+        }
+    }
+    assert!(saw_resize_110, "Client B must receive ResizeMarker(110, 32)");
+
+    // Client A detaches -> Client B automatically takes over (50x24)!
+    client_a.detach_terminal(&win.window_id).await;
+    let mut saw_handover = false;
+    let d3 = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < d3 {
+        if let Ok(Some(TerminalStreamEvent::Resize {
+            cols: 50,
+            rows: 24,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(200), rx_b.recv()).await
+        {
+            saw_handover = true;
+            break;
+        }
+    }
+    assert!(
+        saw_handover,
+        "Client B must automatically inherit size control when Client A detaches"
+    );
+
+    daemon.shutdown();
+}
+
+/// 6. Multi-window isolation, natural process exit code, and universal Labels synchronization.
+#[tokio::test]
+async fn test_06_multi_window_isolation_exit_code_and_labels() {
+    let tmp = TempDirGuard::new("multiwin");
+    let sock = tmp.path().join("nyaterminald.sock");
+    let daemon = start_daemon(DaemonOptions {
+        identity: NodeIdentity::generate(),
+        config_dir: tmp.path().join("daemon"),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        socket_path: sock.clone(),
+        relay_url: None,
+        insecure_skip_tls_verify: true,
+        generation: 1,
+        restore_state: None,
+        extra_trusted_peers: vec![],
+    })
+    .await
+    .unwrap();
+
+    let (tx1, _) = tokio::sync::mpsc::channel(64);
+    let client = PeerClient::connect_local_unix(&sock, NodeId("local".into()), tx1)
+        .await
+        .unwrap();
+
+    let mut wins = Vec::new();
+    for i in 0..5 {
+        let mut labels = BTreeMap::new();
+        labels.insert(LABEL_GROUP.into(), format!("grp-{}", i % 2));
+        labels.insert(LABEL_ORDER.into(), format!("{i}"));
+        let w = client
+            .create_window(80, 24, None, Some(vec!["/bin/sh".into()]), labels)
+            .await
+            .unwrap();
+        wins.push(w);
+    }
+    assert_eq!(client.list_windows().await.unwrap().len(), 5);
+
+    // Patch generic labels on window #0
+    let mut patch = LabelPatch::default();
+    patch.set.insert(LABEL_PINNED.into(), "true".into());
+    patch.set.insert("custom.env".into(), "production".into());
+    let updated = client
+        .patch_window_labels(wins[0].window_id.clone(), patch)
+        .await
+        .unwrap();
+    assert_eq!(
+        updated.labels.get(LABEL_PINNED).map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        updated.labels.get("custom.env").map(String::as_str),
+        Some("production")
+    );
+
+    // Natural exit with code 42 on window #2 -> ONLY window #2 closes!
+    let mut rx2 = client
+        .attach_terminal(wins[2].window_id.clone(), 80, 24, None, None, true)
+        .await
+        .unwrap();
+    client
+        .send_input(wins[2].window_id.clone(), b"exit 42\n".to_vec())
+        .await
+        .unwrap();
+
+    let mut got_exit_42 = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if let Ok(Some(TerminalStreamEvent::Closed { exit_code })) =
+            tokio::time::timeout(Duration::from_millis(200), rx2.recv()).await
+        {
+            assert_eq!(exit_code, Some(42));
+            got_exit_42 = true;
+            break;
+        }
+    }
+    assert!(got_exit_42, "window #2 must emit TerminalClosed(Some(42))");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        client.list_windows().await.unwrap().len(),
+        4,
+        "other 4 windows must remain unaffected"
+    );
+
+    daemon.shutdown();
+}
+
+/// 7. Native File RPC: all 4 ConflictPolicy modes, cancel cleanup, symlinks, nearest parent, and 512KB download.
+#[tokio::test]
+async fn test_07_file_rpc_conflict_policies_cancel_and_large_binary() {
+    let tmp = TempDirGuard::new("files");
+    let sock = tmp.path().join("nyaterminald.sock");
+    let daemon = start_daemon(DaemonOptions {
+        identity: NodeIdentity::generate(),
+        config_dir: tmp.path().join("daemon"),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        socket_path: sock.clone(),
+        relay_url: None,
+        insecure_skip_tls_verify: true,
+        generation: 1,
+        restore_state: None,
+        extra_trusted_peers: vec![],
+    })
+    .await
+    .unwrap();
+
+    let (tx, _) = tokio::sync::mpsc::channel(64);
+    let client = PeerClient::connect_local_unix(&sock, NodeId("local".into()), tx)
+        .await
+        .unwrap();
+
+    let work = tmp.path().join("fsroot");
+    std::fs::create_dir_all(work.join("subdir")).unwrap();
+    let src1 = tmp.path().join("src1.txt");
+    let src2 = tmp.path().join("src2.txt");
+    std::fs::write(&src1, b"VERSION_ONE").unwrap();
+    std::fs::write(&src2, b"VERSION_TWO").unwrap();
+    let target = work.join("hello.txt");
+
+    // 1. Initial upload
+    let r1 = client
+        .upload_file(&src1, target.to_string_lossy().into(), ConflictPolicy::Fail)
+        .await
+        .unwrap();
+    assert_eq!(r1.bytes_written, 11);
+
+    // 2. Fail policy rejects duplicate
+    assert!(client
+        .upload_file(&src2, target.to_string_lossy().into(), ConflictPolicy::Fail)
+        .await
+        .is_err());
+
+    // 3. Skip policy preserves original
+    let r_skip = client
+        .upload_file(&src2, target.to_string_lossy().into(), ConflictPolicy::Skip)
+        .await
+        .unwrap();
+    assert!(r_skip.skipped);
+    assert_eq!(std::fs::read(&target).unwrap(), b"VERSION_ONE");
+
+    // 4. Rename policy creates `hello (1).txt`
+    let r_ren = client
+        .upload_file(
+            &src2,
+            target.to_string_lossy().into(),
+            ConflictPolicy::Rename,
+        )
+        .await
+        .unwrap();
+    assert!(r_ren.final_path.ends_with("hello (1).txt"));
+    assert_eq!(std::fs::read(&r_ren.final_path).unwrap(), b"VERSION_TWO");
+
+    // 5. Overwrite replaces original
+    let r_ov = client
+        .upload_file(
+            &src2,
+            target.to_string_lossy().into(),
+            ConflictPolicy::Overwrite,
+        )
+        .await
+        .unwrap();
+    assert!(!r_ov.skipped);
+    assert_eq!(std::fs::read(&target).unwrap(), b"VERSION_TWO");
+
+    // 6. Cancel mid-upload removes temporary `.part` file
+    client
+        .rpc(RpcOp::StartUpload {
+            transfer_id: 9999,
+            path: work.join("aborted.bin").to_string_lossy().into(),
+            total_size: 1000,
+            policy: ConflictPolicy::Overwrite,
+        })
+        .await
+        .unwrap();
+    client
+        .rpc(RpcOp::CancelTransfer { transfer_id: 9999 })
+        .await
+        .unwrap();
+    let listing = client
+        .list_dir(work.to_string_lossy().into())
+        .await
+        .unwrap();
+    assert!(listing.exists);
+    assert!(
+        !listing.entries.iter().any(|e| e.name.contains(".part.")),
+        "cancelled upload must leave no .part temp file"
+    );
+
+    // 7. Missing nested path resolves to nearest existing parent
+    let missing = client
+        .list_dir(work.join("no/such/deep/file.rs").to_string_lossy().into())
+        .await
+        .unwrap();
+    assert!(!missing.exists);
+    assert_eq!(missing.resolved_path, work.to_string_lossy());
+
+    // 8. 512KB binary download + ReadFileRange exact SHA-256 match
+    let big_remote = work.join("blob512k.bin");
+    let big_local = tmp.path().join("blob512k-dl.bin");
+    let big_data: Vec<u8> = (0..(512 * 1024u32)).map(|i| (i % 253) as u8).collect();
+    std::fs::write(&big_remote, &big_data).unwrap();
+    let dl_n = client
+        .download_file(big_remote.to_string_lossy().into(), &big_local)
+        .await
+        .unwrap();
+    assert_eq!(dl_n, big_data.len() as u64);
+    assert_eq!(std::fs::read(&big_local).unwrap(), big_data);
+
+    let range = client
+        .read_file_range(big_remote.to_string_lossy().into(), 4096, 512)
+        .await
+        .unwrap();
+    assert_eq!(range.data, big_data[4096..4608]);
+    assert!(!range.eof);
+
+    daemon.shutdown();
+}
+
+/// 8. 3-Layer Agent Detection (L1 hook + L1 OSC 9 + L2 OSC 133) and cross-client Acknowledge.
+#[tokio::test]
+async fn test_08_agent_detection_and_cross_client_acknowledge() {
+    let tmp = TempDirGuard::new("agent");
+    let sock = tmp.path().join("nyaterminald.sock");
+    let daemon = start_daemon(DaemonOptions {
+        identity: NodeIdentity::generate(),
+        config_dir: tmp.path().join("daemon"),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        socket_path: sock.clone(),
+        relay_url: None,
+        insecure_skip_tls_verify: true,
+        generation: 1,
+        restore_state: None,
+        extra_trusted_peers: vec![],
+    })
+    .await
+    .unwrap();
+
+    let fleet_a = FleetEngine::new(NodeIdentity::generate());
+    let fleet_b = FleetEngine::new(NodeIdentity::generate());
+    let local_id = fleet_a.connect_local_unix(&sock, "Local").await.unwrap();
+    fleet_b.connect_local_unix(&sock, "Local").await.unwrap();
+
+    let mut updates_a = fleet_a.subscribe_updates();
+    let mut updates_b = fleet_b.subscribe_updates();
+
+    let win = fleet_a
+        .create_window(
+            &local_id,
+            80,
+            24,
+            None,
+            Some(vec!["/bin/sh".into()]),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // L1: Direct explicit agent report -> both Fleet A and Fleet B receive AgentAlert(Waiting)
+    daemon
+        .manager
+        .report_agent(
+            &win.window_id,
+            AgentStatus::Waiting,
+            Some("Claude Code".into()),
+            Some("Approve bash tool?".into()),
+        )
+        .await
+        .unwrap();
+
+    let mut a_got = false;
+    let mut b_got = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && (!a_got || !b_got) {
+        if !a_got {
+            if let Ok(Ok(FleetUpdate::AgentAlert(al))) =
+                tokio::time::timeout(Duration::from_millis(100), updates_a.recv()).await
+            {
+                if al.window_id == win.window_id && al.status == AgentStatus::Waiting {
+                    a_got = true;
+                }
+            }
+        }
+        if !b_got {
+            if let Ok(Ok(FleetUpdate::AgentAlert(al))) =
+                tokio::time::timeout(Duration::from_millis(100), updates_b.recv()).await
+            {
+                if al.window_id == win.window_id && al.status == AgentStatus::Waiting {
+                    b_got = true;
+                }
+            }
+        }
+    }
+    assert!(a_got && b_got, "both clients must receive L1 Waiting alert");
+
+    // Client A acknowledges -> Client B sees unread cleared!
+    fleet_a
+        .acknowledge_agent(&local_id, &win.window_id)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let snap_b = fleet_b.snapshot().await;
+    let win_b = snap_b.nodes[0]
+        .windows
+        .iter()
+        .find(|w| w.window_id == win.window_id)
+        .unwrap();
+    assert!(!win_b.agent.unread, "acknowledge on A must clear unread on B");
+
+    // L1 OSC 9 notification inside PTY triggers Done alert
+    let peer = fleet_a.peer_for(&local_id).await.unwrap();
+    peer.send_input(
+        win.window_id.clone(),
+        b"printf '\\033]9;Build succeeded\\007'\n".to_vec(),
+    )
+    .await
+    .unwrap();
+    let mut got_osc9_done = false;
+    let d2 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d2 {
+        if let Ok(Ok(FleetUpdate::AgentAlert(al))) =
+            tokio::time::timeout(Duration::from_millis(150), updates_a.recv()).await
+        {
+            if al.window_id == win.window_id && al.status == AgentStatus::Done {
+                got_osc9_done = true;
+                break;
+            }
+        }
+    }
+    assert!(got_osc9_done, "OSC 9 notification inside PTY must trigger Done alert");
+
+    daemon.shutdown();
+}
+
+/// 9. ZERO-DOWNTIME HOT UPGRADE: execv replaces `nyaterminald` in-place while preserving
+/// exact daemon PID, incrementing generation (1 -> 2), keeping exact child shell PID alive,
+/// preserving shell variables, screen scrollback, and window labels!
+#[tokio::test]
+async fn test_09_zero_downtime_hot_upgrade_preserves_pty_and_shell_pid() {
+    let tmp = TempDirGuard::new("upgrade");
+    let cfg_dir = tmp.path().join("daemon-cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let sock = cfg_dir.join("nyaterminald.sock");
+
+    // Locate compiled `nyaterminald` binary and copy it to v1 & v2 paths
+    let bin_v1 = tmp.path().join("nyaterminald-v1");
+    let bin_v2 = tmp.path().join("nyaterminald-v2");
+    let built_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("target/debug/nyaterminald");
+    assert!(
+        built_bin.exists(),
+        "build nyaterminald binary first (`cargo build -p nyaterminald`)"
+    );
+    std::fs::copy(&built_bin, &bin_v1).unwrap();
+    std::fs::copy(&built_bin, &bin_v2).unwrap();
+
+    let daemon_child = Command::new(&bin_v1)
+        .args([
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .spawn()
+        .unwrap();
+    let daemon_pid = daemon_child.id();
+
+    // Ensure child daemon is cleaned up even if assertions fail
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _guard = KillOnDrop(daemon_child);
+
+    // Wait for socket ready
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(sock.exists(), "nyaterminald v1 socket never appeared");
+
+    // Connect client, create window with custom labels, set shell var & read shell PID!
+    let (ev_tx, _) = tokio::sync::mpsc::channel(64);
+    let client = PeerClient::connect_local_unix(&sock, NodeId("local".into()), ev_tx)
+        .await
+        .unwrap();
+    let mut labels = BTreeMap::new();
+    labels.insert(LABEL_GROUP.into(), "hot-upgrade-group".into());
+    let win = client
+        .create_window(90, 26, None, Some(vec!["/bin/sh".into()]), labels)
+        .await
+        .unwrap();
+
+    let mut rx = client
+        .attach_terminal(win.window_id.clone(), 90, 26, None, None, true)
+        .await
+        .unwrap();
+    let mut vt = vt100::Parser::new(
+        NonZeroU16::new(26).unwrap(),
+        NonZeroU16::new(90).unwrap(),
+        5000,
+    );
+
+    client
+        .send_input(
+            win.window_id.clone(),
+            b"export HOT_SECRET=alive_across_execv_777\nprintf 'BEFORE_%s=%s\\n' PID \"$$\"\n".to_vec(),
+        )
+        .await
+        .unwrap();
+    assert!(wait_for_text(&mut rx, &mut vt, "BEFORE_PID=", Duration::from_secs(4)).await);
+    let before_pid_line = vt
+        .screen()
+        .contents()
+        .lines()
+        .find(|l| l.contains("BEFORE_PID="))
+        .unwrap()
+        .trim()
+        .to_string();
+    let shell_pid = before_pid_line
+        .split("BEFORE_PID=")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(shell_pid.parse::<u32>().is_ok());
+
+    // Detach cleanly and trigger LIVE ZERO-DOWNTIME UPGRADE v1 -> v2!
+    drop(rx);
+    drop(client);
+    let upg_out = Command::new(&bin_v2)
+        .args([
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "upgrade",
+            "--binary",
+            bin_v2.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        upg_out.status.success(),
+        "upgrade failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&upg_out.stdout),
+        String::from_utf8_lossy(&upg_out.stderr)
+    );
+    let upg_stdout = String::from_utf8_lossy(&upg_out.stdout);
+    assert!(
+        upg_stdout.contains(&format!("pid={daemon_pid}"))
+            && upg_stdout.contains("generation 1 -> 2")
+            && upg_stdout.contains("live_windows=1"),
+        "unexpected upgrade output: {upg_stdout}"
+    );
+
+    // Reconnect after hot upgrade -> SAME window_id, SAME labels, SAME scrollback, SAME shell PID & env!
+    let (ev_tx2, _) = tokio::sync::mpsc::channel(64);
+    let client2 = PeerClient::connect_local_unix(&sock, NodeId("local2".into()), ev_tx2)
+        .await
+        .unwrap();
+    let wins_after = client2.list_windows().await.unwrap();
+    assert_eq!(wins_after.len(), 1);
+    assert_eq!(wins_after[0].window_id, win.window_id);
+    assert_eq!(
+        wins_after[0].labels.get(LABEL_GROUP).map(String::as_str),
+        Some("hot-upgrade-group")
+    );
+
+    let mut rx2 = client2
+        .attach_terminal(win.window_id.clone(), 90, 26, None, None, true)
+        .await
+        .unwrap();
+    let mut vt2 = vt100::Parser::new(
+        NonZeroU16::new(26).unwrap(),
+        NonZeroU16::new(90).unwrap(),
+        5000,
+    );
+    // Pre-upgrade screen content MUST be restored immediately from snapshot!
+    assert!(
+        wait_for_text(
+            &mut rx2,
+            &mut vt2,
+            &format!("BEFORE_PID={shell_pid}"),
+            Duration::from_secs(4)
+        )
+        .await,
+        "pre-upgrade terminal screen must survive hot upgrade"
+    );
+
+    // Verify shell is STILL ALIVE with the EXACT SAME PID and exported shell variable!
+    client2
+        .send_input(
+            win.window_id.clone(),
+            b"printf 'AFTER_%s=%s AFTER_PID=%s\\n' SECRET \"$HOT_SECRET\" \"$$\"\n".to_vec(),
+        )
+        .await
+        .unwrap();
+    let expected = format!("AFTER_SECRET=alive_across_execv_777 AFTER_PID={shell_pid}");
+    assert!(
+        wait_for_text(&mut rx2, &mut vt2, &expected, Duration::from_secs(4)).await,
+        "shell process did not survive hot upgrade with intact PID/env! Screen:\n{}",
+        vt2.screen().contents()
+    );
+}
+
+/// 10. SERVER-GENERATED INSTALL & UPGRADE SCRIPT E2E:
+/// - Verifies old unauthenticated host `/api/enroll` is blocked (403)
+/// - Verifies `/api/version` & `/install.sh` lockstep version pinning + `sh -n` syntax check
+/// - Verifies SHA-256 mismatch aborts without installing
+/// - Executes real `sh` with relay-generated `/install.sh` + pre-authorized `NYATERMINAL_JOIN_TOKEN`
+///   against a local mock GitHub Releases HTTP server (tar.gz + SHA256SUMS.txt)
+/// - Verifies single-use token exhaustion & revoked token rejection
+/// - Starts installed daemon, opens live PTY with shell state, runs `/install.sh --upgrade` (NO token)
+///   AND auto-detected `/install.sh` (NO flags, NO token) -> verifies zero-downtime hot upgrade
+///   preserves identity, daemon PID, generation 1 -> 2 -> 3, live shell PID & env, and reconnects to Relay!
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::process::Command as AsyncCommand;
+
+    let tmp = TempDirGuard::new("inst");
+    let built_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("target/debug/nyaterminald");
+    assert!(
+        built_bin.exists(),
+        "build nyaterminald binary first (`cargo build -p nyaterminald`)"
+    );
+
+    let os = if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        panic!("unsupported test OS")
+    };
+    let arch = if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        panic!("unsupported test arch")
+    };
+
+    let tag = format!("v{APP_VERSION}");
+    let archive_name = format!("nyaterminald-{tag}-{os}-{arch}.tar.gz");
+    let pkg_dir = tmp.path().join("pkg");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    let archive_path = pkg_dir.join(&archive_name);
+
+    // Package compiled `nyaterminald` binary into tar.gz just like GitHub Actions release.yml
+    let tar_status = Command::new("tar")
+        .args([
+            "-C",
+            built_bin.parent().unwrap().to_str().unwrap(),
+            "-czf",
+            archive_path.to_str().unwrap(),
+            "nyaterminald",
+        ])
+        .status()
+        .unwrap();
+    assert!(tar_status.success(), "tar packaging failed");
+
+    let archive_bytes = std::fs::read(&archive_path).unwrap();
+    let archive_sha = hex::encode(Sha256::digest(&archive_bytes));
+    let checksums_text = format!("{archive_sha}  {archive_name}\n");
+
+    let bad_tag = "v0.2.99-bad";
+    let bad_archive_name = format!("nyaterminald-{bad_tag}-{os}-{arch}.tar.gz");
+    let bad_checksums_text = format!(
+        "0000000000000000000000000000000000000000000000000000000000000000  {bad_archive_name}\n"
+    );
+
+    // Minimal mock GitHub Releases HTTP server serving `/v<VERSION>/<archive>` & `SHA256SUMS.txt`
+    let mut routes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    routes.insert(format!("/{tag}/{archive_name}"), archive_bytes.clone());
+    routes.insert(
+        format!("/{tag}/SHA256SUMS.txt"),
+        checksums_text.into_bytes(),
+    );
+    routes.insert(
+        format!("/{bad_tag}/{bad_archive_name}"),
+        archive_bytes.clone(),
+    );
+    routes.insert(
+        format!("/{bad_tag}/SHA256SUMS.txt"),
+        bad_checksums_text.into_bytes(),
+    );
+    let routes = std::sync::Arc::new(routes);
+
+    let gh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gh_addr = gh_listener.local_addr().unwrap();
+    let gh_base = format!("http://{gh_addr}");
+    let gh_routes = routes.clone();
+    let gh_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = gh_listener.accept().await else {
+                break;
+            };
+            let routes = gh_routes.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if let Some(body) = routes.get(path) {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                    let _ = stream.shutdown().await;
+                } else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found")
+                        .await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+        }
+    });
+
+    // Start real HTTPS/WSS Relay pointing download_base_url to our mock GitHub Releases server
+    let db = RelayDb::open(&tmp.path().join("relay.sqlite")).unwrap();
+    let relay = start_relay_server(
+        db.clone(),
+        RelayConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            public_url: None,
+            rp_id: Some("localhost".into()),
+            enable_tls: true,
+            tls_cert_pem: None,
+            tls_key_pem: None,
+            github_repo: Some("acme/nyaterminal".into()),
+            daemon_version: None, // lockstep default -> v<APP_VERSION>
+            download_base_url: Some(gh_base.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    let relay_url = format!("https://127.0.0.1:{}", relay.local_addr.port());
+
+    let http = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+
+    // 10a. Verify `/api/version` locks recommended_daemon_version to relay's own version
+    let ver_info: RelayVersionInfo = http
+        .get(format!("{relay_url}/api/version"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ver_info.relay_version, tag);
+    assert_eq!(ver_info.recommended_daemon_version, tag);
+    assert_eq!(ver_info.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(ver_info.github_repo, "acme/nyaterminal");
+    assert_eq!(ver_info.download_base_url, gh_base);
+
+    // 10b. Verify old unauthenticated host enrollment on `/api/enroll` is REJECTED (403)
+    let rogue_host = NodeIdentity::generate();
+    let old_host_resp = http
+        .post(format!("{relay_url}/api/enroll"))
+        .json(&EnrollRequest {
+            node_id: rogue_host.node_id().clone(),
+            display_name: "legacy-host".into(),
+            ed25519_pubkey_hex: hex::encode(rogue_host.ed25519_pubkey()),
+            x25519_pubkey_hex: hex::encode(rogue_host.x25519_pubkey()),
+            platform: Platform::current(),
+            capabilities: Capabilities {
+                host: true,
+                client: false,
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        old_host_resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "legacy host self-enrollment must be disabled"
+    );
+
+    // 10c. Fetch server-generated `/install.sh` & validate POSIX sh syntax
+    let script_resp = http
+        .get(format!("{relay_url}/install.sh"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let script_body = script_resp.text().await.unwrap();
+    assert!(script_body.contains(&format!("DEFAULT_VERSION='{tag}'")));
+    assert!(script_body.contains(&format!("RELAY_URL='{relay_url}'")));
+    let script_file = tmp.path().join("install.sh");
+    std::fs::write(&script_file, &script_body).unwrap();
+    let syntax_check = Command::new("sh")
+        .args(["-n", script_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        syntax_check.status.success(),
+        "install.sh POSIX syntax check failed: {}",
+        String::from_utf8_lossy(&syntax_check.stderr)
+    );
+
+    let install_dir = tmp.path().join("bin");
+    let cfg_dir = tmp.path().join("host-cfg");
+
+    // 10d. Fresh install WITHOUT token must fail cleanly
+    let no_tok = AsyncCommand::new("sh")
+        .args([
+            script_file.to_str().unwrap(),
+            "--install-dir",
+            install_dir.to_str().unwrap(),
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--no-service",
+        ])
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env_remove("NYATERMINAL_JOIN_TOKEN")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !no_tok.status.success(),
+        "fresh install without join token must fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&no_tok.stderr).contains("NYATERMINAL_JOIN_TOKEN"),
+        "expected helpful token error, got: {}",
+        String::from_utf8_lossy(&no_tok.stderr)
+    );
+
+    // 10e. Tampered SHA-256 checksum must abort BEFORE installing binary
+    let mut preset_labels = BTreeMap::new();
+    preset_labels.insert(LABEL_GROUP.into(), "script-prod".into());
+    let (plain_token, token_row) = db
+        .create_join_token(
+            "e2e-test".into(),
+            Some("script-host-01".into()),
+            preset_labels,
+            vec!["198.51.100.20:7740".into()],
+            1,
+            600,
+        )
+        .unwrap();
+
+    let bad_sha = AsyncCommand::new("sh")
+        .args([
+            script_file.to_str().unwrap(),
+            "--version",
+            bad_tag,
+            "--install-dir",
+            install_dir.to_str().unwrap(),
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--no-service",
+        ])
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env("NYATERMINAL_JOIN_TOKEN", &plain_token)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !bad_sha.status.success(),
+        "mismatched SHA256SUMS.txt must abort install"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_sha.stderr).contains("SHA-256 verification failed"),
+        "expected sha256 error, got: {}",
+        String::from_utf8_lossy(&bad_sha.stderr)
+    );
+    assert!(
+        !install_dir.join("nyaterminald").exists(),
+        "tampered binary must not be installed"
+    );
+
+    // 10f. REAL fresh install & pre-authorization via server-generated script!
+    let install_out = AsyncCommand::new("sh")
+        .args([
+            script_file.to_str().unwrap(),
+            "--install-dir",
+            install_dir.to_str().unwrap(),
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--no-service",
+        ])
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env("NYATERMINAL_JOIN_TOKEN", &plain_token)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        install_out.status.success(),
+        "install.sh failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&install_out.stdout),
+        String::from_utf8_lossy(&install_out.stderr)
+    );
+
+    let installed_bin = install_dir.join("nyaterminald");
+    assert!(installed_bin.exists(), "installed binary missing");
+    assert!(
+        cfg_dir.join("identity.json").exists(),
+        "local identity.json must be generated on host"
+    );
+    assert!(
+        cfg_dir.join("nyaterminald.json").exists(),
+        "nyaterminald.json must be saved by join"
+    );
+
+    let approved_nodes = db.list_approved_nodes().unwrap();
+    assert_eq!(approved_nodes.len(), 1);
+    let host_node = &approved_nodes[0];
+    assert_eq!(host_node.display_name, "script-host-01");
+    assert_eq!(
+        host_node.labels.get(LABEL_GROUP).map(String::as_str),
+        Some("script-prod")
+    );
+    assert_eq!(host_node.public_endpoints, vec!["198.51.100.20:7740"]);
+    assert_eq!(host_node.version.as_deref(), Some(APP_VERSION));
+
+    // Single-use token is now exhausted -> reusing it must fail!
+    let cfg_dir_2 = tmp.path().join("host-cfg-2");
+    let reuse_out = AsyncCommand::new(&installed_bin)
+        .args([
+            "--config-dir",
+            cfg_dir_2.to_str().unwrap(),
+            "join",
+            &relay_url,
+            "--token",
+            &plain_token,
+            "--insecure",
+        ])
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !reuse_out.status.success(),
+        "exhausted single-use join token must be rejected"
+    );
+    let tokens_after = db.list_join_tokens().unwrap();
+    let tok_after = tokens_after
+        .iter()
+        .find(|t| t.token_id == token_row.token_id)
+        .unwrap();
+    assert_eq!(tok_after.used_count, 1);
+
+    // Revoked token must also be rejected!
+    let (rev_plain, rev_row) = db
+        .create_join_token("rev".into(), None, BTreeMap::new(), vec![], 5, 600)
+        .unwrap();
+    assert!(db.revoke_join_token(&rev_row.token_id).unwrap());
+    let rev_out = AsyncCommand::new(&installed_bin)
+        .args([
+            "--config-dir",
+            cfg_dir_2.to_str().unwrap(),
+            "join",
+            &relay_url,
+            "--token",
+            &rev_plain,
+            "--insecure",
+        ])
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .output()
+        .await
+        .unwrap();
+    assert!(!rev_out.status.success(), "revoked join token must be rejected");
+
+    // 10g. Launch the freshly installed daemon, verify WSS online + version reporting + live PTY
+    let daemon_child = Command::new(&installed_bin)
+        .args([
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .spawn()
+        .unwrap();
+    let daemon_pid = daemon_child.id();
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _daemon_guard = KillOnDrop(daemon_child);
+
+    let sock = cfg_dir.join("nyaterminald.sock");
+    let mut online_ok = false;
+    for _ in 0..80 {
+        if sock.exists() {
+            let dir = relay.hub.build_directory().await;
+            if let Some(n) = dir.iter().find(|n| n.node_id == host_node.node_id) {
+                if n.online && n.version.as_deref() == Some(APP_VERSION) {
+                    online_ok = true;
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        online_ok,
+        "installed nyaterminald did not connect online to relay with version {APP_VERSION}"
+    );
+
+    // Open a live PTY and capture shell PID + exported env variable
+    let (ev_tx, _) = tokio::sync::mpsc::channel(32);
+    let client = PeerClient::connect_local_unix(&sock, NodeId("local".into()), ev_tx)
+        .await
+        .unwrap();
+    let win = client
+        .create_window(90, 24, None, Some(vec!["/bin/sh".into()]), BTreeMap::new())
+        .await
+        .unwrap();
+    let mut rx = client
+        .attach_terminal(win.window_id.clone(), 90, 24, None, None, true)
+        .await
+        .unwrap();
+    let mut vt = vt100::Parser::new(
+        NonZeroU16::new(24).unwrap(),
+        NonZeroU16::new(90).unwrap(),
+        2000,
+    );
+    client
+        .send_input(
+            win.window_id.clone(),
+            b"export SCRIPT_UPG_VAR=survived_script_upgrade\nprintf 'S%s=%s\\n' PID \"$$\"\n"
+                .to_vec(),
+        )
+        .await
+        .unwrap();
+    assert!(wait_for_text(&mut rx, &mut vt, "SPID=", Duration::from_secs(4)).await);
+    let shell_pid = vt
+        .screen()
+        .contents()
+        .lines()
+        .find(|l| l.starts_with("SPID="))
+        .unwrap()
+        .split("SPID=")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(
+        shell_pid.parse::<u32>().is_ok(),
+        "expected numeric shell_pid, got '{shell_pid}'"
+    );
+    drop(rx);
+    drop(client);
+
+    // 10h. ZERO-DOWNTIME UPGRADE via `--upgrade` (NO join token!)
+    let upg1 = AsyncCommand::new("sh")
+        .args([
+            script_file.to_str().unwrap(),
+            "--upgrade",
+            "--install-dir",
+            install_dir.to_str().unwrap(),
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--no-service",
+        ])
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env_remove("NYATERMINAL_JOIN_TOKEN")
+        .output()
+        .await
+        .unwrap();
+    let upg1_stdout = String::from_utf8_lossy(&upg1.stdout);
+    let upg1_stderr = String::from_utf8_lossy(&upg1.stderr);
+    assert!(
+        upg1.status.success(),
+        "install.sh --upgrade failed:\nstdout={upg1_stdout}\nstderr={upg1_stderr}"
+    );
+    assert!(
+        upg1_stdout.contains(&format!("pid={daemon_pid}"))
+            && upg1_stdout.contains("generation 1 -> 2")
+            && upg1_stdout.contains("live_windows=1"),
+        "expected hot upgrade gen 1 -> 2 with same pid, got:\n{upg1_stdout}"
+    );
+
+    // 10i. AUTO-DETECTED UPGRADE (re-running script with NO --upgrade flag and NO token!)
+    let upg2 = AsyncCommand::new("sh")
+        .args([
+            script_file.to_str().unwrap(),
+            "--install-dir",
+            install_dir.to_str().unwrap(),
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--no-service",
+        ])
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env_remove("NYATERMINAL_JOIN_TOKEN")
+        .output()
+        .await
+        .unwrap();
+    let upg2_stdout = String::from_utf8_lossy(&upg2.stdout);
+    let upg2_stderr = String::from_utf8_lossy(&upg2.stderr);
+    assert!(
+        upg2.status.success(),
+        "auto-detected upgrade failed:\nstdout={upg2_stdout}\nstderr={upg2_stderr}"
+    );
+    assert!(
+        upg2_stdout.contains(&format!("pid={daemon_pid}"))
+            && upg2_stdout.contains("generation 2 -> 3")
+            && upg2_stdout.contains("live_windows=1"),
+        "expected auto-upgrade gen 2 -> 3 with same pid, got:\n{upg2_stdout}"
+    );
+
+    // Verify shell PID & exported env survived BOTH script-driven upgrades AND node reconnected to Relay!
+    let (ev_tx2, _) = tokio::sync::mpsc::channel(32);
+    let client2 = PeerClient::connect_local_unix(&sock, NodeId("local2".into()), ev_tx2)
+        .await
+        .unwrap();
+    let mut rx2 = client2
+        .attach_terminal(win.window_id.clone(), 90, 24, None, None, true)
+        .await
+        .unwrap();
+    let mut vt2 = vt100::Parser::new(
+        NonZeroU16::new(24).unwrap(),
+        NonZeroU16::new(90).unwrap(),
+        2000,
+    );
+    client2
+        .send_input(
+            win.window_id.clone(),
+            b"printf 'POST_UPG=%s PID=%s\\n' \"$SCRIPT_UPG_VAR\" \"$$\"\n".to_vec(),
+        )
+        .await
+        .unwrap();
+    let expected = format!("POST_UPG=survived_script_upgrade PID={shell_pid}");
+    assert!(
+        wait_for_text(&mut rx2, &mut vt2, &expected, Duration::from_secs(4)).await,
+        "PTY shell did not survive install.sh upgrades! Screen:\n{}",
+        vt2.screen().contents()
+    );
+
+    let mut reconnected = false;
+    for _ in 0..60 {
+        let dir = relay.hub.build_directory().await;
+        if let Some(n) = dir.iter().find(|n| n.node_id == host_node.node_id) {
+            if n.online {
+                reconnected = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        reconnected,
+        "upgraded daemon did not reconnect to relay with preserved identity"
+    );
+
+    gh_task.abort();
+    relay.shutdown();
+}

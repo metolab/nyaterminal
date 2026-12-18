@@ -1,0 +1,22 @@
+[package]
+name = "nyaterminal-e2e"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nyaterminal-proto.workspace = true
+nyaterminal-crypto.workspace = true
+nyaterminal-transport.workspace = true
+nyaterminal-relay = { path = "../nyaterminal-relay" }
+nyaterminald = { path = "../nyaterminald" }
+nyaterminal-core.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+vt100.workspace = true
+sha2.workspace = true
+hex.workspace = true
+chrono.workspace = true

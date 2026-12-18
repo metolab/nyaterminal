@@ -1,0 +1,650 @@
+use crate::fleet::{load_or_create_client_identity, FleetEngine, FleetUpdate};
+use nyaterminal_proto::{
+    decode_wire, encode_wire, AgentStatus, ConflictPolicy, EnrollStatusKind, FileKind, LabelPatch,
+    LocalIpcRequest, LocalIpcResponse, NodeId, WindowId,
+};
+use nyaterminal_transport::{read_length_prefixed, write_length_prefixed};
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::runtime::Runtime;
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+#[uniffi(flat_error)]
+pub enum CoreError {
+    #[error("{0}")]
+    Message(String),
+}
+
+impl From<anyhow::Error> for CoreError {
+    fn from(value: anyhow::Error) -> Self {
+        Self::Message(value.to_string())
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CoreEnrollmentTicket {
+    pub enrollment_id: String,
+    pub verification_code: String,
+    pub approve_url: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CoreAgentInfo {
+    pub status: String, // "idle" | "working" | "waiting" | "done"
+    pub agent_name: Option<String>,
+    pub summary: Option<String>,
+    pub updated_at: i64,
+    pub unread: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CoreWindowInfo {
+    pub window_id: String,
+    pub node_id: String,
+    pub title: String,
+    pub cwd: Option<String>,
+    pub foreground_process: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+    pub active_controller: Option<String>,
+    pub agent: CoreAgentInfo,
+    pub exited: bool,
+    pub created_at: i64,
+    pub last_activity_at: i64,
+    pub labels: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CoreNodeInfo {
+    pub node_id: String,
+    pub display_name: String,
+    pub platform: String,
+    pub is_host: bool,
+    pub is_client: bool,
+    pub online: bool,
+    pub connected: bool,
+    pub active_carrier: Option<String>,
+    pub last_seen_unix: i64,
+    pub lan_endpoints: Vec<String>,
+    pub public_endpoints: Vec<String>,
+    pub labels: HashMap<String, String>,
+    pub windows: Vec<CoreWindowInfo>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CoreFleetSnapshot {
+    pub local_node_id: String,
+    pub relay_connected: bool,
+    pub relay_carrier: Option<String>,
+    pub nodes: Vec<CoreNodeInfo>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CoreAgentAlert {
+    pub node_id: String,
+    pub node_name: String,
+    pub window_id: String,
+    pub window_title: String,
+    pub status: String,
+    pub agent_name: Option<String>,
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CoreFileEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: String, // "file" | "directory" | "symlink" | "other"
+    pub size: u64,
+    pub modified_unix: i64,
+    pub mode: u32,
+    pub symlink_target: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CoreListDirResult {
+    pub requested_path: String,
+    pub resolved_path: String,
+    pub exists: bool,
+    pub entries: Vec<CoreFileEntry>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CoreReadFileResult {
+    pub path: String,
+    pub offset: u64,
+    pub total_size: u64,
+    pub data: Vec<u8>,
+    pub eof: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CoreUploadResult {
+    pub final_path: String,
+    pub bytes_written: u64,
+    pub skipped: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CoreLocalDaemonStatus {
+    pub node_id: String,
+    pub pid: u32,
+    pub generation: u64,
+    pub version: String,
+    pub window_count: u64,
+    pub lan_endpoints: Vec<String>,
+    pub relay_connected: bool,
+    pub relay_carrier: Option<String>,
+}
+
+#[uniffi::export(callback_interface)]
+pub trait FleetEventCallback: Send + Sync {
+    fn on_fleet_changed(&self);
+    fn on_agent_alert(&self, alert: CoreAgentAlert);
+    fn on_relay_status(&self, connected: bool, carrier: Option<String>, error: Option<String>);
+    fn on_node_reconnected(&self, node_id: String);
+}
+
+#[derive(uniffi::Object)]
+pub struct NyaTerminalClient {
+    rt: Arc<Runtime>,
+    engine: FleetEngine,
+}
+
+#[uniffi::export]
+impl NyaTerminalClient {
+    #[uniffi::constructor]
+    pub fn new(data_dir: String) -> Result<Arc<Self>, CoreError> {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(2)
+                .build()
+                .map_err(|e| CoreError::Message(e.to_string()))?,
+        );
+        let identity = load_or_create_client_identity(&PathBuf::from(data_dir))?;
+        let engine = rt.block_on(async { FleetEngine::new(identity) });
+        Ok(Arc::new(Self { rt, engine }))
+    }
+
+    pub fn node_id(&self) -> String {
+        self.engine.identity().node_id().0.clone()
+    }
+
+    pub fn fingerprint(&self) -> String {
+        self.engine.identity().fingerprint()
+    }
+
+    /// Subscribes to fleet updates on a dedicated non-Tokio OS thread so Swift callbacks can
+    /// safely call back into UniFFI (`rt.block_on`) without panicking or starving the Tokio pool.
+    pub fn subscribe_events(&self, callback: Box<dyn FleetEventCallback>) {
+        let mut rx = self.engine.subscribe_updates();
+        let (tx, std_rx) = std::sync::mpsc::channel::<FleetUpdate>();
+        let snapshot_pending = Arc::new(AtomicBool::new(false));
+        let snapshot_pending_worker = snapshot_pending.clone();
+
+        let _ = std::thread::Builder::new()
+            .name("nyaterminal-ffi-events".into())
+            .spawn(move || {
+                while let Ok(update) = std_rx.recv() {
+                    match update {
+                        FleetUpdate::SnapshotChanged => {
+                            snapshot_pending_worker.store(false, Ordering::Release);
+                            callback.on_fleet_changed();
+                        }
+                        FleetUpdate::AgentAlert(a) => callback.on_agent_alert(CoreAgentAlert {
+                            node_id: a.node_id.0,
+                            node_name: a.node_name,
+                            window_id: a.window_id.0,
+                            window_title: a.window_title,
+                            status: agent_status_str(a.status).into(),
+                            agent_name: a.agent_name,
+                            summary: a.summary,
+                        }),
+                        FleetUpdate::RelayStatus {
+                            connected,
+                            carrier,
+                            error,
+                        } => callback.on_relay_status(connected, carrier, error),
+                        FleetUpdate::NodeReconnected(nid) => callback.on_node_reconnected(nid.0),
+                    }
+                }
+            });
+
+        self.rt.spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(FleetUpdate::SnapshotChanged) => {
+                        if !snapshot_pending.swap(true, Ordering::AcqRel) {
+                            if tx.send(FleetUpdate::SnapshotChanged).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(other) => {
+                        if tx.send(other).is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if !snapshot_pending.swap(true, Ordering::AcqRel) {
+                            if tx.send(FleetUpdate::SnapshotChanged).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+    pub fn poke_connectivity(&self) {
+        self.rt.block_on(self.engine.poke_connectivity());
+    }
+
+    pub fn start_enrollment(
+        &self,
+        relay_url: String,
+        display_name: String,
+        insecure: bool,
+    ) -> Result<CoreEnrollmentTicket, CoreError> {
+        let resp = self.rt.block_on(self.engine.start_enrollment(
+            &relay_url,
+            &display_name,
+            false,
+            insecure,
+        ))?;
+        Ok(CoreEnrollmentTicket {
+            enrollment_id: resp.enrollment_id,
+            verification_code: resp.verification_code,
+            approve_url: resp.approve_url,
+            expires_at: resp.expires_at,
+        })
+    }
+
+    pub fn poll_enrollment(
+        &self,
+        relay_url: String,
+        enrollment_id: String,
+        insecure: bool,
+    ) -> Result<String, CoreError> {
+        let st = self
+            .rt
+            .block_on(self.engine.poll_enrollment(&relay_url, &enrollment_id, insecure))?;
+        let s = match st.status {
+            EnrollStatusKind::Pending => "pending",
+            EnrollStatusKind::Approved => "approved",
+            EnrollStatusKind::Rejected => "rejected",
+            EnrollStatusKind::Expired => "expired",
+        };
+        Ok(s.into())
+    }
+
+    pub fn connect_local(
+        &self,
+        socket_path: String,
+        display_name: String,
+    ) -> Result<String, CoreError> {
+        let id = self.rt.block_on(
+            self.engine
+                .connect_local_unix(&PathBuf::from(socket_path), &display_name),
+        )?;
+        Ok(id.0)
+    }
+
+    pub fn connect_relay(&self, relay_url: String, insecure: bool) {
+        self.rt
+            .block_on(self.engine.connect_relay_loop(relay_url, insecure));
+    }
+
+    pub fn snapshot(&self) -> CoreFleetSnapshot {
+        let snap = self.rt.block_on(self.engine.snapshot());
+        CoreFleetSnapshot {
+            local_node_id: snap.local_node_id.0,
+            relay_connected: snap.relay_connected,
+            relay_carrier: snap.relay_carrier,
+            nodes: snap
+                .nodes
+                .into_iter()
+                .map(|n| CoreNodeInfo {
+                    node_id: n.info.node_id.0,
+                    display_name: n.info.display_name,
+                    platform: format!("{:?}", n.info.platform).to_lowercase(),
+                    is_host: n.info.capabilities.host,
+                    is_client: n.info.capabilities.client,
+                    online: n.info.online,
+                    connected: n.connected,
+                    active_carrier: n.active_carrier,
+                    last_seen_unix: n.info.last_seen_unix,
+                    lan_endpoints: n.info.lan_endpoints,
+                    public_endpoints: n.info.public_endpoints,
+                    labels: n.info.labels.into_iter().collect(),
+                    windows: n.windows.into_iter().map(to_core_window).collect(),
+                })
+                .collect(),
+        }
+    }
+
+    pub fn create_window(
+        &self,
+        node_id: String,
+        cols: u16,
+        rows: u16,
+        cwd: Option<String>,
+        labels: HashMap<String, String>,
+    ) -> Result<CoreWindowInfo, CoreError> {
+        let btree: BTreeMap<String, String> = labels.into_iter().collect();
+        let w = self.rt.block_on(self.engine.create_window(
+            &NodeId(node_id),
+            cols,
+            rows,
+            cwd,
+            None,
+            btree,
+        ))?;
+        Ok(to_core_window(w))
+    }
+
+    pub fn close_window(&self, node_id: String, window_id: String) -> Result<(), CoreError> {
+        self.rt
+            .block_on(self.engine.close_window(&NodeId(node_id), &WindowId(window_id)))?;
+        Ok(())
+    }
+
+    pub fn patch_node_labels(
+        &self,
+        node_id: String,
+        set: HashMap<String, String>,
+        remove: Vec<String>,
+    ) -> Result<(), CoreError> {
+        let patch = LabelPatch {
+            set: set.into_iter().collect(),
+            remove,
+        };
+        self.rt
+            .block_on(self.engine.patch_node_labels(&NodeId(node_id), patch))?;
+        Ok(())
+    }
+
+    pub fn patch_window_labels(
+        &self,
+        node_id: String,
+        window_id: String,
+        set: HashMap<String, String>,
+        remove: Vec<String>,
+    ) -> Result<CoreWindowInfo, CoreError> {
+        let patch = LabelPatch {
+            set: set.into_iter().collect(),
+            remove,
+        };
+        let w = self.rt.block_on(self.engine.patch_window_labels(
+            &NodeId(node_id),
+            &WindowId(window_id),
+            patch,
+        ))?;
+        Ok(to_core_window(w))
+    }
+
+    pub fn acknowledge_agent(&self, node_id: String, window_id: String) -> Result<(), CoreError> {
+        self.rt.block_on(
+            self.engine
+                .acknowledge_agent(&NodeId(node_id), &WindowId(window_id)),
+        )?;
+        Ok(())
+    }
+
+    pub fn attach_terminal(
+        &self,
+        node_id: String,
+        window_id: String,
+        cols: u16,
+        rows: u16,
+        take_control: bool,
+    ) -> Result<u64, CoreError> {
+        let token = self.rt.block_on(self.engine.attach_terminal_fast_path(
+            &NodeId(node_id),
+            &WindowId(window_id),
+            cols,
+            rows,
+            take_control,
+        ))?;
+        Ok(token)
+    }
+
+    pub fn detach_terminal(&self, stream_token: u64) {
+        self.rt
+            .block_on(self.engine.detach_terminal_fast_path(stream_token));
+    }
+
+    pub fn resize_terminal(
+        &self,
+        stream_token: u64,
+        cols: u16,
+        rows: u16,
+        take_control: bool,
+    ) -> Result<(), CoreError> {
+        self.rt.block_on(
+            self.engine
+                .resize_terminal_fast_path(stream_token, cols, rows, take_control),
+        )?;
+        Ok(())
+    }
+
+    pub fn list_dir(&self, node_id: String, path: String) -> Result<CoreListDirResult, CoreError> {
+        let res = self.rt.block_on(self.engine.list_dir(&NodeId(node_id), path))?;
+        Ok(CoreListDirResult {
+            requested_path: res.requested_path,
+            resolved_path: res.resolved_path,
+            exists: res.exists,
+            entries: res
+                .entries
+                .into_iter()
+                .map(|e| CoreFileEntry {
+                    name: e.name,
+                    path: e.path,
+                    kind: match e.kind {
+                        FileKind::File => "file".into(),
+                        FileKind::Directory => "directory".into(),
+                        FileKind::Symlink => "symlink".into(),
+                        FileKind::Other => "other".into(),
+                    },
+                    size: e.size,
+                    modified_unix: e.modified_unix,
+                    mode: e.mode,
+                    symlink_target: e.symlink_target,
+                })
+                .collect(),
+        })
+    }
+
+    pub fn read_file_range(
+        &self,
+        node_id: String,
+        path: String,
+        offset: u64,
+        length: u32,
+    ) -> Result<CoreReadFileResult, CoreError> {
+        let res = self
+            .rt
+            .block_on(self.engine.read_file_range(&NodeId(node_id), path, offset, length))?;
+        Ok(CoreReadFileResult {
+            path: res.path,
+            offset: res.offset,
+            total_size: res.total_size,
+            data: res.data,
+            eof: res.eof,
+        })
+    }
+
+    pub fn upload_file(
+        &self,
+        node_id: String,
+        local_path: String,
+        remote_path: String,
+        policy: String,
+    ) -> Result<CoreUploadResult, CoreError> {
+        let pol = match policy.to_lowercase().as_str() {
+            "overwrite" => ConflictPolicy::Overwrite,
+            "skip" => ConflictPolicy::Skip,
+            "fail" => ConflictPolicy::Fail,
+            _ => ConflictPolicy::Rename,
+        };
+        let res = self.rt.block_on(self.engine.upload_file(
+            &NodeId(node_id),
+            &PathBuf::from(local_path),
+            remote_path,
+            pol,
+        ))?;
+        Ok(CoreUploadResult {
+            final_path: res.final_path,
+            bytes_written: res.bytes_written,
+            skipped: res.skipped,
+        })
+    }
+
+    pub fn upload_bytes(
+        &self,
+        node_id: String,
+        data: Vec<u8>,
+        remote_path: String,
+        policy: String,
+    ) -> Result<CoreUploadResult, CoreError> {
+        let pol = match policy.to_lowercase().as_str() {
+            "overwrite" => ConflictPolicy::Overwrite,
+            "skip" => ConflictPolicy::Skip,
+            "fail" => ConflictPolicy::Fail,
+            _ => ConflictPolicy::Rename,
+        };
+        let res = self.rt.block_on(self.engine.upload_bytes(
+            &NodeId(node_id),
+            &data,
+            remote_path,
+            pol,
+        ))?;
+        Ok(CoreUploadResult {
+            final_path: res.final_path,
+            bytes_written: res.bytes_written,
+            skipped: res.skipped,
+        })
+    }
+
+    pub fn reload_node(&self, node_id: String) -> Result<(), CoreError> {
+        self.rt
+            .block_on(self.engine.reload_node(&NodeId(node_id)))?;
+        Ok(())
+    }
+
+    pub fn local_daemon_status(
+        &self,
+        socket_path: String,
+    ) -> Result<CoreLocalDaemonStatus, CoreError> {
+        let resp = self
+            .rt
+            .block_on(send_local_ipc(&socket_path, &LocalIpcRequest::Status))?;
+        match resp {
+            LocalIpcResponse::Status {
+                node_id,
+                pid,
+                generation,
+                version,
+                window_count,
+                lan_endpoints,
+                relay_connected,
+                relay_carrier,
+            } => Ok(CoreLocalDaemonStatus {
+                node_id: node_id.0,
+                pid,
+                generation,
+                version,
+                window_count: window_count as u64,
+                lan_endpoints,
+                relay_connected,
+                relay_carrier,
+            }),
+            LocalIpcResponse::Error(e) => Err(CoreError::Message(e)),
+            _ => Err(CoreError::Message("unexpected daemon status reply".into())),
+        }
+    }
+
+    pub fn upgrade_local_daemon(
+        &self,
+        socket_path: String,
+        binary_path: Option<String>,
+    ) -> Result<(), CoreError> {
+        let resp = self.rt.block_on(send_local_ipc(
+            &socket_path,
+            &LocalIpcRequest::Upgrade { binary_path },
+        ))?;
+        match resp {
+            LocalIpcResponse::Ok => Ok(()),
+            LocalIpcResponse::Error(e) => Err(CoreError::Message(e)),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn download_file(
+        &self,
+        node_id: String,
+        remote_path: String,
+        local_path: String,
+    ) -> Result<u64, CoreError> {
+        let n = self.rt.block_on(self.engine.download_file(
+            &NodeId(node_id),
+            remote_path,
+            &PathBuf::from(local_path),
+        ))?;
+        Ok(n)
+    }
+}
+
+fn agent_status_str(s: AgentStatus) -> &'static str {
+    match s {
+        AgentStatus::Idle => "idle",
+        AgentStatus::Working => "working",
+        AgentStatus::Waiting => "waiting",
+        AgentStatus::Done => "done",
+    }
+}
+
+async fn send_local_ipc(socket_path: &str, req: &LocalIpcRequest) -> anyhow::Result<LocalIpcResponse> {
+    use tokio::io::AsyncWriteExt;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut stream = tokio::net::UnixStream::connect(socket_path).await?;
+        stream.write_all(&[0x01u8]).await?;
+        let bytes = encode_wire(req)?;
+        write_length_prefixed(&mut stream, &bytes).await?;
+        let resp = read_length_prefixed(&mut stream).await?;
+        Ok(decode_wire(&resp)?)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("local daemon IPC timed out"))?
+}
+
+fn to_core_window(w: nyaterminal_proto::WindowInfo) -> CoreWindowInfo {
+    CoreWindowInfo {
+        window_id: w.window_id.0,
+        node_id: w.node_id.0,
+        title: w.title,
+        cwd: w.cwd,
+        foreground_process: w.foreground_process,
+        cols: w.size.cols,
+        rows: w.size.rows,
+        active_controller: w.active_controller.map(|n| n.0),
+        agent: CoreAgentInfo {
+            status: agent_status_str(w.agent.status).into(),
+            agent_name: w.agent.agent_name,
+            summary: w.agent.summary,
+            updated_at: w.agent.updated_at,
+            unread: w.agent.unread,
+        },
+        exited: w.exited,
+        created_at: w.created_at,
+        last_activity_at: w.last_activity_at,
+        labels: w.labels.into_iter().collect(),
+    }
+}

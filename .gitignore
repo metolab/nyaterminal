@@ -1,12 +1,31 @@
-.build/
-.swiftpm/
-DerivedData/
-build/
-*.xcodeproj
-Vendor/build/
-Vendor/artifacts/
+# Rust
+/target
+**/*.rs.bk
+
+# Node / React
+web/node_modules
+web/dist
+web/tsconfig.tsbuildinfo
+
+# Apple / Xcode / Swift
+apple/.build
+apple/.build-*
+apple/.swiftpm
+apple/Packages/**/.swiftpm
+apple/build
+apple/DerivedData
+apple/NyaTerminal.xcodeproj
+apple/Packages/NyaTerminalKit/Frameworks/NyaTerminalCoreFFI.xcframework
+*.xcuserstate
+*.xcscmblueprint
+
+# OS / Editor / Local tools
 .DS_Store
-.claude/scheduled_tasks.lock
-.claude/settings.local.json
-# Screenshots from scripts/ui-test-*.sh --screenshots: generated, never committed.
-docs/screenshots/
+.claude/
+.idea
+.vscode
+*.swp
+*.log
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

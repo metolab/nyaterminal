@@ -1,0 +1,17 @@
+[package]
+name = "nyaterminal-crypto"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nyaterminal-proto.workspace = true
+ed25519-dalek.workspace = true
+x25519-dalek.workspace = true
+blake3.workspace = true
+snow.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+subtle.workspace = true
