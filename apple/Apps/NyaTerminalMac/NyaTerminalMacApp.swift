@@ -28,6 +28,11 @@ final class MenuState: ObservableObject {
 final class MacAppDelegate: NSObject, NSApplicationDelegate {
     var onReopenMainWindow: (() -> Void)?
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Ensure AppKit never hijacks ⌘T for native window tabbing.
+        NSWindow.allowsAutomaticWindowTabbing = false
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
             onReopenMainWindow?()
@@ -85,12 +90,18 @@ struct NyaTerminalMacApp: App {
                 .keyboardShortcut(",", modifiers: .command)
             }
 
-            // File menu: New Window (⌘N) & smart Close (⌘W) — NO Tabs
+            // File menu: New Window (⌘N), New Window in Current Directory (⌘T) & smart Close (⌘W)
             CommandGroup(replacing: .newItem) {
                 Button("New Window") {
                     createWindowOnActiveNode()
                 }
                 .keyboardShortcut("n", modifiers: .command)
+                .disabled(!menuState.hasConnectedNode)
+
+                Button("New Window in Current Directory") {
+                    createWindowInCurrentDirectory()
+                }
+                .keyboardShortcut("t", modifiers: .command)
                 .disabled(!menuState.hasConnectedNode)
             }
 
@@ -269,6 +280,12 @@ struct NyaTerminalMacApp: App {
         ensureMainWindowVisible()
         guard let target = store.selectedNode() ?? store.orderedNodes().first(where: { $0.connected }) else { return }
         Task { _ = try? await store.createWindow(on: target.nodeId) }
+    }
+
+    private func createWindowInCurrentDirectory() {
+        ensureMainWindowVisible()
+        guard let target = store.currentDirectoryWindowTarget() else { return }
+        Task { _ = try? await store.createWindow(on: target.nodeId, cwd: target.cwd) }
     }
 
     private func smartClose() {

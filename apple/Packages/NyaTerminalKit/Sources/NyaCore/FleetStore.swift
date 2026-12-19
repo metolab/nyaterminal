@@ -917,6 +917,23 @@ public final class FleetStore {
             .windows.first(where: { $0.windowId == sel.windowId })
     }
 
+    /// Resolves `(nodeId, cwd)` for creating a new window in the currently active window's directory (`⌘T`).
+    public func currentDirectoryWindowTarget() -> (nodeId: String, cwd: String?)? {
+        if let win = selectedWindow(),
+           let node = nodes.first(where: { $0.nodeId == win.nodeId }),
+           node.connected {
+            let cwd = normalizedDirectoryKey(for: win)
+            return (node.nodeId, cwd)
+        }
+        if let fallback = selectedNode(), fallback.connected {
+            return (fallback.nodeId, nil)
+        }
+        if let firstConnected = orderedNodes().first(where: { $0.connected }) {
+            return (firstConnected.nodeId, nil)
+        }
+        return nil
+    }
+
     // MARK: - Relay & Passkey Enrollment
 
     public func connectRelay() {
