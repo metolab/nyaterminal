@@ -167,6 +167,94 @@ pub struct UpgradeHandoffState {
     pub windows: Vec<HandoffWindow>,
 }
 
+/// Exact v0.2.1 AgentInfo postcard layout (5 fields, prior to `blocked_kind` & `progress`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LegacyAgentInfoV021 {
+    status: AgentStatus,
+    agent_name: Option<String>,
+    summary: Option<String>,
+    updated_at: i64,
+    unread: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LegacyHandoffWindowV021 {
+    window_id: WindowId,
+    pty_fd: RawFd,
+    child_pid: Option<u32>,
+    cols: u16,
+    rows: u16,
+    epoch: u64,
+    seq: u64,
+    resize_gen: u64,
+    title: String,
+    cwd: Option<String>,
+    foreground_process: Option<String>,
+    active_controller: Option<NodeId>,
+    agent: LegacyAgentInfoV021,
+    created_at: i64,
+    last_activity_at: i64,
+    labels: BTreeMap<String, String>,
+    snapshot_vt: Vec<u8>,
+    ring_start_seq: u64,
+    ring_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LegacyUpgradeHandoffStateV021 {
+    generation: u64,
+    listen_addr: String,
+    socket_path: String,
+    relay_url: Option<String>,
+    insecure_skip_tls_verify: bool,
+    windows: Vec<LegacyHandoffWindowV021>,
+}
+
+impl From<LegacyUpgradeHandoffStateV021> for UpgradeHandoffState {
+    fn from(legacy: LegacyUpgradeHandoffStateV021) -> Self {
+        Self {
+            generation: legacy.generation,
+            listen_addr: legacy.listen_addr,
+            socket_path: legacy.socket_path,
+            relay_url: legacy.relay_url,
+            insecure_skip_tls_verify: legacy.insecure_skip_tls_verify,
+            windows: legacy
+                .windows
+                .into_iter()
+                .map(|w| HandoffWindow {
+                    window_id: w.window_id,
+                    pty_fd: w.pty_fd,
+                    child_pid: w.child_pid,
+                    cols: w.cols,
+                    rows: w.rows,
+                    epoch: w.epoch,
+                    seq: w.seq,
+                    resize_gen: w.resize_gen,
+                    title: w.title,
+                    cwd: w.cwd,
+                    foreground_process: w.foreground_process,
+                    active_controller: w.active_controller,
+                    agent: AgentInfo {
+                        status: w.agent.status,
+                        agent_name: w.agent.agent_name,
+                        summary: w.agent.summary,
+                        updated_at: w.agent.updated_at,
+                        unread: w.agent.unread,
+                        blocked_kind: None,
+                        progress: None,
+                    },
+                    created_at: w.created_at,
+                    last_activity_at: w.last_activity_at,
+                    labels: w.labels,
+                    snapshot_vt: w.snapshot_vt,
+                    ring_start_seq: w.ring_start_seq,
+                    ring_bytes: w.ring_bytes,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Exact v0.2.2 postcard layout for seamless live upgrade from existing v0.2.2 daemons.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LegacyHandoffWindowV0 {
@@ -264,10 +352,13 @@ impl UpgradeHandoffState {
             return Ok(state);
         }
 
-        // Backward-compatibility fallback for live v0.2.2 -> newer daemon hot upgrades.
-        let legacy: LegacyUpgradeHandoffStateV0 = postcard::from_bytes(bytes)
-            .map_err(|e| anyhow!("legacy postcard decode handoff state failed: {e}"))?;
-        Ok(legacy.into())
+        // Backward-compatibility fallbacks for live v0.2.2 and v0.2.1 -> newer daemon hot upgrades.
+        if let Ok(legacy_v022) = postcard::from_bytes::<LegacyUpgradeHandoffStateV0>(bytes) {
+            return Ok(legacy_v022.into());
+        }
+        let legacy_v021: LegacyUpgradeHandoffStateV021 = postcard::from_bytes(bytes)
+            .map_err(|e| anyhow!("legacy postcard decode handoff state (v0.2.2/v0.2.1) failed: {e}"))?;
+        Ok(legacy_v021.into())
     }
 
     /// Atomically writes the handoff state to `path` with mode `0600` (`write temp -> sync -> rename`).
@@ -1195,6 +1286,53 @@ mod tests {
         assert_eq!(decoded.windows.len(), 1);
         assert_eq!(decoded.windows[0].window_id.0, "01LEGACY");
         assert_eq!(decoded.windows[0].snapshot_vt, b"legacy screen");
+    }
+
+    #[test]
+    fn legacy_v021_postcard_handoff_is_still_decoded() {
+        let legacy = LegacyUpgradeHandoffStateV021 {
+            generation: 6,
+            listen_addr: "0.0.0.0:7740".into(),
+            socket_path: "/Users/lyn/.nyaterminal/nyaterminald.sock".into(),
+            relay_url: None,
+            insecure_skip_tls_verify: false,
+            windows: vec![LegacyHandoffWindowV021 {
+                window_id: WindowId("01LEGACY021".into()),
+                pty_fd: 14,
+                child_pid: Some(55562),
+                cols: 120,
+                rows: 36,
+                epoch: 1,
+                seq: 128,
+                resize_gen: 2,
+                title: "zsh".into(),
+                cwd: Some("/Users/lyn".into()),
+                foreground_process: Some("zsh".into()),
+                active_controller: None,
+                agent: LegacyAgentInfoV021 {
+                    status: AgentStatus::Idle,
+                    agent_name: None,
+                    summary: None,
+                    updated_at: 1700000000,
+                    unread: false,
+                },
+                created_at: 100,
+                last_activity_at: 200,
+                labels: BTreeMap::new(),
+                snapshot_vt: b"v021 screen".to_vec(),
+                ring_start_seq: 0,
+                ring_bytes: b"v021 ring".to_vec(),
+            }],
+        };
+        let raw = postcard::to_allocvec(&legacy).unwrap();
+        let decoded = UpgradeHandoffState::decode_compat(&raw).unwrap();
+        assert_eq!(decoded.generation, 6);
+        assert_eq!(decoded.windows.len(), 1);
+        assert_eq!(decoded.windows[0].window_id.0, "01LEGACY021");
+        assert_eq!(decoded.windows[0].pty_fd, 14);
+        assert_eq!(decoded.windows[0].snapshot_vt, b"v021 screen");
+        assert_eq!(decoded.windows[0].agent.blocked_kind, None);
+        assert_eq!(decoded.windows[0].agent.progress, None);
     }
 
     #[test]

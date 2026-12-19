@@ -74,6 +74,7 @@ pub struct FleetNodeState {
     pub connected: bool,
     pub active_carrier: Option<String>,
     pub windows: Vec<WindowInfo>,
+    pub upgrade: Option<DaemonUpgradeProgress>,
 }
 
 struct ActiveStream {
@@ -937,6 +938,7 @@ impl FleetEngine {
         let nodes_map = self.nodes.read().await;
         let peers_map = self.peers.read().await;
         let wins_map = self.windows.read().await;
+        let upg_map = self.upgrade_states.read().await;
 
         let mut nodes: Vec<FleetNodeState> = nodes_map
             .values()
@@ -947,6 +949,7 @@ impl FleetEngine {
                     connected: peer.is_some(),
                     active_carrier: peer.map(|p| p.carrier().as_str().to_string()),
                     windows: wins_map.get(&info.node_id).cloned().unwrap_or_default(),
+                    upgrade: upg_map.get(&info.node_id).cloned(),
                 }
             })
             .collect();

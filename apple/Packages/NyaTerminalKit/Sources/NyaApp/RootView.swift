@@ -497,6 +497,8 @@ public struct NyaRootView: View {
                                 node: node,
                                 isExpanded: expanded,
                                 rolledUpAgent: expanded ? nil : highestPriorityAgent(in: wins),
+                                isOutdated: store.isNodeOutdated(node),
+                                isUpgrading: store.isNodeUpgrading(node),
                                 tooltip: machineTooltip(node),
                                 hoverState: hoverState,
                                 onToggleExpand: { store.toggleExpanded(node.nodeId) },
@@ -512,7 +514,22 @@ public struct NyaRootView: View {
                                     }
                                 },
                                 onReload: { store.reloadNode(node.nodeId) },
-                                onEditLabels: { labelEditorTarget = .node(node) }
+                                onEditLabels: { labelEditorTarget = .node(node) },
+                                onUpgradeLocal: {
+                                    Task { try? await store.upgradeLocalDaemon() }
+                                },
+                                onUpgradePull: { force in
+                                    Task { await store.upgradeRemoteNodePull(node.nodeId, force: force) }
+                                },
+                                onUpgradePush: { force in
+                                    Task { await store.upgradeRemoteNodePush(node.nodeId, force: force) }
+                                },
+                                onUpgradePushFile: {
+                                    pickAndPushBinaryFromSidebar(to: node.nodeId)
+                                },
+                                onCancelUpgrade: {
+                                    Task { await store.cancelRemoteNodeUpgrade(node.nodeId) }
+                                }
                             )
                         }
                     }
@@ -526,6 +543,45 @@ public struct NyaRootView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
                 hoverState.clear()
+            }
+
+            if let (upgNodeId, upgMsg) = activeSidebarUpgradeStatus {
+                let upgNodeName = store.nodes.first(where: { $0.nodeId == upgNodeId })?.displayName ?? upgNodeId
+                let stillBusy = store.nodes.first(where: { $0.nodeId == upgNodeId }).map { store.isNodeUpgrading($0) } ?? false
+                Rectangle().fill(NyaTheme.hairline).frame(height: 1)
+                HStack(spacing: 6) {
+                    if stillBusy {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: upgMsg.hasPrefix("Failed") ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(upgMsg.hasPrefix("Failed") ? Color.red : Color.green)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(upgNodeName)
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                        Text(upgMsg)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 4)
+                    if !stillBusy {
+                        Button {
+                            store.clearNodeUpgradeMessage(upgNodeId)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
             }
 
             if !store.relayURL.isEmpty, !store.relayConnected {
@@ -548,6 +604,28 @@ public struct NyaRootView: View {
                 .buttonStyle(.plain)
                 .focusEffectDisabled()
                 .help(store.relayError ?? "Click to check Relay settings")
+            }
+        }
+    }
+
+    private var activeSidebarUpgradeStatus: (String, String)? {
+        for node in store.orderedNodes() {
+            if let msg = store.nodeUpgradeMessages[node.nodeId], !msg.isEmpty {
+                return (node.nodeId, msg)
+            }
+        }
+        return nil
+    }
+
+    private func pickAndPushBinaryFromSidebar(to nodeId: String) {
+        let panel = NSOpenPanel()
+        panel.title = "Select nyaterminald binary or .tar.gz release archive"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            Task {
+                await store.upgradeRemoteNodePushFile(nodeId, fileURL: url, force: true)
             }
         }
     }
@@ -699,6 +777,10 @@ public struct NyaRootView: View {
         }
 
         if q.isEmpty || node.displayName.lowercased().contains(q) || !wins.isEmpty {
+            let isRemoteHost = node.isHost && !isLocal
+            let upgrading = store.isNodeUpgrading(node)
+            let outdated = store.isNodeOutdated(node)
+
             HStack(spacing: 8) {
                 if isLocal {
                     Image(systemName: "laptopcomputer")
@@ -706,7 +788,19 @@ public struct NyaRootView: View {
                         .foregroundStyle(.secondary)
                 }
                 Text(node.displayName).font(.subheadline.weight(.semibold))
+                if let ver = node.version, !ver.isEmpty, isRemoteHost {
+                    Text("v\(FleetStore.normalizeVersion(ver))")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(outdated ? .orange : .secondary)
+                }
                 Spacer()
+                if upgrading {
+                    ProgressView().controlSize(.mini)
+                } else if outdated {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 Circle()
                     .fill(node.connected ? Color.green : (node.online ? Color.orange : Color.gray.opacity(0.4)))
                     .frame(width: 7, height: 7)
@@ -717,6 +811,36 @@ public struct NyaRootView: View {
                         Image(systemName: "plus")
                     }
                     .buttonStyle(.borderless)
+                }
+            }
+            .contextMenu {
+                if node.connected {
+                    Button("New Window") {
+                        Task { _ = try? await store.createWindow(on: node.nodeId) }
+                    }
+                }
+                if isRemoteHost && node.connected {
+                    if upgrading {
+                        Button("Cancel Upgrade", role: .destructive) {
+                            Task { await store.cancelRemoteNodeUpgrade(node.nodeId) }
+                        }
+                    } else {
+                        Menu("Upgrade Daemon") {
+                            Button("Pull from GitHub Releases") {
+                                Task { await store.upgradeRemoteNodePull(node.nodeId) }
+                            }
+                            Button("Push from This Device (E2EE)") {
+                                Task { await store.upgradeRemoteNodePush(node.nodeId) }
+                            }
+                            Divider()
+                            Button("Force Reinstall (Pull)") {
+                                Task { await store.upgradeRemoteNodePull(node.nodeId, force: true) }
+                            }
+                        }
+                    }
+                }
+                Button("Reload") {
+                    store.reloadNode(node.nodeId)
                 }
             }
 
@@ -841,12 +965,26 @@ public struct NyaRootView: View {
 
     private func machineTooltip(_ node: CoreNodeInfo) -> String {
         if node.nodeId == "local" {
+            if let st = store.localDaemonStatus {
+                return "\(node.displayName) · Local Mac (v\(st.version) · gen \(st.generation))"
+            }
             return "\(node.displayName) · Local Mac"
         }
-        if let carrier = node.activeCarrier {
-            return "\(node.displayName) · Connected (\(humanCarrier(carrier)))"
+        var parts: [String] = [node.displayName]
+        if let ver = node.version, !ver.isEmpty {
+            let norm = FleetStore.normalizeVersion(ver)
+            if store.isNodeOutdated(node), let rec = store.recommendedDaemonVersion {
+                parts.append("v\(norm) → v\(rec) available")
+            } else {
+                parts.append("v\(norm)")
+            }
         }
-        return node.online ? "\(node.displayName) · Connecting…" : "\(node.displayName) · Offline"
+        if let carrier = node.activeCarrier {
+            parts.append("Connected (\(humanCarrier(carrier)))")
+        } else {
+            parts.append(node.online ? "Connecting…" : "Offline")
+        }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -857,6 +995,8 @@ private struct MacMachineRowView: View {
     let node: CoreNodeInfo
     let isExpanded: Bool
     let rolledUpAgent: Color?
+    let isOutdated: Bool
+    let isUpgrading: Bool
     let tooltip: String
     let hoverState: SidebarHoverState
     let onToggleExpand: () -> Void
@@ -864,11 +1004,17 @@ private struct MacMachineRowView: View {
     let onShowFiles: () -> Void
     let onReload: () -> Void
     let onEditLabels: () -> Void
+    let onUpgradeLocal: () -> Void
+    let onUpgradePull: (Bool) -> Void
+    let onUpgradePush: (Bool) -> Void
+    let onUpgradePushFile: () -> Void
+    let onCancelUpgrade: () -> Void
 
     private var rowKey: String { "node:\(node.nodeId)" }
 
     var body: some View {
         let isLocal = node.nodeId == "local"
+        let isRemoteHost = node.isHost && !isLocal
         let isHovered = hoverState.hoveredId == rowKey
 
         HStack(spacing: 6) {
@@ -885,7 +1031,14 @@ private struct MacMachineRowView: View {
 
             Spacer(minLength: 4)
 
-            if let agentColor = rolledUpAgent {
+            if isUpgrading {
+                ProgressView()
+                    .controlSize(.mini)
+            } else if isOutdated {
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+            } else if let agentColor = rolledUpAgent {
                 Circle()
                     .fill(agentColor)
                     .frame(width: 6, height: 6)
@@ -927,6 +1080,24 @@ private struct MacMachineRowView: View {
                 Button("Show Files", action: onShowFiles)
             }
             Button("Reload", action: onReload)
+            if isLocal && node.connected {
+                Divider()
+                Button("Hot Upgrade Local Daemon", action: onUpgradeLocal)
+            } else if isRemoteHost && node.connected {
+                Divider()
+                if isUpgrading {
+                    Button("Cancel Daemon Upgrade", role: .destructive, action: onCancelUpgrade)
+                } else {
+                    Menu("Upgrade Daemon") {
+                        Button("Pull from GitHub Releases") { onUpgradePull(false) }
+                        Button("Push from This Mac (E2EE)") { onUpgradePush(false) }
+                        Button("Push Local Binary / Archive…", action: onUpgradePushFile)
+                        Divider()
+                        Button("Force Reinstall (Pull)") { onUpgradePull(true) }
+                        Button("Force Push Release (E2EE)") { onUpgradePush(true) }
+                    }
+                }
+            }
             Divider()
             Button("Edit Labels…", action: onEditLabels)
         }

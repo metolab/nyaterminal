@@ -175,6 +175,11 @@ public final class FleetStore {
     public private(set) var enrollmentStatus: String?
     public private(set) var localSocketPath: String?
     public private(set) var localDaemonStatus: CoreLocalDaemonStatus?
+    public private(set) var appVersion: String = ""
+    public private(set) var relayVersionInfo: CoreRelayVersionInfo?
+    public private(set) var latestReleaseTag: String?
+    public private(set) var nodeUpgradeBusy: Set<String> = []
+    public private(set) var nodeUpgradeMessages: [String: String] = [:]
 
     public var relayURL: String {
         didSet {
@@ -187,6 +192,13 @@ public final class FleetStore {
         didSet {
             if !ephemeralEnvConfig {
                 UserDefaults.standard.set(allowInsecureTLS, forKey: Self.insecureKey)
+            }
+        }
+    }
+    public var upgradeMirrorURL: String {
+        didSet {
+            if !ephemeralEnvConfig {
+                UserDefaults.standard.set(upgradeMirrorURL, forKey: Self.upgradeMirrorKey)
             }
         }
     }
@@ -205,6 +217,7 @@ public final class FleetStore {
 
     private static let relayURLKey = "nyaterminal.v2.relay_url"
     private static let insecureKey = "nyaterminal.v2.insecure_tls"
+    private static let upgradeMirrorKey = "nyaterminal.v2.upgrade_mirror"
 
     /// Cached non-blocking computer display name (avoids `Host.current().localizedName` DNS stall).
     public nonisolated static let localMachineDisplayName: String = {
@@ -256,6 +269,7 @@ public final class FleetStore {
         } else {
             self.allowInsecureTLS = UserDefaults.standard.bool(forKey: Self.insecureKey)
         }
+        self.upgradeMirrorURL = UserDefaults.standard.string(forKey: Self.upgradeMirrorKey) ?? ""
 
         let dataDir: URL
         if let dirStr = env["NYATERMINAL_DATA_DIR"], !dirStr.isEmpty {
@@ -273,6 +287,7 @@ public final class FleetStore {
             self.client = core
             self.localNodeId = core.nodeId()
             self.fingerprint = core.fingerprint()
+            self.appVersion = core.appVersion()
         } catch {
             createdClient = nil
             self.client = nil
@@ -300,9 +315,13 @@ public final class FleetStore {
             } onRelay: { [weak self] connected, carrier, err in
                 Task { @MainActor in
                     guard let self else { return }
+                    let becameConnected = !self.relayConnected && connected
                     if self.relayConnected != connected { self.relayConnected = connected }
                     if self.relayCarrier != carrier { self.relayCarrier = carrier }
                     if self.relayError != err { self.relayError = err }
+                    if becameConnected {
+                        self.refreshRelayVersionInfo()
+                    }
                     self.refreshSnapshot()
                 }
             } onReconnected: { [weak self] nodeId in
@@ -865,6 +884,9 @@ public final class FleetStore {
             defer { self?.localDaemonTask = nil }
             guard let self else { return }
 
+            let bundledBin = Self.findLocalDaemonBinary()
+            let bundledVer = self.appVersion
+
             let connectedExisting = await self.runFFI {
                 FileManager.default.fileExists(atPath: sockPath)
                     && (try? box.value.connectLocal(socketPath: sockPath, displayName: displayName)) != nil
@@ -879,7 +901,49 @@ public final class FleetStore {
                 return
             }
 
-            if let daemonBin = Self.findLocalDaemonBinary() {
+            // If an existing local daemon is alive on the Unix socket (e.g. an older v0.2.1
+            // daemon whose client wire format differs from this v0.2.2+ App), automatically
+            // trigger a zero-downtime `execve` hot upgrade to the bundled `nyaterminald` binary
+            // so all live local terminal windows are preserved instead of disappearing!
+            if FileManager.default.fileExists(atPath: sockPath), let daemonBin = bundledBin {
+                let liveStatusBox: UncheckedSendableBox<CoreLocalDaemonStatus?> = await self.runFFI {
+                    UncheckedSendableBox(value: try? box.value.localDaemonStatus(socketPath: sockPath))
+                }
+                if let liveStatus = liveStatusBox.value {
+                    self.localSocketPath = sockPath
+                    self.localDaemonStatus = liveStatus
+                    let needsHotUpgrade = !bundledVer.isEmpty
+                        && Self.normalizeVersion(liveStatus.version) != Self.normalizeVersion(bundledVer)
+                    if needsHotUpgrade || !connectedExisting {
+                        let triggered: Bool = await self.runFFI {
+                            (try? box.value.upgradeLocalDaemon(
+                                socketPath: sockPath,
+                                binaryPath: daemonBin.path
+                            )) != nil
+                        }
+                        if triggered {
+                            for _ in 0..<30 {
+                                try? await Task.sleep(nanoseconds: 120_000_000)
+                                let ok = await self.runFFI {
+                                    (try? box.value.connectLocal(
+                                        socketPath: sockPath,
+                                        displayName: displayName
+                                    )) != nil
+                                }
+                                if ok {
+                                    self.localSocketPath = sockPath
+                                    await self.refreshSnapshotNow()
+                                    self.refreshLocalDaemonStatus()
+                                    self.onNodeReconnected?("local")
+                                    return
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let daemonBin = bundledBin {
                 if self.managedDaemonProcess?.isRunning != true {
                     let proc = Process()
                     proc.executableURL = daemonBin
@@ -980,6 +1044,278 @@ public final class FleetStore {
         return nil
     }
     #endif
+
+    // MARK: - Remote Daemon Upgrade (Mode 3 Pull & Mode 2 Client E2EE Push)
+
+    public nonisolated static func normalizeVersion(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+    }
+
+    public nonisolated static func compareSemVer(_ a: String, _ b: String) -> ComparisonResult? {
+        func parse(_ raw: String) -> (Int, Int, Int, String?)? {
+            let norm = normalizeVersion(raw)
+            guard !norm.isEmpty else { return nil }
+            let coreAndPre = norm.split(separator: "+", maxSplits: 1).first.map(String.init) ?? norm
+            let preParts = coreAndPre.split(separator: "-", maxSplits: 1)
+            let nums = preParts[0].split(separator: ".").compactMap { Int($0) }
+            guard nums.count == 3 else { return nil }
+            let pre = preParts.count > 1 ? String(preParts[1]) : nil
+            return (nums[0], nums[1], nums[2], pre)
+        }
+        guard let va = parse(a), let vb = parse(b) else { return nil }
+        if va.0 != vb.0 { return va.0 < vb.0 ? .orderedAscending : .orderedDescending }
+        if va.1 != vb.1 { return va.1 < vb.1 ? .orderedAscending : .orderedDescending }
+        if va.2 != vb.2 { return va.2 < vb.2 ? .orderedAscending : .orderedDescending }
+        switch (va.3, vb.3) {
+        case (nil, nil): return .orderedSame
+        case (nil, .some): return .orderedDescending
+        case (.some, nil): return .orderedAscending
+        case let (.some(pa), .some(pb)):
+            if pa == pb { return .orderedSame }
+            return pa < pb ? .orderedAscending : .orderedDescending
+        }
+    }
+
+    public var recommendedDaemonVersion: String? {
+        if let rec = relayVersionInfo?.recommendedDaemonVersion {
+            let norm = Self.normalizeVersion(rec)
+            if !norm.isEmpty && norm.lowercased() != "latest" {
+                return norm
+            }
+        }
+        if let latest = latestReleaseTag {
+            let norm = Self.normalizeVersion(latest)
+            if !norm.isEmpty { return norm }
+        }
+        let normApp = Self.normalizeVersion(appVersion)
+        return normApp.isEmpty ? nil : normApp
+    }
+
+    public func isNodeOutdated(_ node: CoreNodeInfo) -> Bool {
+        guard node.isHost, node.nodeId != "local" else { return false }
+        guard let target = recommendedDaemonVersion else { return false }
+        guard let cur = node.version, !Self.normalizeVersion(cur).isEmpty else { return false }
+        return Self.compareSemVer(cur, target) == .orderedAscending
+    }
+
+    public func isNodeUpgrading(_ node: CoreNodeInfo) -> Bool {
+        if nodeUpgradeBusy.contains(node.nodeId) { return true }
+        guard let stage = node.upgrade?.stage else { return false }
+        return !["idle", "failed", "cancelled"].contains(stage)
+    }
+
+    public func outdatedOnlineHostNodes() -> [CoreNodeInfo] {
+        orderedNodes().filter { node in
+            node.isHost && node.nodeId != "local" && node.connected && isNodeOutdated(node)
+        }
+    }
+
+    public func refreshRelayVersionInfo() {
+        guard let client else { return }
+        let url = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !url.isEmpty else { return }
+        let insecure = allowInsecureTLS
+        let box = UncheckedSendableBox(value: client)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let infoBox: UncheckedSendableBox<CoreRelayVersionInfo?> = await self.runFFI {
+                UncheckedSendableBox(value: try? box.value.fetchRelayVersion(relayUrl: url, insecure: insecure))
+            }
+            if let info = infoBox.value {
+                self.relayVersionInfo = info
+                if info.recommendedDaemonVersion.lowercased() == "latest" {
+                    let mirror = self.upgradeMirrorURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let tagBox: UncheckedSendableBox<String?> = await self.runFFI {
+                        UncheckedSendableBox(value: try? box.value.resolveLatestReleaseTag(
+                            githubRepo: info.githubRepo,
+                            mirror: mirror.isEmpty ? nil : mirror,
+                            insecure: insecure
+                        ))
+                    }
+                    if let tag = tagBox.value {
+                        self.latestReleaseTag = tag
+                    }
+                }
+            }
+        }
+    }
+
+    /// Mode 3: Direct GitHub Releases / mirror pull triggered over E2EE.
+    public func upgradeRemoteNodePull(
+        _ nodeId: String,
+        targetVersion: String? = nil,
+        force: Bool = false
+    ) async {
+        await performRemoteNodeUpgrade(nodeId: nodeId, mode: .pull(targetVersion: targetVersion, force: force))
+    }
+
+    /// Mode 2: Downloads matching release archive on this Client and pushes over E2EE.
+    public func upgradeRemoteNodePush(
+        _ nodeId: String,
+        targetVersion: String? = nil,
+        force: Bool = false
+    ) async {
+        await performRemoteNodeUpgrade(nodeId: nodeId, mode: .pushRelease(targetVersion: targetVersion, force: force))
+    }
+
+    /// Mode 2: Pushes a user-selected local binary or `.tar.gz` archive over E2EE.
+    public func upgradeRemoteNodePushFile(
+        _ nodeId: String,
+        fileURL: URL,
+        force: Bool = true
+    ) async {
+        await performRemoteNodeUpgrade(nodeId: nodeId, mode: .pushFile(url: fileURL, force: force))
+    }
+
+    public func cancelRemoteNodeUpgrade(_ nodeId: String) async {
+        guard let client else { return }
+        let box = UncheckedSendableBox(value: client)
+        _ = await runFFI {
+            try? box.value.cancelRemoteUpgrade(nodeId: nodeId)
+        }
+        await refreshSnapshotNow()
+    }
+
+    public func clearNodeUpgradeMessage(_ nodeId: String) {
+        nodeUpgradeMessages.removeValue(forKey: nodeId)
+    }
+
+    public func upgradeAllOutdatedHosts(push: Bool) async {
+        let targets = outdatedOnlineHostNodes()
+        for node in targets {
+            if push {
+                await upgradeRemoteNodePush(node.nodeId)
+            } else {
+                await upgradeRemoteNodePull(node.nodeId)
+            }
+        }
+    }
+
+    private enum RemoteUpgradeMode {
+        case pull(targetVersion: String?, force: Bool)
+        case pushRelease(targetVersion: String?, force: Bool)
+        case pushFile(url: URL, force: Bool)
+    }
+
+    private func performRemoteNodeUpgrade(nodeId: String, mode: RemoteUpgradeMode) async {
+        guard let client else { return }
+        guard !nodeUpgradeBusy.contains(nodeId) else { return }
+        nodeUpgradeBusy.insert(nodeId)
+        defer { nodeUpgradeBusy.remove(nodeId) }
+
+        let box = UncheckedSendableBox(value: client)
+        let mirrorRaw = upgradeMirrorURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mirror: String? = mirrorRaw.isEmpty ? nil : mirrorRaw
+        let relay = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let relayOpt: String? = relay.isEmpty ? nil : relay
+        let insecure = allowInsecureTLS
+        let repoOpt = relayVersionInfo?.githubRepo
+        let baseOpt = relayVersionInfo?.downloadBaseUrl
+
+        let beforeInfoBox: UncheckedSendableBox<CoreHostRuntimeInfo?> = await runFFI {
+            UncheckedSendableBox(value: try? box.value.getHostInfo(nodeId: nodeId))
+        }
+        let beforeGen = beforeInfoBox.value?.generation ?? 0
+        let beforeVer = beforeInfoBox.value?.version ?? nodes.first(where: { $0.nodeId == nodeId })?.version ?? ""
+
+        let jobId: String
+        do {
+            switch mode {
+            case let .pull(targetVersion, force):
+                nodeUpgradeMessages[nodeId] = "Starting pull upgrade…"
+                jobId = try await runFFIThrowing {
+                    try box.value.upgradeRemoteDaemonPull(
+                        nodeId: nodeId,
+                        targetVersion: targetVersion,
+                        githubRepo: repoOpt,
+                        downloadBaseUrl: baseOpt,
+                        mirror: mirror,
+                        force: force
+                    )
+                }
+            case let .pushRelease(targetVersion, force):
+                nodeUpgradeMessages[nodeId] = "Downloading release on client & pushing via E2EE…"
+                jobId = try await runFFIThrowing {
+                    try box.value.upgradeRemoteDaemonPushRelease(
+                        nodeId: nodeId,
+                        targetVersion: targetVersion,
+                        relayUrl: relayOpt,
+                        githubRepo: repoOpt,
+                        downloadBaseUrl: baseOpt,
+                        mirror: mirror,
+                        insecure: insecure,
+                        force: force
+                    )
+                }
+            case let .pushFile(url, force):
+                let isArchive = url.path.lowercased().hasSuffix(".tar.gz")
+                    || url.path.lowercased().hasSuffix(".tgz")
+                nodeUpgradeMessages[nodeId] = "Pushing \(url.lastPathComponent) over E2EE…"
+                jobId = try await runFFIThrowing {
+                    try box.value.upgradeRemoteDaemonPushFile(
+                        nodeId: nodeId,
+                        localPath: url.path,
+                        isArchive: isArchive,
+                        targetVersion: nil,
+                        force: force
+                    )
+                }
+            }
+        } catch {
+            nodeUpgradeMessages[nodeId] = "Failed: \(error.localizedDescription)"
+            return
+        }
+
+        // Monitor upgrade progress & reconnect until new generation is confirmed or failure occurs.
+        let deadline = Date().addingTimeInterval(180)
+        var sawHandoff = false
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            await refreshSnapshotNow()
+            if let curNode = nodes.first(where: { $0.nodeId == nodeId }),
+               let upg = curNode.upgrade,
+               upg.jobId == jobId {
+                switch upg.stage {
+                case "failed":
+                    nodeUpgradeMessages[nodeId] = "Failed: \(upg.error ?? "upgrade failed")"
+                    return
+                case "cancelled":
+                    nodeUpgradeMessages[nodeId] = "Cancelled"
+                    return
+                case "handoff":
+                    sawHandoff = true
+                    nodeUpgradeMessages[nodeId] = "Switching daemon in-place (zero downtime)…"
+                case "downloading":
+                    if let total = upg.totalBytes, total > 0 {
+                        let pct = Int((Double(upg.downloadedBytes) / Double(total)) * 100.0)
+                        nodeUpgradeMessages[nodeId] = "Downloading \(pct)%…"
+                    } else {
+                        nodeUpgradeMessages[nodeId] = upg.message ?? "Downloading…"
+                    }
+                default:
+                    if let msg = upg.message, !msg.isEmpty {
+                        nodeUpgradeMessages[nodeId] = msg
+                    }
+                }
+            }
+
+            if sawHandoff || beforeGen > 0 {
+                let afterBox: UncheckedSendableBox<CoreHostRuntimeInfo?> = await runFFI {
+                    UncheckedSendableBox(value: try? box.value.getHostInfo(nodeId: nodeId))
+                }
+                if let after = afterBox.value, after.generation > beforeGen {
+                    let fromText = beforeVer.isEmpty ? "" : "v\(Self.normalizeVersion(beforeVer)) → "
+                    nodeUpgradeMessages[nodeId] = "Upgraded \(fromText)v\(after.version) (gen \(after.generation))"
+                    await refreshSnapshotNow()
+                    onNodeReconnected?(nodeId)
+                    return
+                }
+            }
+        }
+        nodeUpgradeMessages[nodeId] = "Timed out waiting for daemon upgrade confirmation"
+    }
 
     private static func defaultDataDirectory() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first

@@ -1,7 +1,9 @@
 use crate::fleet::{load_or_create_client_identity, FleetEngine, FleetUpdate};
 use nyaterminal_proto::{
-    decode_wire, encode_wire, AgentStatus, BlockedKind, ConflictPolicy, EnrollStatusKind,
-    FileKind, LabelPatch, LocalIpcRequest, LocalIpcResponse, NodeId, ProgressState, WindowId,
+    decode_wire, encode_wire, AgentStatus, BlockedKind, ConflictPolicy, DaemonUpgradeProgress,
+    EnrollStatusKind, FileKind, LabelPatch, LocalIpcRequest, LocalIpcResponse, NodeId,
+    ProgressState, StartUpgradeRequest, UpgradeArchiveFormat, UpgradeSource, UpgradeStage,
+    WindowId, APP_VERSION,
 };
 use nyaterminal_transport::{read_length_prefixed, write_length_prefixed};
 use std::collections::{BTreeMap, HashMap};
@@ -64,6 +66,41 @@ pub struct CoreWindowInfo {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct CoreDaemonUpgradeProgress {
+    pub job_id: String,
+    pub stage: String,
+    pub target_version: Option<String>,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub message: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CoreHostRuntimeInfo {
+    pub version: String,
+    pub protocol_version: u16,
+    pub os: String,
+    pub arch: String,
+    pub pid: u32,
+    pub generation: u64,
+    pub exe_path: String,
+    pub can_replace_exe: bool,
+    pub managed_versions_dir: String,
+    pub relay_url: Option<String>,
+    pub active_upgrade: Option<CoreDaemonUpgradeProgress>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CoreRelayVersionInfo {
+    pub relay_version: String,
+    pub recommended_daemon_version: String,
+    pub protocol_version: u16,
+    pub github_repo: String,
+    pub download_base_url: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct CoreNodeInfo {
     pub node_id: String,
     pub display_name: String,
@@ -78,6 +115,7 @@ pub struct CoreNodeInfo {
     pub public_endpoints: Vec<String>,
     pub labels: HashMap<String, String>,
     pub version: Option<String>,
+    pub upgrade: Option<CoreDaemonUpgradeProgress>,
     pub windows: Vec<CoreWindowInfo>,
 }
 
@@ -184,6 +222,10 @@ impl NyaTerminalClient {
 
     pub fn fingerprint(&self) -> String {
         self.engine.identity().fingerprint()
+    }
+
+    pub fn app_version(&self) -> String {
+        APP_VERSION.to_string()
     }
 
     /// Subscribes to fleet updates on a dedicated non-Tokio OS thread so Swift callbacks can
@@ -334,6 +376,7 @@ impl NyaTerminalClient {
                     public_endpoints: n.info.public_endpoints,
                     labels: n.info.labels.into_iter().collect(),
                     version: n.info.version,
+                    upgrade: n.upgrade.map(to_core_upgrade_progress),
                     windows: n.windows.into_iter().map(to_core_window).collect(),
                 })
                 .collect(),
@@ -609,6 +652,205 @@ impl NyaTerminalClient {
             &PathBuf::from(local_path),
         ))?;
         Ok(n)
+    }
+
+    pub fn fetch_relay_version(
+        &self,
+        relay_url: String,
+        insecure: bool,
+    ) -> Result<CoreRelayVersionInfo, CoreError> {
+        let info = self
+            .rt
+            .block_on(self.engine.fetch_relay_version(&relay_url, insecure))?;
+        Ok(CoreRelayVersionInfo {
+            relay_version: info.relay_version,
+            recommended_daemon_version: info.recommended_daemon_version,
+            protocol_version: info.protocol_version,
+            github_repo: info.github_repo,
+            download_base_url: info.download_base_url,
+        })
+    }
+
+    pub fn resolve_latest_release_tag(
+        &self,
+        github_repo: String,
+        mirror: Option<String>,
+        insecure: bool,
+    ) -> Result<String, CoreError> {
+        let tag = self.rt.block_on(self.engine.resolve_latest_release_tag(
+            &github_repo,
+            mirror.as_deref(),
+            insecure,
+        ))?;
+        Ok(tag)
+    }
+
+    pub fn get_host_info(&self, node_id: String) -> Result<CoreHostRuntimeInfo, CoreError> {
+        let info = self
+            .rt
+            .block_on(self.engine.get_host_info(&NodeId(node_id)))?;
+        Ok(CoreHostRuntimeInfo {
+            version: info.version,
+            protocol_version: info.protocol_version,
+            os: info.os,
+            arch: info.arch,
+            pid: info.pid,
+            generation: info.generation,
+            exe_path: info.exe_path,
+            can_replace_exe: info.can_replace_exe,
+            managed_versions_dir: info.managed_versions_dir,
+            relay_url: info.relay_url,
+            active_upgrade: info.active_upgrade.map(to_core_upgrade_progress),
+        })
+    }
+
+    /// Mode 3: Triggers remote daemon direct pull upgrade from GitHub Releases / mirror.
+    pub fn upgrade_remote_daemon_pull(
+        &self,
+        node_id: String,
+        target_version: Option<String>,
+        github_repo: Option<String>,
+        download_base_url: Option<String>,
+        mirror: Option<String>,
+        force: bool,
+    ) -> Result<String, CoreError> {
+        let resp = self.rt.block_on(self.engine.start_node_upgrade(
+            &NodeId(node_id),
+            StartUpgradeRequest {
+                target_version,
+                source: UpgradeSource::GitHubReleases {
+                    github_repo,
+                    download_base_url,
+                    mirror,
+                },
+                force,
+            },
+        ))?;
+        Ok(resp.job_id)
+    }
+
+    /// Mode 2: Downloads matching release archive + checksums/sig on this Client and pushes over
+    /// E2EE to the remote daemon, then triggers zero-downtime hot upgrade.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upgrade_remote_daemon_push_release(
+        &self,
+        node_id: String,
+        target_version: Option<String>,
+        relay_url: Option<String>,
+        github_repo: Option<String>,
+        download_base_url: Option<String>,
+        mirror: Option<String>,
+        insecure: bool,
+        force: bool,
+    ) -> Result<String, CoreError> {
+        let nid = NodeId(node_id);
+        let resp = self.rt.block_on(async {
+            let host = self.engine.get_host_info(&nid).await?;
+            let relay_info = match relay_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(url) => self.engine.fetch_relay_version(url, insecure).await.ok(),
+                None => None,
+            };
+            let repo = github_repo
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| relay_info.as_ref().map(|r| r.github_repo.clone()))
+                .unwrap_or_else(|| "metolab/nyaterminal".into());
+            let base = download_base_url
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| relay_info.as_ref().map(|r| r.download_base_url.clone()));
+            let raw_tag = target_version
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    relay_info
+                        .as_ref()
+                        .map(|r| r.recommended_daemon_version.clone())
+                })
+                .unwrap_or_else(|| "latest".into());
+            let tag = if raw_tag.eq_ignore_ascii_case("latest") {
+                self.engine
+                    .resolve_latest_release_tag(&repo, mirror.as_deref(), insecure)
+                    .await?
+            } else if raw_tag.starts_with('v') {
+                raw_tag
+            } else {
+                format!("v{raw_tag}")
+            };
+
+            let bundle = self
+                .engine
+                .fetch_release_bundle_for_push(
+                    &tag,
+                    &host.os,
+                    &host.arch,
+                    &repo,
+                    base.as_deref(),
+                    mirror.as_deref(),
+                    insecure,
+                )
+                .await?;
+            self.engine
+                .push_release_bundle_and_upgrade_node(&nid, &bundle, force)
+                .await
+        })?;
+        Ok(resp.job_id)
+    }
+
+    /// Mode 2: Pushes a local binary or `.tar.gz` archive from disk over E2EE to the remote daemon.
+    pub fn upgrade_remote_daemon_push_file(
+        &self,
+        node_id: String,
+        local_path: String,
+        is_archive: bool,
+        target_version: Option<String>,
+        force: bool,
+    ) -> Result<String, CoreError> {
+        let format = if is_archive {
+            UpgradeArchiveFormat::TarGz
+        } else {
+            UpgradeArchiveFormat::RawBinary
+        };
+        let resp = self.rt.block_on(self.engine.push_file_and_upgrade_node(
+            &NodeId(node_id),
+            &PathBuf::from(local_path),
+            format,
+            target_version,
+            None,
+            None,
+            force,
+        ))?;
+        Ok(resp.job_id)
+    }
+
+    pub fn cancel_remote_upgrade(&self, node_id: String) -> Result<(), CoreError> {
+        self.rt
+            .block_on(self.engine.cancel_node_upgrade(&NodeId(node_id)))?;
+        Ok(())
+    }
+}
+
+fn upgrade_stage_str(s: UpgradeStage) -> &'static str {
+    match s {
+        UpgradeStage::Idle => "idle",
+        UpgradeStage::Checking => "checking",
+        UpgradeStage::Downloading => "downloading",
+        UpgradeStage::Verifying => "verifying",
+        UpgradeStage::Extracting => "extracting",
+        UpgradeStage::Preflight => "preflight",
+        UpgradeStage::Staging => "staging",
+        UpgradeStage::Handoff => "handoff",
+        UpgradeStage::Failed => "failed",
+        UpgradeStage::Cancelled => "cancelled",
+    }
+}
+
+fn to_core_upgrade_progress(p: DaemonUpgradeProgress) -> CoreDaemonUpgradeProgress {
+    CoreDaemonUpgradeProgress {
+        job_id: p.job_id,
+        stage: upgrade_stage_str(p.stage).into(),
+        target_version: p.target_version,
+        downloaded_bytes: p.downloaded_bytes,
+        total_bytes: p.total_bytes,
+        message: p.message,
+        error: p.error,
     }
 }
 

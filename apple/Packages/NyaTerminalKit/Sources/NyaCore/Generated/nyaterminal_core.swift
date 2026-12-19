@@ -582,7 +582,11 @@ public protocol NyaTerminalClientProtocol : AnyObject {
     
     func acknowledgeAgent(nodeId: String, windowId: String) throws 
     
+    func appVersion()  -> String
+    
     func attachTerminal(nodeId: String, windowId: String, cols: UInt16, rows: UInt16, takeControl: Bool) throws  -> UInt64
+    
+    func cancelRemoteUpgrade(nodeId: String) throws 
     
     func closeWindow(nodeId: String, windowId: String) throws 
     
@@ -596,7 +600,11 @@ public protocol NyaTerminalClientProtocol : AnyObject {
     
     func downloadFile(nodeId: String, remotePath: String, localPath: String) throws  -> UInt64
     
+    func fetchRelayVersion(relayUrl: String, insecure: Bool) throws  -> CoreRelayVersionInfo
+    
     func fingerprint()  -> String
+    
+    func getHostInfo(nodeId: String) throws  -> CoreHostRuntimeInfo
     
     func listDir(nodeId: String, path: String) throws  -> CoreListDirResult
     
@@ -618,6 +626,8 @@ public protocol NyaTerminalClientProtocol : AnyObject {
     
     func resizeTerminal(streamToken: UInt64, cols: UInt16, rows: UInt16, takeControl: Bool) throws 
     
+    func resolveLatestReleaseTag(githubRepo: String, mirror: String?, insecure: Bool) throws  -> String
+    
     func snapshot()  -> CoreFleetSnapshot
     
     func startEnrollment(relayUrl: String, displayName: String, insecure: Bool) throws  -> CoreEnrollmentTicket
@@ -629,6 +639,22 @@ public protocol NyaTerminalClientProtocol : AnyObject {
     func subscribeEvents(callback: FleetEventCallback) 
     
     func upgradeLocalDaemon(socketPath: String, binaryPath: String?) throws 
+    
+    /**
+     * Mode 3: Triggers remote daemon direct pull upgrade from GitHub Releases / mirror.
+     */
+    func upgradeRemoteDaemonPull(nodeId: String, targetVersion: String?, githubRepo: String?, downloadBaseUrl: String?, mirror: String?, force: Bool) throws  -> String
+    
+    /**
+     * Mode 2: Pushes a local binary or `.tar.gz` archive from disk over E2EE to the remote daemon.
+     */
+    func upgradeRemoteDaemonPushFile(nodeId: String, localPath: String, isArchive: Bool, targetVersion: String?, force: Bool) throws  -> String
+    
+    /**
+     * Mode 2: Downloads matching release archive + checksums/sig on this Client and pushes over
+     * E2EE to the remote daemon, then triggers zero-downtime hot upgrade.
+     */
+    func upgradeRemoteDaemonPushRelease(nodeId: String, targetVersion: String?, relayUrl: String?, githubRepo: String?, downloadBaseUrl: String?, mirror: String?, insecure: Bool, force: Bool) throws  -> String
     
     func uploadBytes(nodeId: String, data: Data, remotePath: String, policy: String) throws  -> CoreUploadResult
     
@@ -702,6 +728,13 @@ open func acknowledgeAgent(nodeId: String, windowId: String)throws  {try rustCal
 }
 }
     
+open func appVersion() -> String {
+    return try!  FfiConverterString.lift(try! rustCall() {
+    uniffi_nyaterminal_core_fn_method_nyaterminalclient_app_version(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
 open func attachTerminal(nodeId: String, windowId: String, cols: UInt16, rows: UInt16, takeControl: Bool)throws  -> UInt64 {
     return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
     uniffi_nyaterminal_core_fn_method_nyaterminalclient_attach_terminal(self.uniffiClonePointer(),
@@ -712,6 +745,13 @@ open func attachTerminal(nodeId: String, windowId: String, cols: UInt16, rows: U
         FfiConverterBool.lower(takeControl),$0
     )
 })
+}
+    
+open func cancelRemoteUpgrade(nodeId: String)throws  {try rustCallWithError(FfiConverterTypeCoreError.lift) {
+    uniffi_nyaterminal_core_fn_method_nyaterminalclient_cancel_remote_upgrade(self.uniffiClonePointer(),
+        FfiConverterString.lower(nodeId),$0
+    )
+}
 }
     
 open func closeWindow(nodeId: String, windowId: String)throws  {try rustCallWithError(FfiConverterTypeCoreError.lift) {
@@ -768,9 +808,26 @@ open func downloadFile(nodeId: String, remotePath: String, localPath: String)thr
 })
 }
     
+open func fetchRelayVersion(relayUrl: String, insecure: Bool)throws  -> CoreRelayVersionInfo {
+    return try  FfiConverterTypeCoreRelayVersionInfo.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
+    uniffi_nyaterminal_core_fn_method_nyaterminalclient_fetch_relay_version(self.uniffiClonePointer(),
+        FfiConverterString.lower(relayUrl),
+        FfiConverterBool.lower(insecure),$0
+    )
+})
+}
+    
 open func fingerprint() -> String {
     return try!  FfiConverterString.lift(try! rustCall() {
     uniffi_nyaterminal_core_fn_method_nyaterminalclient_fingerprint(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func getHostInfo(nodeId: String)throws  -> CoreHostRuntimeInfo {
+    return try  FfiConverterTypeCoreHostRuntimeInfo.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
+    uniffi_nyaterminal_core_fn_method_nyaterminalclient_get_host_info(self.uniffiClonePointer(),
+        FfiConverterString.lower(nodeId),$0
     )
 })
 }
@@ -863,6 +920,16 @@ open func resizeTerminal(streamToken: UInt64, cols: UInt16, rows: UInt16, takeCo
 }
 }
     
+open func resolveLatestReleaseTag(githubRepo: String, mirror: String?, insecure: Bool)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
+    uniffi_nyaterminal_core_fn_method_nyaterminalclient_resolve_latest_release_tag(self.uniffiClonePointer(),
+        FfiConverterString.lower(githubRepo),
+        FfiConverterOptionString.lower(mirror),
+        FfiConverterBool.lower(insecure),$0
+    )
+})
+}
+    
 open func snapshot() -> CoreFleetSnapshot {
     return try!  FfiConverterTypeCoreFleetSnapshot.lift(try! rustCall() {
     uniffi_nyaterminal_core_fn_method_nyaterminalclient_snapshot(self.uniffiClonePointer(),$0
@@ -897,6 +964,56 @@ open func upgradeLocalDaemon(socketPath: String, binaryPath: String?)throws  {tr
         FfiConverterOptionString.lower(binaryPath),$0
     )
 }
+}
+    
+    /**
+     * Mode 3: Triggers remote daemon direct pull upgrade from GitHub Releases / mirror.
+     */
+open func upgradeRemoteDaemonPull(nodeId: String, targetVersion: String?, githubRepo: String?, downloadBaseUrl: String?, mirror: String?, force: Bool)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
+    uniffi_nyaterminal_core_fn_method_nyaterminalclient_upgrade_remote_daemon_pull(self.uniffiClonePointer(),
+        FfiConverterString.lower(nodeId),
+        FfiConverterOptionString.lower(targetVersion),
+        FfiConverterOptionString.lower(githubRepo),
+        FfiConverterOptionString.lower(downloadBaseUrl),
+        FfiConverterOptionString.lower(mirror),
+        FfiConverterBool.lower(force),$0
+    )
+})
+}
+    
+    /**
+     * Mode 2: Pushes a local binary or `.tar.gz` archive from disk over E2EE to the remote daemon.
+     */
+open func upgradeRemoteDaemonPushFile(nodeId: String, localPath: String, isArchive: Bool, targetVersion: String?, force: Bool)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
+    uniffi_nyaterminal_core_fn_method_nyaterminalclient_upgrade_remote_daemon_push_file(self.uniffiClonePointer(),
+        FfiConverterString.lower(nodeId),
+        FfiConverterString.lower(localPath),
+        FfiConverterBool.lower(isArchive),
+        FfiConverterOptionString.lower(targetVersion),
+        FfiConverterBool.lower(force),$0
+    )
+})
+}
+    
+    /**
+     * Mode 2: Downloads matching release archive + checksums/sig on this Client and pushes over
+     * E2EE to the remote daemon, then triggers zero-downtime hot upgrade.
+     */
+open func upgradeRemoteDaemonPushRelease(nodeId: String, targetVersion: String?, relayUrl: String?, githubRepo: String?, downloadBaseUrl: String?, mirror: String?, insecure: Bool, force: Bool)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
+    uniffi_nyaterminal_core_fn_method_nyaterminalclient_upgrade_remote_daemon_push_release(self.uniffiClonePointer(),
+        FfiConverterString.lower(nodeId),
+        FfiConverterOptionString.lower(targetVersion),
+        FfiConverterOptionString.lower(relayUrl),
+        FfiConverterOptionString.lower(githubRepo),
+        FfiConverterOptionString.lower(downloadBaseUrl),
+        FfiConverterOptionString.lower(mirror),
+        FfiConverterBool.lower(insecure),
+        FfiConverterBool.lower(force),$0
+    )
+})
 }
     
 open func uploadBytes(nodeId: String, data: Data, remotePath: String, policy: String)throws  -> CoreUploadResult {
@@ -1196,6 +1313,112 @@ public func FfiConverterTypeCoreAgentInfo_lower(_ value: CoreAgentInfo) -> RustB
 }
 
 
+public struct CoreDaemonUpgradeProgress {
+    public var jobId: String
+    public var stage: String
+    public var targetVersion: String?
+    public var downloadedBytes: UInt64
+    public var totalBytes: UInt64?
+    public var message: String?
+    public var error: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(jobId: String, stage: String, targetVersion: String?, downloadedBytes: UInt64, totalBytes: UInt64?, message: String?, error: String?) {
+        self.jobId = jobId
+        self.stage = stage
+        self.targetVersion = targetVersion
+        self.downloadedBytes = downloadedBytes
+        self.totalBytes = totalBytes
+        self.message = message
+        self.error = error
+    }
+}
+
+
+
+extension CoreDaemonUpgradeProgress: Equatable, Hashable {
+    public static func ==(lhs: CoreDaemonUpgradeProgress, rhs: CoreDaemonUpgradeProgress) -> Bool {
+        if lhs.jobId != rhs.jobId {
+            return false
+        }
+        if lhs.stage != rhs.stage {
+            return false
+        }
+        if lhs.targetVersion != rhs.targetVersion {
+            return false
+        }
+        if lhs.downloadedBytes != rhs.downloadedBytes {
+            return false
+        }
+        if lhs.totalBytes != rhs.totalBytes {
+            return false
+        }
+        if lhs.message != rhs.message {
+            return false
+        }
+        if lhs.error != rhs.error {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(jobId)
+        hasher.combine(stage)
+        hasher.combine(targetVersion)
+        hasher.combine(downloadedBytes)
+        hasher.combine(totalBytes)
+        hasher.combine(message)
+        hasher.combine(error)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCoreDaemonUpgradeProgress: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CoreDaemonUpgradeProgress {
+        return
+            try CoreDaemonUpgradeProgress(
+                jobId: FfiConverterString.read(from: &buf), 
+                stage: FfiConverterString.read(from: &buf), 
+                targetVersion: FfiConverterOptionString.read(from: &buf), 
+                downloadedBytes: FfiConverterUInt64.read(from: &buf), 
+                totalBytes: FfiConverterOptionUInt64.read(from: &buf), 
+                message: FfiConverterOptionString.read(from: &buf), 
+                error: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CoreDaemonUpgradeProgress, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.jobId, into: &buf)
+        FfiConverterString.write(value.stage, into: &buf)
+        FfiConverterOptionString.write(value.targetVersion, into: &buf)
+        FfiConverterUInt64.write(value.downloadedBytes, into: &buf)
+        FfiConverterOptionUInt64.write(value.totalBytes, into: &buf)
+        FfiConverterOptionString.write(value.message, into: &buf)
+        FfiConverterOptionString.write(value.error, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCoreDaemonUpgradeProgress_lift(_ buf: RustBuffer) throws -> CoreDaemonUpgradeProgress {
+    return try FfiConverterTypeCoreDaemonUpgradeProgress.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCoreDaemonUpgradeProgress_lower(_ value: CoreDaemonUpgradeProgress) -> RustBuffer {
+    return FfiConverterTypeCoreDaemonUpgradeProgress.lower(value)
+}
+
+
 public struct CoreEnrollmentTicket {
     public var enrollmentId: String
     public var verificationCode: String
@@ -1466,6 +1689,144 @@ public func FfiConverterTypeCoreFleetSnapshot_lower(_ value: CoreFleetSnapshot) 
 }
 
 
+public struct CoreHostRuntimeInfo {
+    public var version: String
+    public var protocolVersion: UInt16
+    public var os: String
+    public var arch: String
+    public var pid: UInt32
+    public var generation: UInt64
+    public var exePath: String
+    public var canReplaceExe: Bool
+    public var managedVersionsDir: String
+    public var relayUrl: String?
+    public var activeUpgrade: CoreDaemonUpgradeProgress?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(version: String, protocolVersion: UInt16, os: String, arch: String, pid: UInt32, generation: UInt64, exePath: String, canReplaceExe: Bool, managedVersionsDir: String, relayUrl: String?, activeUpgrade: CoreDaemonUpgradeProgress?) {
+        self.version = version
+        self.protocolVersion = protocolVersion
+        self.os = os
+        self.arch = arch
+        self.pid = pid
+        self.generation = generation
+        self.exePath = exePath
+        self.canReplaceExe = canReplaceExe
+        self.managedVersionsDir = managedVersionsDir
+        self.relayUrl = relayUrl
+        self.activeUpgrade = activeUpgrade
+    }
+}
+
+
+
+extension CoreHostRuntimeInfo: Equatable, Hashable {
+    public static func ==(lhs: CoreHostRuntimeInfo, rhs: CoreHostRuntimeInfo) -> Bool {
+        if lhs.version != rhs.version {
+            return false
+        }
+        if lhs.protocolVersion != rhs.protocolVersion {
+            return false
+        }
+        if lhs.os != rhs.os {
+            return false
+        }
+        if lhs.arch != rhs.arch {
+            return false
+        }
+        if lhs.pid != rhs.pid {
+            return false
+        }
+        if lhs.generation != rhs.generation {
+            return false
+        }
+        if lhs.exePath != rhs.exePath {
+            return false
+        }
+        if lhs.canReplaceExe != rhs.canReplaceExe {
+            return false
+        }
+        if lhs.managedVersionsDir != rhs.managedVersionsDir {
+            return false
+        }
+        if lhs.relayUrl != rhs.relayUrl {
+            return false
+        }
+        if lhs.activeUpgrade != rhs.activeUpgrade {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(version)
+        hasher.combine(protocolVersion)
+        hasher.combine(os)
+        hasher.combine(arch)
+        hasher.combine(pid)
+        hasher.combine(generation)
+        hasher.combine(exePath)
+        hasher.combine(canReplaceExe)
+        hasher.combine(managedVersionsDir)
+        hasher.combine(relayUrl)
+        hasher.combine(activeUpgrade)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCoreHostRuntimeInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CoreHostRuntimeInfo {
+        return
+            try CoreHostRuntimeInfo(
+                version: FfiConverterString.read(from: &buf), 
+                protocolVersion: FfiConverterUInt16.read(from: &buf), 
+                os: FfiConverterString.read(from: &buf), 
+                arch: FfiConverterString.read(from: &buf), 
+                pid: FfiConverterUInt32.read(from: &buf), 
+                generation: FfiConverterUInt64.read(from: &buf), 
+                exePath: FfiConverterString.read(from: &buf), 
+                canReplaceExe: FfiConverterBool.read(from: &buf), 
+                managedVersionsDir: FfiConverterString.read(from: &buf), 
+                relayUrl: FfiConverterOptionString.read(from: &buf), 
+                activeUpgrade: FfiConverterOptionTypeCoreDaemonUpgradeProgress.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CoreHostRuntimeInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.version, into: &buf)
+        FfiConverterUInt16.write(value.protocolVersion, into: &buf)
+        FfiConverterString.write(value.os, into: &buf)
+        FfiConverterString.write(value.arch, into: &buf)
+        FfiConverterUInt32.write(value.pid, into: &buf)
+        FfiConverterUInt64.write(value.generation, into: &buf)
+        FfiConverterString.write(value.exePath, into: &buf)
+        FfiConverterBool.write(value.canReplaceExe, into: &buf)
+        FfiConverterString.write(value.managedVersionsDir, into: &buf)
+        FfiConverterOptionString.write(value.relayUrl, into: &buf)
+        FfiConverterOptionTypeCoreDaemonUpgradeProgress.write(value.activeUpgrade, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCoreHostRuntimeInfo_lift(_ buf: RustBuffer) throws -> CoreHostRuntimeInfo {
+    return try FfiConverterTypeCoreHostRuntimeInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCoreHostRuntimeInfo_lower(_ value: CoreHostRuntimeInfo) -> RustBuffer {
+    return FfiConverterTypeCoreHostRuntimeInfo.lower(value)
+}
+
+
 public struct CoreListDirResult {
     public var requestedPath: String
     public var resolvedPath: String
@@ -1676,11 +2037,12 @@ public struct CoreNodeInfo {
     public var publicEndpoints: [String]
     public var labels: [String: String]
     public var version: String?
+    public var upgrade: CoreDaemonUpgradeProgress?
     public var windows: [CoreWindowInfo]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(nodeId: String, displayName: String, platform: String, isHost: Bool, isClient: Bool, online: Bool, connected: Bool, activeCarrier: String?, lastSeenUnix: Int64, lanEndpoints: [String], publicEndpoints: [String], labels: [String: String], version: String?, windows: [CoreWindowInfo]) {
+    public init(nodeId: String, displayName: String, platform: String, isHost: Bool, isClient: Bool, online: Bool, connected: Bool, activeCarrier: String?, lastSeenUnix: Int64, lanEndpoints: [String], publicEndpoints: [String], labels: [String: String], version: String?, upgrade: CoreDaemonUpgradeProgress?, windows: [CoreWindowInfo]) {
         self.nodeId = nodeId
         self.displayName = displayName
         self.platform = platform
@@ -1694,6 +2056,7 @@ public struct CoreNodeInfo {
         self.publicEndpoints = publicEndpoints
         self.labels = labels
         self.version = version
+        self.upgrade = upgrade
         self.windows = windows
     }
 }
@@ -1741,6 +2104,9 @@ extension CoreNodeInfo: Equatable, Hashable {
         if lhs.version != rhs.version {
             return false
         }
+        if lhs.upgrade != rhs.upgrade {
+            return false
+        }
         if lhs.windows != rhs.windows {
             return false
         }
@@ -1761,6 +2127,7 @@ extension CoreNodeInfo: Equatable, Hashable {
         hasher.combine(publicEndpoints)
         hasher.combine(labels)
         hasher.combine(version)
+        hasher.combine(upgrade)
         hasher.combine(windows)
     }
 }
@@ -1786,6 +2153,7 @@ public struct FfiConverterTypeCoreNodeInfo: FfiConverterRustBuffer {
                 publicEndpoints: FfiConverterSequenceString.read(from: &buf), 
                 labels: FfiConverterDictionaryStringString.read(from: &buf), 
                 version: FfiConverterOptionString.read(from: &buf), 
+                upgrade: FfiConverterOptionTypeCoreDaemonUpgradeProgress.read(from: &buf), 
                 windows: FfiConverterSequenceTypeCoreWindowInfo.read(from: &buf)
         )
     }
@@ -1804,6 +2172,7 @@ public struct FfiConverterTypeCoreNodeInfo: FfiConverterRustBuffer {
         FfiConverterSequenceString.write(value.publicEndpoints, into: &buf)
         FfiConverterDictionaryStringString.write(value.labels, into: &buf)
         FfiConverterOptionString.write(value.version, into: &buf)
+        FfiConverterOptionTypeCoreDaemonUpgradeProgress.write(value.upgrade, into: &buf)
         FfiConverterSequenceTypeCoreWindowInfo.write(value.windows, into: &buf)
     }
 }
@@ -1911,6 +2280,96 @@ public func FfiConverterTypeCoreReadFileResult_lift(_ buf: RustBuffer) throws ->
 #endif
 public func FfiConverterTypeCoreReadFileResult_lower(_ value: CoreReadFileResult) -> RustBuffer {
     return FfiConverterTypeCoreReadFileResult.lower(value)
+}
+
+
+public struct CoreRelayVersionInfo {
+    public var relayVersion: String
+    public var recommendedDaemonVersion: String
+    public var protocolVersion: UInt16
+    public var githubRepo: String
+    public var downloadBaseUrl: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(relayVersion: String, recommendedDaemonVersion: String, protocolVersion: UInt16, githubRepo: String, downloadBaseUrl: String) {
+        self.relayVersion = relayVersion
+        self.recommendedDaemonVersion = recommendedDaemonVersion
+        self.protocolVersion = protocolVersion
+        self.githubRepo = githubRepo
+        self.downloadBaseUrl = downloadBaseUrl
+    }
+}
+
+
+
+extension CoreRelayVersionInfo: Equatable, Hashable {
+    public static func ==(lhs: CoreRelayVersionInfo, rhs: CoreRelayVersionInfo) -> Bool {
+        if lhs.relayVersion != rhs.relayVersion {
+            return false
+        }
+        if lhs.recommendedDaemonVersion != rhs.recommendedDaemonVersion {
+            return false
+        }
+        if lhs.protocolVersion != rhs.protocolVersion {
+            return false
+        }
+        if lhs.githubRepo != rhs.githubRepo {
+            return false
+        }
+        if lhs.downloadBaseUrl != rhs.downloadBaseUrl {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(relayVersion)
+        hasher.combine(recommendedDaemonVersion)
+        hasher.combine(protocolVersion)
+        hasher.combine(githubRepo)
+        hasher.combine(downloadBaseUrl)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCoreRelayVersionInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CoreRelayVersionInfo {
+        return
+            try CoreRelayVersionInfo(
+                relayVersion: FfiConverterString.read(from: &buf), 
+                recommendedDaemonVersion: FfiConverterString.read(from: &buf), 
+                protocolVersion: FfiConverterUInt16.read(from: &buf), 
+                githubRepo: FfiConverterString.read(from: &buf), 
+                downloadBaseUrl: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CoreRelayVersionInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.relayVersion, into: &buf)
+        FfiConverterString.write(value.recommendedDaemonVersion, into: &buf)
+        FfiConverterUInt16.write(value.protocolVersion, into: &buf)
+        FfiConverterString.write(value.githubRepo, into: &buf)
+        FfiConverterString.write(value.downloadBaseUrl, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCoreRelayVersionInfo_lift(_ buf: RustBuffer) throws -> CoreRelayVersionInfo {
+    return try FfiConverterTypeCoreRelayVersionInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCoreRelayVersionInfo_lower(_ value: CoreRelayVersionInfo) -> RustBuffer {
+    return FfiConverterTypeCoreRelayVersionInfo.lower(value)
 }
 
 
@@ -2456,6 +2915,30 @@ fileprivate struct FfiConverterOptionInt32: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt64: FfiConverterRustBuffer {
+    typealias SwiftType = UInt64?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt64.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt64.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
     typealias SwiftType = String?
 
@@ -2472,6 +2955,30 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterString.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeCoreDaemonUpgradeProgress: FfiConverterRustBuffer {
+    typealias SwiftType = CoreDaemonUpgradeProgress?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeCoreDaemonUpgradeProgress.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeCoreDaemonUpgradeProgress.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -2621,7 +3128,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_acknowledge_agent() != 28527) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_app_version() != 39679) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_attach_terminal() != 10052) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_cancel_remote_upgrade() != 32912) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_close_window() != 45576) {
@@ -2642,7 +3155,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_download_file() != 54893) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_fetch_relay_version() != 3825) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_fingerprint() != 21659) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_get_host_info() != 59644) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_list_dir() != 27417) {
@@ -2675,6 +3194,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_resize_terminal() != 31425) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_resolve_latest_release_tag() != 45352) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_snapshot() != 52405) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2685,6 +3207,15 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upgrade_local_daemon() != 37483) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upgrade_remote_daemon_pull() != 57174) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upgrade_remote_daemon_push_file() != 38791) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upgrade_remote_daemon_push_release() != 18960) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upload_bytes() != 22243) {

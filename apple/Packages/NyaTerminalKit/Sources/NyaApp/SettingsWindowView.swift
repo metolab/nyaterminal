@@ -136,6 +136,7 @@ public struct SettingsWindowView: View {
             #if os(macOS)
             store.refreshLocalDaemonStatus()
             #endif
+            store.refreshRelayVersionInfo()
         }
     }
 
@@ -247,7 +248,7 @@ public struct SettingsWindowView: View {
 
             settingsCard("Add or Upgrade a Remote Server") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Hosts are installed and pre-authorized via a one-line curl script generated in the Relay Admin UI (downloads the matching nyaterminald version from GitHub Releases). To zero-downtime upgrade an existing host, run:")
+                    Text("Hosts are installed and pre-authorized via a one-line curl script generated in the Relay Admin UI. Already-connected hosts can be zero-downtime upgraded directly from the fleet list below (GitHub Pull or Client E2EE Push), or manually via:")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
@@ -260,6 +261,20 @@ public struct SettingsWindowView: View {
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .fill(Color.primary.opacity(0.05))
                         )
+
+                    LabeledContent("GitHub Mirror") {
+                        TextField(
+                            "Optional URL prefix (e.g. https://gh-proxy.com)",
+                            text: $store.upgradeMirrorURL
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                        #endif
+                    }
+                    .font(.caption)
 
                     HStack(spacing: 10) {
                         if let url = relayAdminURL {
@@ -344,6 +359,32 @@ public struct SettingsWindowView: View {
             #endif
 
             settingsCard("Approved Fleet Nodes (\(ordered.count))") {
+                let outdated = store.outdatedOnlineHostNodes()
+                if let recVer = store.recommendedDaemonVersion {
+                    HStack(spacing: 8) {
+                        Text("Target daemon: v\(recVer)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if !outdated.isEmpty {
+                            Button("Upgrade Outdated (\(outdated.count))") {
+                                Task { await store.upgradeAllOutdatedHosts(push: false) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+
+                            Button("Push All (E2EE)") {
+                                Task { await store.upgradeAllOutdatedHosts(push: true) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    if !ordered.isEmpty {
+                        Divider()
+                    }
+                }
+
                 if ordered.isEmpty {
                     Text("No nodes connected yet.")
                         .font(.callout)
@@ -351,6 +392,11 @@ public struct SettingsWindowView: View {
                 } else {
                     VStack(spacing: 8) {
                         ForEach(ordered, id: \.nodeId) { node in
+                            let isRemoteHost = node.isHost && node.nodeId != "local"
+                            let upgrading = store.isNodeUpgrading(node)
+                            let outdatedNode = store.isNodeOutdated(node)
+                            let statusNote = store.nodeUpgradeMessages[node.nodeId] ?? node.upgrade?.message
+
                             HStack(spacing: 10) {
                                 Circle()
                                     .fill(node.online ? (node.connected ? Color.green : Color.yellow) : Color.gray)
@@ -359,6 +405,18 @@ public struct SettingsWindowView: View {
                                     HStack(spacing: 6) {
                                         Text(node.displayName)
                                             .font(.callout.weight(.medium))
+                                        if let ver = node.version, !ver.isEmpty {
+                                            let norm = FleetStore.normalizeVersion(ver)
+                                            Text("v\(norm)")
+                                                .font(.caption2.monospaced())
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(
+                                                    (outdatedNode ? Color.orange : Color.secondary).opacity(0.16),
+                                                    in: Capsule()
+                                                )
+                                                .foregroundStyle(outdatedNode ? .orange : .secondary)
+                                        }
                                         if let grp = node.labels[LabelKey.group], !grp.isEmpty {
                                             Text(grp)
                                                 .font(.caption2)
@@ -370,8 +428,49 @@ public struct SettingsWindowView: View {
                                     Text("\(node.platform) · \(node.windows.count) window(s) · \(node.activeCarrier ?? (node.online ? "standby" : "offline"))")
                                         .font(.caption2.monospaced())
                                         .foregroundStyle(.secondary)
+                                    if let note = statusNote, !note.isEmpty {
+                                        Text(note)
+                                            .font(.caption2)
+                                            .foregroundStyle(note.hasPrefix("Failed") ? .red : .secondary)
+                                            .lineLimit(2)
+                                    }
                                 }
                                 Spacer()
+                                if isRemoteHost && node.connected {
+                                    if upgrading {
+                                        HStack(spacing: 6) {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                            Button("Cancel") {
+                                                Task { await store.cancelRemoteNodeUpgrade(node.nodeId) }
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.small)
+                                        }
+                                    } else {
+                                        Menu(outdatedNode ? "Upgrade" : "Upgrade…") {
+                                            Button("Pull from GitHub Releases") {
+                                                Task { await store.upgradeRemoteNodePull(node.nodeId) }
+                                            }
+                                            Button("Push from This Device (E2EE)") {
+                                                Task { await store.upgradeRemoteNodePush(node.nodeId) }
+                                            }
+                                            #if os(macOS)
+                                            Button("Push Local Binary / Archive…") {
+                                                pickAndPushBinary(to: node.nodeId)
+                                            }
+                                            #endif
+                                            Divider()
+                                            Button("Force Reinstall (Pull)") {
+                                                Task { await store.upgradeRemoteNodePull(node.nodeId, force: true) }
+                                            }
+                                            Button("Force Push Release (E2EE)") {
+                                                Task { await store.upgradeRemoteNodePush(node.nodeId, force: true) }
+                                            }
+                                        }
+                                        .controlSize(.small)
+                                    }
+                                }
                                 Button("Reload") {
                                     store.reloadNode(node.nodeId)
                                 }
@@ -806,6 +905,19 @@ public struct SettingsWindowView: View {
     }
 
     #if os(macOS)
+    private func pickAndPushBinary(to nodeId: String) {
+        let panel = NSOpenPanel()
+        panel.title = "Select nyaterminald binary or .tar.gz release archive"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            Task {
+                await store.upgradeRemoteNodePushFile(nodeId, fileURL: url, force: true)
+            }
+        }
+    }
+
     private func triggerHotUpgrade() {
         upgradeBusy = true
         upgradeMessage = nil
