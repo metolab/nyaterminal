@@ -32,19 +32,20 @@ public enum SidebarAgentDotState: Equatable, Sendable {
 /// - Single window in a directory (`groupedUnderDirectory == false`):
 ///   Line 1 = `directoryLine` (directory name)
 ///   Line 2 = `branchLine` (git branch, omitted when nil)
-///   Line 3 = `titleLine` (conversation title if present, else terminal name)
+///   Line 3 = `titleLine` (only shown when an agent / OSC status is active: conversation title if present, else terminal name)
 /// - Multiple windows in the same directory (`groupedUnderDirectory == true`):
-///   Parent group shows the directory name; each child shows the remaining lines (`branchLine?`, `titleLine`).
+///   Parent group shows the directory name; each child shows the remaining lines (`branchLine?`, `titleLine?`).
+///   If zero lines would be displayed (no branch and no active agent), falls back to showing the directory name.
 public struct SidebarWindowLines: Equatable, Sendable {
     public let directoryLine: String?
     public let branchLine: String?
-    public let titleLine: String
+    public let titleLine: String?
     public let dotState: SidebarAgentDotState
 
     public init(
         directoryLine: String?,
         branchLine: String?,
-        titleLine: String,
+        titleLine: String?,
         dotState: SidebarAgentDotState
     ) {
         self.directoryLine = directoryLine
@@ -181,15 +182,49 @@ public func sidebarConversationOrTerminalTitle(for window: CoreWindowInfo) -> St
     return "Terminal"
 }
 
+/// Returns `true` when the window has an active agent / OSC status report.
+public func sidebarHasActiveAgent(for window: CoreWindowInfo) -> Bool {
+    if window.agent.status != "idle" {
+        return true
+    }
+    if let name = window.agent.agentName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+        return true
+    }
+    if let title = window.agent.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+        return true
+    }
+    if let labelTitle = window.labels[LabelKey.agentTitle]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !labelTitle.isEmpty {
+        return true
+    }
+    if let summary = window.agent.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+        return true
+    }
+    return false
+}
+
 /// Computes the exact lines and dot state to render for a window row in the sidebar.
+/// Line 3 (`titleLine`) is only shown when an agent / OSC report is active; if all lines
+/// would be empty (e.g. grouped child without git branch or agent), falls back to directory name.
 public func sidebarWindowLines(
     for window: CoreWindowInfo,
     groupedUnderDirectory: Bool
 ) -> SidebarWindowLines {
-    SidebarWindowLines(
-        directoryLine: groupedUnderDirectory ? nil : directoryDisplayName(for: window),
-        branchLine: sidebarBranch(for: window),
-        titleLine: sidebarConversationOrTerminalTitle(for: window),
+    let dirName = directoryDisplayName(for: window)
+    var dirLine: String? = groupedUnderDirectory ? nil : dirName
+    let branchLine = sidebarBranch(for: window)
+    let titleLine: String? = sidebarHasActiveAgent(for: window)
+        ? sidebarConversationOrTerminalTitle(for: window)
+        : nil
+
+    if dirLine == nil && branchLine == nil && titleLine == nil {
+        dirLine = dirName
+    }
+
+    return SidebarWindowLines(
+        directoryLine: dirLine,
+        branchLine: branchLine,
+        titleLine: titleLine,
         dotState: sidebarDotState(for: window)
     )
 }

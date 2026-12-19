@@ -107,33 +107,118 @@ final class SidebarPresentationTests: XCTestCase {
         XCTAssertEqual(lines2.titleLine, "Casual Greeting")
         XCTAssertEqual(lines2.dotState, .idle)
 
-        // Without conversation title -> falls back to terminal name
-        let noConvTitle = makeWindow(
+        // Without conversation title, WITH active agent (OSC reported) -> falls back to terminal name
+        let noConvTitleWithAgent = makeWindow(
             id: "w3",
             title: "lyn@aya-1_main: ~/workspace/aigc",
             cwd: "/home/lyn/workspace/aigc",
             gitBranch: "feat/ui",
             status: "idle",
+            agentName: "Antigravity",
             agentTitle: nil
         )
-        let lines3 = sidebarWindowLines(for: noConvTitle, groupedUnderDirectory: false)
+        let lines3 = sidebarWindowLines(for: noConvTitleWithAgent, groupedUnderDirectory: false)
         XCTAssertEqual(lines3.directoryLine, "aigc")
         XCTAssertEqual(lines3.branchLine, "feat/ui")
         XCTAssertEqual(lines3.titleLine, "lyn@aya-1_main: ~/workspace/aigc")
 
-        // Custom window rename used when no conversation title
-        let renamed = makeWindow(
+        // Custom window rename used when active agent has no conversation title
+        let renamedWithAgent = makeWindow(
             id: "w4",
             title: "zsh",
             cwd: "/Users/lyn/Code/nyaterminal",
             gitBranch: "main",
+            agentName: "Claude Code",
             agentTitle: nil,
             labels: [LabelKey.name: "Dev Shell"]
         )
-        let lines4 = sidebarWindowLines(for: renamed, groupedUnderDirectory: false)
+        let lines4 = sidebarWindowLines(for: renamedWithAgent, groupedUnderDirectory: false)
         XCTAssertEqual(lines4.directoryLine, "nyaterminal")
         XCTAssertEqual(lines4.branchLine, "main")
         XCTAssertEqual(lines4.titleLine, "Dev Shell")
+
+        // Plain shell WITHOUT active agent / OSC report -> Line 3 is omitted (nil)!
+        let plainShellWithBranch = makeWindow(
+            id: "w5",
+            title: "lyn@Mac:~/Code/nyaterminal",
+            cwd: "/Users/lyn/Code/nyaterminal",
+            gitBranch: "main",
+            fg: "-zsh",
+            status: "idle",
+            agentName: nil,
+            agentTitle: nil,
+            summary: nil
+        )
+        let lines5 = sidebarWindowLines(for: plainShellWithBranch, groupedUnderDirectory: false)
+        XCTAssertEqual(lines5.directoryLine, "nyaterminal")
+        XCTAssertEqual(lines5.branchLine, "main")
+        XCTAssertNil(lines5.titleLine)
+
+        let plainShellNoBranch = makeWindow(
+            id: "w6",
+            title: "bash",
+            cwd: "/tmp/plain",
+            gitBranch: nil,
+            fg: "bash",
+            status: "idle",
+            agentName: nil,
+            agentTitle: nil,
+            summary: nil
+        )
+        let lines6 = sidebarWindowLines(for: plainShellNoBranch, groupedUnderDirectory: false)
+        XCTAssertEqual(lines6.directoryLine, "plain")
+        XCTAssertNil(lines6.branchLine)
+        XCTAssertNil(lines6.titleLine)
+    }
+
+    func testGroupedChildFallsBackToDirectoryNameWhenZeroLines() {
+        // Grouped child with NO branch and NO active agent -> would be 0 lines -> falls back to directory name!
+        let plainGroupedNoBranch = makeWindow(
+            id: "g1",
+            title: "bash",
+            cwd: "/home/lyn/workspace/aigc",
+            gitBranch: nil,
+            fg: "bash",
+            status: "idle",
+            agentName: nil,
+            agentTitle: nil,
+            summary: nil
+        )
+        let zeroFallback = sidebarWindowLines(for: plainGroupedNoBranch, groupedUnderDirectory: true)
+        XCTAssertEqual(zeroFallback.directoryLine, "aigc")
+        XCTAssertNil(zeroFallback.branchLine)
+        XCTAssertNil(zeroFallback.titleLine)
+
+        // Grouped child WITH branch and NO active agent -> shows 1 line (branch only, no Line 3)
+        let plainGroupedWithBranch = makeWindow(
+            id: "g2",
+            title: "zsh",
+            cwd: "/Users/lyn/Code/nyaterminal",
+            gitBranch: "main",
+            fg: "-zsh",
+            status: "idle",
+            agentName: nil,
+            agentTitle: nil,
+            summary: nil
+        )
+        let branchOnly = sidebarWindowLines(for: plainGroupedWithBranch, groupedUnderDirectory: true)
+        XCTAssertNil(branchOnly.directoryLine)
+        XCTAssertEqual(branchOnly.branchLine, "main")
+        XCTAssertNil(branchOnly.titleLine)
+
+        // Grouped child WITHOUT branch, WITH active agent -> shows 1 line (conversation title)
+        let agentGroupedNoBranch = makeWindow(
+            id: "g3",
+            cwd: "/home/lyn/workspace/aigc",
+            gitBranch: nil,
+            status: "working",
+            agentName: "Antigravity",
+            agentTitle: "Casual Greeting"
+        )
+        let titleOnly = sidebarWindowLines(for: agentGroupedNoBranch, groupedUnderDirectory: true)
+        XCTAssertNil(titleOnly.directoryLine)
+        XCTAssertNil(titleOnly.branchLine)
+        XCTAssertEqual(titleOnly.titleLine, "Casual Greeting")
     }
 
     func testMultipleAgentsInSameDirectoryPromoteDirectoryToHierarchyLevel() {

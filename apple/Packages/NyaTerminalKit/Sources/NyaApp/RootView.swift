@@ -961,11 +961,13 @@ public struct NyaRootView: View {
                     .foregroundStyle(.secondary)
                     .padding(.leading, 13)
                 }
-                Text(lines.titleLine)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .padding(.leading, 13)
+                if let title = lines.titleLine {
+                    Text(title)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .padding(.leading, 13)
+                }
             } else if let branch = lines.branchLine {
                 HStack(spacing: 6) {
                     Circle()
@@ -979,16 +981,18 @@ public struct NyaRootView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                Text(lines.titleLine)
-                    .font(.callout)
-                    .lineLimit(1)
-                    .padding(.leading, 13)
-            } else {
+                if let title = lines.titleLine {
+                    Text(title)
+                        .font(.callout)
+                        .lineLimit(1)
+                        .padding(.leading, 13)
+                }
+            } else if let title = lines.titleLine {
                 HStack(spacing: 6) {
                     Circle()
                         .fill(sidebarDotColor(for: lines.dotState))
                         .frame(width: 7, height: 7)
-                    Text(lines.titleLine)
+                    Text(title)
                         .font(.callout)
                         .lineLimit(1)
                 }
@@ -1348,16 +1352,18 @@ private struct MacWindowRowView: View {
                         .padding(.leading, 15)
                 }
 
-                Text(lines.titleLine)
-                    .font(.subheadline)
-                    .foregroundStyle(isSelected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .padding(.leading, 15)
+                if let title = lines.titleLine {
+                    Text(title)
+                        .font(.subheadline)
+                        .foregroundStyle(isSelected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .padding(.leading, 15)
+                }
             } else if let branch = lines.branchLine {
                 // Grouped under parent directory level (has branch):
                 // Line 1: [state dot] Git branch
-                // Line 2: Conversation title (or terminal name)
+                // Line 2 (only if agent running): Conversation title (or terminal name)
                 HStack(spacing: 0) {
                     stateLeadingDot(lines.dotState)
                         .frame(width: 15, alignment: .leading)
@@ -1372,20 +1378,22 @@ private struct MacWindowRowView: View {
                     }
                 }
 
-                Text(lines.titleLine)
-                    .font(.subheadline)
-                    .foregroundStyle(isSelected ? AnyShapeStyle(Color.primary) : AnyShapeStyle(Color.primary.opacity(0.78)))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .padding(.leading, 15)
-            } else {
-                // Grouped under parent directory level (no branch):
+                if let title = lines.titleLine {
+                    Text(title)
+                        .font(.subheadline)
+                        .foregroundStyle(isSelected ? AnyShapeStyle(Color.primary) : AnyShapeStyle(Color.primary.opacity(0.78)))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .padding(.leading, 15)
+                }
+            } else if let title = lines.titleLine {
+                // Grouped under parent directory level (no branch, agent running):
                 // Line 1: [state dot] Conversation title (or terminal name)
                 HStack(spacing: 0) {
                     stateLeadingDot(lines.dotState)
                         .frame(width: 15, alignment: .leading)
 
-                    Text(lines.titleLine)
+                    Text(title)
                         .font(.subheadline)
                         .foregroundStyle(isSelected ? AnyShapeStyle(Color.primary) : AnyShapeStyle(Color.primary.opacity(0.78)))
                         .lineLimit(1)
