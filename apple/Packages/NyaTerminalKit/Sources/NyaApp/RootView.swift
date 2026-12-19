@@ -1287,7 +1287,6 @@ private struct MacDirectoryGroupRowView: View {
                 .help("New Window in \(displayName)")
             }
         }
-        .padding(.leading, -10)
         .padding(.vertical, 1)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
