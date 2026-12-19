@@ -271,6 +271,123 @@ public func buildSidebarDirectoryEntries(
     }
 }
 
+/// Canonical machine ordering shared by Sidebar, `⌘[`/`⌘]`, Quick Switcher, and close-window fallback.
+public func canonicalOrderedNodes(_ nodes: [CoreNodeInfo]) -> [CoreNodeInfo] {
+    nodes.sorted { a, b in
+        if a.nodeId == "local" { return true }
+        if b.nodeId == "local" { return false }
+        let oa = a.labels[LabelKey.order] ?? ""
+        let ob = b.labels[LabelKey.order] ?? ""
+        if oa != ob { return oa < ob }
+        return a.displayName.localizedCaseInsensitiveCompare(b.displayName) == .orderedAscending
+    }
+}
+
+/// Canonical window ordering under a machine (pinned first, then `nyaterminal.order`, then creation time).
+public func canonicalOrderedWindows(for node: CoreNodeInfo) -> [CoreWindowInfo] {
+    node.windows.sorted { a, b in
+        let pa = (a.labels[LabelKey.pinned] == "true") ? 0 : 1
+        let pb = (b.labels[LabelKey.pinned] == "true") ? 0 : 1
+        if pa != pb { return pa < pb }
+        let oa = a.labels[LabelKey.order] ?? ""
+        let ob = b.labels[LabelKey.order] ?? ""
+        if oa != ob { return oa < ob }
+        return a.createdAt < b.createdAt
+    }
+}
+
+/// Visual sidebar order of windows under a single machine (matching directory-grouped presentation).
+public func sidebarOrderedWindows(for node: CoreNodeInfo) -> [CoreWindowInfo] {
+    buildSidebarDirectoryEntries(
+        nodeId: node.nodeId,
+        orderedWindows: canonicalOrderedWindows(for: node)
+    ).flatMap { entry -> [CoreWindowInfo] in
+        switch entry {
+        case .single(let w): return [w]
+        case .directoryGroup(_, _, _, let wins): return wins
+        }
+    }
+}
+
+/// Resolves which window to select after `closed` is removed:
+/// 1. Same machine & same directory: previous surviving window in that directory (or next if closed was first).
+/// 2. Same machine (any directory): previous surviving window on that machine (or next if closed was first).
+/// 3. Across all machines: previous surviving window in sidebar order (or next if closed was first).
+public func resolveSelectionAfterWindowRemoved(
+    closed: WindowSelection,
+    previousNodes: [CoreNodeInfo],
+    nextNodes: [CoreNodeInfo]
+) -> WindowSelection? {
+    let surviving = Set(
+        nextNodes.flatMap { node in
+            node.windows.map { WindowSelection(nodeId: node.nodeId, windowId: $0.windowId) }
+        }
+    )
+    if surviving.isEmpty { return nil }
+
+    func pickPreviousOrNext(in list: [WindowSelection]) -> WindowSelection? {
+        guard let idx = list.firstIndex(of: closed) else { return nil }
+        // Prefer the previous surviving window first
+        if idx > 0 {
+            for i in stride(from: idx - 1, through: 0, by: -1) {
+                if surviving.contains(list[i]) {
+                    return list[i]
+                }
+            }
+        }
+        // Otherwise fall back to the next surviving window in the same scope
+        if idx + 1 < list.count {
+            for i in (idx + 1)..<list.count {
+                if surviving.contains(list[i]) {
+                    return list[i]
+                }
+            }
+        }
+        return nil
+    }
+
+    // 1. Same machine + same directory
+    if let prevNode = previousNodes.first(where: { $0.nodeId == closed.nodeId }) {
+        let prevNodeWins = sidebarOrderedWindows(for: prevNode)
+        if let closedWin = prevNodeWins.first(where: { $0.windowId == closed.windowId }),
+           let dirKey = normalizedDirectoryKey(for: closedWin) {
+            let sameDirSels = prevNodeWins
+                .filter { normalizedDirectoryKey(for: $0) == dirKey }
+                .map { WindowSelection(nodeId: prevNode.nodeId, windowId: $0.windowId) }
+            if let hit = pickPreviousOrNext(in: sameDirSels) {
+                return hit
+            }
+        }
+
+        // 2. Same machine (any directory)
+        let sameMachineSels = prevNodeWins.map {
+            WindowSelection(nodeId: prevNode.nodeId, windowId: $0.windowId)
+        }
+        if let hit = pickPreviousOrNext(in: sameMachineSels) {
+            return hit
+        }
+    }
+
+    // 3. Cross-machine: previous surviving window in overall sidebar order
+    let prevFlat: [WindowSelection] = canonicalOrderedNodes(previousNodes).flatMap { node in
+        sidebarOrderedWindows(for: node).map {
+            WindowSelection(nodeId: node.nodeId, windowId: $0.windowId)
+        }
+    }
+    if let hit = pickPreviousOrNext(in: prevFlat) {
+        return hit
+    }
+
+    // 4. Final fallback: first surviving window in canonical sidebar order
+    return canonicalOrderedNodes(nextNodes)
+        .flatMap { node in
+            sidebarOrderedWindows(for: node).map {
+                WindowSelection(nodeId: node.nodeId, windowId: $0.windowId)
+            }
+        }
+        .first
+}
+
 private func normalizeDirectoryPath(_ raw: String) -> String {
     if raw == "/" || raw == "~" { return raw }
     var s = raw
@@ -685,6 +802,7 @@ public final class FleetStore {
     }
 
     private func applySnapshot(_ snap: CoreFleetSnapshot) {
+        let previousNodes = self.nodes
         if self.localNodeId != snap.localNodeId { self.localNodeId = snap.localNodeId }
         if self.relayConnected != snap.relayConnected { self.relayConnected = snap.relayConnected }
         if self.relayCarrier != snap.relayCarrier { self.relayCarrier = snap.relayCarrier }
@@ -695,7 +813,11 @@ public final class FleetStore {
                 n.nodeId == sel.nodeId && n.windows.contains { $0.windowId == sel.windowId }
             }
             if !exists {
-                selection = flatOrderedWindows().first
+                selection = resolveSelectionAfterWindowRemoved(
+                    closed: sel,
+                    previousNodes: previousNodes,
+                    nextNodes: nodes
+                )
             }
         } else if let first = flatOrderedWindows().first {
             selection = first
@@ -798,45 +920,21 @@ public final class FleetStore {
     /// Single source of truth for machine ordering across Sidebar, `⌘[`/`⌘]`, and Quick Switcher:
     /// Local Mac first, then explicit `nyaterminal.order` label, then display name.
     public func orderedNodes() -> [CoreNodeInfo] {
-        nodes.sorted { a, b in
-            if a.nodeId == "local" { return true }
-            if b.nodeId == "local" { return false }
-            let oa = a.labels[LabelKey.order] ?? ""
-            let ob = b.labels[LabelKey.order] ?? ""
-            if oa != ob { return oa < ob }
-            return a.displayName.localizedCaseInsensitiveCompare(b.displayName) == .orderedAscending
-        }
+        canonicalOrderedNodes(nodes)
     }
 
     /// Single source of truth for window ordering under a machine:
     /// pinned first, then `nyaterminal.order`, then creation timestamp.
     public func orderedWindows(for node: CoreNodeInfo) -> [CoreWindowInfo] {
-        node.windows.sorted { a, b in
-            let pa = (a.labels[LabelKey.pinned] == "true") ? 0 : 1
-            let pb = (b.labels[LabelKey.pinned] == "true") ? 0 : 1
-            if pa != pb { return pa < pb }
-            let oa = a.labels[LabelKey.order] ?? ""
-            let ob = b.labels[LabelKey.order] ?? ""
-            if oa != ob { return oa < ob }
-            return a.createdAt < b.createdAt
-        }
+        canonicalOrderedWindows(for: node)
     }
 
     public func flatOrderedWindows() -> [WindowSelection] {
-        var out: [WindowSelection] = []
-        for node in orderedNodes() {
-            for entry in sidebarDirectoryEntries(for: node) {
-                switch entry {
-                case .single(let w):
-                    out.append(WindowSelection(nodeId: node.nodeId, windowId: w.windowId))
-                case .directoryGroup(_, _, _, let wins):
-                    for w in wins {
-                        out.append(WindowSelection(nodeId: node.nodeId, windowId: w.windowId))
-                    }
-                }
+        orderedNodes().flatMap { node in
+            sidebarOrderedWindows(for: node).map {
+                WindowSelection(nodeId: node.nodeId, windowId: $0.windowId)
             }
         }
-        return out
     }
 
     public func selectAdjacentWindow(delta: Int) {
