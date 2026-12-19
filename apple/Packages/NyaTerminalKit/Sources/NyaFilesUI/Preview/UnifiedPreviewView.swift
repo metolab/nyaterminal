@@ -3,17 +3,22 @@ import SwiftUI
 
 #if canImport(AppKit)
 import AppKit
+#elseif canImport(UIKit)
+import UIKit
 #endif
 
 /// The single, unified, non-fragmented Built-in Preview UI rendered inside our macOS floating popup
-/// panel and iOS preview sheet. Seamlessly switches across Image, Code/Text, Markdown (Rendered ↔ Source),
-/// Video, Audio, PDF, and Binary/Folder Inspector without ever tearing down the window chrome.
+/// panel and iOS native preview sheet. Seamlessly switches across Image, Code/Text, Markdown
+/// (Rendered ↔ Source), Video, Audio, PDF, and Binary/Folder Inspector without ever tearing down chrome.
 public struct UnifiedPreviewView: View {
     @Bindable var session: PreviewSession
     let onClose: () -> Void
     let onTogglePin: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
+    #if !os(macOS)
+    @State private var shareTarget: IOSShareTarget?
+    #endif
 
     public init(
         session: PreviewSession,
@@ -38,6 +43,17 @@ public struct UnifiedPreviewView: View {
     }
 
     public var body: some View {
+        #if os(macOS)
+        macOSBody
+        #else
+        iOSBody
+        #endif
+    }
+
+    // MARK: - macOS Floating Panel Body
+
+    #if os(macOS)
+    private var macOSBody: some View {
         VStack(spacing: 0) {
             headerBar
             Divider().opacity(0.55)
@@ -53,26 +69,7 @@ public struct UnifiedPreviewView: View {
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
 
-                if let toast = session.toastMessage {
-                    VStack {
-                        Spacer()
-                        HStack(spacing: 6) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.green)
-                            Text(toast)
-                                .font(.caption.weight(.medium))
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(.separator.opacity(0.45), lineWidth: 0.5))
-                        .padding(.bottom, 58)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-                }
+                toastOverlay(bottomPadding: 58)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -80,22 +77,614 @@ public struct UnifiedPreviewView: View {
             footerBar
         }
         .background(surfaceBackground)
-        #if os(macOS)
         .ignoresSafeArea(.container, edges: .top)
-        #endif
         .animation(.easeOut(duration: 0.16), value: session.isInfoVisible)
         .animation(.easeOut(duration: 0.16), value: session.toastMessage)
     }
+    #endif
 
-    // MARK: - Unified Top Header
+    // MARK: - iOS Commercial-Grade Mobile Previewer
 
+    #if !os(macOS)
+    private var iOSBody: some View {
+        NavigationStack {
+            ZStack {
+                contentStage
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(surfaceBackground)
+
+                toastOverlay(bottomPadding: 18)
+            }
+            .background(surfaceBackground)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                iOSBottomBar
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done", action: onClose)
+                        .fontWeight(.medium)
+                }
+
+                ToolbarItem(placement: .principal) {
+                    if let item = session.currentItem {
+                        VStack(spacing: 1) {
+                            Text(item.name)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text(iOSHeaderSubtitle(for: item))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if let item = session.currentItem, !item.isDirectory {
+                        Button {
+                            shareCurrentFileIOS()
+                        } label: {
+                            if session.isPreparingShare {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "square.and.arrow.up")
+                            }
+                        }
+                        .disabled(session.isPreparingShare)
+                        .accessibilityLabel("Share")
+                    }
+
+                    Menu {
+                        iOSMoreMenuContent
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel("More Options")
+                }
+            }
+            .sheet(isPresented: $session.isInfoVisible) {
+                if let item = session.currentItem {
+                    iOSInfoSheet(for: item)
+                        .presentationDetents([.medium, .large])
+                        .presentationDragIndicator(.visible)
+                }
+            }
+            .sheet(item: $shareTarget) { target in
+                IOSShareActivitySheet(url: target.url)
+                    .presentationDetents([.medium, .large])
+            }
+            .animation(.easeOut(duration: 0.16), value: session.toastMessage)
+        }
+    }
+
+    private func iOSHeaderSubtitle(for item: PreviewItem) -> String {
+        var parts: [String] = []
+        if let idx = session.indexLabel {
+            parts.append(idx)
+        }
+        switch session.contentState {
+        case .image(let img):
+            parts.append(img.metadata.dimensionsText)
+            parts.append(FileMetadataFormatter.formatSize(img.metadata.fileSize, isDirectory: false))
+        case .text(let txt):
+            parts.append(txt.language)
+            parts.append("\(txt.lineCount) lines")
+        case .media:
+            if let meta = session.resolvedMediaMetadata {
+                if let res = meta.resolutionText { parts.append(res) }
+                parts.append(meta.durationText)
+            } else if item.size > 0 {
+                parts.append(FileMetadataFormatter.formatSize(item.size, isDirectory: false))
+            }
+        case .pdf(let pdf):
+            parts.append("\(pdf.pageCount) \(pdf.pageCount == 1 ? "page" : "pages")")
+            if item.size > 0 {
+                parts.append(FileMetadataFormatter.formatSize(item.size, isDirectory: false))
+            }
+        default:
+            if !item.isDirectory {
+                let bytes = resolvedByteSize(for: item)
+                if bytes > 0 {
+                    parts.append(FileMetadataFormatter.formatSize(bytes, isDirectory: false))
+                }
+            } else {
+                parts.append(item.parentDirectory)
+            }
+        }
+        return parts.isEmpty ? item.parentDirectory : parts.joined(separator: " · ")
+    }
+
+    @ViewBuilder
+    private var iOSMoreMenuContent: some View {
+        switch session.contentState {
+        case .text(let txt):
+            if txt.isMarkdown {
+                Picker("View Mode", selection: $session.markdownMode) {
+                    Label("Rendered Preview", systemImage: "doc.richtext").tag(MarkdownDisplayMode.rendered)
+                    Label("Source Code", systemImage: "chevron.left.forwardslash.chevron.right").tag(MarkdownDisplayMode.source)
+                }
+                Divider()
+            }
+
+            if !txt.isMarkdown || session.markdownMode == .source {
+                Button {
+                    session.triggerFind()
+                } label: {
+                    Label("Find in File", systemImage: "magnifyingglass")
+                }
+
+                Toggle(isOn: $session.wordWrap) {
+                    Label("Word Wrap", systemImage: "text.word.spacing")
+                }
+
+                Menu {
+                    Button {
+                        session.adjustCodeFontSize(delta: 1)
+                    } label: {
+                        Label("Larger Text", systemImage: "textformat.size.larger")
+                    }
+                    Button {
+                        session.adjustCodeFontSize(delta: -1)
+                    } label: {
+                        Label("Smaller Text", systemImage: "textformat.size.smaller")
+                    }
+                    Button {
+                        session.resetCodeFontSize()
+                    } label: {
+                        Label("Reset Text Size", systemImage: "arrow.counterclockwise")
+                    }
+                } label: {
+                    Label("Text Size (\(Int(session.codeFontSize)) pt)", systemImage: "textformat.size")
+                }
+
+                Divider()
+            }
+
+            Button {
+                session.copyCurrentTextContent()
+            } label: {
+                Label("Copy Text", systemImage: "doc.on.clipboard")
+            }
+
+        case .image(let img):
+            Button {
+                session.imageTransform.rotateCounterClockwise()
+            } label: {
+                Label("Rotate Left", systemImage: "rotate.left")
+            }
+            Button {
+                session.imageTransform.rotateClockwise()
+            } label: {
+                Label("Rotate Right", systemImage: "rotate.right")
+            }
+            Button {
+                session.imageTransform.toggleFlipHorizontal()
+            } label: {
+                Label("Flip Horizontal", systemImage: "arrow.left.and.right.righttriangle.left.righttriangle.right")
+            }
+            Button {
+                toggleIOSImageFitOrActual()
+            } label: {
+                Label(
+                    session.imageTransform.isFitMode ? "Zoom to Actual Size" : "Fit to Screen",
+                    systemImage: session.imageTransform.isFitMode ? "plus.magnifyingglass" : "arrow.up.left.and.arrow.down.right"
+                )
+            }
+            if !session.imageTransform.isDefaultView {
+                Button {
+                    session.imageTransform.resetAll()
+                } label: {
+                    Label("Reset View", systemImage: "arrow.counterclockwise")
+                }
+            }
+            Divider()
+            if !img.isSVG {
+                Button {
+                    session.copyCurrentFile()
+                } label: {
+                    Label("Copy Image", systemImage: "photo.on.rectangle")
+                }
+            }
+
+        default:
+            EmptyView()
+        }
+
+        Button {
+            session.copyCurrentPath()
+        } label: {
+            Label("Copy Path", systemImage: "link")
+        }
+
+        if let item = session.currentItem, session.onOpenDirectory != nil {
+            Button {
+                let nid = item.nodeId
+                let dir = item.isDirectory ? item.path : item.parentDirectory
+                session.onOpenDirectory?(nid, dir)
+            } label: {
+                Label("Show in Files", systemImage: "folder")
+            }
+        }
+
+        Divider()
+
+        Button {
+            session.isInfoVisible = true
+        } label: {
+            Label("File Info", systemImage: "info.circle")
+        }
+
+        Button {
+            session.reloadCurrent()
+        } label: {
+            Label("Reload", systemImage: "arrow.clockwise")
+        }
+    }
+
+    private var iOSBottomBar: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 4) {
+                if session.items.count > 1 {
+                    HStack(spacing: 2) {
+                        iOSToolbarButton("chevron.left", disabled: !session.canGoPrevious, label: "Previous File") {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            session.goPrevious()
+                        }
+                        iOSToolbarButton("chevron.right", disabled: !session.canGoNext, label: "Next File") {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            session.goNext()
+                        }
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                iOSBottomCenterControls
+
+                Spacer(minLength: 4)
+
+                iOSToolbarButton(
+                    session.isInfoVisible ? "info.circle.fill" : "info.circle",
+                    active: session.isInfoVisible,
+                    label: "File Info"
+                ) {
+                    session.isInfoVisible.toggle()
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+        }
+        .background(.bar)
+    }
+
+    @ViewBuilder
+    private var iOSBottomCenterControls: some View {
+        switch session.contentState {
+        case .text(let txt):
+            if txt.isMarkdown {
+                HStack(spacing: 4) {
+                    Picker("", selection: $session.markdownMode) {
+                        Text("Preview").tag(MarkdownDisplayMode.rendered)
+                        Text("Source").tag(MarkdownDisplayMode.source)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: session.markdownMode == .source ? 156 : 190)
+
+                    if session.markdownMode == .source {
+                        iOSToolbarButton("magnifyingglass", label: "Find in File") {
+                            session.triggerFind()
+                        }
+                    }
+                }
+            } else {
+                HStack(spacing: 4) {
+                    iOSToolbarButton("magnifyingglass", label: "Find in File") {
+                        session.triggerFind()
+                    }
+                    iOSToolbarButton("text.word.spacing", active: session.wordWrap, label: "Word Wrap") {
+                        session.wordWrap.toggle()
+                    }
+                    iOSToolbarButton("textformat.size.smaller", label: "Smaller Text") {
+                        session.adjustCodeFontSize(delta: -1)
+                    }
+                    iOSToolbarButton("textformat.size.larger", label: "Larger Text") {
+                        session.adjustCodeFontSize(delta: 1)
+                    }
+                }
+            }
+
+        case .image:
+            HStack(spacing: 4) {
+                Button {
+                    toggleIOSImageFitOrActual()
+                } label: {
+                    Text(session.imageTransform.isFitMode ? "Fit" : "\(Int((session.imageTransform.scale * 100).rounded()))%")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(session.imageTransform.isFitMode ? Color.primary : Color.accentColor)
+                        .padding(.horizontal, 10)
+                        .frame(minWidth: 48, minHeight: 34)
+                        .background(Color.primary.opacity(0.08), in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                iOSToolbarButton("rotate.right", label: "Rotate Right") {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    session.imageTransform.rotateClockwise()
+                }
+
+                if !session.imageTransform.isDefaultView {
+                    iOSToolbarButton("arrow.counterclockwise", label: "Reset View") {
+                        session.imageTransform.resetAll()
+                    }
+                }
+            }
+
+        case .pdf(let pdf):
+            Text("\(pdf.pageCount) \(pdf.pageCount == 1 ? "page" : "pages")")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+
+        case .media:
+            if let meta = session.resolvedMediaMetadata {
+                Text(meta.durationText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+        default:
+            if let item = session.currentItem {
+                Text(FileTypes.kindText(of: item.name, kind: item.iconKind))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private func iOSToolbarButton(
+        _ systemName: String,
+        active: Bool = false,
+        disabled: Bool = false,
+        label: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(active ? Color.accentColor : Color.primary)
+                .frame(width: 42, height: 40)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(active ? Color.accentColor.opacity(0.14) : Color.clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.35 : 1.0)
+        .accessibilityLabel(label)
+    }
+
+    private func toggleIOSImageFitOrActual() {
+        if session.imageTransform.isFitMode {
+            let target: CGFloat = session.imageTransform.fitScale >= 0.95 ? 2.0 : 1.0
+            session.imageTransform.setScale(target)
+        } else {
+            session.imageTransform.fitToWindow()
+        }
+    }
+
+    private func shareCurrentFileIOS() {
+        guard !session.isPreparingShare else { return }
+        let wasInfoOpen = session.isInfoVisible
+        if wasInfoOpen {
+            session.isInfoVisible = false
+        }
+        Task { @MainActor in
+            do {
+                let localURL = try await session.materializeForShare()
+                if wasInfoOpen {
+                    try? await Task.sleep(nanoseconds: 280_000_000)
+                }
+                shareTarget = IOSShareTarget(url: localURL)
+            } catch {
+                session.showToast("Share failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func iOSInfoSheet(for item: PreviewItem) -> some View {
+        NavigationStack {
+            List {
+                Section("General") {
+                    iOSInfoRow("Name", item.name)
+                    iOSInfoRow("Path", item.path, mono: true)
+                    iOSInfoRow("Host", item.nodeId == "local" ? "This Device" : item.nodeId, mono: item.nodeId != "local")
+                    iOSInfoRow("Kind", FileTypes.kindText(of: item.name, kind: item.iconKind))
+                    if !item.isDirectory {
+                        let bytes = resolvedByteSize(for: item)
+                        iOSInfoRow("Size", "\(FileMetadataFormatter.formatSize(bytes, isDirectory: false)) (\(bytes) B)")
+                    }
+                    if let mod = item.modifiedDate {
+                        iOSInfoRow("Modified", FileMetadataFormatter.formatFullDate(mod))
+                    }
+                    if item.mode > 0 {
+                        iOSInfoRow("Permissions", FileTypes.formatPermissions(item.mode, kind: item.iconKind), mono: true)
+                    }
+                    if let link = item.symlinkTarget {
+                        iOSInfoRow("Symlink Target", link, mono: true)
+                    }
+                }
+
+                switch session.contentState {
+                case .image(let img):
+                    Section("Image Details") {
+                        iOSInfoRow("Dimensions", img.metadata.dimensionsText)
+                        if let mp = img.metadata.megapixelsText {
+                            iOSInfoRow("Resolution", mp)
+                        }
+                        iOSInfoRow(
+                            "Format",
+                            img.metadata.isAnimated ? "\(img.metadata.formatName) (\(img.metadata.frameCount) frames)" : img.metadata.formatName
+                        )
+                        if let model = img.metadata.colorModel {
+                            iOSInfoRow("Color", img.metadata.bitDepth.map { "\(model) · \($0)-bit" } ?? model)
+                        }
+                        if let profile = img.metadata.colorProfile {
+                            iOSInfoRow("Profile", profile)
+                        }
+                        if let dpi = img.metadata.dpiWidth {
+                            iOSInfoRow("DPI", "\(dpi)")
+                        }
+                        iOSInfoRow("Alpha Channel", img.metadata.hasAlpha ? "Yes" : "No")
+                    }
+                    if !img.metadata.exifFields.isEmpty {
+                        Section("EXIF") {
+                            ForEach(Array(img.metadata.exifFields.enumerated()), id: \.offset) { _, pair in
+                                iOSInfoRow(pair.label, pair.value)
+                            }
+                        }
+                    }
+
+                case .text(let txt):
+                    Section("Document") {
+                        iOSInfoRow("Language", txt.language)
+                        iOSInfoRow("Lines", "\(txt.lineCount)")
+                        iOSInfoRow("Characters", "\(txt.characterCount)")
+                        iOSInfoRow("Encoding", "UTF-8")
+                    }
+
+                case .media:
+                    if let meta = session.resolvedMediaMetadata {
+                        Section("Media Details") {
+                            iOSInfoRow("Duration", meta.durationText)
+                            if let res = meta.resolutionText {
+                                iOSInfoRow("Resolution", res)
+                            }
+                            if let fps = meta.frameRate {
+                                iOSInfoRow("Frame Rate", String(format: "%.2f fps", fps))
+                            }
+                            iOSInfoRow("Tracks", [meta.hasVideo ? "Video" : nil, meta.hasAudio ? "Audio" : nil].compactMap { $0 }.joined(separator: " + "))
+                        }
+                    }
+
+                case .pdf(let pdf):
+                    Section("PDF") {
+                        iOSInfoRow("Pages", "\(pdf.pageCount)")
+                    }
+
+                default:
+                    EmptyView()
+                }
+
+                Section {
+                    if !item.isDirectory {
+                        Button {
+                            shareCurrentFileIOS()
+                        } label: {
+                            Label("Share / Save to Files…", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                    Button {
+                        session.copyCurrentPath()
+                        session.isInfoVisible = false
+                    } label: {
+                        Label("Copy Path", systemImage: "link")
+                    }
+                    if case .text = session.contentState {
+                        Button {
+                            session.copyCurrentTextContent()
+                            session.isInfoVisible = false
+                        } label: {
+                            Label("Copy Text", systemImage: "doc.on.clipboard")
+                        }
+                    } else if case .image(let img) = session.contentState, !img.isSVG {
+                        Button {
+                            session.copyCurrentFile()
+                            session.isInfoVisible = false
+                        } label: {
+                            Label("Copy Image", systemImage: "photo.on.rectangle")
+                        }
+                    }
+                    if session.onOpenDirectory != nil {
+                        Button {
+                            let nid = item.nodeId
+                            let dir = item.isDirectory ? item.path : item.parentDirectory
+                            session.isInfoVisible = false
+                            session.onOpenDirectory?(nid, dir)
+                        } label: {
+                            Label("Show in Files", systemImage: "folder")
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("File Info")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { session.isInfoVisible = false }
+                }
+            }
+        }
+    }
+
+    private func iOSInfoRow(_ label: String, _ value: String, mono: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(mono ? .footnote.monospaced() : .subheadline)
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+        }
+        .padding(.vertical, 1)
+    }
+    #endif
+
+    // MARK: - Shared Toast Overlay
+
+    @ViewBuilder
+    private func toastOverlay(bottomPadding: CGFloat) -> some View {
+        if let toast = session.toastMessage {
+            VStack {
+                Spacer()
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                    Text(toast)
+                        .font(.caption.weight(.medium))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(.separator.opacity(0.45), lineWidth: 0.5))
+                .padding(.bottom, bottomPadding)
+            }
+            .frame(maxWidth: .infinity)
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        }
+    }
+
+    // MARK: - macOS Unified Top Header
+
+    #if os(macOS)
     private var headerBar: some View {
         HStack(spacing: 8) {
-            #if os(macOS)
             // Reserve breathing room for macOS traffic-light window buttons aligned flush in `.fullSizeContentView`.
             Color.clear.frame(width: 68, height: 1)
                 .allowsHitTesting(false)
-            #endif
 
             // Prev / Next sibling navigation
             if session.items.count > 1 {
@@ -112,17 +701,12 @@ public struct UnifiedPreviewView: View {
             // Active file badge (icon + name + path subtitle; draggable directly to Finder or Terminal on macOS!)
             if let item = session.currentItem {
                 HStack(spacing: 7) {
-                    #if canImport(AppKit)
                     MacDraggableFileIcon(
                         item: item,
                         clipboardService: session.clipboardService
                     )
                     .frame(width: 20, height: 20)
                     .help("Drag file to Finder or Terminal")
-                    #else
-                    FileIcon(name: item.name, kind: item.iconKind)
-                        .frame(width: 18, height: 18)
-                    #endif
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(spacing: 6) {
                             Text(item.name)
@@ -161,11 +745,9 @@ public struct UnifiedPreviewView: View {
                 session.copyCurrentFile()
             }
 
-            #if canImport(AppKit)
             headerIconButton("arrow.down.circle", help: "Save As…") {
                 saveCurrentFileMac()
             }
-            #endif
 
             headerIconButton(
                 session.isInfoVisible ? "info.circle.fill" : "info.circle",
@@ -175,7 +757,6 @@ public struct UnifiedPreviewView: View {
                 session.isInfoVisible.toggle()
             }
 
-            #if os(macOS)
             if let onTogglePin {
                 headerIconButton(
                     session.isPinned ? "pin.fill" : "pin",
@@ -185,22 +766,13 @@ public struct UnifiedPreviewView: View {
                     onTogglePin()
                 }
             }
-            #else
-            Button("Done", action: onClose)
-                .font(.callout.weight(.medium))
-            #endif
         }
         .padding(.horizontal, 12)
-        #if os(macOS)
         .frame(height: 44)
         .background {
             barBackground
                 .overlay(MacHeaderDragArea())
         }
-        #else
-        .padding(.vertical, 8)
-        .background(barBackground)
-        #endif
     }
 
     @ViewBuilder
@@ -282,10 +854,9 @@ public struct UnifiedPreviewView: View {
         .disabled(disabled)
         .opacity(disabled ? 0.35 : 1.0)
         .help(help)
-        #if os(macOS)
         .focusEffectDisabled()
-        #endif
     }
+    #endif
 
     // MARK: - Unified Content Stage
 
@@ -324,6 +895,7 @@ public struct UnifiedPreviewView: View {
                     fontSize: session.codeFontSize,
                     wordWrap: session.wordWrap,
                     fontFamily: session.preferences.fontFamily,
+                    findTriggerToken: session.findTriggerToken,
                     onLoadFull: { session.loadFullTextFile() }
                 )
             }
@@ -335,6 +907,8 @@ public struct UnifiedPreviewView: View {
                 onSaveAs: {
                     #if canImport(AppKit)
                     saveCurrentFileMac()
+                    #else
+                    shareCurrentFileIOS()
                     #endif
                 }
             )
@@ -351,6 +925,8 @@ public struct UnifiedPreviewView: View {
                     onSaveAs: {
                         #if canImport(AppKit)
                         saveCurrentFileMac()
+                        #else
+                        shareCurrentFileIOS()
                         #endif
                     },
                     onTryText: { session.forceViewAsText() }
@@ -366,6 +942,8 @@ public struct UnifiedPreviewView: View {
                     onSaveAs: {
                         #if canImport(AppKit)
                         saveCurrentFileMac()
+                        #else
+                        shareCurrentFileIOS()
                         #endif
                     },
                     onTryText: nil
@@ -394,11 +972,11 @@ public struct UnifiedPreviewView: View {
         }
     }
 
-    // MARK: - Collapsible Frosted Info Inspector HUD
+    // MARK: - macOS Collapsible Frosted Info Inspector HUD
 
+    #if os(macOS)
     private func infoInspectorHUD(for item: PreviewItem) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Pinned HUD Header
             HStack {
                 Text("File Info")
                     .font(.caption.weight(.semibold))
@@ -420,7 +998,6 @@ public struct UnifiedPreviewView: View {
 
             Divider().opacity(0.6)
 
-            // Scrollable metadata fields
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     hudRow("Name", item.name)
@@ -441,7 +1018,6 @@ public struct UnifiedPreviewView: View {
                         hudRow("Target", link, mono: true)
                     }
 
-                    // Media-specific metadata sections
                     switch session.contentState {
                     case .image(let img):
                         Divider().opacity(0.5)
@@ -514,7 +1090,6 @@ public struct UnifiedPreviewView: View {
 
             Divider().opacity(0.6)
 
-            // Pinned Action Footer (never clipped!)
             HStack(spacing: 8) {
                 Button("Copy Path") { session.copyCurrentPath() }
                     .buttonStyle(.bordered)
@@ -548,6 +1123,7 @@ public struct UnifiedPreviewView: View {
                 .lineLimit(3)
         }
     }
+    #endif
 
     private func resolvedByteSize(for item: PreviewItem) -> UInt64 {
         switch session.contentState {
@@ -558,8 +1134,9 @@ public struct UnifiedPreviewView: View {
         }
     }
 
-    // MARK: - Unified Bottom Status Bar
+    // MARK: - macOS Bottom Status Bar
 
+    #if os(macOS)
     private var footerBar: some View {
         HStack(spacing: 12) {
             if let item = session.currentItem {
@@ -588,12 +1165,10 @@ public struct UnifiedPreviewView: View {
                         Text("·").foregroundStyle(.tertiary)
                         Text(session.markdownMode == .rendered ? "Rendered" : "Source")
                     }
-                    #if os(macOS)
                     if !txt.isMarkdown || session.markdownMode == .source {
                         Text("·").foregroundStyle(.tertiary)
                         Text("⌘F Find")
                     }
-                    #endif
 
                 case .media:
                     if let meta = session.resolvedMediaMetadata {
@@ -634,7 +1209,6 @@ public struct UnifiedPreviewView: View {
 
             Spacer(minLength: 8)
 
-            #if os(macOS)
             if session.items.count > 1 {
                 Text("←/→ Navigate · Esc Close")
                     .foregroundStyle(.tertiary)
@@ -642,7 +1216,6 @@ public struct UnifiedPreviewView: View {
                 Text("Esc Close")
                     .foregroundStyle(.tertiary)
             }
-            #endif
         }
         .font(.caption2.monospacedDigit())
         .foregroundStyle(.secondary)
@@ -654,7 +1227,6 @@ public struct UnifiedPreviewView: View {
 
     // MARK: - Save As Helper (macOS)
 
-    #if canImport(AppKit)
     private func saveCurrentFileMac() {
         guard let item = session.currentItem else { return }
         if item.isDirectory {
@@ -701,6 +1273,23 @@ public struct UnifiedPreviewView: View {
     }
     #endif
 }
+
+#if !os(macOS)
+private struct IOSShareTarget: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+struct IOSShareActivitySheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+#endif
 
 #if canImport(AppKit)
 /// Lets the user drag the floating preview window smoothly by grabbing any empty part of its header bar,

@@ -24,6 +24,7 @@ public struct QuickSwitcherItem: Identifiable {
 public struct QuickSwitcherView: View {
     @Bindable var store: FleetStore
     let onOpenSettings: () -> Void
+    let onCreateWindow: ((String) -> Void)?
     let onDismiss: () -> Void
 
     @State private var query: String = ""
@@ -36,10 +37,12 @@ public struct QuickSwitcherView: View {
     public init(
         store: FleetStore,
         onOpenSettings: @escaping () -> Void,
+        onCreateWindow: ((String) -> Void)? = nil,
         onDismiss: @escaping () -> Void
     ) {
         self.store = store
         self.onOpenSettings = onOpenSettings
+        self.onCreateWindow = onCreateWindow
         self.onDismiss = onDismiss
     }
 
@@ -51,8 +54,8 @@ public struct QuickSwitcherView: View {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var results: [QuickSwitcherItem] = []
 
-        // 1. Windows across all nodes (identical unified order to Sidebar & ⌘[ / ⌘])
-        for node in store.orderedNodes() {
+        // 1. Windows across all host nodes (identical unified order to Sidebar & ⌘[ / ⌘])
+        for node in store.orderedHostNodes() {
             let orderedWins: [CoreWindowInfo] = store.sidebarDirectoryEntries(for: node).flatMap { entry in
                 switch entry {
                 case .single(let w): return [w]
@@ -113,7 +116,7 @@ public struct QuickSwitcherView: View {
         }
 
         // 2. Online hosts → Quick New Window
-        for node in store.orderedNodes() where node.connected {
+        for node in store.orderedHostNodes() where node.connected {
             let title = "New Window on \(node.displayName)"
             let subtitle = node.nodeId == "local" ? "This Mac" : "Remote host"
             if q.isEmpty || title.lowercased().contains(q) || node.displayName.lowercased().contains(q) {
@@ -132,12 +135,12 @@ public struct QuickSwitcherView: View {
         }
 
         // 3. Built-in workspace actions
+        #if os(macOS)
         var actions: [(String, String, String, String)] = [
             ("toggle_files", "Toggle Files Browser", "Show or hide right-hand remote file browser (⌥⌘F)", "folder"),
             ("toggle_sidebar", "Toggle Sidebar", "Show or hide machine and window sidebar (⌃⌘S)", "sidebar.left"),
-            ("open_settings", "Open Settings", "Configure Relay, Passkey, Terminal font, and Sidebar (⌘,)", "gearshape"),
+            ("open_settings", "Open Settings", "Configure Relay, Passkey, Terminal font, and Workspace (⌘,)", "gearshape"),
         ]
-        #if os(macOS)
         if store.localSocketPath != nil {
             actions.append((
                 "hot_upgrade_local",
@@ -146,6 +149,17 @@ public struct QuickSwitcherView: View {
                 "arrow.triangle.2.circlepath"
             ))
         }
+        #else
+        let actions: [(String, String, String, String)] = [
+            ("toggle_files", "Browse Files", "Open remote file browser & previewer", "folder"),
+            (
+                "toggle_compose_bar",
+                store.preferences.showIOSComposeBar ? "Hide Compose Bar" : "Show Compose Bar",
+                "Toggle bottom command drafting bar",
+                "text.bubble"
+            ),
+            ("open_settings", "Open Settings", "Configure Relay, Passkey, Terminal font, and Workspace", "gearshape"),
+        ]
         #endif
 
         for (id, title, subtitle, icon) in actions {
@@ -176,7 +190,13 @@ public struct QuickSwitcherView: View {
                     .font(.title3)
                 TextField("Go anywhere — windows, machines, actions…", text: $query)
                     .textFieldStyle(.plain)
+                    #if os(macOS)
                     .font(.title3)
+                    #else
+                    .font(.body)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    #endif
                     .focused($searchFocused)
                     .onSubmit { activateSelected() }
                 if !query.isEmpty {
@@ -188,6 +208,10 @@ public struct QuickSwitcherView: View {
                     }
                     .buttonStyle(.plain)
                 }
+                #if !os(macOS)
+                Button("Cancel", action: onDismiss)
+                    .font(.callout)
+                #endif
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
@@ -210,7 +234,12 @@ public struct QuickSwitcherView: View {
                     ScrollView {
                         LazyVStack(spacing: 2) {
                             ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
-                                row(item, selected: idx == selectedIndex)
+                                #if os(macOS)
+                                let isRowSelected = (idx == selectedIndex)
+                                #else
+                                let isRowSelected = false
+                                #endif
+                                row(item, selected: isRowSelected)
                                     .id(item.id)
                                     .onTapGesture {
                                         selectedIndex = idx
@@ -220,6 +249,9 @@ public struct QuickSwitcherView: View {
                         }
                         .padding(8)
                     }
+                    #if !os(macOS)
+                    .scrollDismissesKeyboard(.interactively)
+                    #endif
                     .onChange(of: selectedIndex) { _, next in
                         if items.indices.contains(next) {
                             proxy.scrollTo(items[next].id, anchor: .center)
@@ -228,6 +260,7 @@ public struct QuickSwitcherView: View {
                 }
             }
 
+            #if os(macOS)
             Divider()
 
             // Key hint bar
@@ -244,6 +277,7 @@ public struct QuickSwitcherView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
             .background(.bar)
+            #endif
         }
         #if os(macOS)
         .frame(width: 560, height: 420)
@@ -356,15 +390,34 @@ public struct QuickSwitcherView: View {
         case .window(let node, let win):
             store.selection = WindowSelection(nodeId: node.nodeId, windowId: win.windowId)
         case .newWindowOnNode(let node):
-            Task { _ = try? await store.createWindow(on: node.nodeId) }
+            if let onCreateWindow {
+                onCreateWindow(node.nodeId)
+            } else {
+                Task { _ = try? await store.createWindow(on: node.nodeId) }
+            }
         case .action(let id):
             switch id {
             case "toggle_files":
+                #if os(macOS)
                 store.filesShown.toggle()
+                #else
+                // Allow Quick Switcher sheet dismissal to finish cleanly before presenting Files sheet.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
+                    store.filesShown.toggle()
+                }
+                #endif
             case "toggle_sidebar":
                 store.sidebarShown.toggle()
+            case "toggle_compose_bar":
+                store.preferences.showIOSComposeBar.toggle()
             case "open_settings":
+                #if os(macOS)
                 onOpenSettings()
+                #else
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
+                    onOpenSettings()
+                }
+                #endif
             case "hot_upgrade_local":
                 #if os(macOS)
                 Task { try? await store.upgradeLocalDaemon() }

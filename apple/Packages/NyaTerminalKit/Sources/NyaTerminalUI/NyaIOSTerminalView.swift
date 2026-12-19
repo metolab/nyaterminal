@@ -22,6 +22,8 @@ public final class NyaIOSTerminalView: TerminalView {
     var onReadViewportLines: (() -> [String])?
     /// Invoked when the user picks "Open Link" / "Open File" from the context menu.
     var onOpenDetectedLink: ((TerminalDetectedLink) -> Void)?
+    /// Fires whenever this terminal surface becomes or resigns first responder (direct keyboard active).
+    var onDirectFocusChanged: ((Bool) -> Void)?
 
     private static let linkMenuIdentifier = "nya.terminal.link" as NSString
 
@@ -58,7 +60,26 @@ public final class NyaIOSTerminalView: TerminalView {
         super.didMoveToWindow()
         if window == nil {
             clearActiveLinkContext()
+            onDirectFocusChanged?(false)
         }
+    }
+
+    @discardableResult
+    public override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok {
+            onDirectFocusChanged?(true)
+        }
+        return ok
+    }
+
+    @discardableResult
+    public override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok {
+            onDirectFocusChanged?(false)
+        }
+        return ok
     }
 
     public override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {

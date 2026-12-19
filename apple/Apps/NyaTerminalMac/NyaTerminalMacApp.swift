@@ -6,6 +6,10 @@ import NyaTerminalUI
 import SwiftUI
 import UserNotifications
 
+@objc private protocol FileTableRefreshAction {
+    func refreshFiles(_ sender: Any?)
+}
+
 @MainActor
 final class MenuState: ObservableObject {
     @Published var hasConnectedNode: Bool = false
@@ -134,7 +138,7 @@ struct NyaTerminalMacApp: App {
             CommandGroup(before: .windowArrangement) {
                 Button("Rename / Edit Labels…") {
                     if NSApp.keyWindow?.firstResponder is NSTableView {
-                        NSApp.sendAction(Selector(("refreshFiles:")), to: nil, from: nil)
+                        NSApp.sendAction(#selector(FileTableRefreshAction.refreshFiles(_:)), to: nil, from: nil)
                         return
                     }
                     guard isMainWindowContext() else { return }
@@ -169,7 +173,7 @@ struct NyaTerminalMacApp: App {
                 Divider()
 
                 Button("Reload Machine") {
-                    if let node = store.selectedNode() ?? store.orderedNodes().first {
+                    if let node = store.selectedNode() ?? store.orderedHostNodes().first {
                         store.reloadNode(node.nodeId)
                     }
                 }
@@ -278,14 +282,29 @@ struct NyaTerminalMacApp: App {
 
     private func createWindowOnActiveNode() {
         ensureMainWindowVisible()
-        guard let target = store.selectedNode() ?? store.orderedNodes().first(where: { $0.connected }) else { return }
-        Task { _ = try? await store.createWindow(on: target.nodeId) }
+        guard let target = store.selectedNode() ?? store.orderedHostNodes().first(where: { $0.connected }) else { return }
+        let dims = registry.activeViewportSize(for: store.selection)
+        Task {
+            _ = try? await store.createWindow(
+                on: target.nodeId,
+                cols: dims?.cols ?? 100,
+                rows: dims?.rows ?? 30
+            )
+        }
     }
 
     private func createWindowInCurrentDirectory() {
         ensureMainWindowVisible()
         guard let target = store.currentDirectoryWindowTarget() else { return }
-        Task { _ = try? await store.createWindow(on: target.nodeId, cwd: target.cwd) }
+        let dims = registry.activeViewportSize(for: store.selection)
+        Task {
+            _ = try? await store.createWindow(
+                on: target.nodeId,
+                cwd: target.cwd,
+                cols: dims?.cols ?? 100,
+                rows: dims?.rows ?? 30
+            )
+        }
     }
 
     private func smartClose() {

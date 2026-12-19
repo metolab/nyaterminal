@@ -22,7 +22,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .relay: return "Relay & Nodes"
         case .terminal: return "Terminal"
-        case .sidebar: return "Sidebar"
+        case .sidebar: return "Files & Workspace"
         case .notifications: return "Notifications"
         case .about: return "About"
         }
@@ -557,20 +557,41 @@ public struct SettingsWindowView: View {
                 } else {
                     VStack(spacing: 8) {
                         ForEach(ordered, id: \.nodeId) { node in
+                            let isHostNode = node.isHost || node.nodeId == "local"
                             let isRemoteHost = node.isHost && node.nodeId != "local"
                             let upgrading = store.isNodeUpgrading(node)
                             let outdatedNode = store.isNodeOutdated(node)
                             let statusNote = store.nodeUpgradeMessages[node.nodeId] ?? node.upgrade?.message
+                            let dotColor: Color = if !node.online {
+                                Color.gray
+                            } else if isHostNode {
+                                node.connected ? Color.green : Color.yellow
+                            } else {
+                                Color.green
+                            }
+                            let subtitleText: String = if isHostNode {
+                                "\(node.platform) · \(node.windows.count) window(s) · \(node.activeCarrier ?? (node.online ? "standby" : "offline"))"
+                            } else {
+                                "\(node.platform) · Client device · \(node.online ? "online" : "offline")"
+                            }
 
                             let nodeInfo = HStack(spacing: 10) {
                                 Circle()
-                                    .fill(node.online ? (node.connected ? Color.green : Color.yellow) : Color.gray)
+                                    .fill(dotColor)
                                     .frame(width: 8, height: 8)
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
                                         Text(node.displayName)
                                             .font(.callout.weight(.medium))
                                             .lineLimit(1)
+                                        if !isHostNode {
+                                            Text("Client")
+                                                .font(.caption2)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.blue.opacity(0.14), in: Capsule())
+                                                .foregroundStyle(.blue)
+                                        }
                                         if let ver = node.version, !ver.isEmpty {
                                             let norm = FleetStore.normalizeVersion(ver)
                                             Text("v\(norm)")
@@ -591,7 +612,7 @@ public struct SettingsWindowView: View {
                                                 .background(.secondary.opacity(0.14), in: Capsule())
                                         }
                                     }
-                                    Text("\(node.platform) · \(node.windows.count) window(s) · \(node.activeCarrier ?? (node.online ? "standby" : "offline"))")
+                                    Text(subtitleText)
                                         .font(.caption2.monospaced())
                                         .foregroundStyle(.secondary)
                                     if let note = statusNote, !note.isEmpty {
@@ -639,11 +660,13 @@ public struct SettingsWindowView: View {
                                         .controlSize(.small)
                                     }
                                 }
-                                Button("Reload") {
-                                    store.reloadNode(node.nodeId)
+                                if isHostNode {
+                                    Button("Reload") {
+                                        store.reloadNode(node.nodeId)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
                             }
 
                             #if os(macOS)
@@ -973,6 +996,15 @@ public struct SettingsWindowView: View {
                     Divider()
                     #endif
 
+                    #if os(iOS)
+                    Divider()
+
+                    Toggle("Show Command Compose Bar", isOn: Binding(
+                        get: { prefs.showIOSComposeBar },
+                        set: { prefs.showIOSComposeBar = $0 }
+                    ))
+                    #endif
+
                     #if os(macOS)
                     LabeledContent("Appearance") {
                         Picker("", selection: Binding(
@@ -1007,37 +1039,29 @@ public struct SettingsWindowView: View {
         }
     }
 
-    // MARK: - Sidebar Preferences
+    // MARK: - Files & Workspace Preferences
 
     private var sidebarPane: some View {
         let prefs = store.preferences
-        return settingsCard("Window List Display") {
+        return settingsCard("Files & Workspace") {
             VStack(alignment: .leading, spacing: 14) {
-                LabeledContent("Second-Line Detail") {
-                    Picker("", selection: Binding(
-                        get: { prefs.sidebarDetail },
-                        set: { prefs.sidebarDetail = $0 }
-                    )) {
-                        ForEach(SidebarDetailMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .labelsHidden()
-                    #if os(macOS)
-                    .frame(width: 220)
-                    #else
-                    .multilineTextAlignment(.trailing)
-                    #endif
-                }
-
-                #if os(iOS)
-                Divider()
-                #endif
-
-                Toggle("Show Hidden Files in Files Panel", isOn: Binding(
+                Toggle("Show Hidden Files in Files Browser", isOn: Binding(
                     get: { prefs.showHiddenFiles },
                     set: { prefs.showHiddenFiles = $0 }
                 ))
+
+                #if os(iOS)
+                Divider()
+
+                Toggle("Show Command Compose Bar in Terminal", isOn: Binding(
+                    get: { prefs.showIOSComposeBar },
+                    set: { prefs.showIOSComposeBar = $0 }
+                ))
+                #endif
+
+                Text("Multi-device terminals follow Last-Input-Wins: viewing or reconnecting from another screen never steals ownership or resizes the active shell until you type or tap Fit.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }

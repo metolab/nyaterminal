@@ -683,7 +683,13 @@ async fn test_04_dual_track_scrollback_fast_resume_alt_screen_and_flood_resync()
     daemon.shutdown();
 }
 
-/// 5. Multi-client Active-Writer-Wins resize, explicit Fit takeover, and auto-handover on detach.
+/// 5. Multi-client Last-Input-Wins ownership & resize:
+/// - Passive attach & passive resize NEVER steal ownership or resize the PTY.
+/// - Automatic terminal emulator replies (DA1/CPR/OSC 11/focus reports) NEVER steal ownership.
+/// - Genuine user input immediately claims ownership & resizes PTY to that writer's latest dims.
+/// - Explicit Fit (`take_control: true`) claims ownership & resizes.
+/// - Active controller detach does NOT let passive observers shrink the PTY; passive observers
+///   take over cleanly as soon as they send genuine user input.
 #[tokio::test]
 async fn test_05_multi_client_active_writer_wins_and_handover() {
     let tmp = TempDirGuard::new("multi");
@@ -716,20 +722,51 @@ async fn test_05_multi_client_active_writer_wins_and_handover() {
         .await
         .unwrap();
 
+    // First client attaches passively -> takes initial size on virgin window (120x36)
     let mut rx_a = client_a
-        .attach_terminal(win.window_id.clone(), 120, 36, None, None, true)
+        .attach_terminal(win.window_id.clone(), 120, 36, None, None, false)
         .await
         .unwrap();
+    // Second client attaches passively (50x24) -> must NOT steal ownership or shrink PTY!
     let mut rx_b = client_b
         .attach_terminal(win.window_id.clone(), 50, 24, None, None, false)
         .await
         .unwrap();
 
-    // Drain initial snapshots
+    // Drain initial snapshots & verify Client B sees Client A's 120x36
     let _ = tokio::time::timeout(Duration::from_secs(2), rx_a.recv()).await;
-    let _ = tokio::time::timeout(Duration::from_secs(2), rx_b.recv()).await;
+    let snap_b = tokio::time::timeout(Duration::from_secs(2), rx_b.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match snap_b {
+        TerminalStreamEvent::Snapshot { cols, rows, .. } => {
+            assert_eq!((cols, rows), (120, 36), "passive attach must not shrink PTY");
+        }
+        other => panic!("expected Snapshot for Client B, got {other:?}"),
+    }
 
-    // Client B types -> Active-Writer-Wins resizes PTY to 50x24!
+    // Client B emits automatic terminal query replies & focus out + passive resize (52x25):
+    // NONE of these may steal ownership or resize the PTY!
+    client_b
+        .send_input(
+            win.window_id.clone(),
+            b"\x1b[?62;22c\x1b[1;1R\x1b]11;rgb:1c1c/1e1e/2222\x1b\\\x1b[O".to_vec(),
+        )
+        .await
+        .unwrap();
+    client_b
+        .send_resize(win.window_id.clone(), 52, 25, false)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(80), rx_a.recv()).await {
+        if let TerminalStreamEvent::Resize { cols, rows, .. } = ev {
+            panic!("passive replies/resize from Client B must not resize PTY (got {cols}x{rows})");
+        }
+    }
+
+    // Client B sends genuine user input -> Last-Input-Wins resizes PTY to Client B's latest dims (52x25)!
     client_b
         .send_input(win.window_id.clone(), b"stty size\n".to_vec())
         .await
@@ -740,27 +777,27 @@ async fn test_05_multi_client_active_writer_wins_and_handover() {
         NonZeroU16::new(120).unwrap(),
         1000,
     );
-    let mut saw_resize_50 = false;
+    let mut saw_resize_52 = false;
     let deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
         if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), rx_a.recv()).await {
             match ev {
-                TerminalStreamEvent::Resize { cols: 50, rows: 24, .. } => {
-                    saw_resize_50 = true;
-                    vt_a.set_size(NonZeroU16::new(24).unwrap(), NonZeroU16::new(50).unwrap());
+                TerminalStreamEvent::Resize { cols: 52, rows: 25, .. } => {
+                    saw_resize_52 = true;
+                    vt_a.set_size(NonZeroU16::new(25).unwrap(), NonZeroU16::new(52).unwrap());
                 }
                 TerminalStreamEvent::Data { bytes, .. } => vt_a.process(&bytes),
                 _ => {}
             }
-            if saw_resize_50 && vt_a.screen().contents().contains("24 50") {
+            if saw_resize_52 && vt_a.screen().contents().contains("25 52") {
                 break;
             }
         }
     }
-    assert!(saw_resize_50, "Client A must receive in-band ResizeMarker(50, 24)");
+    assert!(saw_resize_52, "Client A must receive in-band ResizeMarker(52, 25)");
     assert!(
-        vt_a.screen().contents().contains("24 50"),
-        "PTY stty size must reflect Client B (24 50)"
+        vt_a.screen().contents().contains("25 52"),
+        "PTY stty size must reflect Client B's latest passive dims (25 52)"
     );
 
     // Client A clicks "Fit This Screen" (110x32)
@@ -783,24 +820,48 @@ async fn test_05_multi_client_active_writer_wins_and_handover() {
     }
     assert!(saw_resize_110, "Client B must receive ResizeMarker(110, 32)");
 
-    // Client A detaches -> Client B automatically takes over (50x24)!
+    // Client A detaches -> passive Client B must NOT automatically shrink PTY!
     client_a.detach_terminal(&win.window_id).await;
-    let mut saw_handover = false;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(80), rx_b.recv()).await {
+        if let TerminalStreamEvent::Resize { cols, rows, .. } = ev {
+            panic!("detaching Client A must NOT auto-shrink PTY to passive Client B (got {cols}x{rows})");
+        }
+    }
+
+    // Passive resize from Client B while Client A is detached must STILL not shrink PTY
+    client_b
+        .send_resize(win.window_id.clone(), 48, 22, false)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(80), rx_b.recv()).await {
+        if let TerminalStreamEvent::Resize { cols, rows, .. } = ev {
+            panic!("passive resize while owner detached must not steal PTY (got {cols}x{rows})");
+        }
+    }
+
+    // The moment Client B sends genuine user input, Client B immediately takes ownership & resizes to 48x22!
+    client_b
+        .send_input(win.window_id.clone(), b"echo take_over\n".to_vec())
+        .await
+        .unwrap();
+    let mut saw_input_takeover = false;
     let d3 = Instant::now() + Duration::from_secs(3);
     while Instant::now() < d3 {
         if let Ok(Some(TerminalStreamEvent::Resize {
-            cols: 50,
-            rows: 24,
+            cols: 48,
+            rows: 22,
             ..
         })) = tokio::time::timeout(Duration::from_millis(200), rx_b.recv()).await
         {
-            saw_handover = true;
+            saw_input_takeover = true;
             break;
         }
     }
     assert!(
-        saw_handover,
-        "Client B must automatically inherit size control when Client A detaches"
+        saw_input_takeover,
+        "Client B must take size control (48x22) immediately upon genuine user input"
     );
 
     daemon.shutdown();

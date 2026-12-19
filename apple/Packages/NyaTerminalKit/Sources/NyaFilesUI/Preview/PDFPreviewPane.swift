@@ -78,17 +78,25 @@ private struct IOSPDFViewRepresentable: UIViewRepresentable {
         let view = PDFView()
         view.autoScales = true
         view.displayMode = .singlePageContinuous
-        view.backgroundColor = isDark
-            ? UIColor(red: 0x18 / 255.0, green: 0x1A / 255.0, blue: 0x1E / 255.0, alpha: 1)
-            : UIColor(red: 0xEC / 255.0, green: 0xEC / 255.0, blue: 0xEE / 255.0, alpha: 1)
+        view.displaysPageBreaks = true
+        view.pageBreakMargins = UIEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
+        view.backgroundColor = bgColor(isDark: isDark)
         view.document = PDFDocument(url: url)
         return view
     }
 
     func updateUIView(_ view: PDFView, context: Context) {
+        view.backgroundColor = bgColor(isDark: isDark)
         if view.document?.documentURL != url {
             view.document = PDFDocument(url: url)
+            view.autoScales = true
         }
+    }
+
+    private func bgColor(isDark: Bool) -> UIColor {
+        isDark
+            ? UIColor(red: 0x18 / 255.0, green: 0x1A / 255.0, blue: 0x1E / 255.0, alpha: 1)
+            : UIColor(red: 0xEC / 255.0, green: 0xEC / 255.0, blue: 0xEE / 255.0, alpha: 1)
     }
 }
 #endif

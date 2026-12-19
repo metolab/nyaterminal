@@ -704,7 +704,7 @@ async fn main() -> Result<()> {
             let peer = engine.peer_for(&NodeId(node_id.clone())).await?;
             let (cols, rows) = crossterm::terminal::size().unwrap_or((100, 30));
             let mut rx = peer
-                .attach_terminal(WindowId(window_id.clone()), cols, rows, None, None, true)
+                .attach_terminal(WindowId(window_id.clone()), cols, rows, None, None, false)
                 .await?;
 
             crossterm::terminal::enable_raw_mode()?;

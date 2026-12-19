@@ -68,6 +68,45 @@ struct BinaryFallbackPane: View {
                         .strokeBorder(.separator.opacity(0.35), lineWidth: 0.5)
                 )
 
+                #if os(iOS)
+                VStack(spacing: 10) {
+                    if !item.isDirectory {
+                        Button(action: onSaveAs) {
+                            Label("Share / Save…", systemImage: "square.and.arrow.up")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                    }
+
+                    HStack(spacing: 10) {
+                        Button(action: onCopyFile) {
+                            Label("Copy Path", systemImage: "link")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+
+                        if let binary, !binary.sampleBytes.isEmpty {
+                            Button {
+                                showHexDump = true
+                            } label: {
+                                Label("Hex Dump", systemImage: "number.square")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+
+                    if let onTryText, binary?.canTryText == true {
+                        Button(action: onTryText) {
+                            Label("View as Text", systemImage: "doc.plaintext")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .frame(maxWidth: 420)
+                #else
                 HStack(spacing: 10) {
                     Button {
                         onCopyFile()
@@ -99,14 +138,32 @@ struct BinaryFallbackPane: View {
                             .buttonStyle(.bordered)
                     }
                 }
+                #endif
             }
+            #if os(iOS)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 22)
+            #else
             .padding(28)
+            #endif
             .frame(maxWidth: .infinity)
         }
         .scrollContentBackground(.hidden)
     }
 
     private func metaRow(_ label: String, _ value: String, mono: Bool = false) -> some View {
+        #if os(iOS)
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(mono ? .footnote.monospaced() : .footnote)
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        #else
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(label)
                 .font(.caption.weight(.medium))
@@ -118,6 +175,7 @@ struct BinaryFallbackPane: View {
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
+        #endif
     }
 
     private func hexDumpView(_ data: Data) -> some View {

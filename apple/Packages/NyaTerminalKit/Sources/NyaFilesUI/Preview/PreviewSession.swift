@@ -3,6 +3,9 @@ import ImageIO
 import NyaCore
 import Observation
 import PDFKit
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Unified Preview controller shared across macOS floating popup and iOS preview sheet.
 /// Handles ALL file types (Image, Text/Code, Markdown, Video, Audio, PDF, Binary, Folder) in one
@@ -24,9 +27,15 @@ public final class PreviewSession {
     public var isInfoVisible: Bool = false
     public var isPinned: Bool = false
     public var markdownMode: MarkdownDisplayMode = .rendered
+    #if os(iOS)
+    public var wordWrap: Bool = true
+    #else
     public var wordWrap: Bool = false
+    #endif
     public var codeFontSize: CGFloat = 13
     public var imageTransform = ImageTransformState()
+    public private(set) var findTriggerToken: UInt64 = 0
+    public var isPreparingShare: Bool = false
 
     /// Live media metadata reported asynchronously by `MediaPreviewPane` once AVAsset inspects tracks.
     public var resolvedMediaMetadata: MediaMetadata?
@@ -144,6 +153,30 @@ public final class PreviewSession {
 
     public func resetCodeFontSize() {
         codeFontSize = 13
+    }
+
+    public func triggerFind() {
+        findTriggerToken &+= 1
+    }
+
+    public func materializeForShare() async throws -> URL {
+        guard let item = currentItem else {
+            throw NSError(
+                domain: "NyaTerminal.Preview",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "No file selected to share."]
+            )
+        }
+        guard !item.isDirectory else {
+            throw NSError(
+                domain: "NyaTerminal.Preview",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Folders cannot be shared directly."]
+            )
+        }
+        isPreparingShare = true
+        defer { isPreparingShare = false }
+        return try await materializer.materialize(item.transferRef, trackTransfer: false)
     }
 
     public func forceViewAsText() {
@@ -581,6 +614,21 @@ public final class PreviewSession {
         #if canImport(AppKit)
         clipboardService.copyFiles([item.transferRef])
         showToast("Copied \(item.name)")
+        #elseif canImport(UIKit)
+        switch contentState {
+        case .image(let img) where !img.isSVG:
+            if let uiImg = UIImage(contentsOfFile: img.localURL.path) {
+                UIPasteboard.general.image = uiImg
+                showToast("Copied image")
+                return
+            }
+            copyCurrentPath()
+        case .text(let txt):
+            clipboardService.copyText(txt.text)
+            showToast("Copied text")
+        default:
+            copyCurrentPath()
+        }
         #else
         copyCurrentPath()
         #endif

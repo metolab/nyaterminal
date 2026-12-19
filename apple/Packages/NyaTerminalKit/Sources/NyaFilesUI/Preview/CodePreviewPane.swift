@@ -2,6 +2,8 @@ import SwiftUI
 
 #if canImport(AppKit)
 import AppKit
+#elseif canImport(UIKit)
+import UIKit
 #endif
 
 /// High-performance Code & Text Preview pane:
@@ -14,7 +16,24 @@ struct CodePreviewPane: View {
     let fontSize: CGFloat
     let wordWrap: Bool
     let fontFamily: String?
+    let findTriggerToken: UInt64
     let onLoadFull: () -> Void
+
+    init(
+        content: TextPreviewContent,
+        fontSize: CGFloat,
+        wordWrap: Bool,
+        fontFamily: String?,
+        findTriggerToken: UInt64 = 0,
+        onLoadFull: @escaping () -> Void
+    ) {
+        self.content = content
+        self.fontSize = fontSize
+        self.wordWrap = wordWrap
+        self.fontFamily = fontFamily
+        self.findTriggerToken = findTriggerToken
+        self.onLoadFull = onLoadFull
+    }
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -58,8 +77,12 @@ struct CodePreviewPane: View {
                 fileExtension: content.fileExtension,
                 highlightLine: content.highlightLine,
                 fontSize: fontSize,
-                isDark: colorScheme == .dark
+                wordWrap: wordWrap,
+                fontFamily: fontFamily,
+                isDark: colorScheme == .dark,
+                findTriggerToken: findTriggerToken
             )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             #endif
         }
     }
@@ -658,43 +681,522 @@ final class CodeLineGutterView: NSView {
     }
 }
 #else
-private struct IOSCodeTextView: View {
+private struct IOSUncheckedAttributedBox: @unchecked Sendable {
+    let value: NSAttributedString
+}
+
+/// Native UIKit TextKit 1 code previewer with synced 120fps line-number gutter, live Word Wrap
+/// toggling, off-main-thread syntax highlighting, multi-line selection, target-line highlighting,
+/// and native iOS Find Navigator (`UIFindInteraction`).
+private struct IOSCodeTextView: UIViewRepresentable {
     let text: String
     let fileExtension: String
     let highlightLine: Int?
     let fontSize: CGFloat
+    let wordWrap: Bool
+    let fontFamily: String?
     let isDark: Bool
+    let findTriggerToken: UInt64
 
-    var body: some View {
-        let lines = text.components(separatedBy: "\n")
-        ScrollViewReader { proxy in
-            ScrollView([.vertical, .horizontal]) {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
-                        let lineNumber = idx + 1
-                        HStack(alignment: .top, spacing: 10) {
-                            Text("\(lineNumber)")
-                                .font(.system(size: max(10, fontSize - 1), design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 40, alignment: .trailing)
-                            Text(SyntaxHighlighter.highlightBlock(line, language: fileExtension, isDark: isDark, fontSize: fontSize))
-                                .font(.system(size: fontSize, design: .monospaced))
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 1)
-                        .background(highlightLine == lineNumber ? Color.accentColor.opacity(0.2) : Color.clear)
-                        .id(lineNumber)
-                    }
-                }
-                .textSelection(.enabled)
-                .padding(.vertical, 8)
+    func makeUIView(context: Context) -> IOSCodeEditorView {
+        let editor = IOSCodeEditorView()
+        editor.apply(
+            text: text,
+            fileExtension: fileExtension,
+            highlightLine: highlightLine,
+            fontSize: fontSize,
+            wordWrap: wordWrap,
+            fontFamily: fontFamily,
+            isDark: isDark
+        )
+        return editor
+    }
+
+    func updateUIView(_ editor: IOSCodeEditorView, context: Context) {
+        editor.apply(
+            text: text,
+            fileExtension: fileExtension,
+            highlightLine: highlightLine,
+            fontSize: fontSize,
+            wordWrap: wordWrap,
+            fontFamily: fontFamily,
+            isDark: isDark
+        )
+        if context.coordinator.lastFindToken != findTriggerToken {
+            context.coordinator.lastFindToken = findTriggerToken
+            if findTriggerToken > 0 {
+                editor.openFindBar()
             }
-            .onAppear {
-                if let target = highlightLine {
-                    proxy.scrollTo(target, anchor: .center)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(initialFindToken: findTriggerToken)
+    }
+
+    final class Coordinator {
+        var lastFindToken: UInt64
+        init(initialFindToken: UInt64) {
+            self.lastFindToken = initialFindToken
+        }
+    }
+}
+
+@MainActor
+private final class IOSCodeEditorView: UIView, UITextViewDelegate {
+    private let textStorage = NSTextStorage()
+    private let layoutManager = NSLayoutManager()
+    private let textContainer: NSTextContainer
+    private let textView: UITextView
+    private let gutter: IOSCodeLineGutterView
+    private let highlightStrip = UIView()
+
+    private var highlightTask: Task<Void, Never>?
+    private var lastRenderKey: RenderKey?
+    private var currentWordWrap: Bool = true
+    private var currentHighlightLine: Int?
+    private var pendingScrollToHighlightLine: Int?
+    private var isDark: Bool = true
+    private var gutterWidth: CGFloat = 40
+    private var lastBoundsSize: CGSize = .zero
+
+    private struct RenderKey: Equatable {
+        let textHash: Int
+        let textCount: Int
+        let fileExtension: String
+        let highlightLine: Int?
+        let fontSize: CGFloat
+        let fontFamily: String?
+        let isDark: Bool
+    }
+
+    override init(frame: CGRect) {
+        textStorage.addLayoutManager(layoutManager)
+        textContainer = NSTextContainer(size: CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude))
+        textContainer.lineFragmentPadding = 0
+        textContainer.widthTracksTextView = false
+        textContainer.heightTracksTextView = false
+        layoutManager.addTextContainer(textContainer)
+
+        textView = UITextView(frame: .zero, textContainer: textContainer)
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.isScrollEnabled = true
+        textView.alwaysBounceVertical = true
+        textView.alwaysBounceHorizontal = false
+        textView.isFindInteractionEnabled = true
+        textView.textContainerInset = UIEdgeInsets(top: 10, left: 10, bottom: 24, right: 12)
+        textView.contentInsetAdjustmentBehavior = .never
+        textView.autocorrectionType = .no
+        textView.autocapitalizationType = .none
+        textView.spellCheckingType = .no
+        textView.dataDetectorTypes = []
+
+        gutter = IOSCodeLineGutterView(textView: textView)
+
+        super.init(frame: frame)
+        clipsToBounds = true
+        textView.delegate = self
+
+        highlightStrip.isUserInteractionEnabled = false
+        highlightStrip.isHidden = true
+        textView.insertSubview(highlightStrip, at: 0)
+
+        addSubview(gutter)
+        addSubview(textView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        highlightTask?.cancel()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        layoutPanes()
+        if bounds.size != lastBoundsSize {
+            lastBoundsSize = bounds.size
+            syncLayoutGeometry()
+        }
+    }
+
+    private func layoutPanes() {
+        let gw = min(gutterWidth, max(28, bounds.width * 0.28))
+        let gutterFrame = CGRect(x: 0, y: 0, width: gw, height: bounds.height)
+        let tvFrame = CGRect(x: gw, y: 0, width: max(0, bounds.width - gw), height: bounds.height)
+        if gutter.frame != gutterFrame {
+            gutter.frame = gutterFrame
+        }
+        if textView.frame != tvFrame {
+            textView.frame = tvFrame
+        }
+    }
+
+    func openFindBar() {
+        textView.becomeFirstResponder()
+        textView.findInteraction?.presentFindNavigator(showingReplace: false)
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        gutter.setNeedsDisplay()
+    }
+
+    func apply(
+        text: String,
+        fileExtension: String,
+        highlightLine: Int?,
+        fontSize: CGFloat,
+        wordWrap: Bool,
+        fontFamily: String?,
+        isDark: Bool
+    ) {
+        self.isDark = isDark
+        self.currentHighlightLine = highlightLine
+
+        let bg = isDark
+            ? UIColor(red: 0x18 / 255.0, green: 0x1A / 255.0, blue: 0x1E / 255.0, alpha: 1)
+            : UIColor(red: 0xFB / 255.0, green: 0xFB / 255.0, blue: 0xFA / 255.0, alpha: 1)
+        backgroundColor = bg
+        textView.backgroundColor = bg
+        textView.indicatorStyle = isDark ? .white : .black
+        highlightStrip.backgroundColor = tintColor.withAlphaComponent(isDark ? 0.22 : 0.14)
+
+        gutter.isDark = isDark
+        gutter.highlightLine = highlightLine
+        gutter.fontSize = fontSize
+
+        if currentWordWrap != wordWrap {
+            currentWordWrap = wordWrap
+            syncLayoutGeometry()
+        }
+
+        let key = RenderKey(
+            textHash: text.hashValue,
+            textCount: text.utf16.count,
+            fileExtension: fileExtension,
+            highlightLine: highlightLine,
+            fontSize: fontSize,
+            fontFamily: fontFamily,
+            isDark: isDark
+        )
+        guard key != lastRenderKey else { return }
+        lastRenderKey = key
+
+        highlightTask?.cancel()
+
+        if text.utf8.count < 80_000 {
+            let attr = SyntaxHighlighter.highlightDocument(
+                text,
+                fileExtension: fileExtension,
+                isDark: isDark,
+                fontSize: fontSize,
+                fontName: fontFamily
+            )
+            applyAttributedText(attr, highlightLine: highlightLine, scrollToHighlight: true)
+        } else {
+            let plainFont = fontFamily.flatMap { UIFont(name: $0, size: fontSize) }
+                ?? UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+            let fg = isDark ? UIColor(white: 0.85, alpha: 1) : UIColor(white: 0.14, alpha: 1)
+            let para = NSMutableParagraphStyle()
+            para.lineHeightMultiple = 1.28
+            let plain = NSAttributedString(string: text, attributes: [
+                .font: plainFont,
+                .foregroundColor: fg,
+                .paragraphStyle: para,
+            ])
+            applyAttributedText(plain, highlightLine: highlightLine, scrollToHighlight: true)
+
+            let textCopy = text
+            let extCopy = fileExtension
+            highlightTask = Task { [weak self] in
+                let boxed = await Task.detached(priority: .userInitiated) {
+                    IOSUncheckedAttributedBox(
+                        value: SyntaxHighlighter.highlightDocument(
+                            textCopy,
+                            fileExtension: extCopy,
+                            isDark: isDark,
+                            fontSize: fontSize,
+                            fontName: fontFamily
+                        )
+                    )
+                }.value
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, self.lastRenderKey == key else { return }
+                    self.applyAttributedText(boxed.value, highlightLine: highlightLine, scrollToHighlight: false)
                 }
             }
+        }
+    }
+
+    private func applyAttributedText(_ attr: NSAttributedString, highlightLine: Int?, scrollToHighlight: Bool) {
+        let savedOffset = textView.contentOffset
+        textStorage.setAttributedString(attr)
+
+        let neededGutterW = gutter.rebuildLineStarts(for: attr.string)
+        if abs(gutterWidth - neededGutterW) >= 1 {
+            gutterWidth = neededGutterW
+            layoutPanes()
+        }
+        syncLayoutGeometry()
+
+        if scrollToHighlight, let targetLine = highlightLine, targetLine > 0 {
+            pendingScrollToHighlightLine = targetLine
+            if textView.bounds.width > 10 && textView.bounds.height > 10 {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let pending = self.pendingScrollToHighlightLine else { return }
+                    self.pendingScrollToHighlightLine = nil
+                    self.scrollToLine(pending)
+                }
+            }
+        } else if scrollToHighlight {
+            pendingScrollToHighlightLine = nil
+            textView.setContentOffset(.zero, animated: false)
+            gutter.setNeedsDisplay()
+        } else {
+            textView.setContentOffset(savedOffset, animated: false)
+            gutter.setNeedsDisplay()
+        }
+    }
+
+    private func syncLayoutGeometry() {
+        let tvSize = textView.bounds.size
+        guard tvSize.width > 10 else { return }
+        let inset = textView.textContainerInset
+
+        if currentWordWrap {
+            textView.showsHorizontalScrollIndicator = false
+            textView.alwaysBounceHorizontal = false
+            textContainer.size = CGSize(
+                width: max(60, tvSize.width - inset.left - inset.right),
+                height: CGFloat.greatestFiniteMagnitude
+            )
+        } else {
+            textView.showsHorizontalScrollIndicator = true
+            textView.alwaysBounceHorizontal = true
+            textContainer.size = CGSize(
+                width: CGFloat.greatestFiniteMagnitude,
+                height: CGFloat.greatestFiniteMagnitude
+            )
+        }
+
+        layoutManager.ensureLayout(for: textContainer)
+        let used = layoutManager.usedRect(for: textContainer)
+        let contentW = currentWordWrap
+            ? tvSize.width
+            : max(tvSize.width, ceil(used.width + inset.left + inset.right + 16))
+        let contentH = max(tvSize.height, ceil(used.height + inset.top + inset.bottom + 16))
+        textView.contentSize = CGSize(width: contentW, height: contentH)
+        if currentWordWrap && textView.contentOffset.x != 0 {
+            textView.contentOffset.x = 0
+        }
+        updateHighlightStrip(contentWidth: contentW)
+        if let pending = pendingScrollToHighlightLine, tvSize.height > 10 {
+            pendingScrollToHighlightLine = nil
+            scrollToLine(pending)
+        }
+        gutter.setNeedsDisplay()
+    }
+
+    private func updateHighlightStrip(contentWidth: CGFloat) {
+        guard let target = currentHighlightLine, target > 0,
+              let charRange = gutter.characterRange(forLine: target),
+              layoutManager.numberOfGlyphs > 0
+        else {
+            highlightStrip.isHidden = true
+            return
+        }
+        let glyphRange = layoutManager.glyphRange(forCharacterRange: charRange, actualCharacterRange: nil)
+        let rect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+        highlightStrip.frame = CGRect(
+            x: 0,
+            y: rect.minY + textView.textContainerInset.top,
+            width: max(contentWidth, textView.bounds.width),
+            height: max(rect.height, 16)
+        )
+        highlightStrip.isHidden = false
+    }
+
+    private func scrollToLine(_ targetLine: Int) {
+        guard let range = gutter.characterRange(forLine: targetLine),
+              layoutManager.numberOfGlyphs > 0
+        else { return }
+        layoutManager.ensureLayout(for: textContainer)
+        let glyphRange = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+        let lineRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+        let visibleH = textView.bounds.height
+        let maxOffsetY = max(0, textView.contentSize.height - visibleH)
+        let centeredY = min(maxOffsetY, max(0, lineRect.midY + textView.textContainerInset.top - visibleH / 2))
+        textView.setContentOffset(CGPoint(x: 0, y: centeredY), animated: false)
+        gutter.setNeedsDisplay()
+    }
+}
+
+private final class IOSCodeLineGutterView: UIView {
+    private weak var textView: UITextView?
+    private var lineStarts: [Int] = [0]
+
+    var isDark: Bool = true {
+        didSet { if isDark != oldValue { setNeedsDisplay() } }
+    }
+    var highlightLine: Int? {
+        didSet { if highlightLine != oldValue { setNeedsDisplay() } }
+    }
+    var fontSize: CGFloat = 13 {
+        didSet { if fontSize != oldValue { setNeedsDisplay() } }
+    }
+
+    init(textView: UITextView) {
+        self.textView = textView
+        super.init(frame: .zero)
+        clipsToBounds = true
+        contentMode = .redraw
+        isOpaque = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    @discardableResult
+    func rebuildLineStarts(for text: String) -> CGFloat {
+        let ns = text as NSString
+        var starts: [Int] = [0]
+        let len = ns.length
+        var pos = 0
+        while pos < len {
+            let nl = ns.range(of: "\n", options: [], range: NSRange(location: pos, length: len - pos))
+            if nl.location == NSNotFound { break }
+            let next = nl.location + 1
+            if next <= len {
+                starts.append(next)
+            }
+            pos = next
+        }
+        lineStarts = starts
+        setNeedsDisplay()
+        let digits = max(3, String(starts.count).count)
+        return ceil(CGFloat(digits) * 7.6 + 14)
+    }
+
+    func characterRange(forLine lineNumber: Int) -> NSRange? {
+        let idx = lineNumber - 1
+        guard lineStarts.indices.contains(idx), let tv = textView else { return nil }
+        let start = lineStarts[idx]
+        let end = (idx + 1 < lineStarts.count) ? lineStarts[idx + 1] : (tv.text as NSString).length
+        return NSRange(location: start, length: max(0, end - start))
+    }
+
+    private func lineNumber(forCharIndex index: Int) -> Int {
+        var lo = 0
+        var hi = lineStarts.count - 1
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if lineStarts[mid] <= index {
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return max(1, hi + 1)
+    }
+
+    override func draw(_ rect: CGRect) {
+        let bg = isDark
+            ? UIColor(red: 0x15 / 255.0, green: 0x17 / 255.0, blue: 0x1B / 255.0, alpha: 1)
+            : UIColor(red: 0xF3 / 255.0, green: 0xF3 / 255.0, blue: 0xF1 / 255.0, alpha: 1)
+        bg.setFill()
+        UIRectFill(rect)
+
+        let dividerColor = isDark
+            ? UIColor(white: 1.0, alpha: 0.08)
+            : UIColor(white: 0.0, alpha: 0.08)
+        dividerColor.setFill()
+        UIRectFill(CGRect(x: bounds.maxX - 0.5, y: rect.minY, width: 0.5, height: rect.height))
+
+        guard let tv = textView else { return }
+        let lm = tv.layoutManager
+        let tc = tv.textContainer
+
+        let gutterFont = UIFont.monospacedDigitSystemFont(ofSize: max(9.5, fontSize - 2), weight: .regular)
+        let normalColor = isDark
+            ? UIColor(white: 0.62, alpha: 0.72)
+            : UIColor(white: 0.42, alpha: 0.80)
+        let accentColor = tintColor ?? UIColor.systemBlue
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .right
+
+        let insetTop = tv.textContainerInset.top
+        let offsetY = tv.contentOffset.y
+
+        guard lm.numberOfGlyphs > 0 else {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: gutterFont,
+                .foregroundColor: normalColor,
+                .paragraphStyle: paragraph,
+            ]
+            let label = "1" as NSString
+            label.draw(
+                in: CGRect(x: 2, y: insetTop - offsetY + 1, width: bounds.width - 8, height: fontSize * 1.4),
+                withAttributes: attrs
+            )
+            return
+        }
+
+        let visibleInText = CGRect(
+            x: 0,
+            y: max(0, offsetY - insetTop),
+            width: max(tv.bounds.width, tv.contentSize.width),
+            height: tv.bounds.height + 40
+        )
+        let glyphRange = lm.glyphRange(forBoundingRect: visibleInText, in: tc)
+        let charRange = lm.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+
+        let startLine = lineNumber(forCharIndex: charRange.location)
+        let endChar = NSMaxRange(charRange)
+        let totalUTF16 = (tv.text as NSString).length
+
+        var idx = startLine - 1
+        while idx < lineStarts.count {
+            let lineCharStart = lineStarts[idx]
+            if lineCharStart > endChar && idx > startLine - 1 { break }
+
+            let lineFragment: CGRect
+            if lineCharStart >= totalUTF16 {
+                lineFragment = lm.extraLineFragmentRect
+                if lineFragment.height <= 0 { break }
+            } else {
+                let glyphIndex = lm.glyphIndexForCharacter(at: lineCharStart)
+                guard glyphIndex < lm.numberOfGlyphs else { break }
+                var effectiveRange = NSRange(location: 0, length: 0)
+                lineFragment = lm.lineFragmentRect(
+                    forGlyphAt: glyphIndex,
+                    effectiveRange: &effectiveRange,
+                    withoutAdditionalLayout: true
+                )
+            }
+
+            let y = lineFragment.minY + insetTop - offsetY
+            if y + lineFragment.height >= rect.minY && y <= rect.maxY {
+                let lineNum = idx + 1
+                let isHighlighted = (lineNum == highlightLine)
+                if isHighlighted {
+                    accentColor.withAlphaComponent(isDark ? 0.22 : 0.14).setFill()
+                    UIRectFill(CGRect(x: 0, y: y, width: bounds.width - 0.5, height: lineFragment.height))
+                }
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: gutterFont,
+                    .foregroundColor: isHighlighted ? accentColor : normalColor,
+                    .paragraphStyle: paragraph,
+                ]
+                let label = "\(lineNum)" as NSString
+                label.draw(
+                    in: CGRect(x: 2, y: y + 1, width: bounds.width - 8, height: lineFragment.height),
+                    withAttributes: attrs
+                )
+            }
+            idx += 1
         }
     }
 }

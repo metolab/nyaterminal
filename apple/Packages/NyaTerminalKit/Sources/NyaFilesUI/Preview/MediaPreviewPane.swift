@@ -121,12 +121,14 @@ struct MediaPreviewPane: View {
                 .frame(maxWidth: 380)
             }
 
-            HStack(spacing: 20) {
+            HStack(spacing: 24) {
                 Button {
                     playerController.seek(to: max(0, playerController.currentTime - 10))
                 } label: {
                     Image(systemName: "gobackward.10")
-                        .font(.title3)
+                        .font(.title2)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 
@@ -134,7 +136,7 @@ struct MediaPreviewPane: View {
                     playerController.togglePlayPause()
                 } label: {
                     Image(systemName: playerController.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 44))
+                        .font(.system(size: 52))
                         .foregroundStyle(Color.accentColor)
                 }
                 .buttonStyle(.plain)
@@ -143,7 +145,9 @@ struct MediaPreviewPane: View {
                     playerController.seek(to: min(playerController.duration, playerController.currentTime + 10))
                 } label: {
                     Image(systemName: "goforward.10")
-                        .font(.title3)
+                        .font(.title2)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
@@ -154,12 +158,17 @@ struct MediaPreviewPane: View {
                         playerController.setRate(Float(rate))
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .controlSize(.small)
                     .tint(abs(Double(playerController.preferredRate) - rate) < 0.05 ? .accentColor : .secondary)
                 }
             }
         }
+        #if os(iOS)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 24)
+        #else
         .padding(32)
+        #endif
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -177,12 +186,18 @@ struct MediaPreviewPane: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 420)
             HStack(spacing: 10) {
-                Button("Copy File") {
-                    session.copyCurrentFile()
+                Button("Copy Path") {
+                    session.copyCurrentPath()
                 }
                 .buttonStyle(.bordered)
-                Button("Save As…", action: onSaveAs)
-                    .buttonStyle(.borderedProminent)
+                Button(action: onSaveAs) {
+                    #if os(iOS)
+                    Label("Share / Save…", systemImage: "square.and.arrow.up")
+                    #else
+                    Label("Save As…", systemImage: "arrow.down.circle")
+                    #endif
+                }
+                .buttonStyle(.borderedProminent)
             }
         }
         .padding(24)

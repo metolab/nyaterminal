@@ -1,3 +1,4 @@
+import ImageIO
 import NyaCore
 import SwiftUI
 import WebKit
@@ -48,14 +49,25 @@ struct ImagePreviewPane: View {
                 )
             }
             #else
-            IOSInteractiveImageCanvas(
-                url: content.localURL,
-                isSVG: content.isSVG,
-                transform: $session.imageTransform
-            )
+            if content.isSVG {
+                IOSSVGPreviewCanvas(
+                    url: content.localURL,
+                    transform: $session.imageTransform
+                )
+            } else {
+                IOSInteractiveImageCanvas(
+                    url: content.localURL,
+                    metadata: content.metadata,
+                    isDark: colorScheme == .dark,
+                    transform: $session.imageTransform,
+                    onSwipePrevious: session.canGoPrevious ? { session.goPrevious() } : nil,
+                    onSwipeNext: session.canGoNext ? { session.goNext() } : nil
+                )
+            }
             #endif
 
-            // Floating left/right previous/next edge chevrons on hover
+            #if os(macOS)
+            // Floating left/right previous/next edge chevrons on hover (macOS only; iOS uses swipe & bottom bar)
             if session.canGoPrevious || session.canGoNext {
                 HStack {
                     if session.canGoPrevious {
@@ -79,12 +91,13 @@ struct ImagePreviewPane: View {
                 .animation(.easeOut(duration: 0.16), value: isHoveringCanvas)
             }
 
-            // Floating bottom image control bar (Zoom, Fit, 1:1, Rotate L/R, Flip, Reset, Info)
+            // Floating bottom image control bar (macOS only; iOS controls live cleanly in mobile toolbar/menu)
             VStack {
                 Spacer()
                 imageControlPill
                     .padding(.bottom, 14)
             }
+            #endif
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onHover { isHoveringCanvas = $0 }
@@ -635,79 +648,546 @@ private struct SVGPreviewCanvas: NSViewRepresentable {
         html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:transparent;
                      display:flex; align-items:center; justify-content:center;
                      user-select:none; -webkit-user-select:none; }
-        #svg-wrap { max-width:90vw; max-height:85vh; display:flex; align-items:center; justify-content:center;
+        #svg-wrap { width:90vw; height:82vh; display:flex; align-items:center; justify-content:center;
                     transition: transform 0.12s ease-out; }
-        #svg-wrap svg { max-width:90vw; max-height:82vh; width:auto; height:auto; }
+        #svg-wrap > svg { width:100%; height:100%; max-width:90vw; max-height:82vh; }
         </style></head><body><div id="svg-wrap">\(svgRaw)</div></body></html>
         """
         wv.loadHTMLString(html, baseURL: url.deletingLastPathComponent())
     }
 }
 #else
-// MARK: - iOS Interactive Image Canvas
+// MARK: - iOS Native Photos-Grade Interactive Image Canvas (UIScrollView + GIF/WebP + Checkerboard + SVG)
 
-private struct IOSInteractiveImageCanvas: View {
+private struct IOSInteractiveImageCanvas: UIViewRepresentable {
     let url: URL
-    let isSVG: Bool
+    let metadata: ImageMetadata
+    let isDark: Bool
+    @Binding var transform: ImageTransformState
+    let onSwipePrevious: (() -> Void)?
+    let onSwipeNext: (() -> Void)?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(transform: $transform)
+    }
+
+    func makeUIView(context: Context) -> IOSZoomableImageHostView {
+        let view = IOSZoomableImageHostView()
+        view.onTransformChange = { next in
+            context.coordinator.updateBinding(next)
+        }
+        view.onSwipePrevious = onSwipePrevious
+        view.onSwipeNext = onSwipeNext
+        view.setCanvasAppearance(isDark: isDark)
+        view.load(url: url, metadata: metadata)
+        view.applyTransform(transform, animated: false)
+        return view
+    }
+
+    func updateUIView(_ view: IOSZoomableImageHostView, context: Context) {
+        context.coordinator.transform = $transform
+        view.onSwipePrevious = onSwipePrevious
+        view.onSwipeNext = onSwipeNext
+        view.setCanvasAppearance(isDark: isDark)
+        if view.currentURL != url {
+            view.load(url: url, metadata: metadata)
+        }
+        view.applyTransform(transform, animated: true)
+    }
+
+    @MainActor
+    final class Coordinator {
+        var transform: Binding<ImageTransformState>
+        init(transform: Binding<ImageTransformState>) {
+            self.transform = transform
+        }
+        func updateBinding(_ next: ImageTransformState) {
+            if transform.wrappedValue != next {
+                transform.wrappedValue = next
+            }
+        }
+    }
+}
+
+@MainActor
+private final class IOSZoomableImageHostView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+    var onTransformChange: ((ImageTransformState) -> Void)?
+    var onSwipePrevious: (() -> Void)?
+    var onSwipeNext: (() -> Void)?
+    private(set) var currentURL: URL?
+
+    private let scrollView = UIScrollView()
+    private let zoomContainer = UIView()
+    private let checkerView = CheckerboardUIView()
+    private let imageView = UIImageView()
+    private let spinner = UIActivityIndicatorView(style: .medium)
+    private let errorLabel = UILabel()
+
+    private var decodeTask: Task<Void, Never>?
+    private var naturalPointSize: CGSize = .zero
+    private var baseFittedSize: CGSize = .zero
+    private var fitScale: CGFloat = 1.0
+    private var transformState = ImageTransformState()
+    private var isSyncingFromScroll = false
+    private var lastBoundsSize: CGSize = .zero
+
+    private lazy var swipeLeftGesture: UISwipeGestureRecognizer = {
+        let g = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipeLeft))
+        g.direction = .left
+        g.delegate = self
+        return g
+    }()
+
+    private lazy var swipeRightGesture: UISwipeGestureRecognizer = {
+        let g = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipeRight))
+        g.direction = .right
+        g.delegate = self
+        return g
+    }()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        clipsToBounds = true
+
+        scrollView.delegate = self
+        scrollView.minimumZoomScale = 1.0
+        scrollView.maximumZoomScale = 10.0
+        scrollView.bouncesZoom = true
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.decelerationRate = .fast
+        addSubview(scrollView)
+
+        zoomContainer.backgroundColor = .clear
+        scrollView.addSubview(zoomContainer)
+
+        checkerView.isHidden = true
+        zoomContainer.addSubview(checkerView)
+
+        imageView.contentMode = .scaleToFill
+        imageView.clipsToBounds = true
+        zoomContainer.addSubview(imageView)
+
+        spinner.hidesWhenStopped = true
+        addSubview(spinner)
+
+        errorLabel.text = "Unable to decode image"
+        errorLabel.font = .systemFont(ofSize: 14, weight: .medium)
+        errorLabel.textColor = .secondaryLabel
+        errorLabel.textAlignment = .center
+        errorLabel.isHidden = true
+        addSubview(errorLabel)
+
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        scrollView.addGestureRecognizer(doubleTap)
+        scrollView.addGestureRecognizer(swipeLeftGesture)
+        scrollView.addGestureRecognizer(swipeRightGesture)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        decodeTask?.cancel()
+    }
+
+    func setCanvasAppearance(isDark: Bool) {
+        let bg = isDark
+            ? UIColor(red: 0x14 / 255.0, green: 0x16 / 255.0, blue: 0x1A / 255.0, alpha: 1)
+            : UIColor(red: 0xEC / 255.0, green: 0xEC / 255.0, blue: 0xED / 255.0, alpha: 1)
+        backgroundColor = bg
+        scrollView.backgroundColor = bg
+        checkerView.isDark = isDark
+    }
+
+    func load(url: URL, metadata: ImageMetadata) {
+        decodeTask?.cancel()
+        currentURL = url
+        imageView.image = nil
+        checkerView.isHidden = true
+        errorLabel.isHidden = true
+        naturalPointSize = .zero
+        baseFittedSize = .zero
+        scrollView.zoomScale = 1.0
+        spinner.startAnimating()
+
+        let screenScale = max(traitCollection.displayScale, 2.0)
+        let isAnimated = metadata.isAnimated
+        let hasAlpha = metadata.hasAlpha
+        let metaW = metadata.pixelWidth
+        let metaH = metadata.pixelHeight
+
+        decodeTask = Task { [weak self] in
+            let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+                if isAnimated, let animated = Self.decodeAnimatedImage(at: url) {
+                    return animated
+                }
+                return UIImage(contentsOfFile: url.path)
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.currentURL == url else { return }
+                self.spinner.stopAnimating()
+                guard let img = decoded else {
+                    self.errorLabel.isHidden = false
+                    return
+                }
+                self.errorLabel.isHidden = true
+                self.imageView.image = img
+                self.checkerView.isHidden = !hasAlpha
+
+                if metaW > 0 && metaH > 0 {
+                    // Use oriented UIImage dimensions so EXIF portrait rotations are honored cleanly.
+                    let uiRatio = img.size.height > 0 ? img.size.width / img.size.height : 1
+                    let metaRatio = CGFloat(metaW) / CGFloat(metaH)
+                    let swapped = (uiRatio > 1.05 && metaRatio < 0.95) || (uiRatio < 0.95 && metaRatio > 1.05)
+                    let pxW = CGFloat(swapped ? metaH : metaW)
+                    let pxH = CGFloat(swapped ? metaW : metaH)
+                    self.naturalPointSize = CGSize(width: pxW / screenScale, height: pxH / screenScale)
+                } else {
+                    self.naturalPointSize = img.size
+                }
+                self.relayoutBaseCanvas(resetZoom: true)
+            }
+        }
+    }
+
+    func applyTransform(_ next: ImageTransformState, animated: Bool) {
+        let rotOrFlipChanged = next.rotationSteps != transformState.rotationSteps
+            || next.flippedHorizontally != transformState.flippedHorizontally
+        let scaleOrFitChanged = next.isFitMode != transformState.isFitMode
+            || abs(next.scale - transformState.scale) > 0.005
+
+        transformState = next
+
+        if rotOrFlipChanged {
+            let applyRot = {
+                self.relayoutBaseCanvas(resetZoom: true)
+            }
+            if animated {
+                UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseInOut], animations: applyRot)
+            } else {
+                applyRot()
+            }
+            return
+        }
+
+        if scaleOrFitChanged && !isSyncingFromScroll && baseFittedSize.width > 0 {
+            let targetZoom: CGFloat
+            if next.isFitMode {
+                targetZoom = 1.0
+            } else {
+                let desired = next.scale / max(fitScale, 0.01)
+                targetZoom = min(max(desired, scrollView.minimumZoomScale), scrollView.maximumZoomScale)
+            }
+            if abs(scrollView.zoomScale - targetZoom) > 0.01 {
+                scrollView.setZoomScale(targetZoom, animated: animated)
+                centerContent()
+            }
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        scrollView.frame = bounds
+        spinner.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        errorLabel.frame = CGRect(x: 20, y: bounds.midY - 16, width: max(0, bounds.width - 40), height: 32)
+        if bounds.size != lastBoundsSize {
+            lastBoundsSize = bounds.size
+            relayoutBaseCanvas(resetZoom: scrollView.zoomScale <= 1.02)
+        }
+    }
+
+    private func relayoutBaseCanvas(resetZoom: Bool) {
+        guard naturalPointSize.width > 0, naturalPointSize.height > 0,
+              bounds.width > 20, bounds.height > 20
+        else { return }
+
+        let prevZoom = resetZoom ? 1.0 : scrollView.zoomScale
+        scrollView.zoomScale = 1.0
+
+        let availW = bounds.width - 16
+        let availH = bounds.height - 16
+        let rotated = transformState.isQuarterTurnRotated
+        let effNaturalW = rotated ? naturalPointSize.height : naturalPointSize.width
+        let effNaturalH = rotated ? naturalPointSize.width : naturalPointSize.height
+
+        let ratio = min(availW / max(effNaturalW, 1), availH / max(effNaturalH, 1))
+        let computedFit = (max(effNaturalW, effNaturalH) >= 120) ? ratio : min(ratio, 2.0)
+        fitScale = computedFit
+
+        if abs(transformState.fitScale - computedFit) > 0.005 {
+            transformState.fitScale = computedFit
+            let updated = transformState
+            DispatchQueue.main.async { [weak self] in
+                self?.onTransformChange?(updated)
+            }
+        }
+
+        let fittedBoxW = (effNaturalW * computedFit).rounded()
+        let fittedBoxH = (effNaturalH * computedFit).rounded()
+        baseFittedSize = CGSize(width: max(1, fittedBoxW), height: max(1, fittedBoxH))
+
+        zoomContainer.transform = .identity
+        zoomContainer.frame = CGRect(origin: .zero, size: baseFittedSize)
+        scrollView.contentSize = baseFittedSize
+
+        let unrotatedW = (naturalPointSize.width * computedFit).rounded()
+        let unrotatedH = (naturalPointSize.height * computedFit).rounded()
+        let innerRect = CGRect(
+            x: (baseFittedSize.width - unrotatedW) / 2,
+            y: (baseFittedSize.height - unrotatedH) / 2,
+            width: max(1, unrotatedW),
+            height: max(1, unrotatedH)
+        )
+
+        let rad = CGFloat(transformState.rotationDegrees) * .pi / 180.0
+        var t = CGAffineTransform.identity
+        t = t.rotated(by: rad)
+        if transformState.flippedHorizontally {
+            t = t.scaledBy(x: -1, y: 1)
+        }
+
+        for target in [checkerView, imageView] {
+            target.transform = .identity
+            target.frame = innerRect
+            target.transform = t
+        }
+        checkerView.setNeedsDisplay()
+
+        let maxActualZoom = (1.0 / max(computedFit, 0.05)) * 2.5
+        scrollView.maximumZoomScale = min(max(6.0, maxActualZoom), 16.0)
+        scrollView.zoomScale = min(max(prevZoom, 1.0), scrollView.maximumZoomScale)
+        centerContent()
+    }
+
+    private func centerContent() {
+        let contentW = scrollView.contentSize.width
+        let contentH = scrollView.contentSize.height
+        let insetX = max(0, (scrollView.bounds.width - contentW) / 2)
+        let insetY = max(0, (scrollView.bounds.height - contentH) / 2)
+        scrollView.contentInset = UIEdgeInsets(top: insetY, left: insetX, bottom: insetY, right: insetX)
+    }
+
+    // MARK: - UIScrollViewDelegate
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+        baseFittedSize.width > 0 ? zoomContainer : nil
+    }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        centerContent()
+        reportZoomState()
+    }
+
+    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        centerContent()
+        reportZoomState()
+    }
+
+    private func reportZoomState() {
+        isSyncingFromScroll = true
+        defer { isSyncingFromScroll = false }
+        let z = scrollView.zoomScale
+        if z <= 1.02 {
+            transformState.isFitMode = true
+            transformState.scale = 1.0
+        } else {
+            transformState.isFitMode = false
+            transformState.scale = min(max(z * fitScale, ImageTransformState.minScale), ImageTransformState.maxScale)
+        }
+        onTransformChange?(transformState)
+    }
+
+    // MARK: - Gestures
+
+    @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+        guard baseFittedSize.width > 0 else { return }
+        if scrollView.zoomScale > 1.05 {
+            scrollView.setZoomScale(1.0, animated: true)
+        } else {
+            let targetScale = min(max(2.5, 1.0 / max(fitScale, 0.25)), scrollView.maximumZoomScale)
+            let pointInView = gesture.location(in: zoomContainer)
+            let zoomW = scrollView.bounds.width / targetScale
+            let zoomH = scrollView.bounds.height / targetScale
+            let zoomRect = CGRect(
+                x: pointInView.x - zoomW / 2,
+                y: pointInView.y - zoomH / 2,
+                width: zoomW,
+                height: zoomH
+            )
+            scrollView.zoom(to: zoomRect, animated: true)
+        }
+    }
+
+    @objc private func handleSwipeLeft() {
+        guard scrollView.zoomScale <= 1.02, let onSwipeNext else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        onSwipeNext()
+    }
+
+    @objc private func handleSwipeRight() {
+        guard scrollView.zoomScale <= 1.02, let onSwipePrevious else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        onSwipePrevious()
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === swipeLeftGesture {
+            return scrollView.zoomScale <= 1.02 && onSwipeNext != nil
+        }
+        if gestureRecognizer === swipeRightGesture {
+            return scrollView.zoomScale <= 1.02 && onSwipePrevious != nil
+        }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        if gestureRecognizer === swipeLeftGesture || gestureRecognizer === swipeRightGesture {
+            return otherGestureRecognizer === scrollView.panGestureRecognizer
+        }
+        return false
+    }
+
+    // MARK: - Animated GIF / WebP Decoder
+
+    private nonisolated static func decodeAnimatedImage(at url: URL) -> UIImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let count = CGImageSourceGetCount(source)
+        guard count > 1 else { return nil }
+
+        // Cap decoded frames to keep memory footprint well-bounded on iOS devices.
+        let maxFrames = min(count, 180)
+        var frames: [UIImage] = []
+        frames.reserveCapacity(maxFrames)
+        var totalDuration: TimeInterval = 0
+
+        for i in 0..<maxFrames {
+            guard let cg = CGImageSourceCreateImageAtIndex(source, i, nil) else { continue }
+            frames.append(UIImage(cgImage: cg))
+            totalDuration += frameDelay(source: source, index: i)
+        }
+        guard !frames.isEmpty else { return nil }
+        return UIImage.animatedImage(with: frames, duration: max(totalDuration, 0.1))
+    }
+
+    private nonisolated static func frameDelay(source: CGImageSource, index: Int) -> TimeInterval {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] else {
+            return 0.1
+        }
+        if let gif = props[kCGImagePropertyGIFDictionary] as? [CFString: Any] {
+            if let d = gif[kCGImagePropertyGIFUnclampedDelayTime] as? Double, d >= 0.02 { return d }
+            if let d = gif[kCGImagePropertyGIFDelayTime] as? Double, d >= 0.02 { return d }
+        }
+        if let webp = props[kCGImagePropertyWebPDictionary] as? [CFString: Any] {
+            if let d = webp[kCGImagePropertyWebPUnclampedDelayTime] as? Double, d >= 0.02 { return d }
+            if let d = webp[kCGImagePropertyWebPDelayTime] as? Double, d >= 0.02 { return d }
+        }
+        return 0.1
+    }
+}
+
+private final class CheckerboardUIView: UIView {
+    var isDark: Bool = true {
+        didSet { if isDark != oldValue { setNeedsDisplay() } }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        contentMode = .redraw
+        isOpaque = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ rect: CGRect) {
+        let cell: CGFloat = 10
+        let c1 = isDark ? UIColor(white: 0.22, alpha: 1) : UIColor(white: 0.94, alpha: 1)
+        let c2 = isDark ? UIColor(white: 0.29, alpha: 1) : UIColor(white: 0.85, alpha: 1)
+
+        c1.setFill()
+        UIRectFill(rect)
+
+        c2.setFill()
+        let startCol = Int(floor(rect.minX / cell))
+        let endCol = Int(ceil(rect.maxX / cell))
+        let startRow = Int(floor(rect.minY / cell))
+        let endRow = Int(ceil(rect.maxY / cell))
+
+        for row in startRow..<endRow {
+            for col in startCol..<endCol where (row + col) % 2 == 0 {
+                let tile = CGRect(x: CGFloat(col) * cell, y: CGFloat(row) * cell, width: cell, height: cell)
+                    .intersection(bounds)
+                UIRectFill(tile)
+            }
+        }
+    }
+}
+
+/// Crisp vector SVG viewer for iOS via `WKWebView` with native pinch-to-zoom, pan, rotation, and flip.
+private struct IOSSVGPreviewCanvas: UIViewRepresentable {
+    let url: URL
     @Binding var transform: ImageTransformState
 
-    @State private var uiImage: UIImage?
-    @State private var pinchStartScale: CGFloat?
-    @State private var dragStartOffset: CGSize?
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
-    var body: some View {
-        GeometryReader { _ in
-            ZStack {
-                if let uiImage {
-                    Image(uiImage: uiImage)
-                        .resizable()
-                        .scaledToFit()
-                        .scaleEffect(x: transform.flippedHorizontally ? -1 : 1, y: 1)
-                        .rotationEffect(.degrees(transform.rotationDegrees))
-                        .scaleEffect(transform.isFitMode ? 1.0 : transform.scale)
-                        .offset(transform.offset)
-                        .padding(16)
-                } else {
-                    ProgressView()
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .gesture(
-                MagnifyGesture()
-                    .onChanged { value in
-                        let base = pinchStartScale ?? (transform.isFitMode ? 1.0 : transform.scale)
-                        if pinchStartScale == nil { pinchStartScale = base }
-                        transform.isFitMode = false
-                        transform.scale = min(max(base * value.magnification, ImageTransformState.minScale), ImageTransformState.maxScale)
-                    }
-                    .onEnded { _ in pinchStartScale = nil }
-            )
-            .simultaneousGesture(
-                DragGesture()
-                    .onChanged { value in
-                        let base = dragStartOffset ?? transform.offset
-                        if dragStartOffset == nil { dragStartOffset = base }
-                        transform.offset = CGSize(
-                            width: base.width + value.translation.width,
-                            height: base.height + value.translation.height
-                        )
-                    }
-                    .onEnded { _ in dragStartOffset = nil }
-            )
-            .onTapGesture(count: 2) {
-                withAnimation(.snappy(duration: 0.18)) {
-                    if transform.isFitMode {
-                        transform.setScale(2.0)
-                    } else {
-                        transform.fitToWindow()
-                    }
-                }
-            }
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        let wv = WKWebView(frame: .zero, configuration: config)
+        wv.isOpaque = false
+        wv.backgroundColor = .clear
+        wv.scrollView.backgroundColor = .clear
+        wv.scrollView.minimumZoomScale = 1.0
+        wv.scrollView.maximumZoomScale = 10.0
+        loadSVG(into: wv)
+        context.coordinator.lastURL = url
+        return wv
+    }
+
+    func updateUIView(_ wv: WKWebView, context: Context) {
+        if context.coordinator.lastURL != url {
+            context.coordinator.lastURL = url
+            loadSVG(into: wv)
         }
-        .task(id: url) {
-            uiImage = UIImage(contentsOfFile: url.path)
-        }
+        let rot = transform.rotationDegrees
+        let flipX = transform.flippedHorizontally ? -1 : 1
+        let js = """
+        (function(){
+          var el = document.getElementById('svg-wrap');
+          if (el) {
+            el.style.transform = 'rotate(\(rot)deg) scale(\(flipX), 1)';
+          }
+        })();
+        """
+        wv.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    final class Coordinator {
+        var lastURL: URL?
+    }
+
+    private func loadSVG(into wv: WKWebView) {
+        let svgRaw = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        let html = """
+        <!doctype html>
+        <html><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=10.0, user-scalable=yes">
+        <style>
+        html, body { margin:0; padding:0; width:100%; height:100%; background:transparent;
+                     display:flex; align-items:center; justify-content:center;
+                     -webkit-user-select:none; user-select:none; }
+        #svg-wrap { width:92vw; height:84vh; display:flex; align-items:center; justify-content:center;
+                    transition: transform 0.18s ease-out; }
+        #svg-wrap > svg { width:100%; height:100%; max-width:92vw; max-height:84vh; }
+        </style></head><body><div id="svg-wrap">\(svgRaw)</div></body></html>
+        """
+        wv.loadHTMLString(html, baseURL: url.deletingLastPathComponent())
     }
 }
 #endif

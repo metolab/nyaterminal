@@ -1,8 +1,8 @@
 use crate::agent::{detect_git_branch, inspect_foreground_process, AgentDetector};
 use crate::files::{list_dir, read_file_range, UploadStore};
 use crate::osc::{
-    format_osc7501_probe_reply, strip_client_osc7501_replies, ColorQueryCache, OscEvent,
-    ShellMarker,
+    format_osc7501_probe_reply, is_genuine_user_input, strip_client_osc7501_replies,
+    ColorQueryCache, OscEvent, ShellMarker,
 };
 use crate::self_update::UpgradeController;
 use crate::terminal::{DualTrackTerminal, DEFAULT_RING_CAPACITY};
@@ -91,13 +91,11 @@ enum WindowCommand {
 }
 
 struct Subscriber {
-    client_id: NodeId,
     sink: ClientSink,
     cols: u16,
     rows: u16,
     credits: u32,
     sent_seq: u64,
-    last_active_unix: i64,
 }
 
 struct WindowHandle {
@@ -993,6 +991,7 @@ async fn run_window_actor(
     let raw_fd = pty_fd.as_raw_fd();
     let mut subs: HashMap<u64, Subscriber> = HashMap::new();
     let mut active_sub_id: Option<u64> = None;
+    let mut last_input_client_id: Option<NodeId> = info_shared.read().await.active_controller.clone();
     let mut poll_interval = tokio::time::interval(std::time::Duration::from_millis(1200));
     let mut flush_retry_interval = tokio::time::interval(std::time::Duration::from_millis(60));
     let mut read_buf = [0u8; 8192];
@@ -1081,10 +1080,22 @@ async fn run_window_actor(
                         resume_epoch,
                         take_control,
                     } => {
-                        let now = Utc::now().timestamp();
-                        let should_take = take_control || active_sub_id.is_none();
+                        let is_virgin_window =
+                            active_sub_id.is_none() && last_input_client_id.is_none();
+                        let is_returning_owner = last_input_client_id.as_ref().is_some_and(|owner| {
+                            if active_sub_id.is_none() {
+                                same_client_identity(owner, &client_id)
+                            } else {
+                                // Exact same client_id reconnecting (e.g. overlapping WSS/Direct
+                                // reconnect before stale socket times out) inherits active_sub_id,
+                                // while two distinct concurrent sessions on the same host do not steal.
+                                owner == &client_id
+                            }
+                        });
+                        let should_take = take_control || is_virgin_window || is_returning_owner;
                         if should_take {
                             active_sub_id = Some(sub_id);
+                            last_input_client_id = Some(client_id.clone());
                             if cols != term.cols() || rows != term.rows() {
                                 let _ = resize_pty_fd(raw_fd, cols, rows);
                                 apply_resize(
@@ -1099,7 +1110,15 @@ async fn run_window_actor(
                                     &events_tx,
                                 ).await;
                             } else {
-                                update_controller(&info_shared, Some(client_id.clone()), &events_tx).await;
+                                update_controller_and_notify(
+                                    &window_id,
+                                    lane,
+                                    &term,
+                                    Some(client_id.clone()),
+                                    &info_shared,
+                                    &mut subs,
+                                    &events_tx,
+                                ).await;
                             }
                         }
 
@@ -1108,6 +1127,16 @@ async fn run_window_actor(
 
                         let mut sent_seq = term.seq();
                         if can_fast_resume {
+                            let controller = info_shared.read().await.active_controller.clone();
+                            let _ = sink.send((lane, AppMessage::TerminalResizeMarker {
+                                window_id: window_id.clone(),
+                                epoch: term.epoch(),
+                                seq: term.seq(),
+                                resize_gen: term.resize_gen(),
+                                cols: term.cols(),
+                                rows: term.rows(),
+                                active_controller: controller,
+                            })).await;
                             let from = last_seq.unwrap();
                             let delta = term.read_ring_from(from).unwrap();
                             if !delta.is_empty() {
@@ -1142,73 +1171,81 @@ async fn run_window_actor(
                         }
 
                         subs.insert(sub_id, Subscriber {
-                            client_id,
                             sink,
                             cols,
                             rows,
                             credits: INITIAL_SUBSCRIBER_CREDITS,
                             sent_seq,
-                            last_active_unix: now,
                         });
                     }
 
                     WindowCommand::Detach { sub_id } => {
                         subs.remove(&sub_id);
+                        // Under strict Last-Input-Wins, detaching the active controller does NOT
+                        // let passive observers shrink or hijack the PTY. Preserve `last_input_client_id`
+                        // and current PTY dimensions until the owner reconnects or another device
+                        // sends genuine user input (or explicitly triggers Fit).
                         if active_sub_id == Some(sub_id) {
-                            let next = subs.iter()
-                                .max_by_key(|(_, s)| s.last_active_unix)
-                                .map(|(&id, s)| (id, s.client_id.clone(), s.cols, s.rows));
-                            if let Some((nid, cid, c, r)) = next {
-                                active_sub_id = Some(nid);
-                                let _ = resize_pty_fd(raw_fd, c, r);
-                                apply_resize(
-                                    &window_id, lane, &mut term, c, r,
-                                    Some(cid), &info_shared, &mut subs, &events_tx,
-                                ).await;
-                            } else {
-                                active_sub_id = None;
-                                update_controller(&info_shared, None, &events_tx).await;
-                            }
+                            active_sub_id = None;
                         }
                     }
 
                     WindowCommand::Input { client_id, sub_id, data } => {
-                        let writer_dims = subs.get_mut(&sub_id).map(|s| {
-                            s.last_active_unix = Utc::now().timestamp();
-                            (s.cols, s.rows)
-                        });
-                        if active_sub_id != Some(sub_id) {
-                            if let Some((c, r)) = writer_dims {
+                        let genuine_user_input = is_genuine_user_input(&data);
+                        if genuine_user_input {
+                            let writer_dims = subs.get(&sub_id).map(|s| (s.cols, s.rows));
+                            last_input_client_id = Some(client_id.clone());
+                            if active_sub_id != Some(sub_id) {
                                 active_sub_id = Some(sub_id);
-                                if c != term.cols() || r != term.rows() {
-                                    let _ = resize_pty_fd(raw_fd, c, r);
-                                    apply_resize(
-                                        &window_id, lane, &mut term, c, r,
-                                        Some(client_id.clone()), &info_shared, &mut subs, &events_tx,
-                                    ).await;
+                                if let Some((c, r)) = writer_dims {
+                                    if c != term.cols() || r != term.rows() {
+                                        let _ = resize_pty_fd(raw_fd, c, r);
+                                        apply_resize(
+                                            &window_id, lane, &mut term, c, r,
+                                            Some(client_id.clone()), &info_shared, &mut subs, &events_tx,
+                                        ).await;
+                                    } else {
+                                        update_controller_and_notify(
+                                            &window_id, lane, &term, Some(client_id.clone()),
+                                            &info_shared, &mut subs, &events_tx,
+                                        ).await;
+                                    }
                                 } else {
-                                    update_controller(&info_shared, Some(client_id.clone()), &events_tx).await;
+                                    update_controller_and_notify(
+                                        &window_id, lane, &term, Some(client_id.clone()),
+                                        &info_shared, &mut subs, &events_tx,
+                                    ).await;
                                 }
                             }
                         }
+
                         if !data.is_empty() {
-                            // Passively learn the attached client's actual OSC 10/11/12 colors
-                            // for detached query fallbacks, and strip any duplicate client OSC 7501
-                            // probe replies since `nyaterminald` answers `7501;?` authoritatively.
+                            // Passively learn attached clients' actual OSC 10/11/12 colors for
+                            // detached query fallbacks.
                             color_cache.observe_client_input(&data);
-                            let cleaned = strip_client_osc7501_replies(&data);
-                            if !cleaned.is_empty() {
-                                // Queue into async non-blocking PTY writer queue (never block Tokio worker!).
-                                let avail = MAX_PTY_INPUT_QUEUE_BYTES.saturating_sub(input_queue.len());
-                                if avail > 0 {
-                                    let take = cleaned.len().min(avail);
-                                    input_queue.extend(&cleaned[..take]);
+
+                            // Only allow automatic terminal writeback (DA/DSR/CPR/DECRQM/OSC color/
+                            // focus reports) from the active controller (or sole attached client when
+                            // no controller is currently attached) so passive observers never cause
+                            // duplicate query replies or ownership thrashing.
+                            let allow_pty_write = genuine_user_input
+                                || active_sub_id == Some(sub_id)
+                                || (active_sub_id.is_none() && subs.len() <= 1);
+                            if allow_pty_write {
+                                let cleaned = strip_client_osc7501_replies(&data);
+                                if !cleaned.is_empty() {
+                                    // Queue into async non-blocking PTY writer queue (never block Tokio worker!).
+                                    let avail = MAX_PTY_INPUT_QUEUE_BYTES.saturating_sub(input_queue.len());
+                                    if avail > 0 {
+                                        let take = cleaned.len().min(avail);
+                                        input_queue.extend(&cleaned[..take]);
+                                    }
+                                    // Attempt immediate non-blocking write for minimum latency.
+                                    drain_pty_input_nonblocking(raw_fd, &mut input_queue);
                                 }
-                                // Attempt immediate non-blocking write for minimum latency.
-                                drain_pty_input_nonblocking(raw_fd, &mut input_queue);
                             }
                         }
-                        if agent.on_user_input() {
+                        if genuine_user_input && agent.on_user_input() {
                             publish_agent(
                                 &window_id,
                                 agent.info().clone(),
@@ -1224,10 +1261,17 @@ async fn run_window_actor(
                         if let Some(s) = subs.get_mut(&sub_id) {
                             s.cols = cols;
                             s.rows = rows;
-                            s.last_active_unix = Utc::now().timestamp();
                         }
-                        if take_control || active_sub_id == Some(sub_id) || active_sub_id.is_none() {
+                        let is_virgin_window =
+                            active_sub_id.is_none() && last_input_client_id.is_none();
+                        let can_resize = take_control
+                            || active_sub_id == Some(sub_id)
+                            || is_virgin_window;
+                        if can_resize {
                             active_sub_id = Some(sub_id);
+                            if take_control || is_virgin_window {
+                                last_input_client_id = Some(client_id.clone());
+                            }
                             if cols != term.cols() || rows != term.rows() {
                                 let _ = resize_pty_fd(raw_fd, cols, rows);
                                 apply_resize(
@@ -1235,7 +1279,10 @@ async fn run_window_actor(
                                     Some(client_id), &info_shared, &mut subs, &events_tx,
                                 ).await;
                             } else if take_control {
-                                update_controller(&info_shared, Some(client_id), &events_tx).await;
+                                update_controller_and_notify(
+                                    &window_id, lane, &term, Some(client_id),
+                                    &info_shared, &mut subs, &events_tx,
+                                ).await;
                             }
                         }
                     }
@@ -1712,9 +1759,24 @@ async fn apply_resize(
     }
 }
 
-async fn update_controller(
-    info_shared: &Arc<RwLock<WindowInfo>>,
+fn same_client_identity(a: &NodeId, b: &NodeId) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Some((pa, _)), Some((pb, _))) = (a.0.split_once("-local-"), b.0.split_once("-local-")) {
+        return !pa.is_empty() && pa == pb;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn update_controller_and_notify(
+    window_id: &WindowId,
+    lane: LaneId,
+    term: &DualTrackTerminal,
     controller: Option<NodeId>,
+    info_shared: &Arc<RwLock<WindowInfo>>,
+    subs: &mut HashMap<u64, Subscriber>,
     events_tx: &broadcast::Sender<HostEvent>,
 ) {
     let updated = {
@@ -1722,10 +1784,40 @@ async fn update_controller(
         if info.active_controller == controller {
             return;
         }
-        info.active_controller = controller;
+        info.active_controller = controller.clone();
         info.clone()
     };
     let _ = events_tx.send(HostEvent::WindowUpserted(updated));
+
+    let marker = AppMessage::TerminalResizeMarker {
+        window_id: window_id.clone(),
+        epoch: term.epoch(),
+        seq: term.seq(),
+        resize_gen: term.resize_gen(),
+        cols: term.cols(),
+        rows: term.rows(),
+        active_controller: controller,
+    };
+    let sids: Vec<(u64, ClientSink)> = subs.iter().map(|(&id, s)| (id, s.sink.clone())).collect();
+    let mut dead = Vec::new();
+    for (sid, sink) in sids {
+        match sink.try_send((lane, marker.clone())) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => dead.push(sid),
+            Err(mpsc::error::TrySendError::Full(item)) => {
+                if tokio::time::timeout(std::time::Duration::from_millis(100), sink.send(item))
+                    .await
+                    .is_err()
+                    && sink.is_closed()
+                {
+                    dead.push(sid);
+                }
+            }
+        }
+    }
+    for sid in dead {
+        subs.remove(&sid);
+    }
 }
 
 fn sync_opt_label(

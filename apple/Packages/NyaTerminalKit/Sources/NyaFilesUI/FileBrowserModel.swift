@@ -197,7 +197,7 @@ public final class FileBrowserModel {
     public private(set) var rows: [FileRowItem] = []
     public private(set) var rowsVersion: UInt64 = 0
     public private(set) var loading: Bool = false
-    public private(set) var busyMessage: String?
+    public internal(set) var busyMessage: String?
     public var errorMessage: String?
     public var toastMessage: String?
 

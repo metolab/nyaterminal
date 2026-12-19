@@ -756,6 +756,200 @@ pub fn strip_client_osc7501_replies(input: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
+/// Returns `true` if `input` contains at least one genuine user input byte/sequence, and `false`
+/// if `input` is empty or consists exclusively of automatic terminal-emulator responses / passive
+/// reports (focus in/out, DA1/DA2/DA3, DSR/CPR, DECRQM, Kitty keyboard query replies, XTWINOPS /
+/// Mode-2048 resize reports, OSC color/clipboard/7501 replies, DCS XTVERSION/XTGETTCAP/DECRQSS,
+/// Kitty graphics APC replies, or no-button mouse-hover motion).
+///
+/// This prevents passive attached devices from stealing Last-Input-Wins ownership or polluting PTY
+/// stdin with duplicate query responses when multiple clients view the same window.
+pub fn is_genuine_user_input(input: &[u8]) -> bool {
+    if input.is_empty() {
+        return false;
+    }
+    let mut pos = 0;
+    while pos < input.len() {
+        let Some(next) = consume_automatic_terminal_reply(input, pos) else {
+            return true;
+        };
+        if next <= pos {
+            return true;
+        }
+        pos = next;
+    }
+    false
+}
+
+fn consume_automatic_terminal_reply(input: &[u8], start: usize) -> Option<usize> {
+    if start + 1 >= input.len() || input[start] != 0x1b {
+        return None;
+    }
+    match input[start + 1] {
+        b'[' => consume_auto_csi(input, start + 2),
+        b']' => consume_auto_osc(input, start + 2),
+        b'P' => consume_auto_dcs(input, start + 2),
+        b'_' => consume_auto_apc(input, start + 2),
+        _ => None,
+    }
+}
+
+fn consume_auto_csi(input: &[u8], body_start: usize) -> Option<usize> {
+    let mut i = body_start;
+    while i < input.len() && !(0x40..=0x7e).contains(&input[i]) {
+        if input[i] < 0x20 || input[i] >= 0x7f {
+            return None;
+        }
+        i += 1;
+    }
+    if i >= input.len() {
+        return None;
+    }
+    let final_byte = input[i];
+    let body = &input[body_start..i];
+    let next = i + 1;
+
+    let is_auto = match final_byte {
+        // Focus In (CSI I) / Focus Out (CSI O)
+        b'I' | b'O' => body.is_empty(),
+        // DA1 (CSI ? ... c), DA2 (CSI > ... c), DA3 (CSI = ... c)
+        b'c' => matches!(body.first(), Some(b'?' | b'>' | b'='))
+            && body[1..].iter().all(|b| b.is_ascii_digit() || *b == b';'),
+        // DSR / Color-scheme DSR (CSI ... n / CSI ? ... n)
+        b'n' => {
+            let params = body.strip_prefix(b"?").unwrap_or(body);
+            !params.is_empty() && params.iter().all(|b| b.is_ascii_digit() || *b == b';')
+        }
+        // CPR / Extended CPR (CSI row;col R / CSI ? row;col R)
+        b'R' => {
+            let params = body.strip_prefix(b"?").unwrap_or(body);
+            params.contains(&b';') && params.iter().all(|b| b.is_ascii_digit() || *b == b';')
+        }
+        // DECRQM reply (CSI ... $ y / CSI ? ... $ y)
+        b'y' => {
+            if let Some(before_dollar) = body.strip_suffix(b"$") {
+                let params = before_dollar.strip_prefix(b"?").unwrap_or(before_dollar);
+                !params.is_empty() && params.iter().all(|b| b.is_ascii_digit() || *b == b';')
+            } else {
+                false
+            }
+        }
+        // Kitty keyboard protocol query reply (CSI ? flags u — user keys never have '?')
+        b'u' => {
+            if let Some(params) = body.strip_prefix(b"?") {
+                !params.is_empty() && params.iter().all(|b| b.is_ascii_digit() || *b == b';')
+            } else {
+                false
+            }
+        }
+        // XTWINOPS / Mode 2048 in-band resize notifications (CSI 4;/6;/8;/48; ... t)
+        b't' => {
+            (body.starts_with(b"4;")
+                || body.starts_with(b"6;")
+                || body.starts_with(b"8;")
+                || body.starts_with(b"48;"))
+                && body.iter().all(|b| b.is_ascii_digit() || *b == b';' || *b == b':')
+        }
+        // SGR mouse passive hover motion without any button held (cb has motion bit 32 + button 3)
+        b'M' | b'm' => {
+            if let Some(params) = body.strip_prefix(b"<") {
+                if let Some(first) = params.split(|&b| b == b';').next() {
+                    if let Ok(s) = std::str::from_utf8(first) {
+                        if let Ok(cb) = s.parse::<u32>() {
+                            (cb & 0x23) == 0x23
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+
+    if is_auto {
+        Some(next)
+    } else {
+        None
+    }
+}
+
+fn find_osc_end(input: &[u8], start: usize) -> Option<(usize, usize)> {
+    let mut i = start;
+    while i < input.len() {
+        if input[i] == 0x07 {
+            return Some((i, i + 1));
+        }
+        if input[i] == 0x1b && i + 1 < input.len() && input[i + 1] == b'\\' {
+            return Some((i, i + 2));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_st_end(input: &[u8], start: usize) -> Option<(usize, usize)> {
+    let mut i = start;
+    while i + 1 < input.len() {
+        if input[i] == 0x1b && input[i + 1] == b'\\' {
+            return Some((i, i + 2));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn consume_auto_osc(input: &[u8], body_start: usize) -> Option<usize> {
+    let (body_end, next) = find_osc_end(input, body_start)?;
+    let body = &input[body_start..body_end];
+    let is_auto = body.starts_with(b"4;")
+        || body.starts_with(b"10;")
+        || body.starts_with(b"11;")
+        || body.starts_with(b"12;")
+        || body.starts_with(b"17;")
+        || body.starts_with(b"19;")
+        || body.starts_with(b"52;")
+        || body.starts_with(b"104;")
+        || body.starts_with(b"7501;");
+    if is_auto {
+        Some(next)
+    } else {
+        None
+    }
+}
+
+fn consume_auto_dcs(input: &[u8], body_start: usize) -> Option<usize> {
+    let (body_end, next) = find_st_end(input, body_start)?;
+    let body = &input[body_start..body_end];
+    let is_auto = body.starts_with(b">|")
+        || body.starts_with(b"1+r")
+        || body.starts_with(b"0+r")
+        || body.starts_with(b"1$r")
+        || body.starts_with(b"0$r")
+        || body.starts_with(b"!|");
+    if is_auto {
+        Some(next)
+    } else {
+        None
+    }
+}
+
+fn consume_auto_apc(input: &[u8], body_start: usize) -> Option<usize> {
+    let (body_end, next) = find_st_end(input, body_start)?;
+    let body = &input[body_start..body_end];
+    if body.starts_with(b"G") {
+        Some(next)
+    } else {
+        None
+    }
+}
+
 /// Parses an `OSC 7501` status report body (`key=value:key=value...`).
 pub fn parse_osc7501(body: &str) -> Option<ProgramStatusReport> {
     let mut state: Option<ProgramStatusState> = None;
@@ -1192,5 +1386,53 @@ mod tests {
         assert_eq!(strip_client_osc7501_replies(raw).as_ref(), b"helloworld");
         let normal = b"just typing";
         assert!(matches!(strip_client_osc7501_replies(normal), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn classifies_automatic_terminal_replies_vs_genuine_user_input() {
+        // Automatic terminal responses & passive reports must NOT count as user input
+        assert!(!is_genuine_user_input(b""));
+        assert!(!is_genuine_user_input(b"\x1b[I"));
+        assert!(!is_genuine_user_input(b"\x1b[O"));
+        assert!(!is_genuine_user_input(b"\x1b[?62;22c"));
+        assert!(!is_genuine_user_input(b"\x1b[>1;10;0c"));
+        assert!(!is_genuine_user_input(b"\x1b[=0c"));
+        assert!(!is_genuine_user_input(b"\x1b[0n"));
+        assert!(!is_genuine_user_input(b"\x1b[?997;1n"));
+        assert!(!is_genuine_user_input(b"\x1b[12;34R"));
+        assert!(!is_genuine_user_input(b"\x1b[?12;34R"));
+        assert!(!is_genuine_user_input(b"\x1b[?2026;2$y"));
+        assert!(!is_genuine_user_input(b"\x1b[?0u"));
+        assert!(!is_genuine_user_input(b"\x1b[8;24;80t"));
+        assert!(!is_genuine_user_input(b"\x1b[48;24;80;1600;960t"));
+        assert!(!is_genuine_user_input(b"\x1b]11;rgb:1c1c/1e1e/2222\x1b\\"));
+        assert!(!is_genuine_user_input(b"\x1b]10;rgb:d8d8/dada/dddd\x07"));
+        assert!(!is_genuine_user_input(b"\x1b]7501;?:states=idle\x1b\\"));
+        assert!(!is_genuine_user_input(b"\x1bP>|ghostty 1.0\x1b\\"));
+        assert!(!is_genuine_user_input(b"\x1bP1+r544e=787465726d\x1b\\"));
+        assert!(!is_genuine_user_input(b"\x1b_Gi=1;OK\x1b\\"));
+        // Passive SGR mouse hover (cb=35, no button held)
+        assert!(!is_genuine_user_input(b"\x1b[<35;10;20M"));
+        // Multiple automatic replies concatenated
+        assert!(!is_genuine_user_input(
+            b"\x1b[?62;22c\x1b[1;1R\x1b]11;rgb:1c1c/1e1e/2222\x1b\\\x1b[I"
+        ));
+
+        // Genuine user input MUST count as user input
+        assert!(is_genuine_user_input(b"a"));
+        assert!(is_genuine_user_input(b"\r"));
+        assert!(is_genuine_user_input(b"\x03"));
+        assert!(is_genuine_user_input(b"\x1b")); // bare Escape key
+        assert!(is_genuine_user_input(b"\x1b[A")); // Up arrow
+        assert!(is_genuine_user_input(b"\x1b[1;5C")); // Ctrl+Right
+        assert!(is_genuine_user_input(b"\x1b[Z")); // Shift+Tab
+        assert!(is_genuine_user_input(b"\x1b[97u")); // Kitty key 'a'
+        assert!(is_genuine_user_input(b"\x1b[13;2u")); // Kitty Shift+Enter
+        assert!(is_genuine_user_input(b"\x1b[200~hello\x1b[201~")); // Bracketed paste
+        assert!(is_genuine_user_input(b"\x1b[<0;10;20M")); // SGR mouse left click
+        assert!(is_genuine_user_input(b"\x1b[<64;10;20M")); // SGR mouse scroll up
+        assert!(is_genuine_user_input("你好".as_bytes()));
+        // Mixed automatic reply + real user keystroke -> genuine user input!
+        assert!(is_genuine_user_input(b"\x1b[I\r"));
     }
 }

@@ -21,6 +21,9 @@ public struct FileBrowserView: View {
     @State private var showUploadPicker: Bool = false
     @State private var showGoToPathBar: Bool = false
     @State private var goToPathInput: String = ""
+    #if !os(macOS)
+    @State private var shareFileURL: URL?
+    #endif
     @FocusState private var filterFocused: Bool
     @FocusState private var goToPathFocused: Bool
 
@@ -36,10 +39,6 @@ public struct FileBrowserView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            #if !os(macOS)
-            iOSHeaderBar
-            #endif
-
             FilePathBar(
                 model: model,
                 onUpload: { showUploadPicker = true },
@@ -50,9 +49,11 @@ public struct FileBrowserView: View {
                 goToPathStrip
             }
 
+            #if os(macOS)
             if model.showFilterBar {
                 inlineFilterStrip
             }
+            #endif
 
             if !model.exists {
                 HStack(spacing: 6) {
@@ -137,6 +138,74 @@ public struct FileBrowserView: View {
                 filterFocused = true
             }
         }
+        #if !os(macOS)
+        .searchable(
+            text: $model.filterQuery,
+            placement: .navigationBarDrawer(displayMode: .automatic),
+            prompt: "Filter files in folder"
+        )
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    showUploadPicker = true
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                }
+                .accessibilityLabel("Upload Files")
+
+                Menu {
+                    Button {
+                        showUploadPicker = true
+                    } label: {
+                        Label("Upload Files…", systemImage: "square.and.arrow.up")
+                    }
+                    if model.canPasteFromClipboard() {
+                        Button {
+                            model.pasteFromClipboard()
+                        } label: {
+                            Label("Paste Image", systemImage: "doc.on.clipboard")
+                        }
+                    }
+                    Button {
+                        openGoToPath()
+                    } label: {
+                        Label("Go to Path…", systemImage: "folder.badge.questionmark")
+                    }
+                    Button {
+                        model.clipboardService.copyText(model.resolvedPath)
+                        model.showToast("Copied folder path")
+                    } label: {
+                        Label("Copy Current Path", systemImage: "link")
+                    }
+                    Button {
+                        model.refresh()
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                    Divider()
+                    Picker("Sort By", selection: $model.sort.key) {
+                        Text("Name").tag(FileSortKey.name)
+                        Text("Date Modified").tag(FileSortKey.modified)
+                        Text("Size").tag(FileSortKey.size)
+                    }
+                    Toggle("Ascending", isOn: $model.sort.ascending)
+                    Toggle("Show Hidden Files", isOn: $model.showHidden)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .accessibilityLabel("File Browser Options")
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { shareFileURL != nil },
+            set: { if !$0 { shareFileURL = nil } }
+        )) {
+            if let url = shareFileURL {
+                IOSShareActivitySheet(url: url)
+                    .presentationDetents([.medium, .large])
+            }
+        }
+        #endif
     }
 
     // MARK: - Inline Bars & Overlays
@@ -310,75 +379,120 @@ public struct FileBrowserView: View {
     }
 
     #if !os(macOS)
-    private var iOSHeaderBar: some View {
-        HStack(spacing: 8) {
-            Label("Files", systemImage: "folder")
-                .font(.headline)
-            Spacer()
-            Button {
-                model.showFilterBar.toggle()
-            } label: {
-                Image(systemName: "magnifyingglass")
-            }
-            Menu {
-                Button { showUploadPicker = true } label: {
-                    Label("Upload…", systemImage: "square.and.arrow.up")
-                }
-                if model.canPasteFromClipboard() {
-                    Button { model.pasteFromClipboard() } label: {
-                        Label("Paste Image", systemImage: "doc.on.clipboard")
-                    }
-                }
-                Divider()
-                Picker("Sort By", selection: $model.sort.key) {
-                    Text("Name").tag(FileSortKey.name)
-                    Text("Date Modified").tag(FileSortKey.modified)
-                    Text("Size").tag(FileSortKey.size)
-                }
-                Toggle("Ascending", isOn: $model.sort.ascending)
-                Toggle("Show Hidden Files", isOn: $model.showHidden)
-            } label: {
-                Image(systemName: "ellipsis.circle")
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 12)
-        .padding(.bottom, 6)
-    }
-
     private var iOSFileList: some View {
         List(model.rows) { row in
             Button {
                 model.open(row)
             } label: {
-                HStack(spacing: 10) {
+                HStack(spacing: 12) {
                     FileIcon(name: row.name, kind: row.iconKind)
-                        .frame(width: 24, height: 24)
+                        .frame(width: 26, height: 26)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(row.name)
                             .font(.body)
+                            .foregroundStyle(.primary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        Text(row.isDirectory ? row.kindText : "\(row.sizeText) · \(row.kindText)")
+                        Text(iOSRowSubtitle(row))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
-                    Spacer()
+                    Spacer(minLength: 6)
+                    if row.isDirectory {
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
                 }
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                Button {
+                    model.onInsertPathsInTerminal?([row.path])
+                } label: {
+                    Label("Insert", systemImage: "terminal")
+                }
+                .tint(.green)
+            }
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                Button("Copy Path") { model.copyPaths([row]) }
-                    .tint(.indigo)
+                Button {
+                    model.copyPaths([row])
+                } label: {
+                    Label("Copy Path", systemImage: "link")
+                }
+                .tint(.indigo)
                 if !row.isDirectory {
-                    Button("Preview") { model.preview(row) }
-                        .tint(.blue)
+                    Button {
+                        model.preview(row)
+                    } label: {
+                        Label("Preview", systemImage: "eye")
+                    }
+                    .tint(.blue)
+                }
+            }
+            .contextMenu {
+                if row.isDirectory {
+                    Button {
+                        model.open(row)
+                    } label: {
+                        Label("Open Folder", systemImage: "folder")
+                    }
+                } else {
+                    Button {
+                        model.preview(row)
+                    } label: {
+                        Label("Preview", systemImage: "eye")
+                    }
+                    Button {
+                        shareRowIOS(row)
+                    } label: {
+                        Label("Share / Save…", systemImage: "square.and.arrow.up")
+                    }
+                }
+                Button {
+                    model.onInsertPathsInTerminal?([row.path])
+                } label: {
+                    Label("Insert Path in Terminal", systemImage: "terminal")
+                }
+                Button {
+                    model.copyPaths([row])
+                } label: {
+                    Label("Copy Path", systemImage: "link")
                 }
             }
         }
         .listStyle(.plain)
-        .environment(\.defaultMinListRowHeight, 38)
+        .refreshable {
+            model.refresh()
+        }
+        .environment(\.defaultMinListRowHeight, 48)
+    }
+
+    private func iOSRowSubtitle(_ row: FileRowItem) -> String {
+        if row.isDirectory {
+            return row.modifiedText.isEmpty ? row.kindText : "\(row.kindText) · \(row.modifiedText)"
+        }
+        if row.modifiedText.isEmpty {
+            return "\(row.sizeText) · \(row.kindText)"
+        }
+        return "\(row.sizeText) · \(row.modifiedText)"
+    }
+
+    private func shareRowIOS(_ row: FileRowItem) {
+        let ref = row.transferRef(nodeId: model.nodeId)
+        model.busyMessage = "Preparing \(row.name)…"
+        Task { @MainActor in
+            defer { model.busyMessage = nil }
+            do {
+                let localURL = try await model.materializer.materialize(ref, trackTransfer: false)
+                shareFileURL = localURL
+            } catch {
+                model.errorMessage = "Share failed: \(error.localizedDescription)"
+            }
+        }
     }
     #endif
 

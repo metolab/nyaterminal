@@ -70,6 +70,8 @@ struct FilePathBar: View {
         .padding(.horizontal, 4)
         #if os(macOS)
         .padding(.vertical, 2)
+        #else
+        .padding(.vertical, 3)
         #endif
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -78,6 +80,8 @@ struct FilePathBar: View {
         .padding(.horizontal, 8)
         #if os(macOS)
         .padding(.top, 4)
+        #else
+        .padding(.top, 6)
         #endif
         .padding(.bottom, 4)
         .fixedSize(horizontal: false, vertical: true)

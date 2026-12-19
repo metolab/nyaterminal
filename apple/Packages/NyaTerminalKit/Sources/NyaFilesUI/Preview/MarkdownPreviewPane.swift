@@ -53,8 +53,13 @@ struct MarkdownPreviewPane: View {
                 }
             }
             .textSelection(.enabled)
+            #if os(iOS)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            #else
             .padding(.horizontal, 28)
             .padding(.vertical, 22)
+            #endif
             .frame(maxWidth: 860, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
         }
@@ -267,14 +272,22 @@ private struct MarkdownCodeCard: View {
                 Spacer()
                 Button {
                     onCopy()
+                    #if canImport(UIKit)
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    #endif
                     copied = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
                         copied = false
                     }
                 } label: {
                     Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
-                        .font(.caption2)
+                        .font(.caption2.weight(.medium))
                         .foregroundStyle(copied ? .green : .secondary)
+                        #if os(iOS)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        #endif
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }

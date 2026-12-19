@@ -164,6 +164,9 @@ public final class AppPreferences {
     public var showHiddenFiles: Bool {
         didSet { save(showHiddenFiles, key: "showHiddenFiles") }
     }
+    public var showIOSComposeBar: Bool {
+        didSet { save(showIOSComposeBar, key: "showIOSComposeBar") }
+    }
 
     public var notificationsEnabled: Bool {
         didSet { save(notificationsEnabled, key: "notificationsEnabled") }
@@ -216,6 +219,7 @@ public final class AppPreferences {
         self.sidebarDetail = d.string(forKey: p + "sidebarDetail").flatMap(SidebarDetailMode.init(rawValue:)) ?? .agent
         self.showCarrierPill = d.object(forKey: p + "showCarrierPill") as? Bool ?? true
         self.showHiddenFiles = d.object(forKey: p + "showHiddenFiles") as? Bool ?? false
+        self.showIOSComposeBar = d.object(forKey: p + "showIOSComposeBar") as? Bool ?? true
         self.notificationsEnabled = d.object(forKey: p + "notificationsEnabled") as? Bool ?? true
         self.notifyOnDone = d.object(forKey: p + "notifyOnDone") as? Bool ?? true
         self.notifyOnWaiting = d.object(forKey: p + "notifyOnWaiting") as? Bool ?? true

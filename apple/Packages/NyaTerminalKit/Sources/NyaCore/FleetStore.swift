@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import Observation
+import os
 
 #if os(macOS)
 import AppKit
@@ -559,6 +560,10 @@ public final class FleetStore {
 
     public private(set) var dataDirectory: URL
     public private(set) var localNodeId: String = ""
+    @ObservationIgnored private let localNodeIdLock = OSAllocatedUnfairLock<String>(initialState: "")
+    public nonisolated var threadSafeLocalNodeId: String {
+        localNodeIdLock.withLock { $0 }
+    }
     public private(set) var fingerprint: String = ""
     public private(set) var relayConnected: Bool = false
     public private(set) var relayCarrier: String?
@@ -598,6 +603,13 @@ public final class FleetStore {
     }
 
     public var selection: WindowSelection?
+    public var autoSelectFirstWindow: Bool = {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom != .phone
+        #else
+        return true
+        #endif
+    }()
     public var sidebarShown: Bool = true
     public var filesShown: Bool = false
     public var fileJump: FileJumpRequest?
@@ -681,7 +693,9 @@ public final class FleetStore {
             let core = try NyaTerminalClient(dataDir: dataDir.path)
             createdClient = core
             self.client = core
-            self.localNodeId = core.nodeId()
+            let nid = core.nodeId()
+            self.localNodeId = nid
+            self.localNodeIdLock.withLock { $0 = nid }
             self.fingerprint = core.fingerprint()
             self.appVersion = core.appVersion()
         } catch {
@@ -803,7 +817,10 @@ public final class FleetStore {
 
     private func applySnapshot(_ snap: CoreFleetSnapshot) {
         let previousNodes = self.nodes
-        if self.localNodeId != snap.localNodeId { self.localNodeId = snap.localNodeId }
+        if self.localNodeId != snap.localNodeId {
+            self.localNodeId = snap.localNodeId
+            self.localNodeIdLock.withLock { $0 = snap.localNodeId }
+        }
         if self.relayConnected != snap.relayConnected { self.relayConnected = snap.relayConnected }
         if self.relayCarrier != snap.relayCarrier { self.relayCarrier = snap.relayCarrier }
         if self.nodes != snap.nodes { self.nodes = snap.nodes }
@@ -819,7 +836,7 @@ public final class FleetStore {
                     nextNodes: nodes
                 )
             }
-        } else if let first = flatOrderedWindows().first {
+        } else if autoSelectFirstWindow, let first = flatOrderedWindows().first {
             selection = first
         }
     }
@@ -917,10 +934,16 @@ public final class FleetStore {
         return buildSidebarDirectoryEntries(nodeId: node.nodeId, orderedWindows: wins)
     }
 
-    /// Single source of truth for machine ordering across Sidebar, `⌘[`/`⌘]`, and Quick Switcher:
+    /// Single source of truth for machine ordering across Settings:
     /// Local Mac first, then explicit `nyaterminal.order` label, then display name.
     public func orderedNodes() -> [CoreNodeInfo] {
         canonicalOrderedNodes(nodes)
+    }
+
+    /// Host machines capable of running persistent terminal windows (excludes client-only devices
+    /// such as iPhones/iPads from the terminal sidebar and Quick Switcher).
+    public func orderedHostNodes() -> [CoreNodeInfo] {
+        canonicalOrderedNodes(nodes.filter { $0.isHost || $0.nodeId == "local" })
     }
 
     /// Single source of truth for window ordering under a machine:
@@ -930,7 +953,7 @@ public final class FleetStore {
     }
 
     public func flatOrderedWindows() -> [WindowSelection] {
-        orderedNodes().flatMap { node in
+        orderedHostNodes().flatMap { node in
             sidebarOrderedWindows(for: node).map {
                 WindowSelection(nodeId: node.nodeId, windowId: $0.windowId)
             }
@@ -1004,7 +1027,7 @@ public final class FleetStore {
     }
 
     public func selectedNode() -> CoreNodeInfo? {
-        guard let sel = selection else { return orderedNodes().first(where: { $0.connected }) }
+        guard let sel = selection else { return orderedHostNodes().first(where: { $0.connected }) }
         return nodes.first(where: { $0.nodeId == sel.nodeId })
     }
 
@@ -1026,7 +1049,7 @@ public final class FleetStore {
         if let fallback = selectedNode(), fallback.connected {
             return (fallback.nodeId, nil)
         }
-        if let firstConnected = orderedNodes().first(where: { $0.connected }) {
+        if let firstConnected = orderedHostNodes().first(where: { $0.connected }) {
             return (firstConnected.nodeId, nil)
         }
         return nil
@@ -1114,7 +1137,13 @@ public final class FleetStore {
 
     // MARK: - Windows, Labels & Agent
 
-    public func createWindow(on nodeId: String, group: String? = nil, cwd: String? = nil) async throws -> CoreWindowInfo {
+    public func createWindow(
+        on nodeId: String,
+        group: String? = nil,
+        cwd: String? = nil,
+        cols: UInt16 = 100,
+        rows: UInt16 = 30
+    ) async throws -> CoreWindowInfo {
         guard let client else { throw NSError(domain: "NyaCore", code: 1) }
         var labels: [String: String] = [:]
         if let g = group?.trimmingCharacters(in: .whitespacesAndNewlines), !g.isEmpty {
@@ -1122,11 +1151,13 @@ public final class FleetStore {
         }
         let box = UncheckedSendableBox(value: client)
         let labelsCopy = labels
+        let safeCols = max(cols, 10)
+        let safeRows = max(rows, 4)
         let winBox: UncheckedSendableBox<CoreWindowInfo> = try await runFFIThrowing {
             UncheckedSendableBox(value: try box.value.createWindow(
                 nodeId: nodeId,
-                cols: 100,
-                rows: 30,
+                cols: safeCols,
+                rows: safeRows,
                 cwd: cwd,
                 labels: labelsCopy
             ))
