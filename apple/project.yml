@@ -23,6 +23,9 @@ targets:
     platform: macOS
     sources:
       - Apps/NyaTerminalMac
+      - Apps/Shared/AppIcon.icon
+      - path: Apps/Shared/PrivacyInfo.xcprivacy
+        buildPhase: resources
     entitlements:
       path: Apps/NyaTerminalMac/NyaTerminalMac.entitlements
       properties:
@@ -85,6 +88,9 @@ targets:
     platform: iOS
     sources:
       - Apps/NyaTerminalIOS
+      - Apps/Shared/AppIcon.icon
+      - path: Apps/Shared/PrivacyInfo.xcprivacy
+        buildPhase: resources
     info:
       path: Apps/NyaTerminalIOS/Info.plist
       properties:

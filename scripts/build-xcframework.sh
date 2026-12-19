@@ -12,10 +12,10 @@ if [ "$PROFILE" = "release" ]; then
   TARGET_SUBDIR="release"
 fi
 
-echo "==> Building nyaterminal-core for macOS, iOS, and iOS Simulator ($PROFILE)..."
-cargo build $CARGO_FLAG -p nyaterminal-core --target aarch64-apple-darwin
-cargo build $CARGO_FLAG -p nyaterminal-core --target aarch64-apple-ios
-cargo build $CARGO_FLAG -p nyaterminal-core --target aarch64-apple-ios-sim
+echo "==> Building nyaterminal-core for macOS (14.0+), iOS (18.0+), and iOS Simulator (18.0+) ($PROFILE)..."
+MACOSX_DEPLOYMENT_TARGET=14.0 cargo build $CARGO_FLAG -p nyaterminal-core --target aarch64-apple-darwin
+IPHONEOS_DEPLOYMENT_TARGET=18.0 cargo build $CARGO_FLAG -p nyaterminal-core --target aarch64-apple-ios
+IPHONEOS_DEPLOYMENT_TARGET=18.0 cargo build $CARGO_FLAG -p nyaterminal-core --target aarch64-apple-ios-sim
 
 MAC_LIB="target/aarch64-apple-darwin/$TARGET_SUBDIR/libnyaterminal_core.a"
 IOS_LIB="target/aarch64-apple-ios/$TARGET_SUBDIR/libnyaterminal_core.a"
