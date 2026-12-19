@@ -150,6 +150,26 @@ jobs:
           sha256sum *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Sign SHA256SUMS.txt (Ed25519, optional secret)
+        working-directory: release-assets
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.NYATERMINAL_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          SEED="$(printf '%s' "${RELEASE_SIGNING_KEY}" | tr -d '[:space:]')"
+          if [ -z "$SEED" ]; then
+            echo "NYATERMINAL_RELEASE_SIGNING_KEY secret not set; skipping SHA256SUMS.txt.sig generation."
+            exit 0
+          fi
+          TMP_KEY="$(mktemp)"
+          trap 'rm -f "$TMP_KEY"' EXIT
+          chmod 600 "$TMP_KEY"
+          printf '302e020100300506032b657004220420%s' "$SEED" | xxd -r -p > "$TMP_KEY"
+          PUB="$(openssl pkey -inform DER -in "$TMP_KEY" -pubout -outform DER | tail -c 32 | xxd -p -c 64)"
+          SIG="$(openssl pkeyutl -sign -keyform DER -inkey "$TMP_KEY" -rawin -in SHA256SUMS.txt | xxd -p -c 128)"
+          printf 'nyaterminal-ed25519-v1:%s:%s\n' "$PUB" "$SIG" > SHA256SUMS.txt.sig
+          echo "Signed SHA256SUMS.txt with Ed25519 pubkey ${PUB}"
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

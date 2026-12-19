@@ -77,6 +77,7 @@ pub struct CoreNodeInfo {
     pub lan_endpoints: Vec<String>,
     pub public_endpoints: Vec<String>,
     pub labels: HashMap<String, String>,
+    pub version: Option<String>,
     pub windows: Vec<CoreWindowInfo>,
 }
 
@@ -218,6 +219,7 @@ impl NyaTerminalClient {
                             error,
                         } => callback.on_relay_status(connected, carrier, error),
                         FleetUpdate::NodeReconnected(nid) => callback.on_node_reconnected(nid.0),
+                        FleetUpdate::UpgradeProgress { .. } => {}
                     }
                 }
             });
@@ -331,6 +333,7 @@ impl NyaTerminalClient {
                     lan_endpoints: n.info.lan_endpoints,
                     public_endpoints: n.info.public_endpoints,
                     labels: n.info.labels.into_iter().collect(),
+                    version: n.info.version,
                     windows: n.windows.into_iter().map(to_core_window).collect(),
                 })
                 .collect(),

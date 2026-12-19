@@ -1,10 +1,12 @@
 use anyhow::{anyhow, Result};
 use nyaterminal_crypto::NodeIdentity;
 use nyaterminal_proto::{
-    decode_wire, encode_wire, AppMessage, ConflictPolicy, E2eePacket, HostEvent, LabelPatch,
-    LaneId, ListDirResult, NodeId, NodeInfo, ReadFileResult, RelayWire, RpcOp, RpcValue,
-    UploadResult, WindowId, WindowInfo, FILE_CHUNK_SIZE,
+    decode_wire, encode_wire, AppMessage, ConflictPolicy, E2eePacket, HostEvent, HostRuntimeInfo,
+    LabelPatch, LaneId, ListDirResult, NodeId, NodeInfo, ReadFileResult, RelayWire, RpcOp,
+    RpcValue, StartUpgradeRequest, StartUpgradeResponse, UploadResult, WindowId, WindowInfo,
+    FILE_CHUNK_SIZE,
 };
+use sha2::{Digest, Sha256};
 use nyaterminal_transport::{
     dial_direct, parse_socket_addrs, read_length_prefixed, write_length_prefixed, CarrierKind,
     DirectPeerConn, E2eeSession, RelayConnection,
@@ -956,6 +958,152 @@ impl PeerClient {
     pub async fn acknowledge_agent(&self, window_id: WindowId) -> Result<()> {
         self.rpc(RpcOp::AcknowledgeAgent { window_id }).await?;
         Ok(())
+    }
+
+    pub async fn get_host_info(&self) -> Result<HostRuntimeInfo> {
+        match self.rpc(RpcOp::GetHostInfo).await? {
+            RpcValue::HostInfo(info) => Ok(info),
+            other => Err(anyhow!("unexpected host info reply: {other:?}")),
+        }
+    }
+
+    pub async fn start_upgrade(&self, req: StartUpgradeRequest) -> Result<StartUpgradeResponse> {
+        match self.rpc(RpcOp::StartUpgrade(req)).await? {
+            RpcValue::UpgradeStarted(resp) => Ok(resp),
+            other => Err(anyhow!("unexpected start_upgrade reply: {other:?}")),
+        }
+    }
+
+    pub async fn cancel_upgrade(&self) -> Result<()> {
+        self.rpc(RpcOp::CancelUpgrade).await?;
+        Ok(())
+    }
+
+    /// Mode 2 (Client E2EE Push): streams a local binary or `.tar.gz` archive into the daemon's
+    /// dedicated secure staging directory over E2EE, returning `(UploadResult, sha256_hex)`.
+    pub async fn push_upgrade_file(&self, local_path: &Path) -> Result<(UploadResult, String)> {
+        use tokio::io::AsyncReadExt;
+        let meta = tokio::fs::metadata(local_path).await?;
+        let total_size = meta.len();
+        let filename = local_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "nyaterminald".into());
+
+        let transfer_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        match self
+            .rpc(RpcOp::PrepareUpgradeUpload {
+                transfer_id,
+                filename,
+                total_size,
+            })
+            .await?
+        {
+            RpcValue::UpgradeUploadPrepared { .. } => {}
+            other => return Err(anyhow!("unexpected prepare_upgrade_upload reply: {other:?}")),
+        }
+
+        let mut file = tokio::fs::File::open(local_path).await?;
+        let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+        let mut offset = 0u64;
+        let mut hasher = Sha256::new();
+        let lane = LaneId::for_transfer(transfer_id);
+
+        loop {
+            if self.is_closed() {
+                return Err(anyhow!("connection closed during upgrade push"));
+            }
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            let eof = offset + n as u64 >= total_size;
+            self.bulk_tx
+                .send((
+                    lane,
+                    AppMessage::FileChunk {
+                        transfer_id,
+                        offset,
+                        data: buf[..n].to_vec(),
+                        eof,
+                    },
+                ))
+                .await
+                .map_err(|_| anyhow!("connection closed during upgrade push"))?;
+            offset += n as u64;
+        }
+
+        let sha_hex = hex::encode(hasher.finalize());
+        match self
+            .rpc_on_lane_with_timeout(
+                lane,
+                RpcOp::FinishUpload { transfer_id },
+                FINISH_UPLOAD_TIMEOUT,
+            )
+            .await?
+        {
+            RpcValue::Upload(res) => Ok((res, sha_hex)),
+            other => Err(anyhow!("unexpected upgrade push finish reply: {other:?}")),
+        }
+    }
+
+    /// Mode 2 (Client E2EE Push): streams in-memory bytes into the daemon's secure upgrade staging dir.
+    pub async fn push_upgrade_bytes(
+        &self,
+        filename: &str,
+        data: &[u8],
+    ) -> Result<(UploadResult, String)> {
+        let total_size = data.len() as u64;
+        let transfer_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        match self
+            .rpc(RpcOp::PrepareUpgradeUpload {
+                transfer_id,
+                filename: filename.to_string(),
+                total_size,
+            })
+            .await?
+        {
+            RpcValue::UpgradeUploadPrepared { .. } => {}
+            other => return Err(anyhow!("unexpected prepare_upgrade_upload reply: {other:?}")),
+        }
+
+        let lane = LaneId::for_transfer(transfer_id);
+        let mut offset = 0u64;
+        let mut hasher = Sha256::new();
+        for chunk in data.chunks(FILE_CHUNK_SIZE) {
+            if self.is_closed() {
+                return Err(anyhow!("connection closed during upgrade push"));
+            }
+            hasher.update(chunk);
+            let eof = offset + chunk.len() as u64 >= total_size;
+            self.bulk_tx
+                .send((
+                    lane,
+                    AppMessage::FileChunk {
+                        transfer_id,
+                        offset,
+                        data: chunk.to_vec(),
+                        eof,
+                    },
+                ))
+                .await
+                .map_err(|_| anyhow!("connection closed during upgrade push"))?;
+            offset += chunk.len() as u64;
+        }
+
+        let sha_hex = hex::encode(hasher.finalize());
+        match self
+            .rpc_on_lane_with_timeout(
+                lane,
+                RpcOp::FinishUpload { transfer_id },
+                FINISH_UPLOAD_TIMEOUT,
+            )
+            .await?
+        {
+            RpcValue::Upload(res) => Ok((res, sha_hex)),
+            other => Err(anyhow!("unexpected upgrade push finish reply: {other:?}")),
+        }
     }
 
     pub async fn list_dir(&self, path: String) -> Result<ListDirResult> {

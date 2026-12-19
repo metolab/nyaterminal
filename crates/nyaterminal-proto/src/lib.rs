@@ -4,6 +4,9 @@ use std::fmt;
 use thiserror::Error;
 
 pub const PROTOCOL_VERSION: u16 = 2;
+/// Minimum protocol version still accepted by `nyaterminal-relay` during rolling upgrades so
+/// older daemons remain reachable to receive remote upgrade commands when PROTOCOL_VERSION advances.
+pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 2;
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_DAEMON_PORT: u16 = 7740;
 pub const FILE_CHUNK_SIZE: usize = 16 * 1024; // 16KB chunks to avoid blocking P0 on TCP fallback
@@ -99,6 +102,35 @@ impl Platform {
         {
             Self::Unknown
         }
+    }
+}
+
+/// Release asset OS identifier matching GitHub Release filenames (`linux`, `darwin`).
+pub fn current_os_name() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "linux"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "darwin"
+    }
+    #[cfg(target_os = "ios")]
+    {
+        "ios"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+    {
+        std::env::consts::OS
+    }
+}
+
+/// Release asset CPU architecture identifier matching GitHub Release filenames (`x86_64`, `aarch64`).
+pub fn current_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" | "amd64" => "x86_64",
+        "aarch64" | "arm64" => "aarch64",
+        other => other,
     }
 }
 
@@ -556,6 +588,15 @@ pub enum RpcOp {
         transfer_id: u64,
     },
     SubscribeEvents,
+    // Appended at end for postcard backward wire compatibility with v0.2.2 clients/hosts:
+    GetHostInfo,
+    PrepareUpgradeUpload {
+        transfer_id: u64,
+        filename: String,
+        total_size: u64,
+    },
+    StartUpgrade(StartUpgradeRequest),
+    CancelUpgrade,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -574,6 +615,12 @@ pub enum RpcValue {
     DownloadStarted {
         total_size: u64,
     },
+    // Appended at end for postcard backward wire compatibility with v0.2.2 clients/hosts:
+    HostInfo(HostRuntimeInfo),
+    UpgradeUploadPrepared {
+        staged_path: String,
+    },
+    UpgradeStarted(StartUpgradeResponse),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -582,6 +629,99 @@ pub enum HostEvent {
     WindowUpserted(WindowInfo),
     WindowRemoved { window_id: WindowId },
     AgentUpdated { window_id: WindowId, agent: AgentInfo },
+    // Appended at end for postcard backward wire compatibility with v0.2.2 clients/hosts:
+    UpgradeProgress(DaemonUpgradeProgress),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoUpgradePolicy {
+    #[default]
+    Off,
+    Patch,
+    Minor,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpgradeStage {
+    Idle,
+    Checking,
+    Downloading,
+    Verifying,
+    Extracting,
+    Preflight,
+    Staging,
+    Handoff,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonUpgradeProgress {
+    pub job_id: String,
+    pub stage: UpgradeStage,
+    pub target_version: Option<String>,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub message: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpgradeArchiveFormat {
+    TarGz,
+    RawBinary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpgradeSource {
+    /// Mode 3: Daemon downloads directly from GitHub Releases (or configured mirror/base URL).
+    GitHubReleases {
+        github_repo: Option<String>,
+        download_base_url: Option<String>,
+        mirror: Option<String>,
+    },
+    /// Mode 2: Client pushes artifact over E2EE `PrepareUpgradeUpload` + `FileChunk` + `FinishUpload`.
+    StagedUpload {
+        staged_path: String,
+        format: UpgradeArchiveFormat,
+        expected_sha256: Option<String>,
+        checksums_txt: Option<Vec<u8>>,
+        checksums_sig: Option<Vec<u8>>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartUpgradeRequest {
+    pub target_version: Option<String>,
+    pub source: UpgradeSource,
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartUpgradeResponse {
+    pub job_id: String,
+    pub accepted: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRuntimeInfo {
+    pub version: String,
+    pub protocol_version: u16,
+    pub os: String,
+    pub arch: String,
+    pub pid: u32,
+    pub generation: u64,
+    pub exe_path: String,
+    pub can_replace_exe: bool,
+    pub managed_versions_dir: String,
+    pub relay_url: Option<String>,
+    pub auto_upgrade: AutoUpgradePolicy,
+    pub active_upgrade: Option<DaemonUpgradeProgress>,
 }
 
 /// HTTP Enrollment API payloads (shared between relay, nyaterminald, CLI, and Apple apps).

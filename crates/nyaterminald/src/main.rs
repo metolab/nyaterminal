@@ -2,14 +2,20 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use nyaterminal_crypto::NodeIdentity;
 use nyaterminal_proto::{
-    decode_wire, encode_wire, AgentStatus, Capabilities, LocalIpcRequest, LocalIpcResponse,
-    Platform, TokenEnrollRequest, TokenEnrollResponse, WindowId, APP_VERSION, ENV_LOCAL_SOCK,
-    ENV_WINDOW_ID,
+    current_arch, current_os_name, decode_wire, encode_wire, AgentStatus, Capabilities,
+    LocalIpcRequest, LocalIpcResponse, Platform, TokenEnrollRequest, TokenEnrollResponse,
+    WindowId, APP_VERSION, ENV_LOCAL_SOCK, ENV_WINDOW_ID, PROTOCOL_VERSION,
 };
 use nyaterminal_transport::{read_length_prefixed, write_length_prefixed};
 use nyaterminald::daemon::{
     default_config_dir, default_listen_addr, default_port, default_socket_path, start_daemon,
-    DaemonOptions, DaemonStoredConfig, UNIX_MAGIC_IPC,
+    DaemonOptions, DaemonStoredConfig, UpgradeRequest, UNIX_MAGIC_IPC,
+};
+use nyaterminald::self_update::download_and_install_local_self_update;
+use nyaterminald::upgrade::{
+    exec_replace_with_env, resolve_active_managed_binary, resolve_stable_exe_path,
+    try_rollback_exec, SelfCheckReport, ENV_NO_TRAMPOLINE, ENV_ROLLBACK_BINARY,
+    ENV_ROLLBACK_RESTORE_DEST,
 };
 use nyaterminald::UpgradeHandoffState;
 use std::net::SocketAddr;
@@ -85,6 +91,34 @@ enum Command {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Download, verify, install, and zero-downtime hot-upgrade `nyaterminald` from GitHub Releases.
+    SelfUpdate {
+        /// Target release tag (e.g. `v0.2.3` or `latest`). Defaults to relay's recommended version or `latest`.
+        #[arg(long)]
+        version: Option<String>,
+        /// Override GitHub `owner/repo` (defaults to relay config or `metolab/nyaterminal`).
+        #[arg(long)]
+        github_repo: Option<String>,
+        /// Override release download base URL.
+        #[arg(long)]
+        download_base_url: Option<String>,
+        /// Optional GitHub mirror URL prefix.
+        #[arg(long)]
+        mirror: Option<String>,
+        /// Skip TLS certificate verification (dev / self-signed relay).
+        #[arg(long, default_value_t = false)]
+        insecure: bool,
+        /// Allow reinstalling the same version or downgrading.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Check for updates without downloading or installing.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Emit machine-readable runtime metadata for upgrade pre-flight validation.
+    SelfCheck,
     /// Report explicit AI agent state for the current managed terminal window (L1 hook).
     Report {
         #[arg(long)]
@@ -165,13 +199,65 @@ async fn main() -> Result<()> {
                 .await;
             }
 
+            // Cold-start trampoline: if a previous upgrade installed a newer verified binary in
+            // `<config_dir>/versions/current` (because system bin dir was read-only), exec into it.
+            if restore_state.is_none()
+                && std::env::var(ENV_NO_TRAMPOLINE).as_deref() != Ok("1")
+            {
+                if let Ok(cur_exe) = resolve_stable_exe_path() {
+                    if let Some(managed_bin) =
+                        resolve_active_managed_binary(&cfg_dir, &cur_exe, APP_VERSION).await
+                    {
+                        info!(
+                            "trampoline: switching cold start -> newer managed binary {}",
+                            managed_bin.display()
+                        );
+                        let mut next_args = vec![managed_bin.to_string_lossy().to_string()];
+                        next_args.extend(std::env::args().skip(1));
+                        let _ = exec_replace_with_env(
+                            &managed_bin,
+                            &next_args,
+                            &[(ENV_NO_TRAMPOLINE, Some("1"))],
+                        );
+                    }
+                }
+            }
+
             let identity = NodeIdentity::load_or_create(&identity_path)?;
             let stored = DaemonStoredConfig::load(&config_path);
 
-            let restored = match restore_state {
-                Some(path) => Some(UpgradeHandoffState::load_and_remove(&path)?),
+            let rollback_binary = std::env::var_os(ENV_ROLLBACK_BINARY).map(PathBuf::from);
+            let rollback_restore_dest =
+                std::env::var_os(ENV_ROLLBACK_RESTORE_DEST).map(PathBuf::from);
+
+            let restore_state_path = restore_state.clone();
+            let restored = match &restore_state_path {
+                Some(path) => match UpgradeHandoffState::load(path) {
+                    Ok(state) => Some(state),
+                    Err(e) => {
+                        warn!(
+                            "failed to load upgrade handoff state '{}': {e}",
+                            path.display()
+                        );
+                        if let Some(rb) = &rollback_binary {
+                            warn!(
+                                "rolling back failed upgrade handoff to '{}'",
+                                rb.display()
+                            );
+                            let _ = try_rollback_exec(
+                                rb,
+                                rollback_restore_dest.as_deref(),
+                                &cfg_dir,
+                                path,
+                                None,
+                            );
+                        }
+                        return Err(e);
+                    }
+                },
                 None => None,
             };
+            let rollback_windows = restored.as_ref().map(|s| s.windows.clone());
 
             let listen_addr = listen
                 .or_else(|| restored.as_ref().and_then(|s| s.listen_addr.parse().ok()))
@@ -192,9 +278,9 @@ async fn main() -> Result<()> {
                 || stored.insecure_skip_tls_verify;
             let generation = restored.as_ref().map(|s| s.generation).unwrap_or(1);
 
-            let mut running = start_daemon(DaemonOptions {
+            let mut running = match start_daemon(DaemonOptions {
                 identity,
-                config_dir: cfg_dir,
+                config_dir: cfg_dir.clone(),
                 listen_addr,
                 socket_path,
                 relay_url,
@@ -203,7 +289,32 @@ async fn main() -> Result<()> {
                 restore_state: restored,
                 extra_trusted_peers: Vec::new(),
             })
-            .await?;
+            .await
+            {
+                Ok(r) => {
+                    // Only remove handoff state file AFTER new daemon has restored PTYs & bound listeners!
+                    if let Some(path) = &restore_state_path {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    r
+                }
+                Err(e) => {
+                    if let (Some(rb), Some(sp)) = (&rollback_binary, &restore_state_path) {
+                        warn!(
+                            "startup failed during hot upgrade restore ({e}); rolling back to '{}'",
+                            rb.display()
+                        );
+                        let _ = try_rollback_exec(
+                            rb,
+                            rollback_restore_dest.as_deref(),
+                            &cfg_dir,
+                            sp,
+                            rollback_windows.as_deref(),
+                        );
+                    }
+                    return Err(e);
+                }
+            };
 
             info!(
                 "nyaterminald ready (node_id={}, pid={}, gen={})",
@@ -221,7 +332,7 @@ async fn main() -> Result<()> {
 
             enum ExitReason {
                 Shutdown,
-                Upgrade(Option<PathBuf>),
+                Upgrade(UpgradeRequest),
             }
 
             let reason = tokio::select! {
@@ -233,13 +344,13 @@ async fn main() -> Result<()> {
                     { std::future::pending::<()>().await; }
                 } => ExitReason::Shutdown,
                 Some(()) = running.shutdown_rx.recv() => ExitReason::Shutdown,
-                Some(req) = running.upgrade_rx.recv() => ExitReason::Upgrade(req.binary_path),
+                Some(req) = running.upgrade_rx.recv() => ExitReason::Upgrade(req),
                 _ = async {
                     #[cfg(unix)]
                     { sigusr2.recv().await; }
                     #[cfg(not(unix))]
                     { std::future::pending::<()>().await; }
-                } => ExitReason::Upgrade(None),
+                } => ExitReason::Upgrade(UpgradeRequest::default()),
             };
 
             match reason {
@@ -247,8 +358,8 @@ async fn main() -> Result<()> {
                     info!("shutting down nyaterminald");
                     running.shutdown();
                 }
-                ExitReason::Upgrade(bin) => {
-                    running.execute_hot_upgrade(bin).await?;
+                ExitReason::Upgrade(req) => {
+                    running.execute_hot_upgrade_with_plan(req).await?;
                 }
             }
         }
@@ -314,6 +425,93 @@ async fn main() -> Result<()> {
                 }
             }
             anyhow::bail!("timed out waiting for upgraded nyaterminald to come back online");
+        }
+        Command::SelfUpdate {
+            version,
+            github_repo,
+            download_base_url,
+            mirror,
+            insecure,
+            force,
+            dry_run,
+            socket,
+        } => {
+            let stored = DaemonStoredConfig::load(&config_path);
+            let installed = download_and_install_local_self_update(
+                &cfg_dir,
+                stored.relay_url.as_deref(),
+                insecure || stored.insecure_skip_tls_verify,
+                version.as_deref(),
+                github_repo.as_deref().or(stored.github_repo.as_deref()),
+                download_base_url
+                    .as_deref()
+                    .or(stored.download_base_url.as_deref()),
+                mirror.as_deref().or(stored.github_mirror.as_deref()),
+                &stored.trusted_release_pubkeys,
+                stored.require_release_signature,
+                force,
+                dry_run,
+            )
+            .await?;
+
+            if let Some((new_ver, plan)) = installed {
+                let sock = socket
+                    .or_else(|| std::env::var(ENV_LOCAL_SOCK).ok().map(PathBuf::from))
+                    .unwrap_or_else(|| default_socket_path(&cfg_dir));
+                if let Ok(LocalIpcResponse::Status {
+                    generation: before_gen,
+                    ..
+                }) = send_ipc(&sock, &LocalIpcRequest::Status).await
+                {
+                    println!("Triggering zero-downtime hot upgrade of running daemon...");
+                    let bin_str = plan.target_bin.to_string_lossy().to_string();
+                    match send_ipc(
+                        &sock,
+                        &LocalIpcRequest::Upgrade {
+                            binary_path: Some(bin_str),
+                        },
+                    )
+                    .await?
+                    {
+                        LocalIpcResponse::Ok => {}
+                        LocalIpcResponse::Error(e) => anyhow::bail!(e),
+                        _ => {}
+                    }
+                    for _ in 0..50 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        if let Ok(LocalIpcResponse::Status {
+                            pid,
+                            generation,
+                            version: live_ver,
+                            window_count,
+                            ..
+                        }) = send_ipc(&sock, &LocalIpcRequest::Status).await
+                        {
+                            if generation > before_gen {
+                                println!(
+                                    "Self-update complete: v{live_ver} (pid={pid}, generation {before_gen} -> {generation}, live_windows={window_count})"
+                                );
+                                return Ok(());
+                            }
+                        }
+                    }
+                    anyhow::bail!(
+                        "binary upgraded to v{new_ver}, but timed out waiting for daemon hot upgrade"
+                    );
+                } else {
+                    println!("No running daemon found; binary upgraded in place to v{new_ver}.");
+                }
+            }
+        }
+        Command::SelfCheck => {
+            let report = SelfCheckReport {
+                name: "nyaterminald".into(),
+                version: APP_VERSION.into(),
+                protocol_version: PROTOCOL_VERSION,
+                os: current_os_name().into(),
+                arch: current_arch().into(),
+            };
+            println!("{}", serde_json::to_string(&report)?);
         }
         Command::Join {
             relay_url,
@@ -478,15 +676,6 @@ async fn send_ipc(sock: &PathBuf, req: &LocalIpcRequest) -> Result<LocalIpcRespo
     write_length_prefixed(&mut stream, &bytes).await?;
     let resp_bytes = read_length_prefixed(&mut stream).await?;
     Ok(decode_wire(&resp_bytes)?)
-}
-
-fn resolve_stable_exe_path() -> Result<PathBuf> {
-    let cur = std::env::current_exe()?;
-    let s = cur.to_string_lossy();
-    if let Some(stripped) = s.strip_suffix(" (deleted)") {
-        return Ok(PathBuf::from(stripped));
-    }
-    Ok(cur)
 }
 
 fn build_serve_child_args(
@@ -674,8 +863,11 @@ async fn run_supervisor(
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
     loop {
+        let active_bin = resolve_active_managed_binary(cfg_dir, &exec_path, APP_VERSION)
+            .await
+            .unwrap_or_else(|| exec_path.clone());
         let started_at = Instant::now();
-        let mut child = tokio::process::Command::new(&exec_path)
+        let mut child = tokio::process::Command::new(&active_bin)
             .args(&args)
             .stdin(Stdio::null())
             .spawn()?;

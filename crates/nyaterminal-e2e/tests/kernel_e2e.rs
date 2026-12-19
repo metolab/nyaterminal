@@ -2670,3 +2670,819 @@ async fn test_12_modern_osc_protocols_e2e() {
     drop(rx);
     daemon.shutdown();
 }
+
+/// 13. Client-controlled remote E2EE daemon upgrades:
+///     - `GetHostInfo` reports version, os/arch, pid, generation, and writability
+///     - Mode 3 (Direct GitHub/mirror pull) rejects tampered Ed25519 `SHA256SUMS.txt.sig`
+///     - Unsigned raw binary push is rejected when `require_release_signature = true`
+///     - Mode 3 (Direct pull with valid Ed25519 signature) upgrades gen 1 -> 2 in-place preserving PID & live PTY
+///     - Mode 2 (Client E2EE Push of signed `.tar.gz` bundle) upgrades gen 2 -> 3 preserving PID & live PTY
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_13_client_remote_upgrade_mode3_pull_with_ed25519_sig_and_mode2_e2ee_push() {
+    use nyaterminal_crypto::{generate_release_keypair, sign_release_manifest};
+    use nyaterminal_proto::{
+        current_arch, current_os_name, StartUpgradeRequest, UpgradeArchiveFormat, UpgradeSource,
+        UpgradeStage,
+    };
+    use nyaterminald::DaemonStoredConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = TempDirGuard::new("rmt-upg");
+    let built_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("target/debug/nyaterminald");
+    assert!(
+        built_bin.exists(),
+        "build nyaterminald binary first (`cargo build -p nyaterminald`)"
+    );
+
+    let os = current_os_name();
+    let arch = current_arch();
+    let tag = format!("v{APP_VERSION}");
+    let archive_name = format!("nyaterminald-{tag}-{os}-{arch}.tar.gz");
+    let pkg_dir = tmp.path().join("pkg");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    let archive_path = pkg_dir.join(&archive_name);
+
+    let tar_status = Command::new("tar")
+        .args([
+            "-C",
+            built_bin.parent().unwrap().to_str().unwrap(),
+            "-czf",
+            archive_path.to_str().unwrap(),
+            "nyaterminald",
+        ])
+        .status()
+        .unwrap();
+    assert!(tar_status.success(), "tar packaging failed");
+
+    let archive_bytes = std::fs::read(&archive_path).unwrap();
+    let archive_sha = hex::encode(Sha256::digest(&archive_bytes));
+    let checksums_bytes = format!("{archive_sha}  {archive_name}\n").into_bytes();
+
+    let (release_sec, release_pub) = generate_release_keypair();
+    let (wrong_sec, _wrong_pub) = generate_release_keypair();
+    let valid_sig = sign_release_manifest(&release_sec, &checksums_bytes)
+        .unwrap()
+        .into_bytes();
+    let wrong_sig = sign_release_manifest(&wrong_sec, &checksums_bytes)
+        .unwrap()
+        .into_bytes();
+
+    let bad_tag = format!("v{APP_VERSION}-tampered");
+    let bad_archive_name = format!("nyaterminald-{bad_tag}-{os}-{arch}.tar.gz");
+    let bad_checksums = format!("{archive_sha}  {bad_archive_name}\n").into_bytes();
+    let bad_sig = sign_release_manifest(&wrong_sec, &bad_checksums)
+        .unwrap()
+        .into_bytes();
+
+    let mut routes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    routes.insert(format!("/{tag}/{archive_name}"), archive_bytes.clone());
+    routes.insert(format!("/{tag}/SHA256SUMS.txt"), checksums_bytes.clone());
+    routes.insert(format!("/{tag}/SHA256SUMS.txt.sig"), valid_sig.clone());
+    routes.insert(format!("/{bad_tag}/{bad_archive_name}"), archive_bytes.clone());
+    routes.insert(format!("/{bad_tag}/SHA256SUMS.txt"), bad_checksums);
+    routes.insert(format!("/{bad_tag}/SHA256SUMS.txt.sig"), bad_sig);
+    let _ = wrong_sig;
+    let routes = std::sync::Arc::new(routes);
+
+    let gh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gh_addr = gh_listener.local_addr().unwrap();
+    let gh_base = format!("http://{gh_addr}");
+    let gh_routes = routes.clone();
+    let gh_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = gh_listener.accept().await else {
+                break;
+            };
+            let routes = gh_routes.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let req_path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if let Some(body) = routes.get(req_path) {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                } else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found")
+                        .await;
+                }
+            });
+        }
+    });
+
+    // Start relay
+    let db = RelayDb::open(&tmp.path().join("relay.sqlite")).unwrap();
+    let relay = start_relay_server(
+        db.clone(),
+        RelayConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            public_url: None,
+            rp_id: Some("127.0.0.1".into()),
+            enable_tls: false,
+            tls_cert_pem: None,
+            tls_key_pem: None,
+            github_repo: Some("metolab/nyaterminal".into()),
+            daemon_version: Some(tag.clone()),
+            download_base_url: Some(gh_base.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    let relay_url = format!("http://{}", relay.local_addr);
+
+    // Prepare host identity + config with strict Ed25519 release signature requirement
+    let install_dir = tmp.path().join("bin");
+    let cfg_dir = tmp.path().join("host-cfg");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let installed_bin = install_dir.join("nyaterminald");
+    std::fs::copy(&built_bin, &installed_bin).unwrap();
+
+    let host_id = NodeIdentity::load_or_create(&cfg_dir.join("identity.json")).unwrap();
+    let client_id = NodeIdentity::generate();
+    approve(&db, &host_id, "remote-host", true, false);
+    approve(&db, &client_id, "remote-cli", false, true);
+
+    let stored_cfg = DaemonStoredConfig {
+        relay_url: Some(relay_url.clone()),
+        insecure_skip_tls_verify: true,
+        display_name: Some("remote-host".into()),
+        listen_port: Some(0),
+        trusted_release_pubkeys: vec![release_pub.clone()],
+        require_release_signature: Some(true),
+        ..DaemonStoredConfig::default()
+    };
+    stored_cfg.save(&cfg_dir.join("nyaterminald.json")).unwrap();
+
+    let sock = cfg_dir.join("nyaterminald.sock");
+    let daemon_child = Command::new(&installed_bin)
+        .args([
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .spawn()
+        .unwrap();
+    let daemon_pid = daemon_child.id();
+
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _daemon_guard = KillOnDrop(daemon_child);
+
+    for _ in 0..60 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(sock.exists(), "daemon unix socket never appeared");
+
+    // Connect FleetEngine client through Relay
+    let fleet = FleetEngine::new(client_id);
+    fleet.connect_relay_loop(relay_url.clone(), true).await;
+    let peer = wait_peer_connected(&fleet, host_id.node_id()).await;
+
+    // Open a live PTY and record shell PID + exported secret
+    let win = fleet
+        .create_window(
+            host_id.node_id(),
+            90,
+            24,
+            None,
+            Some(vec!["/bin/sh".into()]),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    let mut rx = peer
+        .attach_terminal(win.window_id.clone(), 90, 24, None, None, true)
+        .await
+        .unwrap();
+    let mut vt = vt100::Parser::new(NonZeroU16::new(24).unwrap(), NonZeroU16::new(90).unwrap(), 2000);
+    peer.send_input(
+        win.window_id.clone(),
+        b"export REMOTE_UPG_SECRET=alive_across_rpc_upgrades\nprintf 'R%s=%s %s%s\\n' PID \"$$\" OK _M\n"
+            .to_vec(),
+    )
+    .await
+    .unwrap();
+    assert!(wait_for_text(&mut rx, &mut vt, " OK_M", Duration::from_secs(4)).await);
+    let shell_pid = vt
+        .screen()
+        .contents()
+        .lines()
+        .find_map(|l| l.split("RPID=").nth(1))
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap()
+        .to_string();
+    drop(rx);
+
+    // 13a. Verify GetHostInfo RPC
+    let info1 = fleet.get_host_info(host_id.node_id()).await.unwrap();
+    assert_eq!(info1.version, APP_VERSION);
+    assert_eq!(info1.os, os);
+    assert_eq!(info1.arch, arch);
+    assert_eq!(info1.pid, daemon_pid);
+    assert_eq!(info1.generation, 1);
+    assert!(info1.can_replace_exe);
+
+    // 13b. Tampered Ed25519 signature MUST fail on Mode 3 pull
+    let mut updates = fleet.subscribe_updates();
+    let bad_started = fleet
+        .start_node_upgrade(
+            host_id.node_id(),
+            StartUpgradeRequest {
+                target_version: Some(bad_tag.clone()),
+                source: UpgradeSource::GitHubReleases {
+                    github_repo: Some("metolab/nyaterminal".into()),
+                    download_base_url: Some(gh_base.clone()),
+                    mirror: None,
+                },
+                force: true,
+            },
+        )
+        .await
+        .unwrap();
+    let mut saw_sig_fail = false;
+    let d = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < d {
+        if let Ok(Ok(FleetUpdate::UpgradeProgress { node_id, progress })) =
+            tokio::time::timeout(Duration::from_millis(200), updates.recv()).await
+        {
+            if &node_id == host_id.node_id()
+                && progress.job_id == bad_started.job_id
+                && progress.stage == UpgradeStage::Failed
+            {
+                let err = progress.error.unwrap_or_default();
+                assert!(
+                    err.contains("signature") || err.contains("Ed25519"),
+                    "expected signature failure error, got: {err}"
+                );
+                saw_sig_fail = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_sig_fail, "tampered Ed25519 release signature must be rejected");
+    assert_eq!(fleet.get_host_info(host_id.node_id()).await.unwrap().generation, 1);
+
+    // 13c. Unsigned raw binary push MUST also fail when `require_release_signature = true`
+    let unsigned_started = fleet
+        .push_file_and_upgrade_node(
+            host_id.node_id(),
+            &built_bin,
+            UpgradeArchiveFormat::RawBinary,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let mut saw_unsigned_fail = false;
+    let d = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < d {
+        if let Ok(Ok(FleetUpdate::UpgradeProgress { node_id, progress })) =
+            tokio::time::timeout(Duration::from_millis(200), updates.recv()).await
+        {
+            if &node_id == host_id.node_id()
+                && progress.job_id == unsigned_started.job_id
+                && progress.stage == UpgradeStage::Failed
+            {
+                let err = progress.error.unwrap_or_default();
+                assert!(
+                    err.contains("signed release manifest"),
+                    "expected signed manifest policy error, got: {err}"
+                );
+                saw_unsigned_fail = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_unsigned_fail, "unsigned push must be rejected when require_release_signature=true");
+
+    // 13d. Mode 3 Direct Pull with valid Ed25519 signature -> gen 1 -> 2, same PID, live PTY survives!
+    let pull_started = fleet
+        .start_node_upgrade(
+            host_id.node_id(),
+            StartUpgradeRequest {
+                target_version: Some(tag.clone()),
+                source: UpgradeSource::GitHubReleases {
+                    github_repo: Some("metolab/nyaterminal".into()),
+                    download_base_url: Some(gh_base.clone()),
+                    mirror: None,
+                },
+                force: true,
+            },
+        )
+        .await
+        .unwrap();
+    let mut saw_handoff = false;
+    let d = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < d {
+        if let Ok(Ok(FleetUpdate::UpgradeProgress { node_id, progress })) =
+            tokio::time::timeout(Duration::from_millis(200), updates.recv()).await
+        {
+            if &node_id == host_id.node_id() && progress.job_id == pull_started.job_id {
+                assert_ne!(
+                    progress.stage,
+                    UpgradeStage::Failed,
+                    "Mode 3 pull failed unexpectedly: {:?}",
+                    progress.error
+                );
+                if progress.stage == UpgradeStage::Handoff {
+                    saw_handoff = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_handoff, "did not observe Handoff progress event for Mode 3 pull");
+
+    let mut info2 = None;
+    let d = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < d {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if let Ok(i) = fleet.get_host_info(host_id.node_id()).await {
+            if i.generation == 2 {
+                info2 = Some(i);
+                break;
+            }
+        }
+    }
+    let info2 = info2.expect("host did not reconnect at generation 2 after Mode 3 pull");
+    assert_eq!(info2.pid, daemon_pid, "PID must stay identical across execve hot upgrade");
+    assert!(
+        install_dir.join(".nyaterminald.prev").is_file(),
+        "in-place upgrade must preserve .nyaterminald.prev rollback backup"
+    );
+
+    // 13e. Mode 2 Client E2EE Push of signed `.tar.gz` bundle -> gen 2 -> 3, same PID, live PTY survives!
+    let bundle = fleet
+        .fetch_release_bundle_for_push(
+            &tag,
+            os,
+            arch,
+            "metolab/nyaterminal",
+            Some(&gh_base),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(bundle.checksums_sig.is_some());
+
+    let push_started = fleet
+        .push_release_bundle_and_upgrade_node(host_id.node_id(), &bundle, true)
+        .await
+        .unwrap();
+    let mut saw_push_handoff = false;
+    let d = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < d {
+        if let Ok(Ok(FleetUpdate::UpgradeProgress { node_id, progress })) =
+            tokio::time::timeout(Duration::from_millis(200), updates.recv()).await
+        {
+            if &node_id == host_id.node_id() && progress.job_id == push_started.job_id {
+                assert_ne!(
+                    progress.stage,
+                    UpgradeStage::Failed,
+                    "Mode 2 E2EE push failed unexpectedly: {:?}",
+                    progress.error
+                );
+                if progress.stage == UpgradeStage::Handoff {
+                    saw_push_handoff = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_push_handoff, "did not observe Handoff progress event for Mode 2 push");
+
+    let mut info3 = None;
+    let d = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < d {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if let Ok(i) = fleet.get_host_info(host_id.node_id()).await {
+            if i.generation == 3 {
+                info3 = Some(i);
+                break;
+            }
+        }
+    }
+    let info3 = info3.expect("host did not reconnect at generation 3 after Mode 2 E2EE push");
+    assert_eq!(info3.pid, daemon_pid);
+
+    // Verify live PTY & shell PID survived BOTH remote upgrades (Mode 3 + Mode 2)!
+    let peer_after = wait_peer_connected(&fleet, host_id.node_id()).await;
+    let mut rx_after = peer_after
+        .attach_terminal(win.window_id.clone(), 90, 24, None, None, true)
+        .await
+        .unwrap();
+    let mut vt_after =
+        vt100::Parser::new(NonZeroU16::new(24).unwrap(), NonZeroU16::new(90).unwrap(), 2000);
+    peer_after
+        .send_input(
+            win.window_id.clone(),
+            b"printf 'SURVIVED=%s PID=%s\\n' \"$REMOTE_UPG_SECRET\" \"$$\"\n".to_vec(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        wait_for_text(
+            &mut rx_after,
+            &mut vt_after,
+            &format!("SURVIVED=alive_across_rpc_upgrades PID={shell_pid}"),
+            Duration::from_secs(5),
+        )
+        .await,
+        "PTY shell did not survive Mode 3 + Mode 2 remote upgrades:\n{}",
+        vt_after.screen().contents()
+    );
+
+    drop(rx_after);
+    gh_task.abort();
+    relay.shutdown();
+}
+
+/// 14. Mode 2 raw-binary Client E2EE Push into a host whose binary directory is read-only:
+///     - `GetHostInfo` reports `can_replace_exe == false`
+///     - Daemon installs pushed raw binary into `<config_dir>/versions/<ver>/nyaterminald` + `current` symlink
+///     - Hot-upgrades seamlessly (`gen 1 -> 2`, exact PID, live PTY & shell PID preserved)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_14_client_e2ee_raw_binary_push_and_readonly_managed_dir_upgrade() {
+    use nyaterminal_proto::UpgradeArchiveFormat;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDirGuard::new("ro-push");
+    let built_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("target/debug/nyaterminald");
+    assert!(
+        built_bin.exists(),
+        "build nyaterminald binary first (`cargo build -p nyaterminald`)"
+    );
+
+    let ro_dir = tmp.path().join("ro-bin");
+    let cfg_dir = tmp.path().join("cfg");
+    std::fs::create_dir_all(&ro_dir).unwrap();
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let ro_bin = ro_dir.join("nyaterminald");
+    std::fs::copy(&built_bin, &ro_bin).unwrap();
+    // Make binary directory read-only so in-place replacement is impossible.
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    struct RestoreDirPerm(PathBuf);
+    impl Drop for RestoreDirPerm {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _perm_guard = RestoreDirPerm(ro_dir.clone());
+
+    let sock = cfg_dir.join("nyaterminald.sock");
+    let daemon_child = Command::new(&ro_bin)
+        .args([
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .spawn()
+        .unwrap();
+    let daemon_pid = daemon_child.id();
+
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _daemon_guard = KillOnDrop(daemon_child);
+
+    for _ in 0..60 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(sock.exists());
+
+    let fleet = FleetEngine::new(NodeIdentity::generate());
+    let local_id = fleet.connect_local_unix(&sock, "LocalRO").await.unwrap();
+
+    let info1 = fleet.get_host_info(&local_id).await.unwrap();
+    assert_eq!(info1.generation, 1);
+    assert!(
+        !info1.can_replace_exe,
+        "read-only binary directory must report can_replace_exe=false"
+    );
+
+    let win = fleet
+        .create_window(
+            &local_id,
+            88,
+            24,
+            None,
+            Some(vec!["/bin/sh".into()]),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    let peer = fleet.peer_for(&local_id).await.unwrap();
+    let mut rx = peer
+        .attach_terminal(win.window_id.clone(), 88, 24, None, None, true)
+        .await
+        .unwrap();
+    let mut vt = vt100::Parser::new(NonZeroU16::new(24).unwrap(), NonZeroU16::new(88).unwrap(), 2000);
+    peer.send_input(
+        win.window_id.clone(),
+        b"export RO_SECRET=managed_dir_ok\nprintf 'P%s=%s %s%s\\n' ID \"$$\" OK _X\n".to_vec(),
+    )
+    .await
+    .unwrap();
+    assert!(wait_for_text(&mut rx, &mut vt, " OK_X", Duration::from_secs(4)).await);
+    let shell_pid = vt
+        .screen()
+        .contents()
+        .lines()
+        .find_map(|l| l.split("PID=").nth(1))
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap()
+        .to_string();
+    drop(rx);
+
+    // Push raw binary over E2EE -> should fall back cleanly to `<config_dir>/versions/` + `current` symlink!
+    fleet
+        .push_file_and_upgrade_node(
+            &local_id,
+            &built_bin,
+            UpgradeArchiveFormat::RawBinary,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+    let mut info2 = None;
+    let d = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < d {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if let Ok(i) = fleet.get_host_info(&local_id).await {
+            if i.generation == 2 {
+                info2 = Some(i);
+                break;
+            }
+        }
+    }
+    let info2 = info2.expect("managed-dir raw-binary push did not reach generation 2");
+    assert_eq!(info2.pid, daemon_pid);
+    let versions_dir = cfg_dir.join("versions");
+    assert!(
+        versions_dir.join("current").is_symlink(),
+        "managed upgrade must create <config_dir>/versions/current symlink"
+    );
+    assert!(
+        info2.exe_path.contains("/versions/"),
+        "upgraded daemon must be running from managed versions dir, got: {}",
+        info2.exe_path
+    );
+
+    let peer2 = fleet.peer_for(&local_id).await.unwrap();
+    let mut rx2 = peer2
+        .attach_terminal(win.window_id.clone(), 88, 24, None, None, true)
+        .await
+        .unwrap();
+    let mut vt2 = vt100::Parser::new(NonZeroU16::new(24).unwrap(), NonZeroU16::new(88).unwrap(), 2000);
+    peer2
+        .send_input(
+            win.window_id.clone(),
+            b"printf 'RO_AFTER=%s PID=%s\\n' \"$RO_SECRET\" \"$$\"\n".to_vec(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        wait_for_text(
+            &mut rx2,
+            &mut vt2,
+            &format!("RO_AFTER=managed_dir_ok PID={shell_pid}"),
+            Duration::from_secs(5),
+        )
+        .await,
+        "live PTY did not survive managed-dir raw-binary push:\n{}",
+        vt2.screen().contents()
+    );
+    drop(rx2);
+}
+
+/// 15. Automatic startup rollback on failed upgrade restore preserves live PTYs and restores `.prev`:
+///     - Pushes a candidate binary that passes `self-check`, replaces the installed binary, and fails
+///       during `start_daemon` (impossible socket path) while holding live inherited PTY FDs
+///     - Verifies `nyaterminald` automatically rolls back via `NYATERMINAL_ROLLBACK_BINARY`, restores
+///       the previous binary on disk, recovers cleanly on the original socket, and keeps the live PTY intact!
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_15_automatic_startup_rollback_preserves_live_pty() {
+    use nyaterminal_proto::UpgradeArchiveFormat;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDirGuard::new("rb-test");
+    let built_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("target/debug/nyaterminald");
+    assert!(
+        built_bin.exists(),
+        "build nyaterminald binary first (`cargo build -p nyaterminald`)"
+    );
+
+    let bin_dir = tmp.path().join("bin");
+    let cfg_dir = tmp.path().join("cfg");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let installed_bin = bin_dir.join("nyaterminald");
+    std::fs::copy(&built_bin, &installed_bin).unwrap();
+    let original_sha = hex::encode(Sha256::digest(std::fs::read(&installed_bin).unwrap()));
+
+    let sock = cfg_dir.join("nyaterminald.sock");
+    let daemon_child = Command::new(&installed_bin)
+        .args([
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .spawn()
+        .unwrap();
+    let daemon_pid = daemon_child.id();
+
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _daemon_guard = KillOnDrop(daemon_child);
+
+    for _ in 0..60 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(sock.exists());
+
+    let fleet = FleetEngine::new(NodeIdentity::generate());
+    let local_id = fleet.connect_local_unix(&sock, "LocalRB").await.unwrap();
+    let win = fleet
+        .create_window(
+            &local_id,
+            88,
+            24,
+            None,
+            Some(vec!["/bin/sh".into()]),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    let peer = fleet.peer_for(&local_id).await.unwrap();
+    let mut rx = peer
+        .attach_terminal(win.window_id.clone(), 88, 24, None, None, true)
+        .await
+        .unwrap();
+    let mut vt = vt100::Parser::new(NonZeroU16::new(24).unwrap(), NonZeroU16::new(88).unwrap(), 2000);
+    peer.send_input(
+        win.window_id.clone(),
+        b"export ROLLBACK_SECRET=still_alive_999\nprintf 'RB%s=%s %s%s\\n' PID \"$$\" OK _Z\n"
+            .to_vec(),
+    )
+    .await
+    .unwrap();
+    assert!(wait_for_text(&mut rx, &mut vt, " OK_Z", Duration::from_secs(4)).await);
+    let shell_pid = vt
+        .screen()
+        .contents()
+        .lines()
+        .find_map(|l| l.split("RBPID=").nth(1))
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap()
+        .to_string();
+    drop(rx);
+
+    // Craft a faulty candidate wrapper: passes `self-check`, then injects an impossible `--socket`
+    // path into real `nyaterminald serve --restore-state ...` to trigger startup failure & rollback!
+    let broken_candidate = tmp.path().join("broken-candidate");
+    let wrapper_src = format!(
+        "#!/bin/sh\n\
+if [ \"$1\" = \"self-check\" ]; then\n\
+  exec \"{bin}\" self-check\n\
+fi\n\
+exec \"{bin}\" \"$@\" --socket /dev/null/impossible-rollback-test.sock\n",
+        bin = built_bin.display()
+    );
+    std::fs::write(&broken_candidate, wrapper_src).unwrap();
+    std::fs::set_permissions(&broken_candidate, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Push the broken candidate over E2EE -> handoff executes -> fails bind -> rolls back automatically!
+    fleet
+        .push_file_and_upgrade_node(
+            &local_id,
+            &broken_candidate,
+            UpgradeArchiveFormat::RawBinary,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+    // Wait for rolled-back daemon to recover on the original Unix socket (generation advances to 2
+    // because the handoff state already carried generation 2, and rollback restores original binary!)
+    let mut recovered = None;
+    let d = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < d {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if let Ok(i) = fleet.get_host_info(&local_id).await {
+            if i.generation >= 2 {
+                recovered = Some(i);
+                break;
+            }
+        }
+    }
+    let recovered = recovered.expect("daemon did not automatically roll back and recover");
+    assert_eq!(recovered.pid, daemon_pid);
+
+    // Confirm on-disk binary was automatically restored from `.nyaterminald.prev`!
+    let restored_sha = hex::encode(Sha256::digest(std::fs::read(&installed_bin).unwrap()));
+    assert_eq!(
+        restored_sha, original_sha,
+        "rollback must restore original binary on disk over the faulty candidate"
+    );
+    assert!(
+        !cfg_dir.join("upgrade-state.bin").exists(),
+        "upgrade-state.bin must be removed after successful rollback recovery"
+    );
+
+    // Confirm the live PTY & shell PID survived the failed upgrade + automatic rollback!
+    let peer2 = fleet.peer_for(&local_id).await.unwrap();
+    let mut rx2 = peer2
+        .attach_terminal(win.window_id.clone(), 88, 24, None, None, true)
+        .await
+        .unwrap();
+    let mut vt2 = vt100::Parser::new(NonZeroU16::new(24).unwrap(), NonZeroU16::new(88).unwrap(), 2000);
+    peer2
+        .send_input(
+            win.window_id.clone(),
+            b"printf 'RB_AFTER=%s PID=%s\\n' \"$ROLLBACK_SECRET\" \"$$\"\n".to_vec(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        wait_for_text(
+            &mut rx2,
+            &mut vt2,
+            &format!("RB_AFTER=still_alive_999 PID={shell_pid}"),
+            Duration::from_secs(5),
+        )
+        .await,
+        "live PTY did not survive automatic startup rollback:\n{}",
+        vt2.screen().contents()
+    );
+    drop(rx2);
+}

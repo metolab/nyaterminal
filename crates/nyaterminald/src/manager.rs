@@ -4,6 +4,7 @@ use crate::osc::{
     format_osc7501_probe_reply, strip_client_osc7501_replies, ColorQueryCache, OscEvent,
     ShellMarker,
 };
+use crate::self_update::UpgradeController;
 use crate::terminal::{DualTrackTerminal, DEFAULT_RING_CAPACITY};
 use crate::upgrade::{
     adopt_inherited_pty_fd, dup_cloexec_nonblock, dup_for_exec_handoff, reap_any_zombies,
@@ -12,8 +13,10 @@ use crate::upgrade::{
 use anyhow::Result;
 use chrono::Utc;
 use nyaterminal_proto::{
-    AgentInfo, AgentStatus, AppMessage, HostEvent, LabelPatch, LaneId, NodeId, ProtoError, RpcOp,
-    RpcValue, TerminalSize, WindowId, WindowInfo, ENV_LOCAL_SOCK, ENV_WINDOW_ID,
+    current_arch, current_os_name, AgentInfo, AgentStatus, AppMessage, AutoUpgradePolicy,
+    ConflictPolicy, HostEvent, HostRuntimeInfo, LabelPatch, LaneId, NodeId, ProtoError, RpcOp,
+    RpcValue, TerminalSize, WindowId, WindowInfo, APP_VERSION, ENV_LOCAL_SOCK, ENV_WINDOW_ID,
+    PROTOCOL_VERSION,
 };
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -115,6 +118,7 @@ pub struct HostManager {
     /// Active download cancellation flags keyed by `(sub_id, transfer_id)`.
     downloads: Arc<Mutex<HashMap<(u64, u64), Arc<AtomicBool>>>>,
     next_sub_id: Arc<std::sync::atomic::AtomicU64>,
+    upgrade_ctrl: Arc<RwLock<Option<UpgradeController>>>,
 }
 
 impl HostManager {
@@ -128,7 +132,16 @@ impl HostManager {
             uploads: Arc::new(Mutex::new(HashMap::new())),
             downloads: Arc::new(Mutex::new(HashMap::new())),
             next_sub_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            upgrade_ctrl: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub fn events_sender(&self) -> broadcast::Sender<HostEvent> {
+        self.events_tx.clone()
+    }
+
+    pub async fn set_upgrade_controller(&self, ctrl: UpgradeController) {
+        *self.upgrade_ctrl.write().await = Some(ctrl);
     }
 
     pub fn node_id(&self) -> &NodeId {
@@ -862,6 +875,76 @@ impl HostManager {
                         }
                     }
                 });
+                Ok(RpcValue::Ok)
+            }
+            RpcOp::GetHostInfo => {
+                if let Some(ctrl) = self.upgrade_ctrl.read().await.clone() {
+                    Ok(RpcValue::HostInfo(ctrl.host_info().await))
+                } else {
+                    let exe_path = crate::upgrade::resolve_stable_exe_path()
+                        .unwrap_or_else(|_| PathBuf::from("nyaterminald"));
+                    let can_replace = exe_path
+                        .parent()
+                        .map(crate::upgrade::is_dir_writable)
+                        .unwrap_or(false);
+                    Ok(RpcValue::HostInfo(HostRuntimeInfo {
+                        version: APP_VERSION.to_string(),
+                        protocol_version: PROTOCOL_VERSION,
+                        os: current_os_name().to_string(),
+                        arch: current_arch().to_string(),
+                        pid: std::process::id(),
+                        generation: 1,
+                        exe_path: exe_path.to_string_lossy().to_string(),
+                        can_replace_exe: can_replace,
+                        managed_versions_dir: String::new(),
+                        relay_url: None,
+                        auto_upgrade: AutoUpgradePolicy::Off,
+                        active_upgrade: None,
+                    }))
+                }
+            }
+            RpcOp::PrepareUpgradeUpload {
+                transfer_id,
+                filename,
+                total_size,
+            } => {
+                let ctrl = self
+                    .upgrade_ctrl
+                    .read()
+                    .await
+                    .clone()
+                    .ok_or_else(|| ProtoError::Internal("upgrade controller unavailable".into()))?;
+                let staged_path =
+                    ctrl.prepare_staged_upload_path(transfer_id, &filename, total_size)?;
+                let staged_str = staged_path.to_string_lossy().to_string();
+                let store = self.session_upload_store(sub_id).await;
+                store
+                    .lock()
+                    .await
+                    .start(transfer_id, &staged_str, ConflictPolicy::Overwrite)
+                    .await?;
+                Ok(RpcValue::UpgradeUploadPrepared {
+                    staged_path: staged_str,
+                })
+            }
+            RpcOp::StartUpgrade(req) => {
+                let ctrl = self
+                    .upgrade_ctrl
+                    .read()
+                    .await
+                    .clone()
+                    .ok_or_else(|| ProtoError::Internal("upgrade controller unavailable".into()))?;
+                let resp = ctrl.start_upgrade(req).await?;
+                Ok(RpcValue::UpgradeStarted(resp))
+            }
+            RpcOp::CancelUpgrade => {
+                let ctrl = self
+                    .upgrade_ctrl
+                    .read()
+                    .await
+                    .clone()
+                    .ok_or_else(|| ProtoError::Internal("upgrade controller unavailable".into()))?;
+                ctrl.cancel_upgrade().await?;
                 Ok(RpcValue::Ok)
             }
         }

@@ -1,12 +1,14 @@
 use crate::manager::HostManager;
+use crate::self_update::{SelfUpdateRuntimeConfig, UpgradeController};
 use crate::upgrade::{
-    acquire_socket_lock, exec_replace, validate_exec_binary, UpgradeHandoffState,
+    acquire_socket_lock, exec_replace_with_env, resolve_stable_exe_path, validate_exec_binary,
+    UpgradeHandoffState, ENV_NO_TRAMPOLINE, ENV_ROLLBACK_BINARY, ENV_ROLLBACK_RESTORE_DEST,
 };
 use anyhow::Result;
 use nyaterminal_crypto::NodeIdentity;
 use nyaterminal_proto::{
-    decode_wire, encode_wire, AppMessage, Capabilities, E2eePacket, LaneId, LocalIpcRequest,
-    LocalIpcResponse, NodeId, NodeInfo, RelayWire, DEFAULT_DAEMON_PORT,
+    decode_wire, encode_wire, AppMessage, AutoUpgradePolicy, Capabilities, E2eePacket, LaneId,
+    LocalIpcRequest, LocalIpcResponse, NodeId, NodeInfo, RelayWire, DEFAULT_DAEMON_PORT,
 };
 use nyaterminal_transport::{
     connect_relay, discover_lan_endpoints, read_length_prefixed, write_length_prefixed,
@@ -27,11 +29,19 @@ pub const UNIX_MAGIC_IPC: u8 = 0x01;
 pub const UNIX_MAGIC_CLIENT: u8 = 0x02;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct DaemonStoredConfig {
     pub relay_url: Option<String>,
     pub insecure_skip_tls_verify: bool,
     pub display_name: Option<String>,
     pub listen_port: Option<u16>,
+    pub github_repo: Option<String>,
+    pub download_base_url: Option<String>,
+    pub github_mirror: Option<String>,
+    pub trusted_release_pubkeys: Vec<String>,
+    pub require_release_signature: Option<bool>,
+    pub auto_upgrade: AutoUpgradePolicy,
+    pub auto_upgrade_interval_secs: Option<u64>,
 }
 
 impl DaemonStoredConfig {
@@ -64,8 +74,11 @@ pub struct DaemonOptions {
     pub extra_trusted_peers: Vec<(NodeId, [u8; 32])>,
 }
 
+#[derive(Debug, Clone, Default)]
 pub struct UpgradeRequest {
     pub binary_path: Option<PathBuf>,
+    pub rollback_binary: Option<PathBuf>,
+    pub restore_dest_on_rollback: Option<PathBuf>,
 }
 
 struct RelayRuntimeStatus {
@@ -89,11 +102,21 @@ pub struct RunningDaemon {
 }
 
 impl RunningDaemon {
-    /// Performs a zero-downtime `execv` hot upgrade, keeping all live PTYs and child shells alive!
+    /// Performs a zero-downtime `execve` hot upgrade, keeping all live PTYs and child shells alive!
     pub async fn execute_hot_upgrade(self, binary_override: Option<PathBuf>) -> Result<()> {
-        let target_bin = match binary_override {
+        self.execute_hot_upgrade_with_plan(UpgradeRequest {
+            binary_path: binary_override,
+            rollback_binary: None,
+            restore_dest_on_rollback: None,
+        })
+        .await
+    }
+
+    /// Performs a zero-downtime `execve` hot upgrade with optional automatic startup rollback metadata.
+    pub async fn execute_hot_upgrade_with_plan(self, req: UpgradeRequest) -> Result<()> {
+        let target_bin = match req.binary_path {
             Some(p) => p,
-            None => std::env::current_exe()?,
+            None => resolve_stable_exe_path()?,
         };
         // Validate binary BEFORE freezing any live PTYs or tearing down listeners!
         validate_exec_binary(&target_bin)?;
@@ -133,8 +156,23 @@ impl RunningDaemon {
             "--restore-state".into(),
             state_path.to_string_lossy().to_string(),
         ];
-        let res = exec_replace(&target_bin, &args);
-        // Only reached if execv unexpectedly failed — remove stale state file cleanly.
+
+        let rollback_str = req
+            .rollback_binary
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string());
+        let restore_dest_str = req
+            .restore_dest_on_rollback
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string());
+        let env_overrides = vec![
+            (ENV_ROLLBACK_BINARY, rollback_str.as_deref()),
+            (ENV_ROLLBACK_RESTORE_DEST, restore_dest_str.as_deref()),
+            (ENV_NO_TRAMPOLINE, Some("1")),
+        ];
+
+        let res = exec_replace_with_env(&target_bin, &args, &env_overrides);
+        // Only reached if execve unexpectedly failed — remove stale state file cleanly.
         let _ = std::fs::remove_file(&state_path);
         res
     }
@@ -160,23 +198,12 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
 
     let is_restoring = opts.restore_state.is_some();
 
-    // Restore inherited live PTYs BEFORE opening network/Unix listeners so reconnecting clients
-    // immediately observe every surviving window!
-    if let Some(state) = opts.restore_state {
-        let count = manager.restore_handoff_windows(state.windows).await?;
-        info!(
-            "hot upgrade complete (pid={}, generation={}, restored_windows={})",
-            std::process::id(),
-            generation,
-            count
-        );
-    }
-
     if let Some(parent) = opts.socket_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // Acquire exclusive socket lock BEFORE unlinking any existing Unix socket so a duplicate
-    // daemon launch can never sever a running daemon's live shells!
+    // Acquire exclusive socket lock & bind listeners BEFORE adopting inherited PTY FDs so that
+    // if startup fails here, every inherited PTY FD stays untouched for lossless rollback `execve`!
+    // Listeners do not accept any clients until after `restore_handoff_windows` completes below.
     let socket_lock = {
         let mut acquired = None;
         let mut last_err = None;
@@ -207,7 +234,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
             std::fs::set_permissions(&opts.socket_path, std::fs::Permissions::from_mode(0o600));
     }
 
-    // Retry direct TCP bind briefly in case an in-place execv upgrade is releasing the socket.
+    // Retry direct TCP bind briefly in case an in-place execve upgrade is releasing the socket.
     // If a non-zero default port is still busy (e.g. shared-network containers or multiple users),
     // fall back cleanly to an ephemeral port instead of crash-looping.
     let mut direct_server = {
@@ -240,6 +267,18 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         }
     };
 
+    // Restore inherited live PTYs BEFORE spawning network/Unix acceptors so reconnecting clients
+    // immediately observe every surviving window!
+    if let Some(state) = opts.restore_state {
+        let count = manager.restore_handoff_windows(state.windows).await?;
+        info!(
+            "hot upgrade complete (pid={}, generation={}, restored_windows={})",
+            std::process::id(),
+            generation,
+            count
+        );
+    }
+
     let direct_addr = direct_server.local_addr();
     let lan_endpoints = discover_lan_endpoints(direct_addr.port());
     info!(
@@ -271,7 +310,32 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
     let (upgrade_tx, upgrade_rx) = mpsc::channel::<UpgradeRequest>(4);
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(4);
 
+    let stored_cfg = DaemonStoredConfig::load(&opts.config_dir.join("nyaterminald.json"));
+    let upgrade_ctrl = UpgradeController::new(
+        SelfUpdateRuntimeConfig {
+            config_dir: opts.config_dir.clone(),
+            generation,
+            relay_url: opts.relay_url.clone(),
+            insecure_skip_tls_verify: opts.insecure_skip_tls_verify,
+            github_repo: stored_cfg.github_repo,
+            download_base_url: stored_cfg.download_base_url,
+            github_mirror: stored_cfg.github_mirror,
+            trusted_release_pubkeys: stored_cfg.trusted_release_pubkeys,
+            require_release_signature: stored_cfg.require_release_signature,
+            auto_upgrade: stored_cfg.auto_upgrade,
+            auto_upgrade_interval_secs: stored_cfg
+                .auto_upgrade_interval_secs
+                .unwrap_or(6 * 3600),
+        },
+        upgrade_tx.clone(),
+        manager.events_sender(),
+    );
+    manager.set_upgrade_controller(upgrade_ctrl.clone()).await;
+
     let mut tasks = Vec::new();
+    if let Some(auto_task) = upgrade_ctrl.spawn_auto_upgrade_loop() {
+        tasks.push(auto_task);
+    }
 
     // 1. Local Unix socket acceptor (IPC reports/status/upgrade/shutdown + local direct Apple/CLI clients)
     {
@@ -420,7 +484,7 @@ async fn handle_unix_conn(
                 Ok(LocalIpcRequest::Upgrade { binary_path }) => {
                     let check = match &binary_path {
                         Some(p) => validate_exec_binary(Path::new(p)),
-                        None => std::env::current_exe().map_err(Into::into).and_then(|p| validate_exec_binary(&p)),
+                        None => resolve_stable_exe_path().and_then(|p| validate_exec_binary(&p)),
                     };
                     match check {
                         Ok(()) => {
@@ -442,7 +506,11 @@ async fn handle_unix_conn(
             }
             if let Some(bin) = trigger_upgrade {
                 let _ = upgrade_tx
-                    .send(UpgradeRequest { binary_path: bin })
+                    .send(UpgradeRequest {
+                        binary_path: bin,
+                        rollback_binary: None,
+                        restore_dest_on_rollback: None,
+                    })
                     .await;
             } else if trigger_shutdown {
                 let _ = shutdown_tx.send(()).await;

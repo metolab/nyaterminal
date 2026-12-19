@@ -1675,11 +1675,12 @@ public struct CoreNodeInfo {
     public var lanEndpoints: [String]
     public var publicEndpoints: [String]
     public var labels: [String: String]
+    public var version: String?
     public var windows: [CoreWindowInfo]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(nodeId: String, displayName: String, platform: String, isHost: Bool, isClient: Bool, online: Bool, connected: Bool, activeCarrier: String?, lastSeenUnix: Int64, lanEndpoints: [String], publicEndpoints: [String], labels: [String: String], windows: [CoreWindowInfo]) {
+    public init(nodeId: String, displayName: String, platform: String, isHost: Bool, isClient: Bool, online: Bool, connected: Bool, activeCarrier: String?, lastSeenUnix: Int64, lanEndpoints: [String], publicEndpoints: [String], labels: [String: String], version: String?, windows: [CoreWindowInfo]) {
         self.nodeId = nodeId
         self.displayName = displayName
         self.platform = platform
@@ -1692,6 +1693,7 @@ public struct CoreNodeInfo {
         self.lanEndpoints = lanEndpoints
         self.publicEndpoints = publicEndpoints
         self.labels = labels
+        self.version = version
         self.windows = windows
     }
 }
@@ -1736,6 +1738,9 @@ extension CoreNodeInfo: Equatable, Hashable {
         if lhs.labels != rhs.labels {
             return false
         }
+        if lhs.version != rhs.version {
+            return false
+        }
         if lhs.windows != rhs.windows {
             return false
         }
@@ -1755,6 +1760,7 @@ extension CoreNodeInfo: Equatable, Hashable {
         hasher.combine(lanEndpoints)
         hasher.combine(publicEndpoints)
         hasher.combine(labels)
+        hasher.combine(version)
         hasher.combine(windows)
     }
 }
@@ -1779,6 +1785,7 @@ public struct FfiConverterTypeCoreNodeInfo: FfiConverterRustBuffer {
                 lanEndpoints: FfiConverterSequenceString.read(from: &buf), 
                 publicEndpoints: FfiConverterSequenceString.read(from: &buf), 
                 labels: FfiConverterDictionaryStringString.read(from: &buf), 
+                version: FfiConverterOptionString.read(from: &buf), 
                 windows: FfiConverterSequenceTypeCoreWindowInfo.read(from: &buf)
         )
     }
@@ -1796,6 +1803,7 @@ public struct FfiConverterTypeCoreNodeInfo: FfiConverterRustBuffer {
         FfiConverterSequenceString.write(value.lanEndpoints, into: &buf)
         FfiConverterSequenceString.write(value.publicEndpoints, into: &buf)
         FfiConverterDictionaryStringString.write(value.labels, into: &buf)
+        FfiConverterOptionString.write(value.version, into: &buf)
         FfiConverterSequenceTypeCoreWindowInfo.write(value.windows, into: &buf)
     }
 }

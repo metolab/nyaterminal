@@ -2,11 +2,14 @@ use crate::peer::{PeerClient, TerminalStreamEvent};
 use anyhow::{anyhow, Result};
 use nyaterminal_crypto::NodeIdentity;
 use nyaterminal_proto::{
-    AgentInfo, AgentStatus, BlockedKind, Capabilities, ConflictPolicy, EnrollRequest,
-    EnrollResponse, EnrollStatusResponse, HostEvent, LabelPatch, LaneId, ListDirResult, NodeId,
-    NodeInfo, Platform, ReadFileResult, RelayWire, UploadResult, WindowId, WindowInfo,
+    AgentInfo, AgentStatus, BlockedKind, Capabilities, ConflictPolicy, DaemonUpgradeProgress,
+    EnrollRequest, EnrollResponse, EnrollStatusResponse, HostEvent, HostRuntimeInfo, LabelPatch,
+    LaneId, ListDirResult, NodeId, NodeInfo, Platform, ReadFileResult, RelayVersionInfo, RelayWire,
+    StartUpgradeRequest, StartUpgradeResponse, UpgradeArchiveFormat, UpgradeSource, UpgradeStage,
+    UploadResult, WindowId, WindowInfo,
 };
 use nyaterminal_transport::{connect_relay, CarrierKind, RelayConnectConfig, RelayConnection};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,6 +42,22 @@ pub enum FleetUpdate {
         error: Option<String>,
     },
     NodeReconnected(NodeId),
+    UpgradeProgress {
+        node_id: NodeId,
+        progress: DaemonUpgradeProgress,
+    },
+}
+
+/// Downloaded GitHub release bundle ready for Mode 2 (Client E2EE Push) to one or more hosts
+/// sharing the same `(os, arch)`.
+#[derive(Debug, Clone)]
+pub struct DownloadedReleaseBundle {
+    pub tag: String,
+    pub asset_name: String,
+    pub archive_bytes: Vec<u8>,
+    pub sha256_hex: String,
+    pub checksums_txt: Vec<u8>,
+    pub checksums_sig: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +160,7 @@ pub struct FleetEngine {
     next_stream_token: Arc<AtomicU64>,
     relay_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     agent_tracker: Arc<tokio::sync::Mutex<AgentStateTracker>>,
+    upgrade_states: Arc<RwLock<HashMap<NodeId, DaemonUpgradeProgress>>>,
 }
 
 impl FleetEngine {
@@ -167,6 +187,7 @@ impl FleetEngine {
             next_stream_token: Arc::new(AtomicU64::new(1)),
             relay_task: Arc::new(tokio::sync::Mutex::new(None)),
             agent_tracker: Arc::new(tokio::sync::Mutex::new(AgentStateTracker::new())),
+            upgrade_states: Arc::new(RwLock::new(HashMap::new())),
         };
 
         // Background aggregator for incoming HostEvents from all connected PeerClients.
@@ -626,13 +647,22 @@ impl FleetEngine {
         let mut to_connect = Vec::new();
         let mut to_close = Vec::new();
         let mut removed_nodes = Vec::new();
+        let mut force_reconnect_relayed = Vec::new();
+        let handoff_nodes: HashSet<NodeId> = {
+            let upg = self.upgrade_states.read().await;
+            upg.iter()
+                .filter(|(_, p)| p.stage == UpgradeStage::Handoff)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
         {
             let mut nodes = self.nodes.write().await;
-            let prev_remote_ids: HashSet<NodeId> = nodes
-                .keys()
-                .filter(|id| id.0 != "local")
-                .cloned()
+            let prev_versions: HashMap<NodeId, Option<String>> = nodes
+                .iter()
+                .filter(|(id, _)| id.0 != "local")
+                .map(|(id, n)| (id.clone(), n.version.clone()))
                 .collect();
+            let prev_remote_ids: HashSet<NodeId> = prev_versions.keys().cloned().collect();
             let local_entry = nodes.get(&NodeId("local".into())).cloned();
             nodes.clear();
             if let Some(l) = local_entry {
@@ -645,6 +675,13 @@ impl FleetEngine {
                 }
                 new_remote_ids.insert(n.node_id.clone());
                 if n.online && n.capabilities.host {
+                    let version_changed = prev_versions
+                        .get(&n.node_id)
+                        .map(|prev| prev != &n.version)
+                        .unwrap_or(false);
+                    if version_changed || handoff_nodes.contains(&n.node_id) {
+                        force_reconnect_relayed.push(n.node_id.clone());
+                    }
                     to_connect.push(n.clone());
                 } else if !n.online {
                     to_close.push(n.node_id.clone());
@@ -654,6 +691,25 @@ impl FleetEngine {
             for old_id in prev_remote_ids {
                 if !new_remote_ids.contains(&old_id) {
                     removed_nodes.push(old_id);
+                }
+            }
+        }
+
+        // If a remote host completed an in-place execve upgrade faster than Relay detected old TCP
+        // EOF, evict any stale RelayWss E2EE session so we immediately handshake with the new process.
+        if !force_reconnect_relayed.is_empty() {
+            let mut peers = self.peers.write().await;
+            let mut envs = self.relay_envelopes.write().await;
+            for id in &force_reconnect_relayed {
+                let is_relayed = peers
+                    .get(id)
+                    .map(|p| p.carrier() == CarrierKind::RelayWss)
+                    .unwrap_or(false);
+                if is_relayed {
+                    if let Some(p) = peers.remove(id) {
+                        p.close();
+                    }
+                    envs.remove(id);
                 }
             }
         }
@@ -790,6 +846,16 @@ impl FleetEngine {
             .write()
             .await
             .insert(node.node_id.clone(), initial_windows);
+        {
+            let mut upg = self.upgrade_states.write().await;
+            if upg
+                .get(&node.node_id)
+                .map(|p| p.stage == UpgradeStage::Handoff)
+                .unwrap_or(false)
+            {
+                upg.remove(&node.node_id);
+            }
+        }
         let _ = self
             .update_tx
             .send(FleetUpdate::NodeReconnected(node.node_id.clone()));
@@ -798,6 +864,19 @@ impl FleetEngine {
     }
 
     async fn apply_host_event(&self, node_id: NodeId, event: HostEvent) {
+        if let HostEvent::UpgradeProgress(progress) = event {
+            self.upgrade_states
+                .write()
+                .await
+                .insert(node_id.clone(), progress.clone());
+            let _ = self.update_tx.send(FleetUpdate::UpgradeProgress {
+                node_id,
+                progress,
+            });
+            let _ = self.update_tx.send(FleetUpdate::SnapshotChanged);
+            return;
+        }
+
         let node_name = self
             .nodes
             .read()
@@ -843,6 +922,7 @@ impl FleetEngine {
                         }
                     }
                 }
+                HostEvent::UpgradeProgress(_) => unreachable!(),
             }
         }
 
@@ -1163,6 +1243,233 @@ impl FleetEngine {
         };
         peer.send_resize(wid, cols, rows, take_control).await
     }
+
+    pub async fn upgrade_state(&self, node_id: &NodeId) -> Option<DaemonUpgradeProgress> {
+        self.upgrade_states.read().await.get(node_id).cloned()
+    }
+
+    pub async fn get_host_info(&self, node_id: &NodeId) -> Result<HostRuntimeInfo> {
+        let peer = self.peer_for(node_id).await?;
+        peer.get_host_info().await
+    }
+
+    pub async fn start_node_upgrade(
+        &self,
+        node_id: &NodeId,
+        req: StartUpgradeRequest,
+    ) -> Result<StartUpgradeResponse> {
+        let peer = self.peer_for(node_id).await?;
+        peer.start_upgrade(req).await
+    }
+
+    pub async fn cancel_node_upgrade(&self, node_id: &NodeId) -> Result<()> {
+        let peer = self.peer_for(node_id).await?;
+        peer.cancel_upgrade().await
+    }
+
+    /// Mode 2 (Client E2EE Push): streams a local binary or `.tar.gz` archive from disk to the
+    /// remote daemon's secure staging dir and starts a zero-downtime hot upgrade.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn push_file_and_upgrade_node(
+        &self,
+        node_id: &NodeId,
+        local_path: &Path,
+        format: UpgradeArchiveFormat,
+        target_version: Option<String>,
+        checksums_txt: Option<Vec<u8>>,
+        checksums_sig: Option<Vec<u8>>,
+        force: bool,
+    ) -> Result<StartUpgradeResponse> {
+        let peer = self.peer_for(node_id).await?;
+        let (uploaded, sha256_hex) = peer.push_upgrade_file(local_path).await?;
+        peer.start_upgrade(StartUpgradeRequest {
+            target_version,
+            source: UpgradeSource::StagedUpload {
+                staged_path: uploaded.final_path,
+                format,
+                expected_sha256: Some(sha256_hex),
+                checksums_txt,
+                checksums_sig,
+            },
+            force,
+        })
+        .await
+    }
+
+    /// Mode 2 (Client E2EE Push): pushes an in-memory downloaded release bundle over E2EE to the
+    /// target daemon and triggers a zero-downtime hot upgrade.
+    pub async fn push_release_bundle_and_upgrade_node(
+        &self,
+        node_id: &NodeId,
+        bundle: &DownloadedReleaseBundle,
+        force: bool,
+    ) -> Result<StartUpgradeResponse> {
+        let peer = self.peer_for(node_id).await?;
+        let (uploaded, sha256_hex) = peer
+            .push_upgrade_bytes(&bundle.asset_name, &bundle.archive_bytes)
+            .await?;
+        if sha256_hex != bundle.sha256_hex {
+            anyhow::bail!(
+                "internal push digest mismatch: expected {}, got {sha256_hex}",
+                bundle.sha256_hex
+            );
+        }
+        peer.start_upgrade(StartUpgradeRequest {
+            target_version: Some(bundle.tag.clone()),
+            source: UpgradeSource::StagedUpload {
+                staged_path: uploaded.final_path,
+                format: UpgradeArchiveFormat::TarGz,
+                expected_sha256: Some(sha256_hex),
+                checksums_txt: Some(bundle.checksums_txt.clone()),
+                checksums_sig: bundle.checksums_sig.clone(),
+            },
+            force,
+        })
+        .await
+    }
+
+    pub async fn fetch_relay_version(
+        &self,
+        relay_url: &str,
+        insecure: bool,
+    ) -> Result<RelayVersionInfo> {
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(insecure)
+            .timeout(Duration::from_secs(15))
+            .build()?;
+        let url = format!("{}/api/version", relay_url.trim_end_matches('/'));
+        let resp = client.get(&url).send().await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("GET {url} failed: HTTP {}", resp.status());
+        }
+        Ok(resp.json::<RelayVersionInfo>().await?)
+    }
+
+    pub async fn resolve_latest_release_tag(
+        &self,
+        github_repo: &str,
+        mirror: Option<&str>,
+        insecure: bool,
+    ) -> Result<String> {
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(insecure)
+            .timeout(Duration::from_secs(20))
+            .build()?;
+        let repo = github_repo.trim().trim_matches('/');
+        let raw_url = format!("https://github.com/{repo}/releases/latest");
+        let latest_url = match mirror.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(m) => format!("{}/{raw_url}", m.trim_end_matches('/')),
+            None => raw_url,
+        };
+        let resp = client.get(&latest_url).send().await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("GET {latest_url} failed: HTTP {}", resp.status());
+        }
+        let final_url = resp.url().as_str().trim_end_matches('/');
+        let tag = final_url.rsplit('/').next().unwrap_or("");
+        if !tag.starts_with('v') {
+            anyhow::bail!("failed to resolve latest release tag from '{final_url}'");
+        }
+        Ok(tag.to_string())
+    }
+
+    /// Downloads a `nyaterminald-{tag}-{os}-{arch}.tar.gz` release bundle + `SHA256SUMS.txt`
+    /// (+ optional `SHA256SUMS.txt.sig`) on the Client machine and verifies SHA-256 locally
+    /// before pushing over E2EE (Mode 2).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_release_bundle_for_push(
+        &self,
+        tag: &str,
+        os: &str,
+        arch: &str,
+        github_repo: &str,
+        download_base_url: Option<&str>,
+        mirror: Option<&str>,
+        insecure: bool,
+    ) -> Result<DownloadedReleaseBundle> {
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(insecure)
+            .timeout(Duration::from_secs(120))
+            .build()?;
+
+        let norm_tag = if tag.starts_with('v') {
+            tag.to_string()
+        } else {
+            format!("v{tag}")
+        };
+        let repo = github_repo.trim().trim_matches('/');
+        let raw_base = download_base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_string())
+            .unwrap_or_else(|| format!("https://github.com/{repo}/releases/download"));
+        let mirrored_base = match mirror.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(m) => format!("{}/{raw_base}", m.trim_end_matches('/')),
+            None => raw_base,
+        };
+        let dir_url = format!("{}/{norm_tag}", mirrored_base.trim_end_matches('/'));
+        let asset_name = format!("nyaterminald-{norm_tag}-{os}-{arch}.tar.gz");
+
+        let sums_url = format!("{dir_url}/SHA256SUMS.txt");
+        let sums_resp = client.get(&sums_url).send().await?;
+        if !sums_resp.status().is_success() {
+            anyhow::bail!("GET {sums_url} failed: HTTP {}", sums_resp.status());
+        }
+        let checksums_txt = sums_resp.bytes().await?.to_vec();
+
+        let sig_url = format!("{dir_url}/SHA256SUMS.txt.sig");
+        let sig_resp = client.get(&sig_url).send().await?;
+        let checksums_sig = if sig_resp.status().is_success() {
+            Some(sig_resp.bytes().await?.to_vec())
+        } else if sig_resp.status() == reqwest::StatusCode::NOT_FOUND {
+            None
+        } else {
+            anyhow::bail!("GET {sig_url} failed: HTTP {}", sig_resp.status());
+        };
+
+        let expected_sha = parse_checksums_entry(&checksums_txt, &asset_name)?;
+        let archive_url = format!("{dir_url}/{asset_name}");
+        let arch_resp = client.get(&archive_url).send().await?;
+        if !arch_resp.status().is_success() {
+            anyhow::bail!("GET {archive_url} failed: HTTP {}", arch_resp.status());
+        }
+        let archive_bytes = arch_resp.bytes().await?.to_vec();
+
+        let actual_sha = hex::encode(Sha256::digest(&archive_bytes));
+        if actual_sha != expected_sha {
+            anyhow::bail!(
+                "SHA-256 verification failed for {asset_name}: expected {expected_sha}, got {actual_sha}"
+            );
+        }
+
+        Ok(DownloadedReleaseBundle {
+            tag: norm_tag,
+            asset_name,
+            archive_bytes,
+            sha256_hex: actual_sha,
+            checksums_txt,
+            checksums_sig,
+        })
+    }
+}
+
+fn parse_checksums_entry(sums_bytes: &[u8], asset_name: &str) -> Result<String> {
+    let text = std::str::from_utf8(sums_bytes)?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let (Some(hash), Some(raw_name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let clean = raw_name.trim_start_matches('*').trim_start_matches("./");
+        if clean == asset_name {
+            return Ok(hash.to_ascii_lowercase());
+        }
+    }
+    anyhow::bail!("entry '{asset_name}' not found in SHA256SUMS.txt")
 }
 
 pub fn load_or_create_client_identity(data_dir: &Path) -> Result<NodeIdentity> {

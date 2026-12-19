@@ -1,15 +1,18 @@
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 use nyaterminal_core::{
-    default_client_data_dir, load_or_create_client_identity, FleetEngine, TerminalStreamEvent,
+    default_client_data_dir, load_or_create_client_identity, DownloadedReleaseBundle, FleetEngine,
+    FleetUpdate, TerminalStreamEvent,
 };
+use nyaterminal_crypto::{generate_release_keypair, sign_release_manifest};
 use nyaterminal_proto::{
-    AgentStatus, ConflictPolicy, EnrollStatusKind, LabelPatch, NodeId, WindowId, LABEL_GROUP,
+    AgentStatus, ConflictPolicy, EnrollStatusKind, LabelPatch, NodeId, StartUpgradeRequest,
+    UpgradeArchiveFormat, UpgradeSource, UpgradeStage, WindowId, LABEL_GROUP,
 };
 use qrcode::render::unicode;
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -51,6 +54,62 @@ enum Command {
     },
     /// List nodes and active carriers.
     Nodes,
+    /// Query runtime version, OS/arch, install path, and upgrade status of a host daemon.
+    HostInfo { node_id: String },
+    /// Remotely upgrade one or all online `nyaterminald` host daemons (zero-downtime E2EE).
+    Upgrade {
+        /// Target node_id (or omit when using `--all`).
+        node_id: Option<String>,
+        /// Rolling upgrade all online host nodes.
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        /// Target release tag (e.g. `v0.2.3` or `latest`). Defaults to relay recommendation or `latest`.
+        #[arg(long)]
+        version: Option<String>,
+        /// Mode 2 (Client E2EE Push): download release archive on this client and push over E2EE.
+        #[arg(long, default_value_t = false)]
+        push: bool,
+        /// Mode 2 (Local Binary Push): push a local `nyaterminald` binary directly over E2EE.
+        #[arg(long, conflicts_with_all = ["archive", "push", "all"])]
+        binary: Option<PathBuf>,
+        /// Mode 2 (Local Archive Push): push a local `.tar.gz` release archive directly over E2EE.
+        #[arg(long, conflicts_with_all = ["binary", "push", "all"])]
+        archive: Option<PathBuf>,
+        /// Optional `SHA256SUMS.txt` to accompany `--archive`.
+        #[arg(long)]
+        checksums: Option<PathBuf>,
+        /// Optional `SHA256SUMS.txt.sig` to accompany `--archive`.
+        #[arg(long)]
+        signature: Option<PathBuf>,
+        /// Override GitHub `owner/repo` (default: relay config or `metolab/nyaterminal`).
+        #[arg(long)]
+        github_repo: Option<String>,
+        /// Override release download base URL.
+        #[arg(long)]
+        download_base_url: Option<String>,
+        /// Optional GitHub mirror URL prefix.
+        #[arg(long)]
+        mirror: Option<String>,
+        /// Allow reinstalling the same version or downgrading.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Do not wait for hot upgrade completion & reconnection.
+        #[arg(long, default_value_t = false)]
+        no_wait: bool,
+    },
+    /// Generate a fresh Ed25519 keypair for signing release `SHA256SUMS.txt` manifests.
+    ReleaseKeygen,
+    /// Sign a `SHA256SUMS.txt` manifest using an Ed25519 release signing seed.
+    ReleaseSign {
+        /// Path to `SHA256SUMS.txt`.
+        manifest: PathBuf,
+        /// 64-char hex Ed25519 secret seed (falls back to env `NYATERMINAL_RELEASE_SIGNING_KEY`).
+        #[arg(long)]
+        key_hex: Option<String>,
+        /// Output signature path (defaults to `<manifest>.sig`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// List persistent windows on a target node (or `local`).
     Windows { node_id: String },
     /// Create a new persistent terminal window on a node.
@@ -96,6 +155,17 @@ enum Command {
     },
 }
 
+fn resolve_relay_settings(cli: &Cli, data_dir: &PathBuf) -> (Option<String>, bool) {
+    let cfg_path = data_dir.join("cli.json");
+    let stored: CliConfig = std::fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let relay_url = cli.relay.clone().or(stored.relay_url);
+    let insecure = cli.insecure || stored.insecure;
+    (relay_url, insecure)
+}
+
 async fn setup_engine(cli: &Cli, data_dir: &PathBuf) -> Result<FleetEngine> {
     let id = load_or_create_client_identity(data_dir)?;
     let engine = FleetEngine::new(id);
@@ -104,14 +174,7 @@ async fn setup_engine(cli: &Cli, data_dir: &PathBuf) -> Result<FleetEngine> {
         engine.connect_local_unix(sock, "Local Mac").await?;
     }
 
-    let cfg_path = data_dir.join("cli.json");
-    let stored: CliConfig = std::fs::read_to_string(&cfg_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-
-    let relay_url = cli.relay.clone().or(stored.relay_url);
-    let insecure = cli.insecure || stored.insecure;
+    let (relay_url, insecure) = resolve_relay_settings(cli, data_dir);
     if let Some(url) = relay_url {
         engine.connect_relay_loop(url, insecure).await;
         // Wait briefly for relay auth + directory + peer connection
@@ -204,9 +267,14 @@ async fn main() -> Result<()> {
             );
             for n in snap.nodes {
                 println!(
-                    "  {}  name={:<16} online={:<5} connected={:<5} carrier={:<12} windows={} labels={:?}",
+                    "  {}  name={:<16} ver={:<8} online={:<5} connected={:<5} carrier={:<12} windows={} labels={:?}",
                     n.info.node_id,
                     n.info.display_name,
+                    n.info
+                        .version
+                        .as_deref()
+                        .map(|v| format!("v{}", v.trim_start_matches('v')))
+                        .unwrap_or_else(|| "-".into()),
                     n.info.online,
                     n.connected,
                     n.active_carrier.as_deref().unwrap_or("-"),
@@ -214,6 +282,396 @@ async fn main() -> Result<()> {
                     n.info.labels
                 );
             }
+        }
+        Command::HostInfo { node_id } => {
+            let engine = setup_engine(&cli, &data_dir).await?;
+            let info = engine.get_host_info(&NodeId(node_id.clone())).await?;
+            println!("Node ID:              {node_id}");
+            println!("Version:              v{} (proto v{})", info.version, info.protocol_version);
+            println!("Platform:             {}/{}", info.os, info.arch);
+            println!("PID / Generation:     {} (gen {})", info.pid, info.generation);
+            println!("Executable:           {}", info.exe_path);
+            println!("In-Place Writable:    {}", info.can_replace_exe);
+            println!("Managed Versions Dir: {}", info.managed_versions_dir);
+            println!("Relay URL:            {}", info.relay_url.as_deref().unwrap_or("-"));
+            println!("Auto-Upgrade Policy:  {:?}", info.auto_upgrade);
+            if let Some(upg) = info.active_upgrade {
+                println!(
+                    "Active Upgrade:       job={} stage={:?} target={:?} msg={:?} err={:?}",
+                    upg.job_id, upg.stage, upg.target_version, upg.message, upg.error
+                );
+            }
+        }
+        Command::Upgrade {
+            node_id,
+            all,
+            version,
+            push,
+            binary,
+            archive,
+            checksums,
+            signature,
+            github_repo,
+            download_base_url,
+            mirror,
+            force,
+            no_wait,
+        } => {
+            if !all && node_id.is_none() {
+                anyhow::bail!("specify a <node_id> or pass --all");
+            }
+            let (relay_url, insecure) = resolve_relay_settings(&cli, &data_dir);
+            let engine = setup_engine(&cli, &data_dir).await?;
+
+            // Resolve default repo/base/version from relay `/api/version` when available.
+            let relay_ver_info = match relay_url.as_deref() {
+                Some(url) => engine.fetch_relay_version(url, insecure).await.ok(),
+                None => None,
+            };
+            let eff_repo = github_repo
+                .clone()
+                .or_else(|| relay_ver_info.as_ref().map(|r| r.github_repo.clone()))
+                .unwrap_or_else(|| "metolab/nyaterminal".into());
+            let eff_base = download_base_url
+                .clone()
+                .or_else(|| relay_ver_info.as_ref().map(|r| r.download_base_url.clone()));
+
+            let targets: Vec<NodeId> = if *all {
+                let snap = engine.snapshot().await;
+                let list: Vec<NodeId> = snap
+                    .nodes
+                    .into_iter()
+                    .filter(|n| n.info.online && n.info.capabilities.host)
+                    .map(|n| n.info.node_id)
+                    .collect();
+                if list.is_empty() {
+                    println!("No online host nodes found.");
+                    return Ok(());
+                }
+                list
+            } else {
+                vec![NodeId(node_id.clone().unwrap())]
+            };
+
+            // Resolve explicit tag upfront when Client Push (`--push`) needs to download bundles.
+            let push_tag = if *push {
+                let raw = version
+                    .clone()
+                    .or_else(|| {
+                        relay_ver_info
+                            .as_ref()
+                            .map(|r| r.recommended_daemon_version.clone())
+                    })
+                    .unwrap_or_else(|| "latest".into());
+                let resolved = if raw.eq_ignore_ascii_case("latest") {
+                    engine
+                        .resolve_latest_release_tag(&eff_repo, mirror.as_deref(), insecure)
+                        .await?
+                } else if raw.starts_with('v') {
+                    raw
+                } else {
+                    format!("v{raw}")
+                };
+                Some(resolved)
+            } else {
+                None
+            };
+
+            let mut bundle_cache: HashMap<(String, String), DownloadedReleaseBundle> = HashMap::new();
+            let mut failures = Vec::new();
+
+            for target_id in &targets {
+                let before = match engine.get_host_info(target_id).await {
+                    Ok(i) => i,
+                    Err(e) => {
+                        eprintln!("[{target_id}] failed to query host info: {e}");
+                        failures.push(target_id.0.clone());
+                        continue;
+                    }
+                };
+                println!(
+                    "[{target_id}] current: v{} (gen {}, {}/{}, writable={})",
+                    before.version, before.generation, before.os, before.arch, before.can_replace_exe
+                );
+
+                let mut updates_rx = engine.subscribe_updates();
+
+                let start_res = if let Some(bin_path) = binary {
+                    println!(
+                        "[{target_id}] pushing local binary '{}' over E2EE...",
+                        bin_path.display()
+                    );
+                    engine
+                        .push_file_and_upgrade_node(
+                            target_id,
+                            bin_path,
+                            UpgradeArchiveFormat::RawBinary,
+                            version.clone(),
+                            None,
+                            None,
+                            *force,
+                        )
+                        .await
+                } else if let Some(arch_path) = archive {
+                    let sums = checksums
+                        .as_ref()
+                        .map(std::fs::read)
+                        .transpose()?;
+                    let sig = signature
+                        .as_ref()
+                        .map(std::fs::read)
+                        .transpose()?;
+                    println!(
+                        "[{target_id}] pushing local archive '{}' over E2EE...",
+                        arch_path.display()
+                    );
+                    engine
+                        .push_file_and_upgrade_node(
+                            target_id,
+                            arch_path,
+                            UpgradeArchiveFormat::TarGz,
+                            version.clone(),
+                            sums,
+                            sig,
+                            *force,
+                        )
+                        .await
+                } else if let Some(tag) = &push_tag {
+                    let key = (before.os.clone(), before.arch.clone());
+                    if !bundle_cache.contains_key(&key) {
+                        println!(
+                            "[{target_id}] downloading {tag} ({}/{}) on client for E2EE push...",
+                            before.os, before.arch
+                        );
+                        match engine
+                            .fetch_release_bundle_for_push(
+                                tag,
+                                &before.os,
+                                &before.arch,
+                                &eff_repo,
+                                eff_base.as_deref(),
+                                mirror.as_deref(),
+                                insecure,
+                            )
+                            .await
+                        {
+                            Ok(b) => {
+                                bundle_cache.insert(key.clone(), b);
+                            }
+                            Err(e) => {
+                                eprintln!("[{target_id}] client download failed: {e}");
+                                failures.push(target_id.0.clone());
+                                continue;
+                            }
+                        }
+                    }
+                    let bundle = bundle_cache.get(&key).unwrap();
+                    println!(
+                        "[{target_id}] pushing {} ({} bytes) over E2EE...",
+                        bundle.asset_name,
+                        bundle.archive_bytes.len()
+                    );
+                    engine
+                        .push_release_bundle_and_upgrade_node(target_id, bundle, *force)
+                        .await
+                } else {
+                    println!("[{target_id}] starting remote pull upgrade (GitHub Releases / mirror)...");
+                    engine
+                        .start_node_upgrade(
+                            target_id,
+                            StartUpgradeRequest {
+                                target_version: version.clone(),
+                                source: UpgradeSource::GitHubReleases {
+                                    github_repo: github_repo.clone(),
+                                    download_base_url: download_base_url.clone(),
+                                    mirror: mirror.clone(),
+                                },
+                                force: *force,
+                            },
+                        )
+                        .await
+                };
+
+                let started = match start_res {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("[{target_id}] failed to start upgrade: {e}");
+                        failures.push(target_id.0.clone());
+                        continue;
+                    }
+                };
+                println!("[{target_id}] job {} started.", started.job_id);
+                if *no_wait {
+                    continue;
+                }
+
+                // Follow live UpgradeProgress events until Handoff/Failed/Cancelled, then verify reconnect.
+                let mut saw_handoff = false;
+                let mut failed_reason: Option<String> = None;
+                let progress_deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+                while tokio::time::Instant::now() < progress_deadline {
+                    match tokio::time::timeout(Duration::from_millis(500), updates_rx.recv()).await {
+                        Ok(Ok(FleetUpdate::UpgradeProgress { node_id: ev_nid, progress }))
+                            if &ev_nid == target_id && progress.job_id == started.job_id =>
+                        {
+                            match progress.stage {
+                                UpgradeStage::Downloading => {
+                                    if let Some(tot) = progress.total_bytes {
+                                        let pct = (progress.downloaded_bytes * 100)
+                                            .checked_div(tot)
+                                            .unwrap_or(0);
+                                        println!(
+                                            "[{target_id}] downloading: {}/{} bytes ({pct}%)",
+                                            progress.downloaded_bytes, tot
+                                        );
+                                    } else {
+                                        println!(
+                                            "[{target_id}] downloading: {} bytes",
+                                            progress.downloaded_bytes
+                                        );
+                                    }
+                                }
+                                UpgradeStage::Handoff => {
+                                    println!(
+                                        "[{target_id}] handoff: {}",
+                                        progress.message.as_deref().unwrap_or("executing execve")
+                                    );
+                                    saw_handoff = true;
+                                    break;
+                                }
+                                UpgradeStage::Failed => {
+                                    failed_reason = Some(
+                                        progress
+                                            .error
+                                            .unwrap_or_else(|| "unknown upgrade error".into()),
+                                    );
+                                    break;
+                                }
+                                UpgradeStage::Cancelled => {
+                                    failed_reason = Some("upgrade cancelled".into());
+                                    break;
+                                }
+                                stage => {
+                                    println!(
+                                        "[{target_id}] {:?}: {}",
+                                        stage,
+                                        progress.message.as_deref().unwrap_or("")
+                                    );
+                                }
+                            }
+                        }
+                        Ok(Ok(FleetUpdate::NodeReconnected(ev_nid)))
+                            if &ev_nid == target_id =>
+                        {
+                            if let Ok(after) = engine.get_host_info(target_id).await {
+                                if after.generation > before.generation {
+                                    saw_handoff = true;
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                        _ => {
+                            // Also poll host_info in case the Handoff event raced the execve disconnect.
+                            if let Ok(after) = engine.get_host_info(target_id).await {
+                                if after.generation > before.generation {
+                                    saw_handoff = true;
+                                    break;
+                                }
+                                if let Some(active) = after.active_upgrade {
+                                    if active.job_id == started.job_id {
+                                        if active.stage == UpgradeStage::Failed {
+                                            failed_reason = active.error;
+                                            break;
+                                        }
+                                        if active.stage == UpgradeStage::Cancelled {
+                                            failed_reason = Some("upgrade cancelled".into());
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(reason) = failed_reason {
+                    eprintln!("[{target_id}] upgrade failed: {reason}");
+                    failures.push(target_id.0.clone());
+                    continue;
+                }
+                if !saw_handoff {
+                    eprintln!("[{target_id}] timed out waiting for upgrade handoff");
+                    failures.push(target_id.0.clone());
+                    continue;
+                }
+
+                // Wait for the upgraded daemon to reconnect and report incremented generation.
+                let mut verified = None;
+                let reconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+                while tokio::time::Instant::now() < reconnect_deadline {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if let Ok(after) = engine.get_host_info(target_id).await {
+                        if after.generation > before.generation {
+                            verified = Some(after);
+                            break;
+                        }
+                    }
+                }
+                match verified {
+                    Some(after) => {
+                        println!(
+                            "[{target_id}] upgraded successfully: v{} -> v{} (pid={}, gen {} -> {})",
+                            before.version,
+                            after.version,
+                            after.pid,
+                            before.generation,
+                            after.generation
+                        );
+                    }
+                    None => {
+                        eprintln!(
+                            "[{target_id}] handoff triggered, but timed out confirming reconnected host generation"
+                        );
+                        failures.push(target_id.0.clone());
+                    }
+                }
+            }
+
+            if !failures.is_empty() {
+                anyhow::bail!("upgrade failed for node(s): {}", failures.join(", "));
+            }
+        }
+        Command::ReleaseKeygen => {
+            let (secret_hex, pubkey_hex) = generate_release_keypair();
+            println!("Ed25519 Release Signing Keypair Generated:");
+            println!("  Secret Seed (GitHub Secret NYATERMINAL_RELEASE_SIGNING_KEY):");
+            println!("    {secret_hex}");
+            println!("  Public Key (nyaterminald.json trusted_release_pubkeys / BUILTIN_RELEASE_PUBKEYS):");
+            println!("    {pubkey_hex}");
+        }
+        Command::ReleaseSign {
+            manifest,
+            key_hex,
+            out,
+        } => {
+            let secret = key_hex
+                .clone()
+                .or_else(|| std::env::var("NYATERMINAL_RELEASE_SIGNING_KEY").ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "missing signing key: pass --key-hex <64-hex> or set NYATERMINAL_RELEASE_SIGNING_KEY"
+                    )
+                })?;
+            let bytes = std::fs::read(manifest)?;
+            let sig_text = sign_release_manifest(&secret, &bytes)?;
+            let out_path = out
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(format!("{}.sig", manifest.display())));
+            std::fs::write(&out_path, sig_text)?;
+            println!("Wrote Ed25519 release signature -> {}", out_path.display());
         }
         Command::Windows { node_id } => {
             let engine = setup_engine(&cli, &data_dir).await?;

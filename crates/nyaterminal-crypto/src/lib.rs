@@ -218,6 +218,102 @@ pub fn decode_32(hex_str: &str) -> Result<[u8; 32], CryptoError> {
         .map_err(|_| CryptoError::InvalidKey("expected 32 bytes".into()))
 }
 
+pub const RELEASE_SIG_PREFIX: &str = "nyaterminal-ed25519-v1:";
+
+/// Generates a fresh Ed25519 release signing keypair returning `(secret_seed_hex, pubkey_hex)`.
+pub fn generate_release_keypair() -> (String, String) {
+    let signing = SigningKey::generate(&mut OsRng);
+    let secret_hex = hex::encode(signing.to_bytes());
+    let pubkey_hex = hex::encode(signing.verifying_key().to_bytes());
+    (secret_hex, pubkey_hex)
+}
+
+/// Derives the hex-encoded Ed25519 public key from a 32-byte hex-encoded secret seed.
+pub fn release_pubkey_from_secret(secret_hex: &str) -> Result<String, CryptoError> {
+    let secret = decode_32(secret_hex.trim())?;
+    let signing = SigningKey::from_bytes(&secret);
+    Ok(hex::encode(signing.verifying_key().to_bytes()))
+}
+
+/// Signs release manifest bytes (e.g. `SHA256SUMS.txt`) using a 32-byte hex Ed25519 seed,
+/// returning a text signature line `nyaterminal-ed25519-v1:<pubkey_hex>:<sig_hex>\n`.
+pub fn sign_release_manifest(secret_hex: &str, manifest_bytes: &[u8]) -> Result<String, CryptoError> {
+    let secret = decode_32(secret_hex.trim())?;
+    let signing = SigningKey::from_bytes(&secret);
+    let pubkey_hex = hex::encode(signing.verifying_key().to_bytes());
+    let sig_hex = hex::encode(signing.sign(manifest_bytes).to_bytes());
+    Ok(format!("{RELEASE_SIG_PREFIX}{pubkey_hex}:{sig_hex}\n"))
+}
+
+/// Verifies release manifest bytes against a `.sig` payload and one or more trusted hex Ed25519
+/// public keys. Supports multi-line `nyaterminal-ed25519-v1:<pubkey_hex>:<sig_hex>` (for key
+/// rotation), plain 128-char hex signature lines, and raw 64-byte binary Ed25519 signatures.
+/// Returns the matched trusted public key hex on success.
+pub fn verify_release_manifest(
+    manifest_bytes: &[u8],
+    sig_bytes: &[u8],
+    trusted_pubkeys_hex: &[String],
+) -> Result<String, CryptoError> {
+    let mut trusted: Vec<([u8; 32], String)> = Vec::new();
+    for raw_pk in trusted_pubkeys_hex {
+        let trimmed = raw_pk.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let pk = decode_32(trimmed)?;
+        trusted.push((pk, hex::encode(pk)));
+    }
+    if trusted.is_empty() {
+        return Err(CryptoError::InvalidKey(
+            "no trusted release public keys configured".into(),
+        ));
+    }
+
+    // Raw 64-byte binary signature (e.g. direct `openssl pkeyutl -sign -rawin` output).
+    if sig_bytes.len() == 64 {
+        for (pk, pk_hex) in &trusted {
+            if verify_ed25519(pk, manifest_bytes, sig_bytes).is_ok() {
+                return Ok(pk_hex.clone());
+            }
+        }
+    }
+
+    if let Ok(text) = std::str::from_utf8(sig_bytes) {
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix(RELEASE_SIG_PREFIX) {
+                let Some((pk_hex, sig_hex)) = rest.split_once(':') else {
+                    continue;
+                };
+                let Ok(pk) = decode_32(pk_hex.trim()) else {
+                    continue;
+                };
+                let Ok(sig) = hex::decode(sig_hex.trim()) else {
+                    continue;
+                };
+                if let Some((_, matched_hex)) = trusted.iter().find(|(tpk, _)| tpk == &pk) {
+                    if verify_ed25519(&pk, manifest_bytes, &sig).is_ok() {
+                        return Ok(matched_hex.clone());
+                    }
+                }
+            } else if line.len() == 128 {
+                if let Ok(sig) = hex::decode(line) {
+                    for (pk, pk_hex) in &trusted {
+                        if verify_ed25519(pk, manifest_bytes, &sig).is_ok() {
+                            return Ok(pk_hex.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Err(CryptoError::SignatureInvalid)
+}
+
 /// O(1) RFC 6479 4096-bit sliding anti-replay bitmap for Noise stateless decryption.
 /// Supports read-only `check` before AEAD verification and `accept` strictly after AEAD passes,
 /// preventing unauthenticated replay-window poisoning, integer overflow, and FIFO eviction bypass.
@@ -594,5 +690,41 @@ mod tests {
         );
         let sig = id.sign(&payload);
         verify_ed25519(&id.ed25519_pubkey(), &payload, &sig).unwrap();
+    }
+
+    #[test]
+    fn release_manifest_sign_verify_and_tamper_detection() {
+        let (sec1, pub1) = generate_release_keypair();
+        let (sec2, pub2) = generate_release_keypair();
+        let manifest = b"deadbeef  nyaterminald-v0.2.3-linux-x86_64.tar.gz\n";
+
+        assert_eq!(release_pubkey_from_secret(&sec1).unwrap(), pub1);
+
+        let sig1 = sign_release_manifest(&sec1, manifest).unwrap();
+        let sig2 = sign_release_manifest(&sec2, manifest).unwrap();
+
+        // Single trusted key succeeds
+        let matched = verify_release_manifest(manifest, sig1.as_bytes(), &[pub1.clone()]).unwrap();
+        assert_eq!(matched, pub1);
+
+        // Key rotation: multi-line signature matches second trusted key
+        let combined = format!("# rotated release signatures\n{sig1}{sig2}");
+        let matched2 =
+            verify_release_manifest(manifest, combined.as_bytes(), &[pub2.clone()]).unwrap();
+        assert_eq!(matched2, pub2);
+
+        // Tampered manifest is rejected
+        let tampered = b"cafebabe  nyaterminald-v0.2.3-linux-x86_64.tar.gz\n";
+        assert!(verify_release_manifest(tampered, sig1.as_bytes(), &[pub1.clone()]).is_err());
+
+        // Untrusted key is rejected
+        assert!(verify_release_manifest(manifest, sig1.as_bytes(), &[pub2.clone()]).is_err());
+
+        // Raw 64-byte binary signature is also accepted
+        let raw_sig = SigningKey::from_bytes(&decode_32(&sec1).unwrap())
+            .sign(manifest)
+            .to_bytes();
+        let matched_raw = verify_release_manifest(manifest, &raw_sig, &[pub1.clone()]).unwrap();
+        assert_eq!(matched_raw, pub1);
     }
 }
