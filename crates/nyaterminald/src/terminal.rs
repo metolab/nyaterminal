@@ -673,6 +673,9 @@ impl DualTrackTerminal {
                     self.parser.screen_mut().set_scrollback(rev);
                     let abs_row = top_abs.saturating_sub(rev as u64);
                     let row_links = self.links.primary.get(&abs_row);
+                    // Preserve soft-wrap into the immediately following scrollback row (`rev - 1`)
+                    // so multi-line wrapped URLs in scrollback remain intact after cold attach/resync.
+                    let soft_wrapped = rev > 1 && self.parser.screen().row_wrapped(0);
                     let mut line_buf = Vec::new();
                     emit_row_sgr_with_links(
                         self.parser.screen(),
@@ -680,9 +683,14 @@ impl DualTrackTerminal {
                         self.cols,
                         row_links,
                         &self.links,
+                        soft_wrapped,
                         &mut line_buf,
                     );
-                    line_buf.extend_from_slice(b"\x1b[0m\r\n");
+                    if soft_wrapped {
+                        line_buf.extend_from_slice(b"\x1b[0m");
+                    } else {
+                        line_buf.extend_from_slice(b"\x1b[0m\r\n");
+                    }
                     if budget_used + line_buf.len() > MAX_SNAPSHOT_SCROLLBACK_BYTES {
                         break;
                     }
@@ -891,24 +899,32 @@ fn emit_row_sgr_with_links(
     cols: u16,
     row_links: Option<&HashMap<u16, (u32, char)>>,
     tracker: &HyperlinkTracker,
+    preserve_wrap: bool,
     out: &mut Vec<u8>,
 ) {
-    // Find rightmost non-empty/styled cell to keep scrollback payload compact.
-    let mut last_used: Option<u16> = None;
-    for c in (0..cols).rev() {
-        if let Some(cell) = screen.cell(row, c) {
-            if cell.has_contents()
-                || cell.bgcolor() != vt100::Color::Default
-                || cell.inverse()
-                || cell.underline()
-            {
-                last_used = Some(c);
-                break;
+    // When preserving a soft-wrap into the next row, emit all `cols` columns so the terminal
+    // enters pending-wrap at `cols - 1` and naturally sets the wrap flag on the next row's output.
+    let end_col = if preserve_wrap && cols > 0 {
+        cols - 1
+    } else {
+        // Find rightmost non-empty/styled cell to keep scrollback payload compact.
+        let mut last_used: Option<u16> = None;
+        for c in (0..cols).rev() {
+            if let Some(cell) = screen.cell(row, c) {
+                if cell.has_contents()
+                    || cell.bgcolor() != vt100::Color::Default
+                    || cell.inverse()
+                    || cell.underline()
+                {
+                    last_used = Some(c);
+                    break;
+                }
             }
         }
-    }
-    let Some(end_col) = last_used else {
-        return;
+        let Some(col) = last_used else {
+            return;
+        };
+        col
     };
 
     let mut cur_fg = vt100::Color::Default;
@@ -1156,5 +1172,40 @@ mod tests {
         let snap2_str = String::from_utf8_lossy(&snap2);
         assert!(snap2_str.contains("\x1b]8;id=s1;https://example.com/scroll\x1b\\"));
         assert!(snap2_str.contains("\x1b]8;;file:///tmp/main.rs:42\x1b\\"));
+    }
+
+    #[test]
+    fn scrollback_soft_wrapped_url_preserves_wrap_flag_across_snapshot() {
+        // Narrow mobile-sized terminal (40x8) where a long URL wraps across 3 rows and scrolls
+        // into scrollback history.
+        let mut srv = DualTrackTerminal::new(40, 8, DEFAULT_RING_CAPACITY);
+        let long_url = "https://example.com/very/long/path/wrapping/across/three/lines/in/mobile?token=abcdef123456";
+        srv.process_pty_bytes(format!("Visit {long_url}\r\n").as_bytes());
+        for i in 0..12 {
+            srv.process_pty_bytes(format!("log line {i}\r\n").as_bytes());
+        }
+
+        let snap = srv.build_atomic_snapshot_vt();
+        let mut client = vt100::Parser::new(nz(8), nz(40), SERVER_SCROLLBACK_LINES);
+        client.process(&snap);
+        assert_screens_identical(srv.screen(), client.screen());
+
+        // Find the first row of the wrapped URL in client's scrollback and verify its soft-wrap
+        // flags survived the snapshot reconstruction intact!
+        let sb_len = client.screen().scrollback_len();
+        let mut found_wrapped_rows = 0usize;
+        for rev in (1..=sb_len).rev() {
+            client.screen_mut().set_scrollback(rev);
+            let row_text = client.screen().rows(0, 40).next().unwrap_or_default();
+            if row_text.contains("https://example.com/") || row_text.contains("wrapping/across/") {
+                assert!(
+                    client.screen().row_wrapped(0),
+                    "scrollback row {row_text:?} should retain soft-wrap flag"
+                );
+                found_wrapped_rows += 1;
+            }
+        }
+        client.screen_mut().set_scrollback(0);
+        assert_eq!(found_wrapped_rows, 2, "expected first 2 rows of 3-line URL to be soft-wrapped");
     }
 }

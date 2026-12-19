@@ -86,6 +86,7 @@ public final class SharedGhosttyController {
             builder.withWindowPaddingY(2)
             // Native 120fps local GPU scrollback hydrated from nyaterminald on cold attach.
             builder.withCustom("scrollback-limit", "10000")
+            builder.withCustom("link-previews", "true")
             builder.withCustom("keybind", "clear")
             builder.withCustom("keybind", "super+c=copy_to_clipboard")
             builder.withCustom("keybind", "super+a=select_all")
@@ -259,6 +260,8 @@ public final class GhosttyWindowSession:
     public let session: InMemoryTerminalSession
     #if canImport(AppKit)
     public let surfaceView: NyaMacTerminalView
+    #elseif canImport(UIKit)
+    public let surfaceView: NyaIOSTerminalView
     #else
     public let surfaceView: TerminalView
     #endif
@@ -289,6 +292,8 @@ public final class GhosttyWindowSession:
     private var localRows: UInt16 = 30
     private var resizeDebounceTask: Task<Void, Never>?
     private var onOpenPath: ((String, Int?) -> Void)?
+    private var isProbingLinkHover: Bool = false
+    private var probedHoverURL: String?
 
     public init(
         store: FleetStore,
@@ -319,13 +324,15 @@ public final class GhosttyWindowSession:
 
         #if canImport(AppKit)
         let view = NyaMacTerminalView(frame: CGRect(x: 0, y: 0, width: 760, height: 500))
-        #else
-        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 760, height: 500))
+        #elseif canImport(UIKit)
+        let view = NyaIOSTerminalView(frame: CGRect(x: 0, y: 0, width: 760, height: 500))
         view.inputAccessoryItems = [
             .esc, .ctrl, .alt, .tab, .divider,
             .arrowLeft, .arrowUp, .arrowDown, .arrowRight, .divider,
             .symbol("|"), .symbol("/"), .symbol("~"), .symbol("-"),
         ]
+        #else
+        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 760, height: 500))
         #endif
         SharedGhosttyController.shared.ensureApplied(store.preferences)
         view.controller = SharedGhosttyController.shared.controller
@@ -347,6 +354,19 @@ public final class GhosttyWindowSession:
         }
         view.onSmartPaste = { [weak self] in
             self?.tryHandleClipboardFileOrImage() ?? false
+        }
+        #elseif canImport(UIKit)
+        view.onReadViewportLines = { [weak self] in
+            self?.session.readViewportText()?.components(separatedBy: "\n") ?? []
+        }
+        view.onProbeLinkAtPoint = { [weak self] cell, grid, lines in
+            self?.detectLinkAtCell(cell, grid: grid, viewportLines: lines)
+        }
+        view.onOpenDetectedLink = { [weak self] link in
+            self?.terminalDidRequestOpenURL(
+                link.url,
+                kind: link.source == .ghostty ? .text : .unknown
+            )
         }
         #endif
 
@@ -660,12 +680,64 @@ public final class GhosttyWindowSession:
         }
     }
 
-    // MARK: - TerminalSurfaceHoverLinkDelegate (OSC 8 hover preview)
+    // MARK: - TerminalSurfaceHoverLinkDelegate (OSC 8 & URL hover preview)
 
     public func terminalDidUpdateHoverLink(_ url: String?) {
         let trimmed = url?.trimmingCharacters(in: .whitespacesAndNewlines)
-        hoveredURL = (trimmed?.isEmpty == false) ? trimmed : nil
+        let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
+        if isProbingLinkHover {
+            probedHoverURL = normalized
+            return
+        }
+        hoveredURL = normalized
     }
+
+    #if canImport(UIKit)
+    private func detectLinkAtCell(
+        _ cell: TerminalViewportCell,
+        grid: TerminalViewportGridGeometry,
+        viewportLines: [String]
+    ) -> TerminalDetectedLink? {
+        guard let surface = surfaceView.surface else { return nil }
+        // Avoid injecting stray mouse-move reports into mouse-captured TUIs (vim/tmux/htop).
+        if surface.isMouseCaptured {
+            return TerminalLinkDetector.detect(
+                atColumn: cell.column,
+                row: cell.row,
+                columns: grid.columns,
+                rows: grid.rows,
+                viewportLines: viewportLines,
+                probeGhosttyCell: nil
+            )
+        }
+
+        isProbingLinkHover = true
+        probedHoverURL = nil
+        let clearMods: TerminalInputModifiers = []
+        let probeMods: TerminalInputModifiers = .super_
+        defer {
+            surface.sendMousePos(x: -1, y: -1, modifiers: clearMods)
+            probedHoverURL = nil
+            isProbingLinkHover = false
+        }
+        // Reset Ghostty's cached mouse position once before probing so the first cell is never skipped.
+        surface.sendMousePos(x: -1, y: -1, modifiers: clearMods)
+
+        return TerminalLinkDetector.detect(
+            atColumn: cell.column,
+            row: cell.row,
+            columns: grid.columns,
+            rows: grid.rows,
+            viewportLines: viewportLines,
+            probeGhosttyCell: { [weak self] col, row in
+                guard let self, let surface = self.surfaceView.surface else { return nil }
+                let center = grid.center(forColumn: col, row: row)
+                surface.sendMousePos(x: Double(center.x), y: Double(center.y), modifiers: probeMods)
+                return self.probedHoverURL
+            }
+        )
+    }
+    #endif
 
     // MARK: - TerminalSurfaceClipboardConfirmationDelegate (OSC 52 read/write & unsafe paste)
 
@@ -710,19 +782,25 @@ public final class GhosttyWindowSession:
     // MARK: - TerminalSurfaceOpenURLDelegate
 
     public func terminalDidRequestOpenURL(_ url: String, kind: TerminalOpenURLKind) {
-        if url.hasPrefix("http://") || url.hasPrefix("https://"), let parsed = URL(string: url) {
-            #if canImport(AppKit)
-            NSWorkspace.shared.open(parsed)
-            #elseif canImport(UIKit)
-            UIApplication.shared.open(parsed)
-            #endif
-            return
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("mailto:") {
+            let parsed = URL(string: trimmed)
+                ?? trimmed.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
+            if let parsed {
+                #if canImport(AppKit)
+                NSWorkspace.shared.open(parsed)
+                #elseif canImport(UIKit)
+                UIApplication.shared.open(parsed)
+                #endif
+                return
+            }
         }
         let cwd = store?.nodes
             .first(where: { $0.nodeId == nodeId })?
             .windows.first(where: { $0.windowId == windowId })?
             .cwd
-        let (path, line) = Self.parseFilePathAndLine(url, relativeTo: cwd)
+        let (path, line) = Self.parseFilePathAndLine(trimmed, relativeTo: cwd)
         onOpenPath?(path, line)
     }
 
@@ -768,13 +846,13 @@ private struct GhosttyPlatformRepresentable: NSViewRepresentable {
 }
 #elseif canImport(UIKit)
 private struct GhosttyPlatformRepresentable: UIViewRepresentable {
-    let view: TerminalView
+    let view: NyaIOSTerminalView
 
-    func makeUIView(context: Context) -> TerminalView {
+    func makeUIView(context: Context) -> NyaIOSTerminalView {
         view
     }
 
-    func updateUIView(_ uiView: TerminalView, context: Context) {}
+    func updateUIView(_ uiView: NyaIOSTerminalView, context: Context) {}
 }
 #endif
 

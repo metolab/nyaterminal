@@ -46,7 +46,12 @@ let package = Package(
         ),
         .testTarget(
             name: "NyaTerminalKitTests",
-            dependencies: ["NyaCore", "NyaFilesUI"],
+            dependencies: [
+                "NyaCore",
+                "NyaFilesUI",
+                "NyaTerminalUI",
+                .product(name: "GhosttyTerminal", package: "libghostty-spm"),
+            ],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
     ]
