@@ -730,7 +730,10 @@ public struct SettingsWindowView: View {
 
                 Divider()
 
-                LabeledContent("Version", value: "0.2.0")
+                LabeledContent(
+                    "Version",
+                    value: (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.2"
+                )
                 LabeledContent("Bundle Identifier", value: Bundle.main.bundleIdentifier ?? "moe.lyn.nyaterminal.v2")
                 LabeledContent("Local Node ID") {
                     Text(store.localNodeId)
