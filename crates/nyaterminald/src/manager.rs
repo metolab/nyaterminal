@@ -1,4 +1,4 @@
-use crate::agent::{inspect_foreground_process, AgentDetector};
+use crate::agent::{detect_git_branch, inspect_foreground_process, AgentDetector};
 use crate::files::{list_dir, read_file_range, UploadStore};
 use crate::osc::{
     format_osc7501_probe_reply, strip_client_osc7501_replies, ColorQueryCache, OscEvent,
@@ -13,10 +13,10 @@ use crate::upgrade::{
 use anyhow::Result;
 use chrono::Utc;
 use nyaterminal_proto::{
-    current_arch, current_os_name, AgentInfo, AgentStatus, AppMessage, AutoUpgradePolicy,
-    ConflictPolicy, HostEvent, HostRuntimeInfo, LabelPatch, LaneId, NodeId, ProtoError, RpcOp,
-    RpcValue, TerminalSize, WindowId, WindowInfo, APP_VERSION, ENV_LOCAL_SOCK, ENV_WINDOW_ID,
-    PROTOCOL_VERSION,
+    current_arch, current_os_name, is_runtime_label, AgentInfo, AgentStatus, AppMessage,
+    AutoUpgradePolicy, ConflictPolicy, HostEvent, HostRuntimeInfo, LabelPatch, LaneId, NodeId,
+    ProtoError, RpcOp, RpcValue, TerminalSize, WindowId, WindowInfo, APP_VERSION, ENV_LOCAL_SOCK,
+    ENV_WINDOW_ID, LABEL_AGENT_TITLE, LABEL_GIT_BRANCH, PROTOCOL_VERSION,
 };
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -218,6 +218,24 @@ impl HostManager {
                 hw.ring_bytes,
                 DEFAULT_RING_CAPACITY,
             );
+            let mut labels = hw.labels;
+            let saved_title = labels.get(LABEL_AGENT_TITLE).cloned();
+            let mut agent = AgentDetector::new();
+            if hw.agent.status != AgentStatus::Idle
+                || hw.agent.agent_name.is_some()
+                || saved_title.is_some()
+            {
+                agent.restore_state(hw.agent.clone(), saved_title, hw.foreground_process.as_deref());
+            }
+            sync_opt_label(&mut labels, LABEL_AGENT_TITLE, agent.title());
+            if let Some(ref cwd) = hw.cwd {
+                sync_opt_label(
+                    &mut labels,
+                    LABEL_GIT_BRANCH,
+                    detect_git_branch(cwd).as_deref(),
+                );
+            }
+
             let info = WindowInfo {
                 window_id: hw.window_id.clone(),
                 node_id: self.node_id.clone(),
@@ -229,20 +247,15 @@ impl HostManager {
                     rows: hw.rows,
                 },
                 active_controller: hw.active_controller,
-                agent: hw.agent.clone(),
+                agent: agent.info().clone(),
                 progress: term.progress(),
                 last_command_exit_code: None,
                 exited: false,
                 exit_code: None,
                 created_at: hw.created_at,
                 last_activity_at: hw.last_activity_at,
-                labels: hw.labels,
+                labels,
             };
-
-            let mut agent = AgentDetector::new();
-            if hw.agent.status != AgentStatus::Idle || hw.agent.agent_name.is_some() {
-                agent.restore_state(hw.agent);
-            }
 
             self.spawn_actor_for_fd(hw.window_id.clone(), owned_fd, hw.child_pid, term, agent, info)
                 .await?;
@@ -324,6 +337,16 @@ impl HostManager {
         drop(child);
 
         let now = Utc::now().timestamp();
+        let mut labels = labels;
+        labels.retain(|k, _| !is_runtime_label(k));
+        let cwd_str = resolved_cwd.as_ref().map(|p| p.to_string_lossy().to_string());
+        if let Some(ref cwd) = cwd_str {
+            sync_opt_label(
+                &mut labels,
+                LABEL_GIT_BRANCH,
+                detect_git_branch(cwd).as_deref(),
+            );
+        }
         let initial_info = WindowInfo {
             window_id: window_id.clone(),
             node_id: self.node_id.clone(),
@@ -332,7 +355,7 @@ impl HostManager {
                 .and_then(|p| p.file_name())
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "Terminal".into()),
-            cwd: resolved_cwd.map(|p| p.to_string_lossy().to_string()),
+            cwd: cwd_str,
             foreground_process: None,
             size: TerminalSize { cols, rows },
             active_controller: None,
@@ -1186,7 +1209,14 @@ async fn run_window_actor(
                             }
                         }
                         if agent.on_user_input() {
-                            publish_agent(&window_id, agent.info().clone(), &info_shared, &events_tx).await;
+                            publish_agent(
+                                &window_id,
+                                agent.info().clone(),
+                                agent.title(),
+                                &info_shared,
+                                &events_tx,
+                            )
+                            .await;
                         }
                     }
 
@@ -1217,7 +1247,9 @@ async fn run_window_actor(
                         flush_subscriber(&window_id, lane, sub_id, &mut term, &mut subs, &info_shared).await;
                     }
 
-                    WindowCommand::PatchLabels { patch, reply } => {
+                    WindowCommand::PatchLabels { mut patch, reply } => {
+                        patch.set.retain(|k, _| !is_runtime_label(k));
+                        patch.remove.retain(|k| !is_runtime_label(k));
                         let updated = {
                             let mut info = info_shared.write().await;
                             patch.apply(&mut info.labels);
@@ -1229,13 +1261,27 @@ async fn run_window_actor(
 
                     WindowCommand::AcknowledgeAgent => {
                         if agent.acknowledge() {
-                            publish_agent(&window_id, agent.info().clone(), &info_shared, &events_tx).await;
+                            publish_agent(
+                                &window_id,
+                                agent.info().clone(),
+                                agent.title(),
+                                &info_shared,
+                                &events_tx,
+                            )
+                            .await;
                         }
                     }
 
                     WindowCommand::ReportAgent { status, agent_name, summary } => {
                         if agent.on_explicit_report(status, agent_name, summary) {
-                            publish_agent(&window_id, agent.info().clone(), &info_shared, &events_tx).await;
+                            publish_agent(
+                                &window_id,
+                                agent.info().clone(),
+                                agent.title(),
+                                &info_shared,
+                                &events_tx,
+                            )
+                            .await;
                         }
                     }
 
@@ -1345,6 +1391,12 @@ async fn run_window_actor(
                                         info.cwd = Some(c.clone());
                                         meta_changed = true;
                                     }
+                                    let branch = detect_git_branch(c);
+                                    meta_changed |= sync_opt_label(
+                                        &mut info.labels,
+                                        LABEL_GIT_BRANCH,
+                                        branch.as_deref(),
+                                    );
                                 }
                                 OscEvent::Progress(p) => {
                                     if info.progress != *p {
@@ -1415,7 +1467,14 @@ async fn run_window_actor(
                         }
                     }
                     if agent_changed {
-                        publish_agent(&window_id, agent.info().clone(), &info_shared, &events_tx).await;
+                        publish_agent(
+                            &window_id,
+                            agent.info().clone(),
+                            agent.title(),
+                            &info_shared,
+                            &events_tx,
+                        )
+                        .await;
                     }
 
                     let ids: Vec<u64> = subs.keys().copied().collect();
@@ -1484,12 +1543,29 @@ async fn run_window_actor(
                         }
                         break;
                     }
-                    let (fg, proc_cwd) = tokio::task::spawn_blocking(move || {
-                        inspect_foreground_process(pid)
-                    }).await.unwrap_or((None, None));
+                    let osc_cwd = term.cwd().map(str::to_string);
+                    let known_cwd = info_shared.read().await.cwd.clone();
+                    let (fg, proc_cwd, git_branch) = tokio::task::spawn_blocking(move || {
+                        let (fg, proc_cwd) = inspect_foreground_process(pid);
+                        let eff_cwd = osc_cwd
+                            .as_deref()
+                            .or(proc_cwd.as_deref())
+                            .or(known_cwd.as_deref());
+                        let branch = eff_cwd.and_then(detect_git_branch);
+                        (fg, proc_cwd, branch)
+                    })
+                    .await
+                    .unwrap_or((None, None, None));
                     let bottom = term.bottom_text(5);
                     if agent.on_poll_tick(fg.as_deref(), &bottom) {
-                        publish_agent(&window_id, agent.info().clone(), &info_shared, &events_tx).await;
+                        publish_agent(
+                            &window_id,
+                            agent.info().clone(),
+                            agent.title(),
+                            &info_shared,
+                            &events_tx,
+                        )
+                        .await;
                     }
                     let mut changed = false;
                     {
@@ -1502,6 +1578,11 @@ async fn run_window_actor(
                             info.cwd = proc_cwd;
                             changed = true;
                         }
+                        changed |= sync_opt_label(
+                            &mut info.labels,
+                            LABEL_GIT_BRANCH,
+                            git_branch.as_deref(),
+                        );
                     }
                     if changed {
                         let snap = info_shared.read().await.clone();
@@ -1647,15 +1728,42 @@ async fn update_controller(
     let _ = events_tx.send(HostEvent::WindowUpserted(updated));
 }
 
+fn sync_opt_label(
+    labels: &mut BTreeMap<String, String>,
+    key: &str,
+    value: Option<&str>,
+) -> bool {
+    match value.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => {
+            if labels.get(key).map(String::as_str) == Some(v) {
+                false
+            } else {
+                labels.insert(key.to_string(), v.to_string());
+                true
+            }
+        }
+        None => labels.remove(key).is_some(),
+    }
+}
+
 async fn publish_agent(
     window_id: &WindowId,
     agent: AgentInfo,
+    agent_title: Option<&str>,
     info_shared: &Arc<RwLock<WindowInfo>>,
     events_tx: &broadcast::Sender<HostEvent>,
 ) {
-    {
+    let upserted = {
         let mut info = info_shared.write().await;
         info.agent = agent.clone();
+        if sync_opt_label(&mut info.labels, LABEL_AGENT_TITLE, agent_title) {
+            Some(info.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(snapshot) = upserted {
+        let _ = events_tx.send(HostEvent::WindowUpserted(snapshot));
     }
     let _ = events_tx.send(HostEvent::AgentUpdated {
         window_id: window_id.clone(),

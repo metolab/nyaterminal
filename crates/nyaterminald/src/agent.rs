@@ -13,6 +13,13 @@ const KNOWN_AGENTS: &[(&str, &str)] = &[
     ("gemini", "Gemini CLI"),
     ("goose", "Goose"),
     ("pi", "Pi"),
+    ("agy", "Antigravity"),
+    ("antigravity", "Antigravity"),
+];
+
+const INTERACTIVE_SHELLS: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "tcsh", "csh", "nu", "elvish", "pwsh",
+    "xonsh",
 ];
 
 #[derive(Debug, Clone)]
@@ -33,10 +40,15 @@ struct ProgramStatusEntry {
 /// - L3: Output quietness + prompt heuristics while a legacy AI agent is running
 pub struct AgentDetector {
     state: AgentInfo,
+    /// Pure conversation / program title reported via OSC 7501 `title` (distinct from `summary` which may append `msg`).
+    title: Option<String>,
     explicit_hook_until: i64,
     last_output_unix: i64,
     saw_output_since_working: bool,
-    current_agent: Option<String>,
+    /// Foreground known-agent detected via L2 OS process inspection (never overwritten by OSC 7501 `app`).
+    l2_known_agent: Option<String>,
+    /// Tracks whether a non-shell foreground process was observed while OSC 7501 records were active.
+    saw_non_shell_with_records: bool,
     records: BTreeMap<String, ProgramStatusEntry>,
     next_record_seq: u64,
 }
@@ -45,10 +57,12 @@ impl AgentDetector {
     pub fn new() -> Self {
         Self {
             state: AgentInfo::default(),
+            title: None,
             explicit_hook_until: 0,
             last_output_unix: Utc::now().timestamp(),
             saw_output_since_working: false,
-            current_agent: None,
+            l2_known_agent: None,
+            saw_non_shell_with_records: false,
             records: BTreeMap::new(),
             next_record_seq: 1,
         }
@@ -58,12 +72,20 @@ impl AgentDetector {
         &self.state
     }
 
+    /// Active OSC 7501 conversation/program title (e.g. `"Casual Greeting"`), if any.
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
     /// L1 (Highest Priority): Native OSC 7501 Program Status Protocol report.
     pub fn on_program_status(&mut self, report: ProgramStatusReport) -> bool {
         let now = Utc::now().timestamp();
         let prev_status = self.state.status;
         let prev_summary = self.state.summary.clone();
+        let prev_title = self.title.clone();
         let prev_kind = self.state.blocked_kind;
+        let prev_agent_name = self.state.agent_name.clone();
+        let prev_progress = self.state.progress;
 
         if report.state == ProgramStatusState::Clear {
             if report.id.is_empty() {
@@ -73,7 +95,12 @@ impl AgentDetector {
                 self.records
                     .retain(|k, _| k != &report.id && !k.starts_with(&prefix));
             }
-            return self.reconcile_program_status(now, false);
+            if self.records.is_empty() {
+                self.saw_non_shell_with_records = false;
+            }
+            return self.reconcile_program_status(now, false)
+                || self.title != prev_title
+                || self.state.agent_name != prev_agent_name;
         }
 
         if !self.records.contains_key(&report.id) && self.records.len() >= MAX_PROGRAM_STATUS_RECORDS
@@ -91,9 +118,6 @@ impl AgentDetector {
         let seq = self.next_record_seq;
         self.next_record_seq = self.next_record_seq.wrapping_add(1);
         let app = report.app.as_deref().map(format_app_name);
-        if let Some(ref name) = app {
-            self.current_agent = Some(name.clone());
-        }
 
         self.records.insert(
             report.id,
@@ -116,7 +140,10 @@ impl AgentDetector {
         changed
             || self.state.status != prev_status
             || self.state.summary != prev_summary
+            || self.title != prev_title
             || self.state.blocked_kind != prev_kind
+            || self.state.agent_name != prev_agent_name
+            || self.state.progress != prev_progress
     }
 
     fn reconcile_program_status(&mut self, now: i64, mark_unread_if_alertable: bool) -> bool {
@@ -125,13 +152,18 @@ impl AgentDetector {
             .iter()
             .max_by_key(|(_, entry)| (program_state_priority(entry.state), entry.seq))
         else {
+            let next_agent_name = self.l2_known_agent.clone();
             let changed = self.state.status != AgentStatus::Idle
                 || self.state.summary.is_some()
+                || self.title.is_some()
+                || self.state.agent_name != next_agent_name
                 || self.state.unread
                 || self.state.blocked_kind.is_some()
                 || self.state.progress.is_some();
             self.state.status = AgentStatus::Idle;
             self.state.summary = None;
+            self.title = None;
+            self.state.agent_name = next_agent_name;
             self.state.unread = false;
             self.state.blocked_kind = None;
             self.state.progress = None;
@@ -158,11 +190,16 @@ impl AgentDetector {
         } else {
             None
         };
-        let summary = format_status_summary(top.title.as_deref(), top.msg.as_deref());
+        let title = top
+            .title
+            .clone()
+            .or_else(|| self.records.get("").and_then(|root| root.title.clone()));
+        let summary = format_status_summary(title.as_deref(), top.msg.as_deref());
         let agent_name = top
             .app
             .clone()
-            .or_else(|| self.current_agent.clone())
+            .or_else(|| self.records.get("").and_then(|root| root.app.clone()))
+            .or_else(|| self.l2_known_agent.clone())
             .or_else(|| self.state.agent_name.clone());
 
         let alertable = matches!(
@@ -184,6 +221,7 @@ impl AgentDetector {
         let changed = self.state.status != status
             || self.state.agent_name != agent_name
             || self.state.summary != summary
+            || self.title != title
             || self.state.unread != unread
             || self.state.blocked_kind != blocked_kind
             || self.state.progress != progress;
@@ -191,6 +229,7 @@ impl AgentDetector {
         self.state.status = status;
         self.state.agent_name = agent_name;
         self.state.summary = summary;
+        self.title = title;
         self.state.unread = unread;
         self.state.blocked_kind = blocked_kind;
         self.state.progress = progress;
@@ -211,6 +250,30 @@ impl AgentDetector {
                 ProgramStatusState::Working | ProgramStatusState::Blocked
             )
         });
+        if self.records.is_empty() {
+            self.saw_non_shell_with_records = false;
+        }
+        if self.records.len() != before {
+            self.reconcile_program_status(now, false)
+        } else {
+            false
+        }
+    }
+
+    fn drop_exited_program_statuses(&mut self, now: i64) -> bool {
+        if self.records.is_empty() {
+            return false;
+        }
+        let before = self.records.len();
+        self.records.retain(|_, entry| {
+            matches!(
+                entry.state,
+                ProgramStatusState::Done | ProgramStatusState::Error
+            )
+        });
+        if self.records.is_empty() {
+            self.saw_non_shell_with_records = false;
+        }
         if self.records.len() != before {
             self.reconcile_program_status(now, false)
         } else {
@@ -232,7 +295,6 @@ impl AgentDetector {
             AgentStatus::Waiting | AgentStatus::Done | AgentStatus::Error
         );
         if let Some(name) = agent_name {
-            self.current_agent = Some(name.clone());
             self.state.agent_name = Some(name);
         }
         let changed = self.state.status != status
@@ -274,7 +336,11 @@ impl AgentDetector {
         } else {
             AgentStatus::Done
         };
-        self.on_explicit_report(status, self.current_agent.clone(), Some(summary))
+        let agent = self
+            .l2_known_agent
+            .clone()
+            .or_else(|| self.state.agent_name.clone());
+        self.on_explicit_report(status, agent, Some(summary))
     }
 
     /// L2: OSC 133 shell integration marker (`A`/`B` prompt, `C` command start, `D` command end).
@@ -297,7 +363,7 @@ impl AgentDetector {
         match marker {
             ShellMarker::CommandStart => {
                 self.saw_output_since_working = false;
-                if self.current_agent.is_some() && self.state.status != AgentStatus::Working {
+                if self.l2_known_agent.is_some() && self.state.status != AgentStatus::Working {
                     self.state.status = AgentStatus::Working;
                     self.state.unread = false;
                     self.state.blocked_kind = None;
@@ -328,7 +394,7 @@ impl AgentDetector {
         if !self.records.is_empty() || now < self.explicit_hook_until {
             return false;
         }
-        if self.current_agent.is_some() && self.state.status != AgentStatus::Working {
+        if self.l2_known_agent.is_some() && self.state.status != AgentStatus::Working {
             self.state.status = AgentStatus::Working;
             self.state.unread = false;
             self.state.summary = None;
@@ -340,10 +406,13 @@ impl AgentDetector {
         false
     }
 
-    /// Called when user types into the window (clears waiting/unread and resumes work).
+    /// Called when user types into the window (clears done/waiting/unread and resumes work).
     pub fn on_user_input(&mut self) -> bool {
         let now = Utc::now().timestamp();
         self.explicit_hook_until = 0;
+        if self.state.status == AgentStatus::Done {
+            return self.acknowledge();
+        }
         let mut changed = false;
         if self.state.unread {
             self.state.unread = false;
@@ -351,7 +420,7 @@ impl AgentDetector {
             changed = true;
         }
         if self.records.is_empty() && self.state.status == AgentStatus::Waiting {
-            self.state.status = if self.current_agent.is_some() {
+            self.state.status = if self.l2_known_agent.is_some() {
                 AgentStatus::Working
             } else {
                 AgentStatus::Idle
@@ -364,35 +433,69 @@ impl AgentDetector {
         changed
     }
 
-    /// Cross-client acknowledgement when a user views the window.
+    /// Cross-client acknowledgement when a user views/switches to the window.
+    /// Clears `unread` and transitions `Done` back to `Idle` while preserving any active
+    /// OSC 7501 conversation `title` (clearing the transient completion `msg`).
     pub fn acknowledge(&mut self) -> bool {
-        if self.state.unread {
-            let now = Utc::now().timestamp();
-            self.state.unread = false;
-            if self.state.status == AgentStatus::Done {
+        if !self.state.unread && self.state.status != AgentStatus::Done {
+            return false;
+        }
+        let now = Utc::now().timestamp();
+        self.state.unread = false;
+        if self.state.status == AgentStatus::Done {
+            let mut converted_osc7501 = false;
+            for entry in self.records.values_mut() {
+                if entry.state == ProgramStatusState::Done {
+                    entry.state = ProgramStatusState::Idle;
+                    entry.msg = None;
+                    converted_osc7501 = true;
+                }
+            }
+            if converted_osc7501 {
+                self.reconcile_program_status(now, false);
+            } else {
                 self.state.status = AgentStatus::Idle;
                 self.state.summary = None;
-                self.records.retain(|_, e| e.state != ProgramStatusState::Done);
+                self.title = None;
+                self.state.agent_name = self.l2_known_agent.clone();
+                self.state.updated_at = now;
             }
-            self.state.updated_at = now;
-            true
         } else {
-            false
+            self.state.updated_at = now;
         }
+        true
     }
 
     /// Periodic tick combining L2 OS foreground process + L3 quietness/prompt heuristic.
     pub fn on_poll_tick(&mut self, fg_process: Option<&str>, bottom_lines: &str) -> bool {
         let now = Utc::now().timestamp();
         let detected = fg_process.and_then(match_known_agent);
+        let fg_is_shell = fg_process.map(is_interactive_shell).unwrap_or(true);
+
+        // When OSC 7501 is actively managing this window, never drop working/blocked records
+        // simply because the foreground executable isn't in `KNOWN_AGENTS`. Only clear them
+        // when a previously observed non-shell foreground process has actually exited back to
+        // an interactive shell prompt.
+        if !self.records.is_empty() {
+            self.l2_known_agent = detected;
+            if !fg_is_shell {
+                self.saw_non_shell_with_records = true;
+                return false;
+            }
+            if self.saw_non_shell_with_records {
+                self.saw_non_shell_with_records = false;
+                return self.drop_exited_program_statuses(now);
+            }
+            return false;
+        }
 
         let mut changed = false;
-        if detected != self.current_agent {
-            let prev = self.current_agent.take();
-            self.current_agent = detected.clone();
+        if detected != self.l2_known_agent {
+            let prev = self.l2_known_agent.take();
+            self.l2_known_agent = detected.clone();
             if let Some(name) = detected {
                 self.state.agent_name = Some(name);
-                if self.records.is_empty() && now >= self.explicit_hook_until {
+                if now >= self.explicit_hook_until {
                     self.state.status = AgentStatus::Working;
                     self.state.unread = false;
                     self.state.updated_at = now;
@@ -400,9 +503,7 @@ impl AgentDetector {
                     changed = true;
                 }
             } else if prev.is_some() {
-                if !self.records.is_empty() {
-                    changed |= self.drop_transient_program_statuses(now);
-                } else if now >= self.explicit_hook_until
+                if now >= self.explicit_hook_until
                     && matches!(self.state.status, AgentStatus::Working | AgentStatus::Waiting)
                 {
                     // Legacy agent exited back to shell
@@ -410,14 +511,18 @@ impl AgentDetector {
                     self.state.unread = true;
                     self.state.updated_at = now;
                     changed = true;
+                } else if self.state.status == AgentStatus::Idle && self.state.agent_name.is_some()
+                {
+                    self.state.agent_name = None;
+                    self.state.updated_at = now;
+                    changed = true;
                 }
             }
         }
 
         // L3 quietness heuristic while a legacy (non-OSC 7501) agent is running
-        if self.records.is_empty()
-            && now >= self.explicit_hook_until
-            && self.current_agent.is_some()
+        if now >= self.explicit_hook_until
+            && self.l2_known_agent.is_some()
             && self.state.status == AgentStatus::Working
             && self.saw_output_since_working
             && (now - self.last_output_unix) >= 4
@@ -443,8 +548,45 @@ impl AgentDetector {
     }
 
     /// Restores exact agent metadata across a zero-downtime hot upgrade without resetting `unread`.
-    pub fn restore_state(&mut self, info: AgentInfo) {
-        self.current_agent = info.agent_name.clone();
+    pub fn restore_state(
+        &mut self,
+        info: AgentInfo,
+        title: Option<String>,
+        fg_process: Option<&str>,
+    ) {
+        let inferred_title = title.or_else(|| {
+            if info.status == AgentStatus::Idle && info.agent_name.is_some() {
+                info.summary.clone()
+            } else {
+                None
+            }
+        });
+        self.l2_known_agent = fg_process.and_then(match_known_agent);
+        self.title = inferred_title.clone();
+        if let Some(ref t) = inferred_title {
+            let pstate = match info.status {
+                AgentStatus::Idle => ProgramStatusState::Idle,
+                AgentStatus::Working => ProgramStatusState::Working,
+                AgentStatus::Waiting => ProgramStatusState::Blocked,
+                AgentStatus::Done => ProgramStatusState::Done,
+                AgentStatus::Error => ProgramStatusState::Error,
+            };
+            self.records.insert(
+                String::new(),
+                ProgramStatusEntry {
+                    state: pstate,
+                    kind: info.blocked_kind,
+                    progress: info.progress,
+                    app: info.agent_name.clone(),
+                    title: Some(t.clone()),
+                    msg: None,
+                    seq: self.next_record_seq,
+                },
+            );
+            self.next_record_seq = self.next_record_seq.wrapping_add(1);
+            self.saw_non_shell_with_records =
+                fg_process.map(|p| !is_interactive_shell(p)).unwrap_or(false);
+        }
         self.state = info;
     }
 }
@@ -526,6 +668,98 @@ pub fn match_known_agent(proc_cmdline: &str) -> Option<String> {
                 return Some((*display).to_string());
             }
         }
+    }
+    None
+}
+
+/// Returns `true` if `proc_cmdline` looks like an interactive shell at its prompt
+/// (e.g. `bash`, `-zsh`, `/bin/bash -l`), rather than a non-shell executable or shell script (`bash foo.sh`).
+pub fn is_interactive_shell(proc_cmdline: &str) -> bool {
+    let tokens: Vec<&str> = proc_cmdline.split_whitespace().collect();
+    let Some(first) = tokens.first() else {
+        return true;
+    };
+    let raw_bin = std::path::Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first);
+    let bin = raw_bin.trim_start_matches('-').to_lowercase();
+    if !INTERACTIVE_SHELLS.contains(&bin.as_str()) {
+        return false;
+    }
+    // Flags like `-l`, `-i`, `--login` are interactive; `-c` or positional script args are not.
+    for tok in tokens.iter().skip(1) {
+        if *tok == "-c" || *tok == "-lc" || *tok == "-ic" || !tok.starts_with('-') {
+            return false;
+        }
+    }
+    true
+}
+
+/// Fast pure-Rust Git branch detector reading `.git/HEAD` directly (zero subprocess forks).
+/// Supports regular repos, nested subdirectories, worktrees/submodules (`.git` file with `gitdir:`),
+/// in-progress rebases, and detached HEAD short SHAs (`@abc1234`).
+pub fn detect_git_branch(cwd: &str) -> Option<String> {
+    let start = std::path::Path::new(cwd);
+    if !start.is_absolute() {
+        return None;
+    }
+    let mut cur = Some(start);
+    let mut git_dir = None;
+    for _ in 0..32 {
+        let dir = cur?;
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            git_dir = Some(dot_git);
+            break;
+        }
+        if dot_git.is_file() {
+            let content = std::fs::read_to_string(&dot_git).ok()?;
+            let first_line = content.lines().next()?.trim();
+            if let Some(rest) = first_line.strip_prefix("gitdir:") {
+                let raw = rest.trim();
+                if !raw.is_empty() {
+                    let p = std::path::Path::new(raw);
+                    git_dir = Some(if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        dir.join(p)
+                    });
+                    break;
+                }
+            }
+        }
+        cur = dir.parent();
+    }
+    let git_dir = git_dir?;
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let trimmed = head.trim();
+    if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+        let b = branch.trim();
+        return if b.is_empty() { None } else { Some(b.to_string()) };
+    }
+    if let Some(ref_path) = trimmed.strip_prefix("ref:") {
+        let r = ref_path.trim();
+        let short = r.rsplit('/').next().unwrap_or(r).trim();
+        return if short.is_empty() {
+            None
+        } else {
+            Some(short.to_string())
+        };
+    }
+    // Check in-progress rebase branch name before falling back to short detached SHA.
+    for rebase_file in ["rebase-merge/head-name", "rebase-apply/head-name"] {
+        if let Ok(raw) = std::fs::read_to_string(git_dir.join(rebase_file)) {
+            let t = raw.trim();
+            if let Some(b) = t.strip_prefix("refs/heads/") {
+                if !b.is_empty() {
+                    return Some(b.to_string());
+                }
+            }
+        }
+    }
+    if trimmed.len() >= 7 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(format!("@{}", &trimmed[..7]));
     }
     None
 }
@@ -635,7 +869,49 @@ fn inspect_macos_fg(root_pid: u32) -> (Option<String>, Option<String>) {
         }
         break;
     }
-    (best, None)
+    let cwd = macos_pid_cwd(cur).or_else(|| {
+        if cur != root_pid {
+            macos_pid_cwd(root_pid)
+        } else {
+            None
+        }
+    });
+    (best, cwd)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pid_cwd(pid: u32) -> Option<String> {
+    let mut vpi: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&mut vpi as *mut libc::proc_vnodepathinfo).cast::<libc::c_void>(),
+            size,
+        )
+    };
+    if ret <= 0 {
+        return None;
+    }
+    let total_len = std::mem::size_of_val(&vpi.pvi_cdir.vip_path);
+    let raw_slice = unsafe {
+        std::slice::from_raw_parts(
+            vpi.pvi_cdir.vip_path.as_ptr().cast::<u8>(),
+            total_len,
+        )
+    };
+    let nul_pos = raw_slice.iter().position(|&b| b == 0).unwrap_or(total_len);
+    if nul_pos == 0 {
+        return None;
+    }
+    let path = std::str::from_utf8(&raw_slice[..nul_pos]).ok()?;
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -726,5 +1002,167 @@ mod tests {
             msg: None,
         }));
         assert_eq!(det.info().status, AgentStatus::Idle);
+        assert_eq!(det.title(), None);
+        assert_eq!(det.info().agent_name, None);
+    }
+
+    #[test]
+    fn osc7501_working_and_blocked_survive_poll_tick_for_any_program_and_clear_on_shell_return() {
+        let mut det = AgentDetector::new();
+
+        // Arbitrary OSC 7501 program (not in KNOWN_AGENTS, e.g. `terraform`) reports working with title
+        assert!(det.on_program_status(ProgramStatusReport {
+            id: String::new(),
+            state: ProgramStatusState::Working,
+            kind: None,
+            progress: Some(50),
+            app: Some("terraform".into()),
+            title: Some("Prod Deploy".into()),
+            msg: None,
+        }));
+        assert_eq!(det.info().status, AgentStatus::Working);
+        assert_eq!(det.title(), Some("Prod Deploy"));
+
+        // Repeated poll ticks while `terraform` is foreground must NOT wipe working or title!
+        assert!(!det.on_poll_tick(Some("terraform apply"), ""));
+        assert!(!det.on_poll_tick(Some("terraform apply"), ""));
+        assert_eq!(det.info().status, AgentStatus::Working);
+        assert_eq!(det.title(), Some("Prod Deploy"));
+
+        // Also test `agy` (Antigravity)
+        assert!(det.on_program_status(ProgramStatusReport {
+            id: String::new(),
+            state: ProgramStatusState::Working,
+            kind: None,
+            progress: None,
+            app: Some("antigravity".into()),
+            title: Some("Casual Greeting".into()),
+            msg: None,
+        }));
+        assert_eq!(det.info().agent_name.as_deref(), Some("Antigravity"));
+        assert!(!det.on_poll_tick(Some("agy"), ""));
+        assert_eq!(det.info().status, AgentStatus::Working);
+        assert_eq!(det.title(), Some("Casual Greeting"));
+
+        // Once foreground returns to interactive shell, transient/idle OSC 7501 records clear cleanly
+        assert!(det.on_poll_tick(Some("/bin/bash -l"), ""));
+        assert_eq!(det.info().status, AgentStatus::Idle);
+        assert_eq!(det.title(), None);
+        assert_eq!(det.info().agent_name, None);
+    }
+
+    #[test]
+    fn osc7501_done_acknowledge_clears_done_and_preserves_conversation_title() {
+        let mut det = AgentDetector::new();
+        assert!(det.on_program_status(ProgramStatusReport {
+            id: String::new(),
+            state: ProgramStatusState::Done,
+            kind: None,
+            progress: None,
+            app: Some("antigravity".into()),
+            title: Some("Casual Greeting".into()),
+            msg: Some("Hi! How can I help you today?".into()),
+        }));
+        assert_eq!(det.info().status, AgentStatus::Done);
+        assert!(det.info().unread);
+        assert_eq!(det.title(), Some("Casual Greeting"));
+
+        // Switching to the window acknowledges `done` -> transitions to Idle, unread=false,
+        // clears completion `msg`, and keeps conversation title intact!
+        assert!(det.acknowledge());
+        assert_eq!(det.info().status, AgentStatus::Idle);
+        assert!(!det.info().unread);
+        assert_eq!(det.title(), Some("Casual Greeting"));
+        assert_eq!(det.info().summary.as_deref(), Some("Casual Greeting"));
+        assert_eq!(det.info().agent_name.as_deref(), Some("Antigravity"));
+
+        // Subsequent acknowledge is a no-op
+        assert!(!det.acknowledge());
+
+        // User input also clears a fresh `done` state while keeping title
+        assert!(det.on_program_status(ProgramStatusReport {
+            id: String::new(),
+            state: ProgramStatusState::Done,
+            kind: None,
+            progress: None,
+            app: Some("antigravity".into()),
+            title: Some("Casual Greeting".into()),
+            msg: Some("Second reply".into()),
+        }));
+        assert_eq!(det.info().status, AgentStatus::Done);
+        assert!(det.on_user_input());
+        assert_eq!(det.info().status, AgentStatus::Idle);
+        assert!(!det.info().unread);
+        assert_eq!(det.title(), Some("Casual Greeting"));
+    }
+
+    #[test]
+    fn detect_git_branch_handles_regular_subdir_worktree_detached_and_non_git() {
+        let base = std::env::temp_dir().join(format!(
+            "nyaterminal-git-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let sub = repo.join("src/nested");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/sidebar-ui\n").unwrap();
+
+        assert_eq!(
+            detect_git_branch(repo.to_str().unwrap()).as_deref(),
+            Some("feat/sidebar-ui")
+        );
+        assert_eq!(
+            detect_git_branch(sub.to_str().unwrap()).as_deref(),
+            Some("feat/sidebar-ui")
+        );
+
+        // Worktree `.git` file pointing to external gitdir
+        let wt_gitdir = base.join("wt-gitdir");
+        let wt_dir = base.join("worktree-a");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/fix/osc7501\n").unwrap();
+        std::fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_git_branch(wt_dir.to_str().unwrap()).as_deref(),
+            Some("fix/osc7501")
+        );
+
+        // Detached HEAD falls back to short SHA
+        std::fs::write(
+            wt_gitdir.join("HEAD"),
+            "5e9a0e21234567890abcdef1234567890abcdef1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_git_branch(wt_dir.to_str().unwrap()).as_deref(),
+            Some("@5e9a0e2")
+        );
+
+        // Non-git directory returns None
+        let non_git = base.join("plain");
+        std::fs::create_dir_all(&non_git).unwrap();
+        assert_eq!(detect_git_branch(non_git.to_str().unwrap()), None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn interactive_shell_classification() {
+        assert!(is_interactive_shell("/bin/bash -l"));
+        assert!(is_interactive_shell("-zsh"));
+        assert!(is_interactive_shell("fish"));
+        assert!(!is_interactive_shell("bash deploy.sh"));
+        assert!(!is_interactive_shell("sh -c 'sleep 5'"));
+        assert!(!is_interactive_shell("agy"));
+        assert!(!is_interactive_shell("terraform apply"));
     }
 }

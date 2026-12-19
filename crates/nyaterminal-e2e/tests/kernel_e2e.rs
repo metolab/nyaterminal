@@ -3486,3 +3486,189 @@ exec \"{bin}\" \"$@\" --socket /dev/null/impossible-rollback-test.sock\n",
     );
     drop(rx2);
 }
+
+/// 16. OSC 7501 poll stability (no 1.2s false-idle wipe for non-whitelist programs),
+///     conversation title (`LABEL_AGENT_TITLE`), `done` -> acknowledge clearing while preserving title,
+///     runtime label protection, and live Git branch detection (`LABEL_GIT_BRANCH`).
+#[tokio::test]
+async fn test_16_osc7501_poll_stability_done_ack_and_git_branch_e2e() {
+    use base64::Engine as _;
+    use nyaterminal_proto::{LABEL_AGENT_TITLE, LABEL_GIT_BRANCH};
+
+    let tmp = TempDirGuard::new("osc7501-branch");
+    let repo_dir = tmp.path().join("my-repo");
+    std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+    std::fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/feat/live-sidebar\n").unwrap();
+
+    let sock = tmp.path().join("nyaterminald.sock");
+    let daemon = start_daemon(DaemonOptions {
+        identity: NodeIdentity::generate(),
+        config_dir: tmp.path().join("daemon"),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        socket_path: sock.clone(),
+        relay_url: None,
+        insecure_skip_tls_verify: true,
+        generation: 1,
+        restore_state: None,
+        extra_trusted_peers: vec![],
+    })
+    .await
+    .unwrap();
+
+    let fleet = FleetEngine::new(NodeIdentity::generate());
+    let local_id = fleet.connect_local_unix(&sock, "Local").await.unwrap();
+
+    let win = fleet
+        .create_window(
+            &local_id,
+            80,
+            12,
+            Some(repo_dir.to_string_lossy().to_string()),
+            Some(vec!["/bin/sh".into()]),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        win.labels.get(LABEL_GIT_BRANCH).map(String::as_str),
+        Some("feat/live-sidebar"),
+        "initial window creation in a git repo must populate LABEL_GIT_BRANCH"
+    );
+
+    let peer = fleet.peer_for(&local_id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Run a non-whitelist foreground process (`sleep 3`) that emits OSC 7501 working + title.
+    // Must survive > 1.8s (past the 1.2s poll_interval!) without reverting to idle.
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let title_b64 = b64("Casual Greeting");
+    let msg_b64 = b64("Hi! How can I help you today?");
+    let cmd_work = format!(
+        "sh -c 'printf \"\\033]7501;state=working:app=antigravity:title={title_b64}\\007\"; sleep 3'\n"
+    );
+    peer.send_input(win.window_id.clone(), cmd_work.into_bytes())
+        .await
+        .unwrap();
+
+    let mut saw_working = false;
+    let d = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < d {
+        let snap = fleet.snapshot().await;
+        if let Some(w) = snap.nodes[0].windows.iter().find(|w| w.window_id == win.window_id) {
+            if w.agent.status == AgentStatus::Working
+                && w.labels.get(LABEL_AGENT_TITLE).map(String::as_str) == Some("Casual Greeting")
+            {
+                assert_eq!(w.agent.agent_name.as_deref(), Some("Antigravity"));
+                saw_working = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(saw_working, "OSC 7501 working + title must propagate to Fleet snapshot");
+
+    // Wait 1.6s (guaranteed to cross the 1.2s poll_interval) while `sleep 3` is still running.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    let snap_mid = fleet.snapshot().await;
+    let w_mid = snap_mid.nodes[0]
+        .windows
+        .iter()
+        .find(|w| w.window_id == win.window_id)
+        .unwrap();
+    assert_eq!(
+        w_mid.agent.status,
+        AgentStatus::Working,
+        "poll_interval must NOT wipe OSC 7501 working state while foreground program is running"
+    );
+    assert_eq!(
+        w_mid.labels.get(LABEL_AGENT_TITLE).map(String::as_str),
+        Some("Casual Greeting")
+    );
+
+    // Wait for `sleep 3` to finish back to shell, then emit `state=done` with title + msg
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let cmd_done = format!(
+        "printf '\\033]7501;state=done:app=antigravity:title={title_b64}:msg={msg_b64}\\007'\n"
+    );
+    peer.send_input(win.window_id.clone(), cmd_done.into_bytes())
+        .await
+        .unwrap();
+
+    let mut saw_done = false;
+    let d = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < d {
+        let snap = fleet.snapshot().await;
+        if let Some(w) = snap.nodes[0].windows.iter().find(|w| w.window_id == win.window_id) {
+            if w.agent.status == AgentStatus::Done && w.agent.unread {
+                assert_eq!(
+                    w.labels.get(LABEL_AGENT_TITLE).map(String::as_str),
+                    Some("Casual Greeting")
+                );
+                saw_done = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(saw_done, "OSC 7501 done must set Done + unread");
+
+    // Switching to the window acknowledges `done` -> transitions to Idle (unread=false)
+    // while keeping conversation title `Casual Greeting` intact!
+    fleet
+        .acknowledge_agent(&local_id, &win.window_id)
+        .await
+        .unwrap();
+    let mut acked = false;
+    let d = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < d {
+        let snap = fleet.snapshot().await;
+        if let Some(w) = snap.nodes[0].windows.iter().find(|w| w.window_id == win.window_id) {
+            if w.agent.status == AgentStatus::Idle && !w.agent.unread {
+                assert_eq!(
+                    w.labels.get(LABEL_AGENT_TITLE).map(String::as_str),
+                    Some("Casual Greeting"),
+                    "acknowledging done must preserve conversation title"
+                );
+                acked = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(acked, "acknowledge_agent must clear Done + unread to Idle");
+
+    // User label patch must NOT be able to mutate or remove runtime labels
+    let mut patch = LabelPatch::default();
+    patch.set.insert(LABEL_GIT_BRANCH.into(), "hacked".into());
+    patch.remove.push(LABEL_AGENT_TITLE.into());
+    let patched = fleet
+        .patch_window_labels(&local_id, &win.window_id, patch)
+        .await
+        .unwrap();
+    assert_eq!(
+        patched.labels.get(LABEL_GIT_BRANCH).map(String::as_str),
+        Some("feat/live-sidebar")
+    );
+    assert_eq!(
+        patched.labels.get(LABEL_AGENT_TITLE).map(String::as_str),
+        Some("Casual Greeting")
+    );
+
+    // Changing `.git/HEAD` updates LABEL_GIT_BRANCH via poll_interval without changing cwd
+    std::fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/release/v0.2.4\n").unwrap();
+    let mut saw_branch_update = false;
+    let d = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d {
+        let snap = fleet.snapshot().await;
+        if let Some(w) = snap.nodes[0].windows.iter().find(|w| w.window_id == win.window_id) {
+            if w.labels.get(LABEL_GIT_BRANCH).map(String::as_str) == Some("release/v0.2.4") {
+                saw_branch_update = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(saw_branch_update, "git branch update must propagate via poll_interval");
+
+    daemon.shutdown();
+}

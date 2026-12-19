@@ -453,50 +453,40 @@ public struct NyaRootView: View {
                                 .buttonStyle(.plain)
                                 .focusEffectDisabled()
                             } else {
-                                ForEach(wins, id: \.windowId) { win in
-                                    let sel = WindowSelection(nodeId: node.nodeId, windowId: win.windowId)
-                                    MacWindowRowView(
-                                        node: node,
-                                        win: win,
-                                        isSelected: store.selection == sel,
-                                        detail: secondaryDetailText(for: win),
-                                        hoverState: hoverState,
-                                        onSelect: {
-                                            if store.selection == sel {
-                                                focusActiveTerminal()
-                                            } else {
-                                                store.selection = sel
+                                let entries = store.sidebarDirectoryEntries(for: node, filteredWindows: wins)
+                                ForEach(entries) { entry in
+                                    switch entry {
+                                    case .single(let win):
+                                        macWindowRow(node: node, win: win, groupedUnderDirectory: false)
+                                    case .directoryGroup(let groupId, let dirPath, let displayName, let groupWins):
+                                        let dirExpanded = store.isDirectoryExpanded(groupId)
+                                        DisclosureGroup(isExpanded: directoryExpansionBinding(for: groupId)) {
+                                            ForEach(groupWins, id: \.windowId) { win in
+                                                macWindowRow(node: node, win: win, groupedUnderDirectory: true)
                                             }
-                                        },
-                                        onRename: { labelEditorTarget = .window(win) },
-                                        onTogglePin: {
-                                            let next = win.labels[LabelKey.pinned] == "true" ? "false" : "true"
-                                            Task {
-                                                try? await store.patchWindowLabels(
-                                                    nodeId: node.nodeId,
-                                                    windowId: win.windowId,
-                                                    set: [LabelKey.pinned: next]
-                                                )
-                                            }
-                                        },
-                                        onShowFiles: {
-                                            store.selection = sel
-                                            store.filesShown = true
-                                        },
-                                        onClose: {
-                                            Task {
-                                                registry.detachAndRemove(sel)
-                                                try? await store.closeWindow(nodeId: node.nodeId, windowId: win.windowId)
-                                            }
+                                        } label: {
+                                            MacDirectoryGroupRowView(
+                                                groupId: groupId,
+                                                displayName: displayName,
+                                                path: dirPath,
+                                                count: groupWins.count,
+                                                connected: node.connected,
+                                                rolledUpDot: dirExpanded ? nil : highestPriorityDotColor(in: groupWins),
+                                                hoverState: hoverState,
+                                                onToggleExpand: { store.toggleDirectoryExpanded(groupId) },
+                                                onNewWindowInDir: {
+                                                    Task { _ = try? await store.createWindow(on: node.nodeId, cwd: dirPath) }
+                                                }
+                                            )
                                         }
-                                    )
+                                    }
                                 }
                             }
                         } label: {
                             MacMachineRowView(
                                 node: node,
                                 isExpanded: expanded,
-                                rolledUpAgent: expanded ? nil : highestPriorityAgent(in: wins),
+                                rolledUpAgent: expanded ? nil : highestPriorityDotColor(in: wins),
                                 isOutdated: store.isNodeOutdated(node),
                                 isUpgrading: store.isNodeUpgrading(node),
                                 tooltip: machineTooltip(node),
@@ -630,6 +620,53 @@ public struct NyaRootView: View {
         }
     }
 
+    @ViewBuilder
+    private func macWindowRow(
+        node: CoreNodeInfo,
+        win: CoreWindowInfo,
+        groupedUnderDirectory: Bool
+    ) -> some View {
+        let sel = WindowSelection(nodeId: node.nodeId, windowId: win.windowId)
+        MacWindowRowView(
+            node: node,
+            win: win,
+            lines: sidebarWindowLines(for: win, groupedUnderDirectory: groupedUnderDirectory),
+            isSelected: store.selection == sel,
+            groupedUnderDirectory: groupedUnderDirectory,
+            tooltip: windowTooltip(win),
+            hoverState: hoverState,
+            onSelect: {
+                if store.selection == sel {
+                    store.acknowledgeAgent(nodeId: sel.nodeId, windowId: sel.windowId)
+                    focusActiveTerminal()
+                } else {
+                    store.selection = sel
+                }
+            },
+            onRename: { labelEditorTarget = .window(win) },
+            onTogglePin: {
+                let next = win.labels[LabelKey.pinned] == "true" ? "false" : "true"
+                Task {
+                    try? await store.patchWindowLabels(
+                        nodeId: node.nodeId,
+                        windowId: win.windowId,
+                        set: [LabelKey.pinned: next]
+                    )
+                }
+            },
+            onShowFiles: {
+                store.selection = sel
+                store.filesShown = true
+            },
+            onClose: {
+                Task {
+                    registry.detachAndRemove(sel)
+                    try? await store.closeWindow(nodeId: node.nodeId, windowId: win.windowId)
+                }
+            }
+        )
+    }
+
     private func expansionBinding(for nodeId: String) -> Binding<Bool> {
         Binding(
             get: { store.isExpanded(nodeId) },
@@ -641,12 +678,20 @@ public struct NyaRootView: View {
         )
     }
 
-    private func highestPriorityAgent(in wins: [CoreWindowInfo]) -> Color? {
-        if wins.contains(where: { $0.agent.status == "error" }) { return .red }
-        if wins.contains(where: { $0.agent.status == "waiting" }) { return .orange }
-        if wins.contains(where: { $0.agent.status == "done" && $0.agent.unread }) { return .green }
-        if wins.contains(where: { $0.agent.status == "working" || $0.progressState != nil }) { return .blue }
-        return nil
+    private func directoryExpansionBinding(for groupId: String) -> Binding<Bool> {
+        Binding(
+            get: { store.isDirectoryExpanded(groupId) },
+            set: { wantExpanded in
+                if store.isDirectoryExpanded(groupId) != wantExpanded {
+                    store.toggleDirectoryExpanded(groupId)
+                }
+            }
+        )
+    }
+
+    private func highestPriorityDotColor(in wins: [CoreWindowInfo]) -> Color? {
+        guard let st = highestPriorityDotState(in: wins) else { return nil }
+        return sidebarDotColor(for: st)
     }
 
     /// Full-bleed terminal extending all the way up under the transparent toolbar (zero header!).
@@ -773,6 +818,9 @@ public struct NyaRootView: View {
             q.isEmpty
                 || node.displayName.lowercased().contains(q)
                 || displayTitle(for: w).lowercased().contains(q)
+                || directoryDisplayName(for: w).lowercased().contains(q)
+                || sidebarConversationOrTerminalTitle(for: w).lowercased().contains(q)
+                || (sidebarBranch(for: w) ?? "").lowercased().contains(q)
                 || (w.cwd ?? "").lowercased().contains(q)
         }
 
@@ -844,21 +892,114 @@ public struct NyaRootView: View {
                 }
             }
 
-            ForEach(wins, id: \.windowId) { win in
-                let sel = WindowSelection(nodeId: node.nodeId, windowId: win.windowId)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(displayTitle(for: win)).font(.callout).lineLimit(1)
-                    if let detail = secondaryDetailText(for: win) {
-                        Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            let entries = store.sidebarDirectoryEntries(for: node, filteredWindows: wins)
+            ForEach(entries) { entry in
+                switch entry {
+                case .single(let win):
+                    iOSWindowRow(nodeId: node.nodeId, win: win, groupedUnderDirectory: false)
+                case .directoryGroup(let groupId, _, let displayName, let groupWins):
+                    DisclosureGroup(isExpanded: Binding(
+                        get: { store.isDirectoryExpanded(groupId) },
+                        set: { want in
+                            if store.isDirectoryExpanded(groupId) != want {
+                                store.toggleDirectoryExpanded(groupId)
+                            }
+                        }
+                    )) {
+                        ForEach(groupWins, id: \.windowId) { win in
+                            iOSWindowRow(nodeId: node.nodeId, win: win, groupedUnderDirectory: true)
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "folder")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(displayName)
+                                .font(.callout.weight(.medium))
+                                .lineLimit(1)
+                            Spacer()
+                            if !store.isDirectoryExpanded(groupId),
+                               let dot = highestPriorityDotState(in: groupWins) {
+                                Circle()
+                                    .fill(sidebarDotColor(for: dot))
+                                    .frame(width: 7, height: 7)
+                            }
+                        }
                     }
-                    if let bar = sidebarProgressSpec(for: win) {
-                        SidebarMicroProgressBar(spec: bar)
-                    }
+                    .padding(.leading, 8)
                 }
-                .padding(.leading, 14)
-                .tag(sel)
             }
         }
+    }
+
+    @ViewBuilder
+    private func iOSWindowRow(
+        nodeId: String,
+        win: CoreWindowInfo,
+        groupedUnderDirectory: Bool
+    ) -> some View {
+        let sel = WindowSelection(nodeId: nodeId, windowId: win.windowId)
+        let lines = sidebarWindowLines(for: win, groupedUnderDirectory: groupedUnderDirectory)
+        VStack(alignment: .leading, spacing: 2) {
+            if let dirLine = lines.directoryLine {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(sidebarDotColor(for: lines.dotState))
+                        .frame(width: 7, height: 7)
+                    Text(dirLine)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                }
+                if let branch = lines.branchLine {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 9))
+                        Text(branch)
+                            .font(.caption.monospaced())
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 13)
+                }
+                Text(lines.titleLine)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.leading, 13)
+            } else if let branch = lines.branchLine {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(sidebarDotColor(for: lines.dotState))
+                        .frame(width: 7, height: 7)
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
+                    Text(branch)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Text(lines.titleLine)
+                    .font(.callout)
+                    .lineLimit(1)
+                    .padding(.leading, 13)
+            } else {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(sidebarDotColor(for: lines.dotState))
+                        .frame(width: 7, height: 7)
+                    Text(lines.titleLine)
+                        .font(.callout)
+                        .lineLimit(1)
+                }
+            }
+            if let bar = sidebarProgressSpec(for: win) {
+                SidebarMicroProgressBar(spec: bar)
+                    .padding(.leading, 13)
+            }
+        }
+        .padding(.leading, groupedUnderDirectory ? 4 : 10)
+        .tag(sel)
     }
     #endif
 
@@ -890,68 +1031,41 @@ public struct NyaRootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func secondaryDetailText(for win: CoreWindowInfo) -> String? {
-        switch store.preferences.sidebarDetail {
-        case .agent:
-            let hasAgent = win.agent.status != "idle"
-                || (win.agent.agentName?.isEmpty == false)
-                || (win.agent.summary?.isEmpty == false)
-            if hasAgent {
-                let name = win.agent.agentName?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let summary = win.agent.summary?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let statusLabel: String = {
-                    if win.agent.status == "waiting", let kind = win.agent.blockedKind {
-                        switch kind {
-                        case "permission": return "permission"
-                        case "question": return "question"
-                        case "auth": return "auth"
-                        default: return "waiting"
-                        }
-                    }
-                    if let pct = win.agent.progress {
-                        return "\(win.agent.status) \(pct)%"
-                    }
-                    return win.agent.status
-                }()
-
-                let detailBody: String = {
-                    if let summary, !summary.isEmpty {
-                        if win.agent.status == "waiting", let kind = win.agent.blockedKind {
-                            return "\(kind.capitalized): \(summary)"
-                        }
-                        if let pct = win.agent.progress {
-                            return "\(summary) (\(pct)%)"
-                        }
-                        return summary
-                    }
-                    return statusLabel
-                }()
-
-                if let name, !name.isEmpty {
-                    return "\(name) · \(detailBody)"
+    private func windowTooltip(_ win: CoreWindowInfo) -> String {
+        var parts: [String] = []
+        let stateText: String = {
+            switch sidebarDotState(for: win) {
+            case .error: return "Error"
+            case .waiting:
+                if let kind = win.agent.blockedKind { return "Waiting (\(kind))" }
+                return "Waiting"
+            case .done: return "Done"
+            case .working:
+                if let pct = win.agent.progress ?? win.progressPercent {
+                    return "Working (\(pct)%)"
                 }
-                return detailBody
+                return "Working"
+            case .idle: return "Idle"
             }
-            if let pState = win.progressState {
-                switch pState {
-                case "error":
-                    return win.progressPercent.map { "Error · \($0)%" } ?? "Error"
-                case "paused":
-                    return win.progressPercent.map { "Paused · \($0)%" } ?? "Paused"
-                case "indeterminate":
-                    return "Running…"
-                default:
-                    return win.progressPercent.map { "Progress · \($0)%" } ?? "Running…"
-                }
-            }
-            return nil
-        case .cwd:
-            return compactDisplayPath(win.cwd) ?? win.foregroundProcess
-        case .process:
-            return win.foregroundProcess ?? compactDisplayPath(win.cwd)
-        case .none:
-            return nil
+        }()
+        if let app = win.agent.agentName?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty {
+            parts.append("\(app) · \(stateText)")
+        } else if sidebarDotState(for: win) != .idle {
+            parts.append(stateText)
         }
+        if let summary = win.agent.summary?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !summary.isEmpty,
+           summary != win.agent.title {
+            parts.append(summary)
+        }
+        if let path = compactDisplayPath(win.cwd) {
+            if let branch = sidebarBranch(for: win) {
+                parts.append("\(path) (\(branch))")
+            } else {
+                parts.append(path)
+            }
+        }
+        return parts.isEmpty ? displayTitle(for: win) : parts.joined(separator: "\n")
     }
 
     private func humanCarrier(_ carrier: String) -> String {
@@ -1121,11 +1235,77 @@ private struct MacMachineRowView: View {
     }
 }
 
+private struct MacDirectoryGroupRowView: View {
+    let groupId: String
+    let displayName: String
+    let path: String
+    let count: Int
+    let connected: Bool
+    let rolledUpDot: Color?
+    let hoverState: SidebarHoverState
+    let onToggleExpand: () -> Void
+    let onNewWindowInDir: () -> Void
+
+    var body: some View {
+        let isHovered = hoverState.hoveredId == groupId
+
+        HStack(spacing: 5) {
+            Image(systemName: "folder")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+
+            Text(displayName)
+                .font(.body.weight(.medium))
+                .foregroundStyle(Color.primary.opacity(0.88))
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            if let rolledUpDot {
+                Circle()
+                    .fill(rolledUpDot)
+                    .frame(width: 6.5, height: 6.5)
+            }
+
+            if connected {
+                Button(action: onNewWindowInDir) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 16, height: 16)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .opacity(isHovered ? 1 : 0)
+                .allowsHitTesting(isHovered)
+                .animation(.easeOut(duration: 0.12), value: isHovered)
+                .help("New Window in \(displayName)")
+            }
+        }
+        .padding(.leading, -10)
+        .padding(.vertical, 1)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onToggleExpand)
+        .listRowBackground(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isHovered ? Color.primary.opacity(0.06) : Color.clear)
+                .padding(.horizontal, 10)
+                .animation(.easeOut(duration: 0.12), value: isHovered)
+        )
+        .onHover { hoverState.setHovered(groupId, inside: $0) }
+        .help("\(compactDisplayPath(path) ?? path) (\(count))")
+    }
+}
+
 private struct MacWindowRowView: View {
     let node: CoreNodeInfo
     let win: CoreWindowInfo
+    let lines: SidebarWindowLines
     let isSelected: Bool
-    let detail: String?
+    let groupedUnderDirectory: Bool
+    let tooltip: String
     let hoverState: SidebarHoverState
     let onSelect: () -> Void
     let onRename: () -> Void
@@ -1140,33 +1320,94 @@ private struct MacWindowRowView: View {
         let isPinned = win.labels[LabelKey.pinned] == "true"
         let rowOpacity: Double = win.exited ? 0.50 : (node.connected ? 1.0 : 0.55)
 
-        VStack(alignment: .leading, spacing: -2) {
-            HStack(spacing: 0) {
-                windowLeadingIndicator(win.agent, pinned: isPinned)
-                    .frame(width: 16, alignment: .leading)
+        VStack(alignment: .leading, spacing: 1.5) {
+            if let dirLine = lines.directoryLine {
+                // Single window in directory:
+                // Line 1: [state dot] Directory name
+                // Line 2 (optional): Git branch
+                // Line 3: Conversation title (or terminal name)
+                HStack(spacing: 0) {
+                    stateLeadingDot(lines.dotState)
+                        .frame(width: 15, alignment: .leading)
 
-                Text(displayTitle(for: win))
-                    .font(.body)
-                    .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.76))
-                    .lineLimit(1)
-            }
+                    Text(dirLine)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.84))
+                        .lineLimit(1)
 
-            if let detail, !detail.isEmpty {
-                Text(detail)
+                    if isPinned {
+                        Spacer(minLength: 4)
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 8))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+
+                if let branch = lines.branchLine {
+                    branchLabel(branch)
+                        .padding(.leading, 15)
+                }
+
+                Text(lines.titleLine)
                     .font(.subheadline)
                     .foregroundStyle(isSelected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
                     .lineLimit(1)
-                    .truncationMode(.middle)
-                    .padding(.leading, 16)
+                    .truncationMode(.tail)
+                    .padding(.leading, 15)
+            } else if let branch = lines.branchLine {
+                // Grouped under parent directory level (has branch):
+                // Line 1: [state dot] Git branch
+                // Line 2: Conversation title (or terminal name)
+                HStack(spacing: 0) {
+                    stateLeadingDot(lines.dotState)
+                        .frame(width: 15, alignment: .leading)
+
+                    branchLabel(branch)
+
+                    if isPinned {
+                        Spacer(minLength: 4)
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 8))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+
+                Text(lines.titleLine)
+                    .font(.subheadline)
+                    .foregroundStyle(isSelected ? AnyShapeStyle(Color.primary) : AnyShapeStyle(Color.primary.opacity(0.78)))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.leading, 15)
+            } else {
+                // Grouped under parent directory level (no branch):
+                // Line 1: [state dot] Conversation title (or terminal name)
+                HStack(spacing: 0) {
+                    stateLeadingDot(lines.dotState)
+                        .frame(width: 15, alignment: .leading)
+
+                    Text(lines.titleLine)
+                        .font(.subheadline)
+                        .foregroundStyle(isSelected ? AnyShapeStyle(Color.primary) : AnyShapeStyle(Color.primary.opacity(0.78)))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if isPinned {
+                        Spacer(minLength: 4)
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 8))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
             }
 
             if let bar = sidebarProgressSpec(for: win) {
                 SidebarMicroProgressBar(spec: bar)
-                    .padding(.leading, 16)
-                    .padding(.top, 3)
+                    .padding(.leading, 15)
+                    .padding(.top, 2)
             }
         }
-        .padding(.leading, -12)
+        .padding(.leading, groupedUnderDirectory ? -10 : -12)
+        .padding(.vertical, 2)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .opacity(rowOpacity)
@@ -1178,6 +1419,7 @@ private struct MacWindowRowView: View {
         )
         .onTapGesture(perform: onSelect)
         .onHover { hoverState.setHovered(rowKey, inside: $0) }
+        .help(tooltip)
         .contextMenu {
             Button("Rename…", action: onRename)
             Button(isPinned ? "Unpin" : "Pin", action: onTogglePin)
@@ -1188,35 +1430,23 @@ private struct MacWindowRowView: View {
     }
 
     @ViewBuilder
-    private func windowLeadingIndicator(_ agent: CoreAgentInfo, pinned: Bool) -> some View {
-        switch agent.status {
-        case "error":
-            Image(systemName: "exclamationmark.circle.fill")
-                .font(.system(size: 8.5, weight: .semibold))
-                .foregroundStyle(.red)
-        case "working":
-            Image(systemName: "circle.fill")
-                .font(.system(size: 7, weight: .semibold))
-                .foregroundStyle(.blue)
-        case "waiting":
-            Image(systemName: "circle.fill")
-                .font(.system(size: 7, weight: .semibold))
-                .foregroundStyle(.orange)
-        case "done" where agent.unread:
-            Image(systemName: "circle.fill")
-                .font(.system(size: 7, weight: .semibold))
-                .foregroundStyle(.green)
-        default:
-            if pinned {
-                Image(systemName: "pin.fill")
-                    .font(.system(size: 7.5))
-                    .foregroundStyle(.tertiary)
-            } else {
-                Image(systemName: "circle")
-                    .font(.system(size: 6.5, weight: .medium))
-                    .foregroundStyle(.secondary.opacity(0.45))
-            }
+    private func stateLeadingDot(_ state: SidebarAgentDotState) -> some View {
+        Circle()
+            .fill(sidebarDotColor(for: state))
+            .frame(width: 7, height: 7)
+    }
+
+    @ViewBuilder
+    private func branchLabel(_ branch: String) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.system(size: 9, weight: .medium))
+            Text(branch)
+                .font(.caption.monospaced())
+                .lineLimit(1)
+                .truncationMode(.middle)
         }
+        .foregroundStyle(.secondary.opacity(0.85))
     }
 }
 
@@ -1284,7 +1514,17 @@ private struct ChromelessMacToolbar<MoreMenu: View>: ViewModifier {
 }
 #endif
 
-// MARK: - Cross-Platform Sidebar Progress Indicator (OSC 9;4 & OSC 7501)
+// MARK: - Cross-Platform Sidebar State Dot Color & Progress Indicator (OSC 9;4 & OSC 7501)
+
+private func sidebarDotColor(for state: SidebarAgentDotState) -> Color {
+    switch state {
+    case .error: return .red
+    case .waiting: return .orange
+    case .done: return .green
+    case .working: return .blue
+    case .idle: return .secondary.opacity(0.38)
+    }
+}
 
 private struct SidebarProgressSpec {
     let percent: Int?
@@ -1379,7 +1619,14 @@ private struct LabelEditorSheet: View {
         _customName = State(initialValue: labels[LabelKey.name] ?? "")
         _groupName = State(initialValue: labels[LabelKey.group] ?? "")
         _orderKey = State(initialValue: labels[LabelKey.order] ?? "")
-        let reserved: Set<String> = [LabelKey.name, LabelKey.group, LabelKey.order, LabelKey.pinned]
+        let reserved: Set<String> = [
+            LabelKey.name,
+            LabelKey.group,
+            LabelKey.order,
+            LabelKey.pinned,
+            LabelKey.gitBranch,
+            LabelKey.agentTitle,
+        ]
         let extraEntries = labels.filter { !reserved.contains($0.key) }
         self.initialCustomKeys = Set(extraEntries.keys)
         let extra = extraEntries
@@ -1448,7 +1695,14 @@ private struct LabelEditorSheet: View {
         let o = orderKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if o.isEmpty { removeList.append(LabelKey.order) } else { setMap[LabelKey.order] = o }
 
-        let reserved: Set<String> = [LabelKey.name, LabelKey.group, LabelKey.order, LabelKey.pinned]
+        let reserved: Set<String> = [
+            LabelKey.name,
+            LabelKey.group,
+            LabelKey.order,
+            LabelKey.pinned,
+            LabelKey.gitBranch,
+            LabelKey.agentTitle,
+        ]
         var nextCustomKeys: Set<String> = []
         for line in customKV.components(separatedBy: .newlines) {
             let t = line.trimmingCharacters(in: .whitespacesAndNewlines)

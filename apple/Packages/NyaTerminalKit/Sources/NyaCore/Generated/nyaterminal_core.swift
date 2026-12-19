@@ -1210,6 +1210,7 @@ public func FfiConverterTypeCoreAgentAlert_lower(_ value: CoreAgentAlert) -> Rus
 public struct CoreAgentInfo {
     public var status: String
     public var agentName: String?
+    public var title: String?
     public var summary: String?
     public var updatedAt: Int64
     public var unread: Bool
@@ -1218,9 +1219,10 @@ public struct CoreAgentInfo {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(status: String, agentName: String?, summary: String?, updatedAt: Int64, unread: Bool, blockedKind: String?, progress: UInt8?) {
+    public init(status: String, agentName: String?, title: String?, summary: String?, updatedAt: Int64, unread: Bool, blockedKind: String?, progress: UInt8?) {
         self.status = status
         self.agentName = agentName
+        self.title = title
         self.summary = summary
         self.updatedAt = updatedAt
         self.unread = unread
@@ -1237,6 +1239,9 @@ extension CoreAgentInfo: Equatable, Hashable {
             return false
         }
         if lhs.agentName != rhs.agentName {
+            return false
+        }
+        if lhs.title != rhs.title {
             return false
         }
         if lhs.summary != rhs.summary {
@@ -1260,6 +1265,7 @@ extension CoreAgentInfo: Equatable, Hashable {
     public func hash(into hasher: inout Hasher) {
         hasher.combine(status)
         hasher.combine(agentName)
+        hasher.combine(title)
         hasher.combine(summary)
         hasher.combine(updatedAt)
         hasher.combine(unread)
@@ -1278,6 +1284,7 @@ public struct FfiConverterTypeCoreAgentInfo: FfiConverterRustBuffer {
             try CoreAgentInfo(
                 status: FfiConverterString.read(from: &buf), 
                 agentName: FfiConverterOptionString.read(from: &buf), 
+                title: FfiConverterOptionString.read(from: &buf), 
                 summary: FfiConverterOptionString.read(from: &buf), 
                 updatedAt: FfiConverterInt64.read(from: &buf), 
                 unread: FfiConverterBool.read(from: &buf), 
@@ -1289,6 +1296,7 @@ public struct FfiConverterTypeCoreAgentInfo: FfiConverterRustBuffer {
     public static func write(_ value: CoreAgentInfo, into buf: inout [UInt8]) {
         FfiConverterString.write(value.status, into: &buf)
         FfiConverterOptionString.write(value.agentName, into: &buf)
+        FfiConverterOptionString.write(value.title, into: &buf)
         FfiConverterOptionString.write(value.summary, into: &buf)
         FfiConverterInt64.write(value.updatedAt, into: &buf)
         FfiConverterBool.write(value.unread, into: &buf)
@@ -2452,6 +2460,7 @@ public struct CoreWindowInfo {
     public var nodeId: String
     public var title: String
     public var cwd: String?
+    public var gitBranch: String?
     public var foregroundProcess: String?
     public var cols: UInt16
     public var rows: UInt16
@@ -2467,11 +2476,12 @@ public struct CoreWindowInfo {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(windowId: String, nodeId: String, title: String, cwd: String?, foregroundProcess: String?, cols: UInt16, rows: UInt16, activeController: String?, agent: CoreAgentInfo, progressState: String?, progressPercent: UInt8?, lastCommandExitCode: Int32?, exited: Bool, createdAt: Int64, lastActivityAt: Int64, labels: [String: String]) {
+    public init(windowId: String, nodeId: String, title: String, cwd: String?, gitBranch: String?, foregroundProcess: String?, cols: UInt16, rows: UInt16, activeController: String?, agent: CoreAgentInfo, progressState: String?, progressPercent: UInt8?, lastCommandExitCode: Int32?, exited: Bool, createdAt: Int64, lastActivityAt: Int64, labels: [String: String]) {
         self.windowId = windowId
         self.nodeId = nodeId
         self.title = title
         self.cwd = cwd
+        self.gitBranch = gitBranch
         self.foregroundProcess = foregroundProcess
         self.cols = cols
         self.rows = rows
@@ -2501,6 +2511,9 @@ extension CoreWindowInfo: Equatable, Hashable {
             return false
         }
         if lhs.cwd != rhs.cwd {
+            return false
+        }
+        if lhs.gitBranch != rhs.gitBranch {
             return false
         }
         if lhs.foregroundProcess != rhs.foregroundProcess {
@@ -2547,6 +2560,7 @@ extension CoreWindowInfo: Equatable, Hashable {
         hasher.combine(nodeId)
         hasher.combine(title)
         hasher.combine(cwd)
+        hasher.combine(gitBranch)
         hasher.combine(foregroundProcess)
         hasher.combine(cols)
         hasher.combine(rows)
@@ -2574,6 +2588,7 @@ public struct FfiConverterTypeCoreWindowInfo: FfiConverterRustBuffer {
                 nodeId: FfiConverterString.read(from: &buf), 
                 title: FfiConverterString.read(from: &buf), 
                 cwd: FfiConverterOptionString.read(from: &buf), 
+                gitBranch: FfiConverterOptionString.read(from: &buf), 
                 foregroundProcess: FfiConverterOptionString.read(from: &buf), 
                 cols: FfiConverterUInt16.read(from: &buf), 
                 rows: FfiConverterUInt16.read(from: &buf), 
@@ -2594,6 +2609,7 @@ public struct FfiConverterTypeCoreWindowInfo: FfiConverterRustBuffer {
         FfiConverterString.write(value.nodeId, into: &buf)
         FfiConverterString.write(value.title, into: &buf)
         FfiConverterOptionString.write(value.cwd, into: &buf)
+        FfiConverterOptionString.write(value.gitBranch, into: &buf)
         FfiConverterOptionString.write(value.foregroundProcess, into: &buf)
         FfiConverterUInt16.write(value.cols, into: &buf)
         FfiConverterUInt16.write(value.rows, into: &buf)

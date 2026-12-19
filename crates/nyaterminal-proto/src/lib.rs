@@ -12,6 +12,15 @@ pub const LABEL_GROUP: &str = "nyaterminal.group";
 pub const LABEL_ORDER: &str = "nyaterminal.order";
 pub const LABEL_COLOR: &str = "nyaterminal.color";
 pub const LABEL_PINNED: &str = "nyaterminal.pinned";
+/// Runtime-managed window label carrying the active Git branch detected for `cwd`.
+pub const LABEL_GIT_BRANCH: &str = "nyaterminal.git_branch";
+/// Runtime-managed window label carrying the active conversation/program title (e.g. OSC 7501 `title`).
+pub const LABEL_AGENT_TITLE: &str = "nyaterminal.agent_title";
+
+/// Returns `true` for daemon-managed runtime labels that user label patches must not mutate.
+pub fn is_runtime_label(key: &str) -> bool {
+    matches!(key, LABEL_GIT_BRANCH | LABEL_AGENT_TITLE)
+}
 
 pub const ENV_WINDOW_ID: &str = "NYATERMINAL_WINDOW_ID";
 pub const ENV_LOCAL_SOCK: &str = "NYATERMINAL_LOCAL_SOCK";

@@ -15,6 +15,248 @@ public enum LabelKey {
     public static let order = "nyaterminal.order"
     public static let color = "nyaterminal.color"
     public static let pinned = "nyaterminal.pinned"
+    public static let gitBranch = "nyaterminal.git_branch"
+    public static let agentTitle = "nyaterminal.agent_title"
+}
+
+/// Visual state mapped to the colored leading dot on sidebar window rows.
+public enum SidebarAgentDotState: Equatable, Sendable {
+    case error
+    case waiting
+    case done
+    case working
+    case idle
+}
+
+/// Resolved 1-to-3 line sidebar presentation for a single terminal window.
+/// - Single window in a directory (`groupedUnderDirectory == false`):
+///   Line 1 = `directoryLine` (directory name)
+///   Line 2 = `branchLine` (git branch, omitted when nil)
+///   Line 3 = `titleLine` (conversation title if present, else terminal name)
+/// - Multiple windows in the same directory (`groupedUnderDirectory == true`):
+///   Parent group shows the directory name; each child shows the remaining lines (`branchLine?`, `titleLine`).
+public struct SidebarWindowLines: Equatable, Sendable {
+    public let directoryLine: String?
+    public let branchLine: String?
+    public let titleLine: String
+    public let dotState: SidebarAgentDotState
+
+    public init(
+        directoryLine: String?,
+        branchLine: String?,
+        titleLine: String,
+        dotState: SidebarAgentDotState
+    ) {
+        self.directoryLine = directoryLine
+        self.branchLine = branchLine
+        self.titleLine = titleLine
+        self.dotState = dotState
+    }
+}
+
+/// Sidebar entry under a machine node: either a standalone window (only 1 window in its directory)
+/// or a collapsible directory hierarchy group (2+ windows sharing the same directory).
+public enum SidebarDirectoryEntry: Identifiable, Equatable {
+    case single(CoreWindowInfo)
+    case directoryGroup(id: String, path: String, displayName: String, windows: [CoreWindowInfo])
+
+    public var id: String {
+        switch self {
+        case .single(let w):
+            return "win:\(w.nodeId):\(w.windowId)"
+        case .directoryGroup(let id, _, _, _):
+            return id
+        }
+    }
+}
+
+/// Maps agent / progress state to the leading indicator dot state.
+/// `done` is only shown while `unread == true`; once switched to / acknowledged it disappears back to `.idle`.
+public func sidebarDotState(for window: CoreWindowInfo) -> SidebarAgentDotState {
+    switch window.agent.status {
+    case "error":
+        return .error
+    case "waiting":
+        return .waiting
+    case "done":
+        return window.agent.unread ? .done : .idle
+    case "working":
+        return .working
+    default:
+        if let pState = window.progressState {
+            switch pState {
+            case "error": return .error
+            case "paused": return .waiting
+            default: return .working
+            }
+        }
+        return .idle
+    }
+}
+
+/// Highest-priority non-idle dot state across a set of windows (for collapsed machine/directory badges).
+public func highestPriorityDotState(in windows: [CoreWindowInfo]) -> SidebarAgentDotState? {
+    var best: SidebarAgentDotState?
+    for w in windows {
+        let st = sidebarDotState(for: w)
+        switch st {
+        case .error:
+            return .error
+        case .waiting:
+            best = .waiting
+        case .done:
+            if best != .waiting { best = .done }
+        case .working:
+            if best == nil { best = .working }
+        case .idle:
+            break
+        }
+    }
+    return best
+}
+
+/// Normalized directory path key used to group windows sharing the same directory on a machine.
+public func normalizedDirectoryKey(for window: CoreWindowInfo) -> String? {
+    if let raw = window.cwd?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+        return normalizeDirectoryPath(raw)
+    }
+    if let extracted = extractPathFromShellTitle(stripTitleDecorations(window.title)) {
+        return normalizeDirectoryPath(extracted)
+    }
+    return nil
+}
+
+/// Short directory display name for Line 1 (or parent directory hierarchy header).
+public func directoryDisplayName(for window: CoreWindowInfo) -> String {
+    if let raw = window.cwd, let folder = folderDisplayName(from: raw) {
+        return folder
+    }
+    let cleaned = stripTitleDecorations(window.title)
+    if let extracted = extractFolderFromShellTitle(cleaned) {
+        return extracted
+    }
+    return displayTitle(for: window)
+}
+
+/// Active Git branch name for the window's directory, if inside a Git repository.
+public func sidebarBranch(for window: CoreWindowInfo) -> String? {
+    if let b = window.gitBranch?.trimmingCharacters(in: .whitespacesAndNewlines), !b.isEmpty {
+        return b
+    }
+    if let b = window.labels[LabelKey.gitBranch]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !b.isEmpty {
+        return b
+    }
+    return nil
+}
+
+/// Conversation title (OSC 7501 `title`) if available, otherwise the terminal name
+/// (custom window rename -> cleaned terminal title -> foreground process basename -> `"Terminal"`).
+public func sidebarConversationOrTerminalTitle(for window: CoreWindowInfo) -> String {
+    if let conv = window.agent.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !conv.isEmpty {
+        return conv
+    }
+    if let conv = window.labels[LabelKey.agentTitle]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !conv.isEmpty {
+        return conv
+    }
+    if let custom = window.labels[LabelKey.name]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !custom.isEmpty {
+        return custom
+    }
+    let cleaned = stripTitleDecorations(window.title)
+    if !cleaned.isEmpty {
+        return cleaned
+    }
+    if let proc = window.foregroundProcess?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !proc.isEmpty,
+       let firstTok = proc.split(whereSeparator: \.isWhitespace).first {
+        let base = URL(fileURLWithPath: String(firstTok)).lastPathComponent
+        let trimmed = base.hasPrefix("-") ? String(base.dropFirst()) : base
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+    }
+    return "Terminal"
+}
+
+/// Computes the exact lines and dot state to render for a window row in the sidebar.
+public func sidebarWindowLines(
+    for window: CoreWindowInfo,
+    groupedUnderDirectory: Bool
+) -> SidebarWindowLines {
+    SidebarWindowLines(
+        directoryLine: groupedUnderDirectory ? nil : directoryDisplayName(for: window),
+        branchLine: sidebarBranch(for: window),
+        titleLine: sidebarConversationOrTerminalTitle(for: window),
+        dotState: sidebarDotState(for: window)
+    )
+}
+
+/// Groups an already-ordered list of windows on a node by directory:
+/// - 1 window in a directory → `.single(win)`
+/// - 2+ windows in the same directory → `.directoryGroup(...)`
+public func buildSidebarDirectoryEntries(
+    nodeId: String,
+    orderedWindows: [CoreWindowInfo]
+) -> [SidebarDirectoryEntry] {
+    struct Slot {
+        let key: String?
+        var windows: [CoreWindowInfo]
+    }
+    var slots: [Slot] = []
+    var indexByKey: [String: Int] = [:]
+
+    for win in orderedWindows {
+        if let key = normalizedDirectoryKey(for: win) {
+            if let idx = indexByKey[key] {
+                slots[idx].windows.append(win)
+            } else {
+                indexByKey[key] = slots.count
+                slots.append(Slot(key: key, windows: [win]))
+            }
+        } else {
+            slots.append(Slot(key: nil, windows: [win]))
+        }
+    }
+
+    return slots.compactMap { slot in
+        guard let first = slot.windows.first else { return nil }
+        if slot.windows.count == 1 || slot.key == nil {
+            return .single(first)
+        }
+        let path = slot.key!
+        return .directoryGroup(
+            id: "dir:\(nodeId):\(path)",
+            path: path,
+            displayName: directoryDisplayName(for: first),
+            windows: slot.windows
+        )
+    }
+}
+
+private func normalizeDirectoryPath(_ raw: String) -> String {
+    if raw == "/" || raw == "~" { return raw }
+    var s = raw
+    while s.count > 1 && s.hasSuffix("/") {
+        s.removeLast()
+    }
+    return s
+}
+
+private func extractPathFromShellTitle(_ title: String) -> String? {
+    if let atIdx = title.firstIndex(of: "@"),
+       let colonIdx = title[atIdx...].firstIndex(of: ":") {
+        let pathPart = title[title.index(after: colonIdx)...].trimmingCharacters(in: .whitespaces)
+        if pathPart == "~" || pathPart.hasPrefix("~/") || pathPart.hasPrefix("/") {
+            return pathPart
+        }
+    }
+    if title == "~" || title.hasPrefix("~/") || title.hasPrefix("/") {
+        return title
+    }
+    return nil
 }
 
 public func displayTitle(for window: CoreWindowInfo) -> String {
@@ -214,6 +456,8 @@ public final class FleetStore {
 
     /// Tracks collapsed machines in sidebar (expanded by default).
     private var collapsedMachines: Set<String> = []
+    /// Tracks collapsed multi-window directory groups in sidebar (expanded by default).
+    private var collapsedDirectories: Set<String> = []
 
     private static let relayURLKey = "nyaterminal.v2.relay_url"
     private static let insecureKey = "nyaterminal.v2.insecure_tls"
@@ -494,6 +738,28 @@ public final class FleetStore {
         }
     }
 
+    public func isDirectoryExpanded(_ groupId: String) -> Bool {
+        !collapsedDirectories.contains(groupId)
+    }
+
+    public func toggleDirectoryExpanded(_ groupId: String) {
+        if collapsedDirectories.contains(groupId) {
+            collapsedDirectories.remove(groupId)
+        } else {
+            collapsedDirectories.insert(groupId)
+        }
+    }
+
+    /// Sidebar directory-grouped entries for a node (1 window in dir -> flat single row;
+    /// 2+ windows in same dir -> collapsible directory level).
+    public func sidebarDirectoryEntries(
+        for node: CoreNodeInfo,
+        filteredWindows: [CoreWindowInfo]? = nil
+    ) -> [SidebarDirectoryEntry] {
+        let wins = filteredWindows ?? orderedWindows(for: node)
+        return buildSidebarDirectoryEntries(nodeId: node.nodeId, orderedWindows: wins)
+    }
+
     /// Single source of truth for machine ordering across Sidebar, `⌘[`/`⌘]`, and Quick Switcher:
     /// Local Mac first, then explicit `nyaterminal.order` label, then display name.
     public func orderedNodes() -> [CoreNodeInfo] {
@@ -524,8 +790,15 @@ public final class FleetStore {
     public func flatOrderedWindows() -> [WindowSelection] {
         var out: [WindowSelection] = []
         for node in orderedNodes() {
-            for w in orderedWindows(for: node) {
-                out.append(WindowSelection(nodeId: node.nodeId, windowId: w.windowId))
+            for entry in sidebarDirectoryEntries(for: node) {
+                switch entry {
+                case .single(let w):
+                    out.append(WindowSelection(nodeId: node.nodeId, windowId: w.windowId))
+                case .directoryGroup(_, _, _, let wins):
+                    for w in wins {
+                        out.append(WindowSelection(nodeId: node.nodeId, windowId: w.windowId))
+                    }
+                }
             }
         }
         return out
@@ -752,6 +1025,26 @@ public final class FleetStore {
     }
 
     public func acknowledgeAgent(nodeId: String, windowId: String) {
+        // Optimistically clear `unread` and transition `done` -> `idle` immediately on MainActor
+        // so switching to a finished window makes the green done indicator disappear with zero lag.
+        if let nIdx = nodes.firstIndex(where: { $0.nodeId == nodeId }),
+           let wIdx = nodes[nIdx].windows.firstIndex(where: { $0.windowId == windowId }) {
+            let cur = nodes[nIdx].windows[wIdx].agent
+            if cur.unread || cur.status == "done" {
+                let nextStatus = (cur.status == "done") ? "idle" : cur.status
+                let nextSummary = (cur.status == "done") ? cur.title : cur.summary
+                nodes[nIdx].windows[wIdx].agent = CoreAgentInfo(
+                    status: nextStatus,
+                    agentName: cur.agentName,
+                    title: cur.title,
+                    summary: nextSummary,
+                    updatedAt: cur.updatedAt,
+                    unread: false,
+                    blockedKind: cur.blockedKind,
+                    progress: cur.progress
+                )
+            }
+        }
         guard let client else { return }
         let box = UncheckedSendableBox(value: client)
         ffiQueue.async {

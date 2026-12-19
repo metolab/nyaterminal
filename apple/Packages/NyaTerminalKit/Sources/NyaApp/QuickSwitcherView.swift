@@ -53,10 +53,20 @@ public struct QuickSwitcherView: View {
 
         // 1. Windows across all nodes (identical unified order to Sidebar & ⌘[ / ⌘])
         for node in store.orderedNodes() {
-            for win in store.orderedWindows(for: node) {
-                let title = displayTitle(for: win)
+            let orderedWins: [CoreWindowInfo] = store.sidebarDirectoryEntries(for: node).flatMap { entry in
+                switch entry {
+                case .single(let w): return [w]
+                case .directoryGroup(_, _, _, let ws): return ws
+                }
+            }
+            for win in orderedWins {
+                let dirName = directoryDisplayName(for: win)
+                let convOrTerm = sidebarConversationOrTerminalTitle(for: win)
+                let branch = sidebarBranch(for: win)
+                let title = (convOrTerm != dirName) ? "\(dirName) — \(convOrTerm)" : dirName
                 let subtitleParts = [
                     node.displayName,
+                    branch,
                     compactDisplayPath(win.cwd) ?? win.foregroundProcess,
                 ].compactMap { $0 }
                 let subtitle = subtitleParts.joined(separator: " · ")

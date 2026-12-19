@@ -3,7 +3,7 @@ use nyaterminal_proto::{
     decode_wire, encode_wire, AgentStatus, BlockedKind, ConflictPolicy, DaemonUpgradeProgress,
     EnrollStatusKind, FileKind, LabelPatch, LocalIpcRequest, LocalIpcResponse, NodeId,
     ProgressState, StartUpgradeRequest, UpgradeArchiveFormat, UpgradeSource, UpgradeStage,
-    WindowId, APP_VERSION,
+    WindowId, APP_VERSION, LABEL_AGENT_TITLE, LABEL_GIT_BRANCH,
 };
 use nyaterminal_transport::{read_length_prefixed, write_length_prefixed};
 use std::collections::{BTreeMap, HashMap};
@@ -38,6 +38,7 @@ pub struct CoreEnrollmentTicket {
 pub struct CoreAgentInfo {
     pub status: String, // "idle" | "working" | "waiting" | "done" | "error"
     pub agent_name: Option<String>,
+    pub title: Option<String>,
     pub summary: Option<String>,
     pub updated_at: i64,
     pub unread: bool,
@@ -51,6 +52,7 @@ pub struct CoreWindowInfo {
     pub node_id: String,
     pub title: String,
     pub cwd: Option<String>,
+    pub git_branch: Option<String>,
     pub foreground_process: Option<String>,
     pub cols: u16,
     pub rows: u16,
@@ -891,11 +893,24 @@ async fn send_local_ipc(socket_path: &str, req: &LocalIpcRequest) -> anyhow::Res
 }
 
 fn to_core_window(w: nyaterminal_proto::WindowInfo) -> CoreWindowInfo {
+    let git_branch = w
+        .labels
+        .get(LABEL_GIT_BRANCH)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let agent_title = w
+        .labels
+        .get(LABEL_AGENT_TITLE)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     CoreWindowInfo {
         window_id: w.window_id.0,
         node_id: w.node_id.0,
         title: w.title,
         cwd: w.cwd,
+        git_branch,
         foreground_process: w.foreground_process,
         cols: w.size.cols,
         rows: w.size.rows,
@@ -903,6 +918,7 @@ fn to_core_window(w: nyaterminal_proto::WindowInfo) -> CoreWindowInfo {
         agent: CoreAgentInfo {
             status: agent_status_str(w.agent.status).into(),
             agent_name: w.agent.agent_name,
+            title: agent_title,
             summary: w.agent.summary,
             updated_at: w.agent.updated_at,
             unread: w.agent.unread,
