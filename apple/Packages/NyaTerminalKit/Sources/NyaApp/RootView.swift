@@ -177,15 +177,8 @@ public struct NyaRootView: View {
         }
         .preferredColorScheme(store.preferences.appearance.swiftUIScheme)
         .sheet(isPresented: $showSettingsSheet) {
-            NavigationStack {
-                SettingsWindowView(store: store)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Done") { showSettingsSheet = false }
-                                .keyboardShortcut(.cancelAction)
-                        }
-                    }
-            }
+            SettingsWindowView(store: store)
+                .preferredColorScheme(store.preferences.appearance.swiftUIScheme)
         }
         .sheet(isPresented: $store.showQuickSwitcher) {
             QuickSwitcherView(
@@ -755,8 +748,23 @@ public struct NyaRootView: View {
     private var iOSBody: some View {
         NavigationSplitView {
             List(selection: $store.selection) {
-                ForEach(store.orderedNodes(), id: \.nodeId) { node in
-                    iOSNodeBlock(node)
+                if store.orderedNodes().isEmpty {
+                    ContentUnavailableView {
+                        Label("No Machines", systemImage: "network")
+                    } description: {
+                        Text("Configure your self-hosted Relay server in Settings to connect.")
+                    } actions: {
+                        Button("Open Settings") {
+                            triggerSettings()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                } else {
+                    ForEach(store.orderedNodes(), id: \.nodeId) { node in
+                        iOSNodeBlock(node)
+                    }
                 }
             }
             .navigationTitle("NyaTerminal")
@@ -940,70 +948,71 @@ public struct NyaRootView: View {
     ) -> some View {
         let sel = WindowSelection(nodeId: nodeId, windowId: win.windowId)
         let lines = sidebarWindowLines(for: win, groupedUnderDirectory: groupedUnderDirectory)
-        VStack(alignment: .leading, spacing: 2) {
-            if let dirLine = lines.directoryLine {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(sidebarDotColor(for: lines.dotState))
-                        .frame(width: 7, height: 7)
-                    Text(dirLine)
-                        .font(.callout.weight(.medium))
-                        .lineLimit(1)
-                }
-                if let branch = lines.branchLine {
-                    HStack(spacing: 3) {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 9))
-                        Text(branch)
-                            .font(.caption.monospaced())
+        NavigationLink(value: sel) {
+            VStack(alignment: .leading, spacing: 2) {
+                if let dirLine = lines.directoryLine {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(sidebarDotColor(for: lines.dotState))
+                            .frame(width: 7, height: 7)
+                        Text(dirLine)
+                            .font(.callout.weight(.medium))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(.secondary)
-                    .padding(.leading, 13)
-                }
-                if let title = lines.titleLine {
-                    Text(title)
-                        .font(.caption)
+                    if let branch = lines.branchLine {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .font(.system(size: 9))
+                            Text(branch)
+                                .font(.caption.monospaced())
+                                .lineLimit(1)
+                        }
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .padding(.leading, 13)
+                    }
+                    if let title = lines.titleLine {
+                        Text(title)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .padding(.leading, 13)
+                    }
+                } else if let branch = lines.branchLine {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(sidebarDotColor(for: lines.dotState))
+                            .frame(width: 7, height: 7)
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary)
+                        Text(branch)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    if let title = lines.titleLine {
+                        Text(title)
+                            .font(.callout)
+                            .lineLimit(1)
+                            .padding(.leading, 13)
+                    }
+                } else if let title = lines.titleLine {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(sidebarDotColor(for: lines.dotState))
+                            .frame(width: 7, height: 7)
+                        Text(title)
+                            .font(.callout)
+                            .lineLimit(1)
+                    }
+                }
+                if let bar = sidebarProgressSpec(for: win) {
+                    SidebarMicroProgressBar(spec: bar)
                         .padding(.leading, 13)
                 }
-            } else if let branch = lines.branchLine {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(sidebarDotColor(for: lines.dotState))
-                        .frame(width: 7, height: 7)
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.system(size: 9))
-                        .foregroundStyle(.secondary)
-                    Text(branch)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                if let title = lines.titleLine {
-                    Text(title)
-                        .font(.callout)
-                        .lineLimit(1)
-                        .padding(.leading, 13)
-                }
-            } else if let title = lines.titleLine {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(sidebarDotColor(for: lines.dotState))
-                        .frame(width: 7, height: 7)
-                    Text(title)
-                        .font(.callout)
-                        .lineLimit(1)
-                }
             }
-            if let bar = sidebarProgressSpec(for: win) {
-                SidebarMicroProgressBar(spec: bar)
-                    .padding(.leading, 13)
-            }
+            .padding(.leading, groupedUnderDirectory ? 4 : 10)
         }
-        .padding(.leading, groupedUnderDirectory ? 4 : 10)
-        .tag(sel)
     }
     #endif
 

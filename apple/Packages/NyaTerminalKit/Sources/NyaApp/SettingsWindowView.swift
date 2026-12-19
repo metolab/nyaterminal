@@ -9,7 +9,7 @@ import AppKit
 import UIKit
 #endif
 
-public enum SettingsSection: String, CaseIterable, Identifiable {
+public enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
     case relay
     case terminal
     case sidebar
@@ -49,12 +49,18 @@ public enum SettingsSection: String, CaseIterable, Identifiable {
     }
 }
 
-/// Dedicated System Settings-style window view (`760×580`) matching legacy NyaTerminal macOS design.
+/// Dedicated System Settings-style window view (`760×580`) on macOS, and a
+/// native `NavigationStack` drill-down settings sheet on iOS/iPadOS.
 public struct SettingsWindowView: View {
     @Bindable var store: FleetStore
     @Environment(\.openURL) private var openURL
+    @Environment(\.dismiss) private var dismiss
 
-    @State private var section: SettingsSection? = .relay
+    #if os(macOS)
+    @State private var section: SettingsSection?
+    #else
+    @State private var path: [SettingsSection]
+    #endif
     @State private var deviceName: String = {
         #if os(macOS)
         return FleetStore.localMachineDisplayName
@@ -73,71 +79,135 @@ public struct SettingsWindowView: View {
     @State private var useCustomCJKField: Bool = false
     @Environment(\.colorScheme) private var colorScheme
 
-    public init(store: FleetStore) {
+    public init(store: FleetStore, initialSection: SettingsSection? = nil) {
         self.store = store
+        #if os(macOS)
+        self._section = State(initialValue: initialSection ?? .relay)
+        #else
+        self._path = State(initialValue: initialSection.map { [$0] } ?? [])
+        #endif
     }
 
     public var body: some View {
+        settingsContainer
+            .task {
+                BundledFonts.register()
+                let bundledSet = Set(TerminalFontPreset.allCases.map(\.family))
+                let scanned = await BundledFonts.loadSystemMonospaceFamilies(excluding: bundledSet)
+                systemMonoFonts = scanned
+                let knownPrimary = bundledSet.union(scanned)
+                useCustomFontField = !knownPrimary.contains(store.preferences.fontFamily)
+                let knownCJK = Set(TerminalCJKFontPreset.allCases.map(\.family))
+                useCustomCJKField = !knownCJK.contains(store.preferences.cjkFontFamily)
+                #if os(macOS)
+                store.refreshLocalDaemonStatus()
+                #endif
+                store.refreshRelayVersionInfo()
+            }
+    }
+
+    @ViewBuilder
+    private var settingsContainer: some View {
+        #if os(macOS)
         NavigationSplitView {
             List(SettingsSection.allCases, selection: $section) { item in
-                HStack(spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(item.tileColor.gradient)
-                            .frame(width: 24, height: 24)
-                        Image(systemName: item.icon)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-                    Text(item.title)
-                        .font(.body)
-                }
-                .padding(.vertical, 2)
-                .tag(item)
+                sectionRowLabel(item)
+                    .padding(.vertical, 2)
+                    .tag(item)
             }
             .listStyle(.sidebar)
-            #if os(macOS)
             .navigationSplitViewColumnWidth(min: 200, ideal: 215, max: 240)
-            #endif
         } detail: {
             let activeSection = section ?? .relay
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    switch activeSection {
-                    case .relay:
-                        relayAndNodesPane
-                    case .terminal:
-                        terminalPane
-                    case .sidebar:
-                        sidebarPane
-                    case .notifications:
-                        notificationsPane
-                    case .about:
-                        aboutPane
-                    }
-                }
-                .padding(24)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .navigationTitle(activeSection.title)
+            sectionDetailView(for: activeSection)
+                .navigationTitle(activeSection.title)
         }
-        #if os(macOS)
         .frame(minWidth: 700, minHeight: 500)
-        #endif
-        .task {
-            BundledFonts.register()
-            let bundledSet = Set(TerminalFontPreset.allCases.map(\.family))
-            let scanned = await BundledFonts.loadSystemMonospaceFamilies(excluding: bundledSet)
-            systemMonoFonts = scanned
-            let knownPrimary = bundledSet.union(scanned)
-            useCustomFontField = !knownPrimary.contains(store.preferences.fontFamily)
-            let knownCJK = Set(TerminalCJKFontPreset.allCases.map(\.family))
-            useCustomCJKField = !knownCJK.contains(store.preferences.cjkFontFamily)
-            #if os(macOS)
-            store.refreshLocalDaemonStatus()
-            #endif
-            store.refreshRelayVersionInfo()
+        #else
+        NavigationStack(path: $path) {
+            List(SettingsSection.allCases) { item in
+                NavigationLink(value: item) {
+                    HStack(spacing: 10) {
+                        sectionRowLabel(item)
+                        Spacer()
+                        if item == .relay {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(store.relayConnected ? Color.green : Color.orange)
+                                    .frame(width: 8, height: 8)
+                                Text(store.relayConnected ? "Connected" : "Offline")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .navigationDestination(for: SettingsSection.self) { activeSection in
+                sectionDetailView(for: activeSection)
+                    .navigationTitle(activeSection.title)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { dismiss() }
+                        }
+                    }
+            }
         }
+        #endif
+    }
+
+    private func sectionRowLabel(_ item: SettingsSection) -> some View {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(item.tileColor.gradient)
+                    .frame(width: 24, height: 24)
+                Image(systemName: item.icon)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            Text(item.title)
+                .font(.body)
+        }
+    }
+
+    private func sectionDetailView(for activeSection: SettingsSection) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                switch activeSection {
+                case .relay:
+                    relayAndNodesPane
+                case .terminal:
+                    terminalPane
+                case .sidebar:
+                    sidebarPane
+                case .notifications:
+                    notificationsPane
+                case .about:
+                    aboutPane
+                }
+            }
+            #if os(macOS)
+            .padding(24)
+            #else
+            .padding(16)
+            #endif
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        #if os(iOS)
+        .scrollDismissesKeyboard(.interactively)
+        .background(Color(uiColor: .systemGroupedBackground))
+        #endif
     }
 
     // MARK: - Relay & Nodes
@@ -176,18 +246,31 @@ public struct SettingsWindowView: View {
                         }
                     }
 
-                    LabeledContent("Relay URL") {
-                        TextField("https://relay.example.com", text: $store.relayURL)
+                    adaptiveField("Relay URL") {
+                        TextField("", text: $store.relayURL, prompt: Text(verbatim: "https://relay.example.com"))
                             .textFieldStyle(.roundedBorder)
+                            .autocorrectionDisabled()
+                            #if os(macOS)
                             .frame(maxWidth: 320)
+                            #else
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.URL)
+                            .textContentType(.URL)
+                            #endif
                     }
-                    LabeledContent("Device Name") {
+                    adaptiveField("Device Name") {
+                        #if os(macOS)
                         TextField("My Mac", text: $deviceName)
                             .textFieldStyle(.roundedBorder)
                             .frame(maxWidth: 320)
+                        #else
+                        TextField("Device Name", text: $deviceName)
+                            .textFieldStyle(.roundedBorder)
+                        #endif
                     }
                     Toggle("Allow Self-Signed TLS Certificate (LAN / Dev)", isOn: $store.allowInsecureTLS)
 
+                    #if os(macOS)
                     HStack(spacing: 10) {
                         Button(enrollBusy ? "Requesting…" : "Authorize via Passkey Web UI") {
                             beginEnroll()
@@ -208,6 +291,39 @@ public struct SettingsWindowView: View {
                             .buttonStyle(.bordered)
                         }
                     }
+                    #else
+                    VStack(spacing: 8) {
+                        Button {
+                            beginEnroll()
+                        } label: {
+                            Text(enrollBusy ? "Requesting…" : "Authorize via Passkey Web UI")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(enrollBusy || relayAdminURL == nil)
+
+                        HStack(spacing: 8) {
+                            Button {
+                                store.connectRelay()
+                            } label: {
+                                Text("Reconnect")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(relayAdminURL == nil)
+
+                            if let url = relayAdminURL {
+                                Button {
+                                    openURL(url)
+                                } label: {
+                                    Text("Relay Admin UI")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                    #endif
 
                     if let ticket = store.pendingEnrollment {
                         Divider()
@@ -262,20 +378,25 @@ public struct SettingsWindowView: View {
                                 .fill(Color.primary.opacity(0.05))
                         )
 
-                    LabeledContent("GitHub Mirror") {
+                    adaptiveField("GitHub Mirror") {
                         TextField(
-                            "Optional URL prefix (e.g. https://gh-proxy.com)",
-                            text: $store.upgradeMirrorURL
+                            "",
+                            text: $store.upgradeMirrorURL,
+                            prompt: Text(verbatim: "Optional URL prefix (e.g. https://gh-proxy.com)")
                         )
                         .textFieldStyle(.roundedBorder)
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         .keyboardType(.URL)
+                        .textContentType(.URL)
                         #endif
                     }
+                    #if os(macOS)
                     .font(.caption)
+                    #endif
 
+                    #if os(macOS)
                     HStack(spacing: 10) {
                         if let url = relayAdminURL {
                             Button("Generate Install Script in Relay UI") {
@@ -286,12 +407,8 @@ public struct SettingsWindowView: View {
                         }
 
                         Button(copiedAddCommand ? "Copied!" : "Copy Upgrade Command") {
-                            #if canImport(AppKit)
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(upgradeRemoteCommand, forType: .string)
-                            #else
-                            UIPasteboard.general.string = upgradeRemoteCommand
-                            #endif
                             copiedAddCommand = true
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                                 copiedAddCommand = false
@@ -300,6 +417,31 @@ public struct SettingsWindowView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
+                    #else
+                    VStack(spacing: 8) {
+                        if let url = relayAdminURL {
+                            Button {
+                                openURL(url)
+                            } label: {
+                                Text("Generate Install Script in Relay UI")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+
+                        Button {
+                            UIPasteboard.general.string = upgradeRemoteCommand
+                            copiedAddCommand = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                copiedAddCommand = false
+                            }
+                        } label: {
+                            Text(copiedAddCommand ? "Copied!" : "Copy Upgrade Command")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    #endif
                 }
             }
 
@@ -361,6 +503,7 @@ public struct SettingsWindowView: View {
             settingsCard("Approved Fleet Nodes (\(ordered.count))") {
                 let outdated = store.outdatedOnlineHostNodes()
                 if let recVer = store.recommendedDaemonVersion {
+                    #if os(macOS)
                     HStack(spacing: 8) {
                         Text("Target daemon: v\(recVer)")
                             .font(.caption.monospaced())
@@ -380,6 +523,28 @@ public struct SettingsWindowView: View {
                             .controlSize(.small)
                         }
                     }
+                    #else
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Target daemon: v\(recVer)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                        if !outdated.isEmpty {
+                            HStack(spacing: 8) {
+                                Button("Upgrade Outdated (\(outdated.count))") {
+                                    Task { await store.upgradeAllOutdatedHosts(push: false) }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+
+                                Button("Push All (E2EE)") {
+                                    Task { await store.upgradeAllOutdatedHosts(push: true) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    #endif
                     if !ordered.isEmpty {
                         Divider()
                     }
@@ -397,7 +562,7 @@ public struct SettingsWindowView: View {
                             let outdatedNode = store.isNodeOutdated(node)
                             let statusNote = store.nodeUpgradeMessages[node.nodeId] ?? node.upgrade?.message
 
-                            HStack(spacing: 10) {
+                            let nodeInfo = HStack(spacing: 10) {
                                 Circle()
                                     .fill(node.online ? (node.connected ? Color.green : Color.yellow) : Color.gray)
                                     .frame(width: 8, height: 8)
@@ -405,6 +570,7 @@ public struct SettingsWindowView: View {
                                     HStack(spacing: 6) {
                                         Text(node.displayName)
                                             .font(.callout.weight(.medium))
+                                            .lineLimit(1)
                                         if let ver = node.version, !ver.isEmpty {
                                             let norm = FleetStore.normalizeVersion(ver)
                                             Text("v\(norm)")
@@ -435,7 +601,9 @@ public struct SettingsWindowView: View {
                                             .lineLimit(2)
                                     }
                                 }
-                                Spacer()
+                            }
+
+                            let nodeActions = HStack(spacing: 8) {
                                 if isRemoteHost && node.connected {
                                     if upgrading {
                                         HStack(spacing: 6) {
@@ -477,6 +645,21 @@ public struct SettingsWindowView: View {
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                             }
+
+                            #if os(macOS)
+                            HStack(spacing: 10) {
+                                nodeInfo
+                                Spacer()
+                                nodeActions
+                            }
+                            #else
+                            VStack(alignment: .leading, spacing: 8) {
+                                nodeInfo
+                                nodeActions
+                                    .padding(.leading, 18)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            #endif
                             if node.nodeId != ordered.last?.nodeId {
                                 Divider()
                             }
@@ -543,21 +726,39 @@ public struct SettingsWindowView: View {
                             Text("Custom Font Family…").tag("__custom__")
                         }
                         .labelsHidden()
+                        #if os(macOS)
                         .frame(width: 240)
+                        #else
+                        .multilineTextAlignment(.trailing)
+                        #endif
                     }
 
                     if useCustomFontField || !knownPrimary.contains(prefs.fontFamily) {
-                        LabeledContent("Custom Font Name") {
-                            HStack(spacing: 8) {
-                                TextField("e.g. Maple Mono NF, MesloLGS NF, Iosevka", text: Binding(
-                                    get: { prefs.fontFamily },
-                                    set: { prefs.fontFamily = $0 }
-                                ))
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 240)
-                                Image(systemName: primaryValid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                    .foregroundStyle(primaryValid ? .green : .orange)
-                                    .help(primaryValid ? "Font found in CoreText" : "Not found — falling back to \(resolvedPrimary)")
+                        adaptiveField("Custom Font Name") {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 8) {
+                                    TextField("e.g. Maple Mono NF, MesloLGS NF, Iosevka", text: Binding(
+                                        get: { prefs.fontFamily },
+                                        set: { prefs.fontFamily = $0 }
+                                    ))
+                                    .textFieldStyle(.roundedBorder)
+                                    .autocorrectionDisabled()
+                                    #if os(macOS)
+                                    .frame(width: 240)
+                                    #else
+                                    .textInputAutocapitalization(.never)
+                                    #endif
+                                    Image(systemName: primaryValid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                        .foregroundStyle(primaryValid ? .green : .orange)
+                                        .help(primaryValid ? "Font found in CoreText" : "Not found — falling back to \(resolvedPrimary)")
+                                }
+                                #if os(iOS)
+                                if !primaryValid {
+                                    Text("Not found — falling back to \(resolvedPrimary)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                }
+                                #endif
                             }
                         }
                     }
@@ -581,40 +782,60 @@ public struct SettingsWindowView: View {
                             Text("Custom CJK Font…").tag("__custom__")
                         }
                         .labelsHidden()
+                        #if os(macOS)
                         .frame(width: 240)
+                        #else
+                        .multilineTextAlignment(.trailing)
+                        #endif
                     }
 
                     if useCustomCJKField || !knownCJK.contains(prefs.cjkFontFamily) {
-                        LabeledContent("Custom CJK Name") {
-                            HStack(spacing: 8) {
-                                TextField("e.g. Sarasa Mono SC, LXGW WenKai Mono", text: Binding(
-                                    get: { prefs.cjkFontFamily },
-                                    set: { prefs.cjkFontFamily = $0 }
-                                ))
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 240)
-                                Image(systemName: cjkValid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                    .foregroundStyle(cjkValid ? .green : .orange)
-                                    .help(cjkValid ? "Font found in CoreText" : "Not found — falling back to \(resolvedCJK)")
+                        adaptiveField("Custom CJK Name") {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 8) {
+                                    TextField("e.g. Sarasa Mono SC, LXGW WenKai Mono", text: Binding(
+                                        get: { prefs.cjkFontFamily },
+                                        set: { prefs.cjkFontFamily = $0 }
+                                    ))
+                                    .textFieldStyle(.roundedBorder)
+                                    .autocorrectionDisabled()
+                                    #if os(macOS)
+                                    .frame(width: 240)
+                                    #else
+                                    .textInputAutocapitalization(.never)
+                                    #endif
+                                    Image(systemName: cjkValid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                        .foregroundStyle(cjkValid ? .green : .orange)
+                                        .help(cjkValid ? "Font found in CoreText" : "Not found — falling back to \(resolvedCJK)")
+                                }
+                                #if os(iOS)
+                                if !cjkValid {
+                                    Text("Not found — falling back to \(resolvedCJK)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                }
+                                #endif
                             }
                         }
                     }
 
                     // Live ASCII + CJK preview matching legacy NyaTerminal
-                    VStack(alignment: .leading, spacing: previewSize * 0.3) {
-                        Text("~/code ❯ git log --oneline  0O 1lI {}")
-                            .font(.custom(resolvedPrimary, fixedSize: previewSize))
-                        HStack(alignment: .firstTextBaseline, spacing: 0) {
-                            Text("❯ echo ")
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: previewSize * 0.3) {
+                            Text("~/code ❯ git log --oneline  0O 1lI {}")
                                 .font(.custom(resolvedPrimary, fixedSize: previewSize))
-                            Text("你好，世界。こんにちは")
-                                .font(.custom(resolvedCJK, fixedSize: previewSize))
+                            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                                Text("❯ echo ")
+                                    .font(.custom(resolvedPrimary, fixedSize: previewSize))
+                                Text("你好，世界。こんにちは")
+                                    .font(.custom(resolvedCJK, fixedSize: previewSize))
+                            }
                         }
+                        .lineLimit(1)
+                        .foregroundStyle(previewFg)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
                     }
-                    .lineLimit(1)
-                    .foregroundStyle(previewFg)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -625,6 +846,7 @@ public struct SettingsWindowView: View {
                             .strokeBorder(.separator.opacity(0.4), lineWidth: 0.5)
                     )
 
+                    #if os(macOS)
                     LabeledContent("Font Size") {
                         HStack(spacing: 10) {
                             Stepper(
@@ -646,11 +868,39 @@ public struct SettingsWindowView: View {
                             }
                         }
                     }
+                    #else
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            Text("Font Size")
+                            Spacer()
+                            Text("\(Int(prefs.fontSize.rounded())) pt")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                            Stepper(
+                                "",
+                                value: Binding(
+                                    get: { prefs.fontSize.rounded() },
+                                    set: { prefs.fontSize = $0.rounded() }
+                                ),
+                                in: AppPreferences.fontSizeRange,
+                                step: 1
+                            )
+                            .labelsHidden()
+                        }
+                        if prefs.fontSize != AppPreferences.defaultFontSize {
+                            Button("Reset Font Size") {
+                                prefs.resetFontSize()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    #endif
                 }
             }
 
             settingsCard("Input & Appearance") {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 14) {
                     LabeledContent("Option Key") {
                         Picker("", selection: Binding(
                             get: { prefs.optionKey },
@@ -661,13 +911,25 @@ public struct SettingsWindowView: View {
                             }
                         }
                         .labelsHidden()
+                        #if os(macOS)
                         .frame(width: 240)
+                        #else
+                        .multilineTextAlignment(.trailing)
+                        #endif
                     }
+
+                    #if os(iOS)
+                    Divider()
+                    #endif
 
                     Toggle("Copy Selection to Clipboard Automatically", isOn: Binding(
                         get: { prefs.copyOnSelect },
                         set: { prefs.copyOnSelect = $0 }
                     ))
+
+                    #if os(iOS)
+                    Divider()
+                    #endif
 
                     LabeledContent("OSC 52 Clipboard Read") {
                         Picker("", selection: Binding(
@@ -679,8 +941,16 @@ public struct SettingsWindowView: View {
                             }
                         }
                         .labelsHidden()
+                        #if os(macOS)
                         .frame(width: 240)
+                        #else
+                        .multilineTextAlignment(.trailing)
+                        #endif
                     }
+
+                    #if os(iOS)
+                    Divider()
+                    #endif
 
                     LabeledContent("OSC 52 Clipboard Write") {
                         Picker("", selection: Binding(
@@ -692,9 +962,18 @@ public struct SettingsWindowView: View {
                             }
                         }
                         .labelsHidden()
+                        #if os(macOS)
                         .frame(width: 240)
+                        #else
+                        .multilineTextAlignment(.trailing)
+                        #endif
                     }
 
+                    #if os(iOS)
+                    Divider()
+                    #endif
+
+                    #if os(macOS)
                     LabeledContent("Appearance") {
                         Picker("", selection: Binding(
                             get: { prefs.appearance },
@@ -708,6 +987,21 @@ public struct SettingsWindowView: View {
                         .labelsHidden()
                         .frame(width: 240)
                     }
+                    #else
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Appearance")
+                        Picker("", selection: Binding(
+                            get: { prefs.appearance },
+                            set: { prefs.appearance = $0 }
+                        )) {
+                            ForEach(AppearanceMode.allCases) { m in
+                                Text(m.title).tag(m)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    }
+                    #endif
                 }
             }
         }
@@ -718,7 +1012,7 @@ public struct SettingsWindowView: View {
     private var sidebarPane: some View {
         let prefs = store.preferences
         return settingsCard("Window List Display") {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 14) {
                 LabeledContent("Second-Line Detail") {
                     Picker("", selection: Binding(
                         get: { prefs.sidebarDetail },
@@ -729,8 +1023,16 @@ public struct SettingsWindowView: View {
                         }
                     }
                     .labelsHidden()
+                    #if os(macOS)
                     .frame(width: 220)
+                    #else
+                    .multilineTextAlignment(.trailing)
+                    #endif
                 }
+
+                #if os(iOS)
+                Divider()
+                #endif
 
                 Toggle("Show Hidden Files in Files Panel", isOn: Binding(
                     get: { prefs.showHiddenFiles },
@@ -778,19 +1080,25 @@ public struct SettingsWindowView: View {
 
                 HStack {
                     Button("Send Test Notification") {
-                        let content = UNMutableNotificationContent()
-                        content.title = "NyaTerminal Next"
-                        content.body = "Agent notifications are configured and working."
-                        if prefs.notificationSound {
-                            content.sound = .default
+                        let center = UNUserNotificationCenter.current()
+                        let soundEnabled = prefs.notificationSound
+                        center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in
+                            let content = UNMutableNotificationContent()
+                            content.title = "NyaTerminal Next"
+                            content.body = "Agent notifications are configured and working."
+                            if soundEnabled {
+                                content.sound = .default
+                            }
+                            let req = UNNotificationRequest(
+                                identifier: "nyaterminal.test.\(UUID().uuidString)",
+                                content: content,
+                                trigger: nil
+                            )
+                            center.add(req)
+                            DispatchQueue.main.async {
+                                testNotificationSent = true
+                            }
                         }
-                        let req = UNNotificationRequest(
-                            identifier: "nyaterminal.test.\(UUID().uuidString)",
-                            content: content,
-                            trigger: nil
-                        )
-                        UNUserNotificationCenter.current().add(req)
-                        testNotificationSent = true
                     }
                     .buttonStyle(.bordered)
 
@@ -829,22 +1137,26 @@ public struct SettingsWindowView: View {
 
                 Divider()
 
-                LabeledContent(
-                    "Version",
-                    value: (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.4"
-                )
-                LabeledContent("Bundle Identifier", value: Bundle.main.bundleIdentifier ?? "moe.lyn.nyaterminal.v2")
-                LabeledContent("Local Node ID") {
+                let shortVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.4"
+                let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String
+                let versionDisplay = buildNumber.map { "\(shortVersion) (\($0))" } ?? shortVersion
+                LabeledContent("Version", value: versionDisplay)
+                adaptiveDetailRow("Bundle Identifier") {
+                    Text(Bundle.main.bundleIdentifier ?? "moe.lyn.nyaterminal.v2")
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                }
+                adaptiveDetailRow("Local Node ID") {
                     Text(store.localNodeId)
                         .font(.caption.monospaced())
                         .textSelection(.enabled)
                 }
-                LabeledContent("Key Fingerprint") {
+                adaptiveDetailRow("Key Fingerprint") {
                     Text(store.fingerprint)
                         .font(.caption.monospaced())
                         .textSelection(.enabled)
                 }
-                LabeledContent("Data Folder") {
+                adaptiveDetailRow("Data Folder") {
                     Text(store.dataDirectory.path)
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
@@ -863,6 +1175,39 @@ public struct SettingsWindowView: View {
 
     // MARK: - Card Helper & Actions
 
+    @ViewBuilder
+    private func adaptiveField<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        #if os(macOS)
+        LabeledContent(title) {
+            content()
+        }
+        #else
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            content()
+        }
+        #endif
+    }
+
+    @ViewBuilder
+    private func adaptiveDetailRow<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        #if os(macOS)
+        LabeledContent(title) {
+            content()
+        }
+        #else
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            content()
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        #endif
+    }
+
     private func settingsCard<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(title)
@@ -874,7 +1219,11 @@ public struct SettingsWindowView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    #if os(macOS)
                     .fill(.quaternary.opacity(0.45))
+                    #else
+                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
+                    #endif
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
