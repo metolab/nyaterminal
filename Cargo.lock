@@ -1835,7 +1835,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterminal-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -1857,7 +1857,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterminal-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1873,12 +1873,13 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "ulid",
  "uniffi",
 ]
 
 [[package]]
 name = "nyaterminal-crypto"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -1895,7 +1896,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterminal-e2e"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1919,7 +1920,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterminal-proto"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bytes",
  "hex",
@@ -1932,7 +1933,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterminal-relay"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -1970,7 +1971,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterminal-transport"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bytes",
  "chrono",
@@ -1992,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterminald"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3512,7 +3513,7 @@ dependencies = [
 
 [[package]]
 name = "uniffi-bindgen"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "uniffi",
 ]

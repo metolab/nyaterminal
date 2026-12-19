@@ -6,8 +6,8 @@ use nyaterminal_core::{
 };
 use nyaterminal_crypto::{generate_release_keypair, sign_release_manifest};
 use nyaterminal_proto::{
-    AgentStatus, ConflictPolicy, EnrollStatusKind, LabelPatch, NodeId, StartUpgradeRequest,
-    UpgradeArchiveFormat, UpgradeSource, UpgradeStage, WindowId, LABEL_GROUP,
+    AgentStatus, ConflictPolicy, EnrollStatusKind, LabelPatch, NodeId, UpgradeArchiveFormat,
+    UpgradeStage, WindowId, LABEL_GROUP,
 };
 use qrcode::render::unicode;
 use qrcode::QrCode;
@@ -285,7 +285,9 @@ async fn main() -> Result<()> {
         }
         Command::HostInfo { node_id } => {
             let engine = setup_engine(&cli, &data_dir).await?;
-            let info = engine.get_host_info(&NodeId(node_id.clone())).await?;
+            let info = engine
+                .get_host_info_compat(&NodeId(node_id.clone()))
+                .await?;
             println!("Node ID:              {node_id}");
             println!("Version:              v{} (proto v{})", info.version, info.protocol_version);
             println!("Platform:             {}/{}", info.os, info.arch);
@@ -381,7 +383,7 @@ async fn main() -> Result<()> {
             let mut failures = Vec::new();
 
             for target_id in &targets {
-                let before = match engine.get_host_info(target_id).await {
+                let before = match engine.get_host_info_compat(target_id).await {
                     Ok(i) => i,
                     Err(e) => {
                         eprintln!("[{target_id}] failed to query host info: {e}");
@@ -390,8 +392,13 @@ async fn main() -> Result<()> {
                     }
                 };
                 println!(
-                    "[{target_id}] current: v{} (gen {}, {}/{}, writable={})",
-                    before.version, before.generation, before.os, before.arch, before.can_replace_exe
+                    "[{target_id}] current: v{} (gen {}, {}/{}, writable={}, native_rpc={})",
+                    before.version,
+                    before.generation,
+                    before.os,
+                    before.arch,
+                    before.can_replace_exe,
+                    engine.supports_native_upgrade(target_id).await
                 );
 
                 let mut updates_rx = engine.subscribe_updates();
@@ -402,7 +409,7 @@ async fn main() -> Result<()> {
                         bin_path.display()
                     );
                     engine
-                        .push_file_and_upgrade_node(
+                        .upgrade_host_push_file_compat(
                             target_id,
                             bin_path,
                             UpgradeArchiveFormat::RawBinary,
@@ -426,7 +433,7 @@ async fn main() -> Result<()> {
                         arch_path.display()
                     );
                     engine
-                        .push_file_and_upgrade_node(
+                        .upgrade_host_push_file_compat(
                             target_id,
                             arch_path,
                             UpgradeArchiveFormat::TarGz,
@@ -472,22 +479,20 @@ async fn main() -> Result<()> {
                         bundle.archive_bytes.len()
                     );
                     engine
-                        .push_release_bundle_and_upgrade_node(target_id, bundle, *force)
+                        .push_release_bundle_and_upgrade_compat(target_id, bundle, *force)
                         .await
                 } else {
                     println!("[{target_id}] starting remote pull upgrade (GitHub Releases / mirror)...");
                     engine
-                        .start_node_upgrade(
+                        .upgrade_host_pull_compat(
                             target_id,
-                            StartUpgradeRequest {
-                                target_version: version.clone(),
-                                source: UpgradeSource::GitHubReleases {
-                                    github_repo: github_repo.clone(),
-                                    download_base_url: download_base_url.clone(),
-                                    mirror: mirror.clone(),
-                                },
-                                force: *force,
-                            },
+                            version.clone(),
+                            relay_url.clone(),
+                            github_repo.clone(),
+                            download_base_url.clone(),
+                            mirror.clone(),
+                            insecure,
+                            *force,
                         )
                         .await
                 };
@@ -563,8 +568,10 @@ async fn main() -> Result<()> {
                         Ok(Ok(FleetUpdate::NodeReconnected(ev_nid)))
                             if &ev_nid == target_id =>
                         {
-                            if let Ok(after) = engine.get_host_info(target_id).await {
-                                if after.generation > before.generation {
+                            if let Ok(after) = engine.get_host_info_compat(target_id).await {
+                                if after.generation > before.generation
+                                    || after.version != before.version
+                                {
                                     saw_handoff = true;
                                     break;
                                 }
@@ -572,22 +579,19 @@ async fn main() -> Result<()> {
                         }
                         Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
                         _ => {
-                            // Also poll host_info in case the Handoff event raced the execve disconnect.
-                            if let Ok(after) = engine.get_host_info(target_id).await {
-                                if after.generation > before.generation {
-                                    saw_handoff = true;
-                                    break;
-                                }
-                                if let Some(active) = after.active_upgrade {
-                                    if active.job_id == started.job_id {
-                                        if active.stage == UpgradeStage::Failed {
-                                            failed_reason = active.error;
-                                            break;
-                                        }
-                                        if active.stage == UpgradeStage::Cancelled {
-                                            failed_reason = Some("upgrade cancelled".into());
-                                            break;
-                                        }
+                            if let Some(active) = engine.upgrade_state(target_id).await {
+                                if active.job_id == started.job_id {
+                                    if active.stage == UpgradeStage::Failed {
+                                        failed_reason = active.error;
+                                        break;
+                                    }
+                                    if active.stage == UpgradeStage::Cancelled {
+                                        failed_reason = Some("upgrade cancelled".into());
+                                        break;
+                                    }
+                                    if active.stage == UpgradeStage::Handoff {
+                                        saw_handoff = true;
+                                        break;
                                     }
                                 }
                             }
@@ -607,12 +611,13 @@ async fn main() -> Result<()> {
                 }
 
                 // Wait for the upgraded daemon to reconnect and report incremented generation.
+                tokio::time::sleep(Duration::from_millis(600)).await;
                 let mut verified = None;
-                let reconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+                let reconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
                 while tokio::time::Instant::now() < reconnect_deadline {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    if let Ok(after) = engine.get_host_info(target_id).await {
-                        if after.generation > before.generation {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    if let Ok(after) = engine.get_host_info_compat(target_id).await {
+                        if after.generation > before.generation || after.version != before.version {
                             verified = Some(after);
                             break;
                         }

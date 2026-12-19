@@ -3486,3 +3486,348 @@ exec \"{bin}\" \"$@\" --socket /dev/null/impossible-rollback-test.sock\n",
     );
     drop(rx2);
 }
+
+/// 16. Legacy `< 0.2.3` E2EE Bootstrap Upgrade fallback (zero manual SSH, zero wedged control lane):
+///     - Exercises `probe_legacy_host_info`, `upgrade_host_pull_legacy` (Mode 3), and
+///       `upgrade_host_push_file_legacy` (Mode 2 with paced E2EE upload over RelayWss)
+///     - Verifies live PTY & shell PID survive BOTH upgrades (`gen 1 -> 2 -> 3`, exact daemon PID)
+///     - Verifies ZERO leftover ephemeral `__upgrade__` windows remain after handoff!
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_16_legacy_v022_bootstrap_upgrade_pull_and_e2ee_push() {
+    use nyaterminal_proto::{current_arch, current_os_name, UpgradeArchiveFormat, UpgradeStage};
+    use nyaterminald::DaemonStoredConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = TempDirGuard::new("leg-upg");
+    let built_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("target/debug/nyaterminald");
+    assert!(
+        built_bin.exists(),
+        "build nyaterminald binary first (`cargo build -p nyaterminald`)"
+    );
+
+    let os = current_os_name();
+    let arch = current_arch();
+    let tag = format!("v{APP_VERSION}");
+    let archive_name = format!("nyaterminald-{tag}-{os}-{arch}.tar.gz");
+    let pkg_dir = tmp.path().join("pkg");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    let archive_path = pkg_dir.join(&archive_name);
+
+    let tar_status = Command::new("tar")
+        .args([
+            "-C",
+            built_bin.parent().unwrap().to_str().unwrap(),
+            "-czf",
+            archive_path.to_str().unwrap(),
+            "nyaterminald",
+        ])
+        .status()
+        .unwrap();
+    assert!(tar_status.success(), "tar packaging failed");
+
+    let archive_bytes = std::fs::read(&archive_path).unwrap();
+    let archive_sha = hex::encode(Sha256::digest(&archive_bytes));
+    let checksums_bytes = format!("{archive_sha}  {archive_name}\n").into_bytes();
+
+    let mut routes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    routes.insert(format!("/{tag}/{archive_name}"), archive_bytes.clone());
+    routes.insert(format!("/{tag}/SHA256SUMS.txt"), checksums_bytes);
+    let routes = std::sync::Arc::new(routes);
+
+    let gh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gh_addr = gh_listener.local_addr().unwrap();
+    let gh_base = format!("http://{gh_addr}");
+    let gh_routes = routes.clone();
+    let gh_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = gh_listener.accept().await else {
+                break;
+            };
+            let routes = gh_routes.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let req_path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if let Some(body) = routes.get(req_path) {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                } else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let db = RelayDb::open(&tmp.path().join("relay.sqlite")).unwrap();
+    let relay = start_relay_server(
+        db.clone(),
+        RelayConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            public_url: None,
+            rp_id: Some("127.0.0.1".into()),
+            enable_tls: false,
+            tls_cert_pem: None,
+            tls_key_pem: None,
+            github_repo: Some("metolab/nyaterminal".into()),
+            daemon_version: Some(tag.clone()),
+            download_base_url: Some(gh_base.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    let relay_url = format!("http://{}", relay.local_addr);
+
+    let install_dir = tmp.path().join("bin");
+    let cfg_dir = tmp.path().join("host-cfg");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let installed_bin = install_dir.join("nyaterminald");
+    std::fs::copy(&built_bin, &installed_bin).unwrap();
+
+    let host_id = NodeIdentity::load_or_create(&cfg_dir.join("identity.json")).unwrap();
+    let client_id = NodeIdentity::generate();
+    approve(&db, &host_id, "legacy-host", true, false);
+    approve(&db, &client_id, "legacy-cli", false, true);
+
+    let stored_cfg = DaemonStoredConfig {
+        relay_url: Some(relay_url.clone()),
+        insecure_skip_tls_verify: true,
+        display_name: Some("legacy-host".into()),
+        listen_port: Some(0),
+        ..DaemonStoredConfig::default()
+    };
+    stored_cfg.save(&cfg_dir.join("nyaterminald.json")).unwrap();
+
+    let sock = cfg_dir.join("nyaterminald.sock");
+    let daemon_child = Command::new(&installed_bin)
+        .args([
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .spawn()
+        .unwrap();
+    let daemon_pid = daemon_child.id();
+
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _daemon_guard = KillOnDrop(daemon_child);
+
+    for _ in 0..60 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(sock.exists());
+
+    let fleet = FleetEngine::new(client_id);
+    fleet.connect_relay_loop(relay_url.clone(), true).await;
+    let peer = wait_peer_connected(&fleet, host_id.node_id()).await;
+
+    // Open a real user PTY window and record its shell PID & secret
+    let win = fleet
+        .create_window(
+            host_id.node_id(),
+            90,
+            24,
+            None,
+            Some(vec!["/bin/sh".into()]),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    let mut rx = peer
+        .attach_terminal(win.window_id.clone(), 90, 24, None, None, true)
+        .await
+        .unwrap();
+    let mut vt = vt100::Parser::new(NonZeroU16::new(24).unwrap(), NonZeroU16::new(90).unwrap(), 2000);
+    peer.send_input(
+        win.window_id.clone(),
+        b"export LEGACY_BOOT_SECRET=bootstrapped_zero_ssh\nprintf 'L%s=%s %s%s\\n' PID \"$$\" OK _B\n"
+            .to_vec(),
+    )
+    .await
+    .unwrap();
+    assert!(wait_for_text(&mut rx, &mut vt, " OK_B", Duration::from_secs(4)).await);
+    let shell_pid = vt
+        .screen()
+        .contents()
+        .lines()
+        .find_map(|l| l.split("LPID=").nth(1))
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap()
+        .to_string();
+    drop(rx);
+
+    // 16a. Probe via legacy v0.2.2-compatible ephemeral PTY (never sends RpcOp::GetHostInfo!)
+    let probed = fleet.probe_legacy_host_info(host_id.node_id()).await.unwrap();
+    assert_eq!(probed.os, os);
+    assert_eq!(probed.arch, arch);
+    assert_eq!(probed.generation, 1);
+    assert!(probed.can_replace_exe);
+
+    // 16b. Legacy Mode 3 Pull -> gen 1 -> 2
+    let mut updates = fleet.subscribe_updates();
+    let pull_started = fleet
+        .upgrade_host_pull_legacy(
+            host_id.node_id(),
+            Some(tag.clone()),
+            Some(relay_url.clone()),
+            Some("metolab/nyaterminal".into()),
+            Some(gh_base.clone()),
+            None,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let mut saw_pull_handoff = false;
+    let d = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < d {
+        if let Ok(Ok(FleetUpdate::UpgradeProgress { node_id, progress })) =
+            tokio::time::timeout(Duration::from_millis(200), updates.recv()).await
+        {
+            if &node_id == host_id.node_id() && progress.job_id == pull_started.job_id {
+                assert_ne!(
+                    progress.stage,
+                    UpgradeStage::Failed,
+                    "legacy pull failed: {:?}",
+                    progress.error
+                );
+                if progress.stage == UpgradeStage::Handoff {
+                    saw_pull_handoff = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_pull_handoff, "did not observe legacy pull Handoff");
+
+    let mut info2 = None;
+    let d = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < d {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Ok(i) = fleet.get_host_info(host_id.node_id()).await {
+            if i.generation == 2 {
+                info2 = Some(i);
+                break;
+            }
+        }
+    }
+    let info2 = info2.expect("host did not reach gen 2 after legacy bootstrap pull");
+    assert_eq!(info2.pid, daemon_pid);
+
+    // 16c. Legacy Mode 2 E2EE Push (paced upload of raw binary) -> gen 2 -> 3
+    let push_started = fleet
+        .upgrade_host_push_file_legacy(
+            host_id.node_id(),
+            &built_bin,
+            UpgradeArchiveFormat::RawBinary,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut saw_push_handoff = false;
+    let d = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < d {
+        if let Ok(Ok(FleetUpdate::UpgradeProgress { node_id, progress })) =
+            tokio::time::timeout(Duration::from_millis(200), updates.recv()).await
+        {
+            if &node_id == host_id.node_id() && progress.job_id == push_started.job_id {
+                assert_ne!(
+                    progress.stage,
+                    UpgradeStage::Failed,
+                    "legacy E2EE push failed: {:?}",
+                    progress.error
+                );
+                if progress.stage == UpgradeStage::Handoff {
+                    saw_push_handoff = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_push_handoff, "did not observe legacy push Handoff");
+
+    let mut info3 = None;
+    let d = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < d {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Ok(i) = fleet.get_host_info(host_id.node_id()).await {
+            if i.generation == 3 {
+                info3 = Some(i);
+                break;
+            }
+        }
+    }
+    let info3 = info3.expect("host did not reach gen 3 after legacy bootstrap push");
+    assert_eq!(info3.pid, daemon_pid);
+
+    // Confirm ZERO leftover ephemeral upgrade windows AND live user PTY survived!
+    let peer_after = wait_peer_connected(&fleet, host_id.node_id()).await;
+    let wins_after = peer_after.list_windows().await.unwrap();
+    assert_eq!(
+        wins_after.len(),
+        1,
+        "expected only the 1 original user window (no leftover upgrade windows), got: {wins_after:?}"
+    );
+    assert_eq!(wins_after[0].window_id, win.window_id);
+
+    let mut rx_after = peer_after
+        .attach_terminal(win.window_id.clone(), 90, 24, None, None, true)
+        .await
+        .unwrap();
+    let mut vt_after =
+        vt100::Parser::new(NonZeroU16::new(24).unwrap(), NonZeroU16::new(90).unwrap(), 2000);
+    peer_after
+        .send_input(
+            win.window_id.clone(),
+            b"printf 'LEG_AFTER=%s PID=%s\\n' \"$LEGACY_BOOT_SECRET\" \"$$\"\n".to_vec(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        wait_for_text(
+            &mut rx_after,
+            &mut vt_after,
+            &format!("LEG_AFTER=bootstrapped_zero_ssh PID={shell_pid}"),
+            Duration::from_secs(5),
+        )
+        .await,
+        "PTY shell did not survive legacy bootstrap pull + push:\n{}",
+        vt_after.screen().contents()
+    );
+
+    drop(rx_after);
+    gh_task.abort();
+    relay.shutdown();
+}

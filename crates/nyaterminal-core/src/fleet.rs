@@ -1251,6 +1251,34 @@ impl FleetEngine {
         self.upgrade_states.read().await.get(node_id).cloned()
     }
 
+    pub(crate) async fn node_info_cached(&self, node_id: &NodeId) -> Option<NodeInfo> {
+        self.nodes.read().await.get(node_id).cloned()
+    }
+
+    pub(crate) async fn emit_upgrade_progress(
+        &self,
+        node_id: &NodeId,
+        progress: DaemonUpgradeProgress,
+    ) {
+        self.upgrade_states
+            .write()
+            .await
+            .insert(node_id.clone(), progress.clone());
+        let _ = self.update_tx.send(FleetUpdate::UpgradeProgress {
+            node_id: node_id.clone(),
+            progress,
+        });
+        let _ = self.update_tx.send(FleetUpdate::SnapshotChanged);
+    }
+
+    pub(crate) async fn evict_peer_if_stale(&self, node_id: &NodeId) {
+        if let Some(p) = self.peers.write().await.remove(node_id) {
+            p.close();
+        }
+        self.relay_envelopes.write().await.remove(node_id);
+        let _ = self.update_tx.send(FleetUpdate::SnapshotChanged);
+    }
+
     pub async fn get_host_info(&self, node_id: &NodeId) -> Result<HostRuntimeInfo> {
         let peer = self.peer_for(node_id).await?;
         peer.get_host_info().await

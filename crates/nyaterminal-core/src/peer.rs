@@ -1006,6 +1006,7 @@ impl PeerClient {
         let mut file = tokio::fs::File::open(local_path).await?;
         let mut buf = vec![0u8; FILE_CHUNK_SIZE];
         let mut offset = 0u64;
+        let mut chunks_since_fence = 0u32;
         let mut hasher = Sha256::new();
         let lane = LaneId::for_transfer(transfer_id);
 
@@ -1032,6 +1033,12 @@ impl PeerClient {
                 .await
                 .map_err(|_| anyhow!("connection closed during upgrade push"))?;
             offset += n as u64;
+            chunks_since_fence += 1;
+            if self.carrier == CarrierKind::RelayWss && !eof && chunks_since_fence >= 64 {
+                self.rpc_on_lane_with_timeout(lane, RpcOp::Ping, FINISH_UPLOAD_TIMEOUT)
+                    .await?;
+                chunks_since_fence = 0;
+            }
         }
 
         let sha_hex = hex::encode(hasher.finalize());
@@ -1070,6 +1077,7 @@ impl PeerClient {
 
         let lane = LaneId::for_transfer(transfer_id);
         let mut offset = 0u64;
+        let mut chunks_since_fence = 0u32;
         let mut hasher = Sha256::new();
         for chunk in data.chunks(FILE_CHUNK_SIZE) {
             if self.is_closed() {
@@ -1090,6 +1098,12 @@ impl PeerClient {
                 .await
                 .map_err(|_| anyhow!("connection closed during upgrade push"))?;
             offset += chunk.len() as u64;
+            chunks_since_fence += 1;
+            if self.carrier == CarrierKind::RelayWss && !eof && chunks_since_fence >= 64 {
+                self.rpc_on_lane_with_timeout(lane, RpcOp::Ping, FINISH_UPLOAD_TIMEOUT)
+                    .await?;
+                chunks_since_fence = 0;
+            }
         }
 
         let sha_hex = hex::encode(hasher.finalize());
@@ -1153,6 +1167,7 @@ impl PeerClient {
         let mut file = tokio::fs::File::open(local_path).await?;
         let mut buf = vec![0u8; FILE_CHUNK_SIZE];
         let mut offset = 0u64;
+        let mut chunks_since_fence = 0u32;
         let lane = LaneId::for_transfer(transfer_id);
         loop {
             if self.is_closed() {
@@ -1176,6 +1191,12 @@ impl PeerClient {
                 .await
                 .map_err(|_| anyhow!("connection closed during upload"))?;
             offset += n as u64;
+            chunks_since_fence += 1;
+            if self.carrier == CarrierKind::RelayWss && !eof && chunks_since_fence >= 64 {
+                self.rpc_on_lane_with_timeout(lane, RpcOp::Ping, FINISH_UPLOAD_TIMEOUT)
+                    .await?;
+                chunks_since_fence = 0;
+            }
         }
 
         // Send FinishUpload on the exact same P3 transfer lane so it strictly follows all FileChunks
@@ -1208,6 +1229,7 @@ impl PeerClient {
 
         let lane = LaneId::for_transfer(transfer_id);
         let mut offset = 0u64;
+        let mut chunks_since_fence = 0u32;
         for chunk in data.chunks(FILE_CHUNK_SIZE) {
             if self.is_closed() {
                 return Err(anyhow!("connection closed during upload"));
@@ -1226,6 +1248,12 @@ impl PeerClient {
                 .await
                 .map_err(|_| anyhow!("connection closed during upload"))?;
             offset += chunk.len() as u64;
+            chunks_since_fence += 1;
+            if self.carrier == CarrierKind::RelayWss && !eof && chunks_since_fence >= 64 {
+                self.rpc_on_lane_with_timeout(lane, RpcOp::Ping, FINISH_UPLOAD_TIMEOUT)
+                    .await?;
+                chunks_since_fence = 0;
+            }
         }
 
         match self

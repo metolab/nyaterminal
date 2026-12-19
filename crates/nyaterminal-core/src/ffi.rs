@@ -2,8 +2,7 @@ use crate::fleet::{load_or_create_client_identity, FleetEngine, FleetUpdate};
 use nyaterminal_proto::{
     decode_wire, encode_wire, AgentStatus, BlockedKind, ConflictPolicy, DaemonUpgradeProgress,
     EnrollStatusKind, FileKind, LabelPatch, LocalIpcRequest, LocalIpcResponse, NodeId,
-    ProgressState, StartUpgradeRequest, UpgradeArchiveFormat, UpgradeSource, UpgradeStage,
-    WindowId, APP_VERSION,
+    ProgressState, UpgradeArchiveFormat, UpgradeStage, WindowId, APP_VERSION,
 };
 use nyaterminal_transport::{read_length_prefixed, write_length_prefixed};
 use std::collections::{BTreeMap, HashMap};
@@ -688,7 +687,7 @@ impl NyaTerminalClient {
     pub fn get_host_info(&self, node_id: String) -> Result<CoreHostRuntimeInfo, CoreError> {
         let info = self
             .rt
-            .block_on(self.engine.get_host_info(&NodeId(node_id)))?;
+            .block_on(self.engine.get_host_info_compat(&NodeId(node_id)))?;
         Ok(CoreHostRuntimeInfo {
             version: info.version,
             protocol_version: info.protocol_version,
@@ -705,32 +704,35 @@ impl NyaTerminalClient {
     }
 
     /// Mode 3: Triggers remote daemon direct pull upgrade from GitHub Releases / mirror.
+    /// Automatically uses native RPC on `>= 0.2.3` hosts and E2EE bootstrap on `< 0.2.3` hosts.
+    #[allow(clippy::too_many_arguments)]
     pub fn upgrade_remote_daemon_pull(
         &self,
         node_id: String,
         target_version: Option<String>,
+        relay_url: Option<String>,
         github_repo: Option<String>,
         download_base_url: Option<String>,
         mirror: Option<String>,
+        insecure: bool,
         force: bool,
     ) -> Result<String, CoreError> {
-        let resp = self.rt.block_on(self.engine.start_node_upgrade(
+        let resp = self.rt.block_on(self.engine.upgrade_host_pull_compat(
             &NodeId(node_id),
-            StartUpgradeRequest {
-                target_version,
-                source: UpgradeSource::GitHubReleases {
-                    github_repo,
-                    download_base_url,
-                    mirror,
-                },
-                force,
-            },
+            target_version,
+            relay_url,
+            github_repo,
+            download_base_url,
+            mirror,
+            insecure,
+            force,
         ))?;
         Ok(resp.job_id)
     }
 
     /// Mode 2: Downloads matching release archive + checksums/sig on this Client and pushes over
     /// E2EE to the remote daemon, then triggers zero-downtime hot upgrade.
+    /// Automatically uses native RPC on `>= 0.2.3` hosts and E2EE bootstrap on `< 0.2.3` hosts.
     #[allow(clippy::too_many_arguments)]
     pub fn upgrade_remote_daemon_push_release(
         &self,
@@ -743,58 +745,21 @@ impl NyaTerminalClient {
         insecure: bool,
         force: bool,
     ) -> Result<String, CoreError> {
-        let nid = NodeId(node_id);
-        let resp = self.rt.block_on(async {
-            let host = self.engine.get_host_info(&nid).await?;
-            let relay_info = match relay_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(url) => self.engine.fetch_relay_version(url, insecure).await.ok(),
-                None => None,
-            };
-            let repo = github_repo
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| relay_info.as_ref().map(|r| r.github_repo.clone()))
-                .unwrap_or_else(|| "metolab/nyaterminal".into());
-            let base = download_base_url
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| relay_info.as_ref().map(|r| r.download_base_url.clone()));
-            let raw_tag = target_version
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    relay_info
-                        .as_ref()
-                        .map(|r| r.recommended_daemon_version.clone())
-                })
-                .unwrap_or_else(|| "latest".into());
-            let tag = if raw_tag.eq_ignore_ascii_case("latest") {
-                self.engine
-                    .resolve_latest_release_tag(&repo, mirror.as_deref(), insecure)
-                    .await?
-            } else if raw_tag.starts_with('v') {
-                raw_tag
-            } else {
-                format!("v{raw_tag}")
-            };
-
-            let bundle = self
-                .engine
-                .fetch_release_bundle_for_push(
-                    &tag,
-                    &host.os,
-                    &host.arch,
-                    &repo,
-                    base.as_deref(),
-                    mirror.as_deref(),
-                    insecure,
-                )
-                .await?;
-            self.engine
-                .push_release_bundle_and_upgrade_node(&nid, &bundle, force)
-                .await
-        })?;
+        let resp = self.rt.block_on(self.engine.upgrade_host_push_release_compat(
+            &NodeId(node_id),
+            target_version,
+            relay_url,
+            github_repo,
+            download_base_url,
+            mirror,
+            insecure,
+            force,
+        ))?;
         Ok(resp.job_id)
     }
 
     /// Mode 2: Pushes a local binary or `.tar.gz` archive from disk over E2EE to the remote daemon.
+    /// Automatically uses native RPC on `>= 0.2.3` hosts and E2EE bootstrap on `< 0.2.3` hosts.
     pub fn upgrade_remote_daemon_push_file(
         &self,
         node_id: String,
@@ -808,7 +773,7 @@ impl NyaTerminalClient {
         } else {
             UpgradeArchiveFormat::RawBinary
         };
-        let resp = self.rt.block_on(self.engine.push_file_and_upgrade_node(
+        let resp = self.rt.block_on(self.engine.upgrade_host_push_file_compat(
             &NodeId(node_id),
             &PathBuf::from(local_path),
             format,
@@ -821,8 +786,14 @@ impl NyaTerminalClient {
     }
 
     pub fn cancel_remote_upgrade(&self, node_id: String) -> Result<(), CoreError> {
-        self.rt
-            .block_on(self.engine.cancel_node_upgrade(&NodeId(node_id)))?;
+        let nid = NodeId(node_id);
+        self.rt.block_on(async {
+            if self.engine.supports_native_upgrade(&nid).await {
+                self.engine.cancel_node_upgrade(&nid).await
+            } else {
+                Ok(())
+            }
+        })?;
         Ok(())
     }
 }

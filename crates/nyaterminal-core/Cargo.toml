@@ -20,5 +20,6 @@ thiserror.workspace = true
 chrono.workspace = true
 hex.workspace = true
 sha2.workspace = true
+ulid.workspace = true
 dirs.workspace = true
 uniffi.workspace = true

@@ -1079,18 +1079,22 @@ public final class FleetStore {
     }
 
     public var recommendedDaemonVersion: String? {
-        if let rec = relayVersionInfo?.recommendedDaemonVersion {
-            let norm = Self.normalizeVersion(rec)
-            if !norm.isEmpty && norm.lowercased() != "latest" {
-                return norm
+        var best: String?
+        func consider(_ raw: String?) {
+            let norm = Self.normalizeVersion(raw)
+            guard !norm.isEmpty, norm.lowercased() != "latest" else { return }
+            if let cur = best {
+                if Self.compareSemVer(norm, cur) == .orderedDescending {
+                    best = norm
+                }
+            } else {
+                best = norm
             }
         }
-        if let latest = latestReleaseTag {
-            let norm = Self.normalizeVersion(latest)
-            if !norm.isEmpty { return norm }
-        }
-        let normApp = Self.normalizeVersion(appVersion)
-        return normApp.isEmpty ? nil : normApp
+        consider(relayVersionInfo?.recommendedDaemonVersion)
+        consider(latestReleaseTag)
+        consider(appVersion)
+        return best
     }
 
     public func isNodeOutdated(_ node: CoreNodeInfo) -> Bool {
@@ -1125,18 +1129,16 @@ public final class FleetStore {
             }
             if let info = infoBox.value {
                 self.relayVersionInfo = info
-                if info.recommendedDaemonVersion.lowercased() == "latest" {
-                    let mirror = self.upgradeMirrorURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let tagBox: UncheckedSendableBox<String?> = await self.runFFI {
-                        UncheckedSendableBox(value: try? box.value.resolveLatestReleaseTag(
-                            githubRepo: info.githubRepo,
-                            mirror: mirror.isEmpty ? nil : mirror,
-                            insecure: insecure
-                        ))
-                    }
-                    if let tag = tagBox.value {
-                        self.latestReleaseTag = tag
-                    }
+                let mirror = self.upgradeMirrorURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                let tagBox: UncheckedSendableBox<String?> = await self.runFFI {
+                    UncheckedSendableBox(value: try? box.value.resolveLatestReleaseTag(
+                        githubRepo: info.githubRepo,
+                        mirror: mirror.isEmpty ? nil : mirror,
+                        insecure: insecure
+                    ))
+                }
+                if let tag = tagBox.value {
+                    self.latestReleaseTag = tag
                 }
             }
         }
@@ -1229,9 +1231,11 @@ public final class FleetStore {
                     try box.value.upgradeRemoteDaemonPull(
                         nodeId: nodeId,
                         targetVersion: targetVersion,
+                        relayUrl: relayOpt,
                         githubRepo: repoOpt,
                         downloadBaseUrl: baseOpt,
                         mirror: mirror,
+                        insecure: insecure,
                         force: force
                     )
                 }
@@ -1268,44 +1272,63 @@ public final class FleetStore {
             return
         }
 
-        // Monitor upgrade progress & reconnect until new generation is confirmed or failure occurs.
+        // Monitor upgrade progress until Handoff/Failed/Cancelled, then confirm reconnected daemon.
         let deadline = Date().addingTimeInterval(180)
         var sawHandoff = false
+        var handoffAt: Date?
+        var lastPostHandoffProbe: Date = .distantPast
         while Date() < deadline {
             try? await Task.sleep(nanoseconds: 350_000_000)
             await refreshSnapshotNow()
-            if let curNode = nodes.first(where: { $0.nodeId == nodeId }),
-               let upg = curNode.upgrade,
-               upg.jobId == jobId {
-                switch upg.stage {
-                case "failed":
-                    nodeUpgradeMessages[nodeId] = "Failed: \(upg.error ?? "upgrade failed")"
-                    return
-                case "cancelled":
-                    nodeUpgradeMessages[nodeId] = "Cancelled"
-                    return
-                case "handoff":
-                    sawHandoff = true
-                    nodeUpgradeMessages[nodeId] = "Switching daemon in-place (zero downtime)…"
-                case "downloading":
-                    if let total = upg.totalBytes, total > 0 {
-                        let pct = Int((Double(upg.downloadedBytes) / Double(total)) * 100.0)
-                        nodeUpgradeMessages[nodeId] = "Downloading \(pct)%…"
-                    } else {
-                        nodeUpgradeMessages[nodeId] = upg.message ?? "Downloading…"
+            if let curNode = nodes.first(where: { $0.nodeId == nodeId }) {
+                if let upg = curNode.upgrade, upg.jobId == jobId {
+                    switch upg.stage {
+                    case "failed":
+                        nodeUpgradeMessages[nodeId] = "Failed: \(upg.error ?? "upgrade failed")"
+                        return
+                    case "cancelled":
+                        nodeUpgradeMessages[nodeId] = "Cancelled"
+                        return
+                    case "handoff":
+                        if !sawHandoff {
+                            sawHandoff = true
+                            handoffAt = Date()
+                        }
+                        nodeUpgradeMessages[nodeId] = "Switching daemon in-place (zero downtime)…"
+                    case "downloading":
+                        if let total = upg.totalBytes, total > 0 {
+                            let pct = Int((Double(upg.downloadedBytes) / Double(total)) * 100.0)
+                            nodeUpgradeMessages[nodeId] = "Downloading \(pct)%…"
+                        } else {
+                            nodeUpgradeMessages[nodeId] = upg.message ?? "Downloading…"
+                        }
+                    default:
+                        if let msg = upg.message, !msg.isEmpty {
+                            nodeUpgradeMessages[nodeId] = msg
+                        }
                     }
-                default:
-                    if let msg = upg.message, !msg.isEmpty {
-                        nodeUpgradeMessages[nodeId] = msg
+                } else if sawHandoff && curNode.connected {
+                    // `upgrade` state was cleared upon reconnection!
+                    let newVer = Self.normalizeVersion(curNode.version)
+                    let oldVer = Self.normalizeVersion(beforeVer)
+                    if !newVer.isEmpty && !oldVer.isEmpty && newVer != oldVer {
+                        nodeUpgradeMessages[nodeId] = "Upgraded v\(oldVer) → v\(newVer)"
+                        onNodeReconnected?(nodeId)
+                        return
                     }
                 }
             }
 
-            if sawHandoff || beforeGen > 0 {
+            if sawHandoff,
+               let startedHandoff = handoffAt,
+               Date().timeIntervalSince(startedHandoff) >= 0.8,
+               Date().timeIntervalSince(lastPostHandoffProbe) >= 1.0 {
+                lastPostHandoffProbe = Date()
                 let afterBox: UncheckedSendableBox<CoreHostRuntimeInfo?> = await runFFI {
                     UncheckedSendableBox(value: try? box.value.getHostInfo(nodeId: nodeId))
                 }
-                if let after = afterBox.value, after.generation > beforeGen {
+                if let after = afterBox.value,
+                   after.generation > beforeGen || Self.normalizeVersion(after.version) != Self.normalizeVersion(beforeVer) {
                     let fromText = beforeVer.isEmpty ? "" : "v\(Self.normalizeVersion(beforeVer)) → "
                     nodeUpgradeMessages[nodeId] = "Upgraded \(fromText)v\(after.version) (gen \(after.generation))"
                     await refreshSnapshotNow()

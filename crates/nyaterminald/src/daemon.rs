@@ -665,7 +665,7 @@ async fn handle_direct_peer(
 struct RelayPeerHandle {
     session: Arc<E2eeSession>,
     sub_id: u64,
-    in_tx: mpsc::Sender<AppMessage>,
+    in_tx: mpsc::UnboundedSender<AppMessage>,
     worker_task: tokio::task::JoinHandle<()>,
     writer_task: tokio::task::JoinHandle<()>,
 }
@@ -858,8 +858,10 @@ async fn run_relay_session_loop(
                                             }
                                         });
                                         // Per-peer inbound worker prevents slow disk RPCs from one peer
-                                        // from head-of-line blocking other peers or Relay Pong heartbeats!
-                                        let (in_tx, mut in_rx) = mpsc::channel::<AppMessage>(256);
+                                        // from head-of-line blocking other peers or Relay Pong heartbeats,
+                                        // while unbounded delivery prevents silently dropping large E2EE
+                                        // FileChunk / FinishUpload bursts over RelayWss!
+                                        let (in_tx, mut in_rx) = mpsc::unbounded_channel::<AppMessage>();
                                         let mgr_worker = manager.clone();
                                         let src_worker = src_node.clone();
                                         let tx_worker = tx.clone();
@@ -901,7 +903,7 @@ async fn run_relay_session_loop(
                                     match st.session.open(pkt) {
                                         Ok(msgs) => {
                                             for (_l, m) in msgs {
-                                                let _ = st.in_tx.try_send(m);
+                                                let _ = st.in_tx.send(m);
                                             }
                                         }
                                         Err(e) => debug!("relayed decrypt error from {}: {e}", src_node),

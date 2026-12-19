@@ -642,17 +642,20 @@ public protocol NyaTerminalClientProtocol : AnyObject {
     
     /**
      * Mode 3: Triggers remote daemon direct pull upgrade from GitHub Releases / mirror.
+     * Automatically uses native RPC on `>= 0.2.3` hosts and E2EE bootstrap on `< 0.2.3` hosts.
      */
-    func upgradeRemoteDaemonPull(nodeId: String, targetVersion: String?, githubRepo: String?, downloadBaseUrl: String?, mirror: String?, force: Bool) throws  -> String
+    func upgradeRemoteDaemonPull(nodeId: String, targetVersion: String?, relayUrl: String?, githubRepo: String?, downloadBaseUrl: String?, mirror: String?, insecure: Bool, force: Bool) throws  -> String
     
     /**
      * Mode 2: Pushes a local binary or `.tar.gz` archive from disk over E2EE to the remote daemon.
+     * Automatically uses native RPC on `>= 0.2.3` hosts and E2EE bootstrap on `< 0.2.3` hosts.
      */
     func upgradeRemoteDaemonPushFile(nodeId: String, localPath: String, isArchive: Bool, targetVersion: String?, force: Bool) throws  -> String
     
     /**
      * Mode 2: Downloads matching release archive + checksums/sig on this Client and pushes over
      * E2EE to the remote daemon, then triggers zero-downtime hot upgrade.
+     * Automatically uses native RPC on `>= 0.2.3` hosts and E2EE bootstrap on `< 0.2.3` hosts.
      */
     func upgradeRemoteDaemonPushRelease(nodeId: String, targetVersion: String?, relayUrl: String?, githubRepo: String?, downloadBaseUrl: String?, mirror: String?, insecure: Bool, force: Bool) throws  -> String
     
@@ -968,15 +971,18 @@ open func upgradeLocalDaemon(socketPath: String, binaryPath: String?)throws  {tr
     
     /**
      * Mode 3: Triggers remote daemon direct pull upgrade from GitHub Releases / mirror.
+     * Automatically uses native RPC on `>= 0.2.3` hosts and E2EE bootstrap on `< 0.2.3` hosts.
      */
-open func upgradeRemoteDaemonPull(nodeId: String, targetVersion: String?, githubRepo: String?, downloadBaseUrl: String?, mirror: String?, force: Bool)throws  -> String {
+open func upgradeRemoteDaemonPull(nodeId: String, targetVersion: String?, relayUrl: String?, githubRepo: String?, downloadBaseUrl: String?, mirror: String?, insecure: Bool, force: Bool)throws  -> String {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
     uniffi_nyaterminal_core_fn_method_nyaterminalclient_upgrade_remote_daemon_pull(self.uniffiClonePointer(),
         FfiConverterString.lower(nodeId),
         FfiConverterOptionString.lower(targetVersion),
+        FfiConverterOptionString.lower(relayUrl),
         FfiConverterOptionString.lower(githubRepo),
         FfiConverterOptionString.lower(downloadBaseUrl),
         FfiConverterOptionString.lower(mirror),
+        FfiConverterBool.lower(insecure),
         FfiConverterBool.lower(force),$0
     )
 })
@@ -984,6 +990,7 @@ open func upgradeRemoteDaemonPull(nodeId: String, targetVersion: String?, github
     
     /**
      * Mode 2: Pushes a local binary or `.tar.gz` archive from disk over E2EE to the remote daemon.
+     * Automatically uses native RPC on `>= 0.2.3` hosts and E2EE bootstrap on `< 0.2.3` hosts.
      */
 open func upgradeRemoteDaemonPushFile(nodeId: String, localPath: String, isArchive: Bool, targetVersion: String?, force: Bool)throws  -> String {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
@@ -1000,6 +1007,7 @@ open func upgradeRemoteDaemonPushFile(nodeId: String, localPath: String, isArchi
     /**
      * Mode 2: Downloads matching release archive + checksums/sig on this Client and pushes over
      * E2EE to the remote daemon, then triggers zero-downtime hot upgrade.
+     * Automatically uses native RPC on `>= 0.2.3` hosts and E2EE bootstrap on `< 0.2.3` hosts.
      */
 open func upgradeRemoteDaemonPushRelease(nodeId: String, targetVersion: String?, relayUrl: String?, githubRepo: String?, downloadBaseUrl: String?, mirror: String?, insecure: Bool, force: Bool)throws  -> String {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
@@ -3209,13 +3217,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upgrade_local_daemon() != 37483) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upgrade_remote_daemon_pull() != 57174) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upgrade_remote_daemon_pull() != 15909) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upgrade_remote_daemon_push_file() != 38791) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upgrade_remote_daemon_push_file() != 29801) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upgrade_remote_daemon_push_release() != 18960) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upgrade_remote_daemon_push_release() != 56559) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upload_bytes() != 22243) {
