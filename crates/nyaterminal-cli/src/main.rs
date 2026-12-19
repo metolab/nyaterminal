@@ -6,8 +6,8 @@ use nyaterminal_core::{
 };
 use nyaterminal_crypto::{generate_release_keypair, sign_release_manifest};
 use nyaterminal_proto::{
-    AgentStatus, ConflictPolicy, EnrollStatusKind, LabelPatch, NodeId, UpgradeArchiveFormat,
-    UpgradeStage, WindowId, LABEL_GROUP,
+    AgentStatus, ConflictPolicy, EnrollStatusKind, LabelPatch, NodeId, StartUpgradeRequest,
+    UpgradeArchiveFormat, UpgradeSource, UpgradeStage, WindowId, LABEL_GROUP,
 };
 use qrcode::render::unicode;
 use qrcode::QrCode;
@@ -285,9 +285,7 @@ async fn main() -> Result<()> {
         }
         Command::HostInfo { node_id } => {
             let engine = setup_engine(&cli, &data_dir).await?;
-            let info = engine
-                .get_host_info_compat(&NodeId(node_id.clone()))
-                .await?;
+            let info = engine.get_host_info(&NodeId(node_id.clone())).await?;
             println!("Node ID:              {node_id}");
             println!("Version:              v{} (proto v{})", info.version, info.protocol_version);
             println!("Platform:             {}/{}", info.os, info.arch);
@@ -357,14 +355,7 @@ async fn main() -> Result<()> {
 
             // Resolve explicit tag upfront when Client Push (`--push`) needs to download bundles.
             let push_tag = if *push {
-                let raw = version
-                    .clone()
-                    .or_else(|| {
-                        relay_ver_info
-                            .as_ref()
-                            .map(|r| r.recommended_daemon_version.clone())
-                    })
-                    .unwrap_or_else(|| "latest".into());
+                let raw = version.clone().unwrap_or_else(|| "latest".into());
                 let resolved = if raw.eq_ignore_ascii_case("latest") {
                     engine
                         .resolve_latest_release_tag(&eff_repo, mirror.as_deref(), insecure)
@@ -383,7 +374,7 @@ async fn main() -> Result<()> {
             let mut failures = Vec::new();
 
             for target_id in &targets {
-                let before = match engine.get_host_info_compat(target_id).await {
+                let before = match engine.get_host_info(target_id).await {
                     Ok(i) => i,
                     Err(e) => {
                         eprintln!("[{target_id}] failed to query host info: {e}");
@@ -392,13 +383,8 @@ async fn main() -> Result<()> {
                     }
                 };
                 println!(
-                    "[{target_id}] current: v{} (gen {}, {}/{}, writable={}, native_rpc={})",
-                    before.version,
-                    before.generation,
-                    before.os,
-                    before.arch,
-                    before.can_replace_exe,
-                    engine.supports_native_upgrade(target_id).await
+                    "[{target_id}] current: v{} (gen {}, {}/{}, writable={})",
+                    before.version, before.generation, before.os, before.arch, before.can_replace_exe
                 );
 
                 let mut updates_rx = engine.subscribe_updates();
@@ -409,7 +395,7 @@ async fn main() -> Result<()> {
                         bin_path.display()
                     );
                     engine
-                        .upgrade_host_push_file_compat(
+                        .push_file_and_upgrade_node(
                             target_id,
                             bin_path,
                             UpgradeArchiveFormat::RawBinary,
@@ -433,7 +419,7 @@ async fn main() -> Result<()> {
                         arch_path.display()
                     );
                     engine
-                        .upgrade_host_push_file_compat(
+                        .push_file_and_upgrade_node(
                             target_id,
                             arch_path,
                             UpgradeArchiveFormat::TarGz,
@@ -479,20 +465,22 @@ async fn main() -> Result<()> {
                         bundle.archive_bytes.len()
                     );
                     engine
-                        .push_release_bundle_and_upgrade_compat(target_id, bundle, *force)
+                        .push_release_bundle_and_upgrade_node(target_id, bundle, *force)
                         .await
                 } else {
                     println!("[{target_id}] starting remote pull upgrade (GitHub Releases / mirror)...");
                     engine
-                        .upgrade_host_pull_compat(
+                        .start_node_upgrade(
                             target_id,
-                            version.clone(),
-                            relay_url.clone(),
-                            github_repo.clone(),
-                            download_base_url.clone(),
-                            mirror.clone(),
-                            insecure,
-                            *force,
+                            StartUpgradeRequest {
+                                target_version: version.clone(),
+                                source: UpgradeSource::GitHubReleases {
+                                    github_repo: github_repo.clone(),
+                                    download_base_url: download_base_url.clone(),
+                                    mirror: mirror.clone(),
+                                },
+                                force: *force,
+                            },
                         )
                         .await
                 };
@@ -568,7 +556,7 @@ async fn main() -> Result<()> {
                         Ok(Ok(FleetUpdate::NodeReconnected(ev_nid)))
                             if &ev_nid == target_id =>
                         {
-                            if let Ok(after) = engine.get_host_info_compat(target_id).await {
+                            if let Ok(after) = engine.get_host_info(target_id).await {
                                 if after.generation > before.generation
                                     || after.version != before.version
                                 {
@@ -616,7 +604,7 @@ async fn main() -> Result<()> {
                 let reconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
                 while tokio::time::Instant::now() < reconnect_deadline {
                     tokio::time::sleep(Duration::from_millis(600)).await;
-                    if let Ok(after) = engine.get_host_info_compat(target_id).await {
+                    if let Ok(after) = engine.get_host_info(target_id).await {
                         if after.generation > before.generation || after.version != before.version {
                             verified = Some(after);
                             break;

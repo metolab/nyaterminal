@@ -901,10 +901,9 @@ public final class FleetStore {
                 return
             }
 
-            // If an existing local daemon is alive on the Unix socket (e.g. an older v0.2.1
-            // daemon whose client wire format differs from this v0.2.2+ App), automatically
-            // trigger a zero-downtime `execve` hot upgrade to the bundled `nyaterminald` binary
-            // so all live local terminal windows are preserved instead of disappearing!
+            // If an existing local daemon is alive on the Unix socket and differs in version
+            // from the bundled `nyaterminald`, automatically trigger a zero-downtime `execve`
+            // hot upgrade so all live local terminal windows are preserved.
             if FileManager.default.fileExists(atPath: sockPath), let daemonBin = bundledBin {
                 let liveStatusBox: UncheckedSendableBox<CoreLocalDaemonStatus?> = await self.runFFI {
                     UncheckedSendableBox(value: try? box.value.localDaemonStatus(socketPath: sockPath))
@@ -1231,11 +1230,9 @@ public final class FleetStore {
                     try box.value.upgradeRemoteDaemonPull(
                         nodeId: nodeId,
                         targetVersion: targetVersion,
-                        relayUrl: relayOpt,
                         githubRepo: repoOpt,
                         downloadBaseUrl: baseOpt,
                         mirror: mirror,
-                        insecure: insecure,
                         force: force
                     )
                 }

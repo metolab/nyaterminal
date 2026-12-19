@@ -1,5 +1,5 @@
 //! Zero-downtime hot upgrade handoff (`execve` in-place preserving live PTY master FDs & child PIDs),
-//! versioned CBOR handoff serialization (with legacy v0.2.2 postcard fallback), pre-flight validation,
+//! versioned CBOR handoff serialization, pre-flight validation,
 //! atomic binary replacement with `.prev` backup, managed-version trampoline, and startup rollback.
 
 use anyhow::{anyhow, Result};
@@ -58,7 +58,7 @@ mod serde_cbor_bytes {
     }
 }
 
-/// Decoupled, forward/backward-compatible DTO for `AgentInfo` inside `UpgradeHandoffState`.
+/// Decoupled DTO for `AgentInfo` inside `UpgradeHandoffState`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct HandoffAgentDto {
@@ -71,7 +71,7 @@ struct HandoffAgentDto {
     progress: Option<u8>,
 }
 
-mod serde_agent_compat {
+mod serde_agent_handoff {
     use super::*;
 
     pub fn serialize<S: Serializer>(agent: &AgentInfo, serializer: S) -> Result<S::Ok, S::Error> {
@@ -116,7 +116,7 @@ pub struct HandoffWindow {
     pub cwd: Option<String>,
     pub foreground_process: Option<String>,
     pub active_controller: Option<NodeId>,
-    #[serde(with = "serde_agent_compat")]
+    #[serde(with = "serde_agent_handoff")]
     pub agent: AgentInfo,
     pub created_at: i64,
     pub last_activity_at: i64,
@@ -167,167 +167,8 @@ pub struct UpgradeHandoffState {
     pub windows: Vec<HandoffWindow>,
 }
 
-/// Exact v0.2.1 AgentInfo postcard layout (5 fields, prior to `blocked_kind` & `progress`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct LegacyAgentInfoV021 {
-    status: AgentStatus,
-    agent_name: Option<String>,
-    summary: Option<String>,
-    updated_at: i64,
-    unread: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct LegacyHandoffWindowV021 {
-    window_id: WindowId,
-    pty_fd: RawFd,
-    child_pid: Option<u32>,
-    cols: u16,
-    rows: u16,
-    epoch: u64,
-    seq: u64,
-    resize_gen: u64,
-    title: String,
-    cwd: Option<String>,
-    foreground_process: Option<String>,
-    active_controller: Option<NodeId>,
-    agent: LegacyAgentInfoV021,
-    created_at: i64,
-    last_activity_at: i64,
-    labels: BTreeMap<String, String>,
-    snapshot_vt: Vec<u8>,
-    ring_start_seq: u64,
-    ring_bytes: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct LegacyUpgradeHandoffStateV021 {
-    generation: u64,
-    listen_addr: String,
-    socket_path: String,
-    relay_url: Option<String>,
-    insecure_skip_tls_verify: bool,
-    windows: Vec<LegacyHandoffWindowV021>,
-}
-
-impl From<LegacyUpgradeHandoffStateV021> for UpgradeHandoffState {
-    fn from(legacy: LegacyUpgradeHandoffStateV021) -> Self {
-        Self {
-            generation: legacy.generation,
-            listen_addr: legacy.listen_addr,
-            socket_path: legacy.socket_path,
-            relay_url: legacy.relay_url,
-            insecure_skip_tls_verify: legacy.insecure_skip_tls_verify,
-            windows: legacy
-                .windows
-                .into_iter()
-                .map(|w| HandoffWindow {
-                    window_id: w.window_id,
-                    pty_fd: w.pty_fd,
-                    child_pid: w.child_pid,
-                    cols: w.cols,
-                    rows: w.rows,
-                    epoch: w.epoch,
-                    seq: w.seq,
-                    resize_gen: w.resize_gen,
-                    title: w.title,
-                    cwd: w.cwd,
-                    foreground_process: w.foreground_process,
-                    active_controller: w.active_controller,
-                    agent: AgentInfo {
-                        status: w.agent.status,
-                        agent_name: w.agent.agent_name,
-                        summary: w.agent.summary,
-                        updated_at: w.agent.updated_at,
-                        unread: w.agent.unread,
-                        blocked_kind: None,
-                        progress: None,
-                    },
-                    created_at: w.created_at,
-                    last_activity_at: w.last_activity_at,
-                    labels: w.labels,
-                    snapshot_vt: w.snapshot_vt,
-                    ring_start_seq: w.ring_start_seq,
-                    ring_bytes: w.ring_bytes,
-                })
-                .collect(),
-        }
-    }
-}
-
-/// Exact v0.2.2 postcard layout for seamless live upgrade from existing v0.2.2 daemons.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct LegacyHandoffWindowV0 {
-    window_id: WindowId,
-    pty_fd: RawFd,
-    child_pid: Option<u32>,
-    cols: u16,
-    rows: u16,
-    epoch: u64,
-    seq: u64,
-    resize_gen: u64,
-    title: String,
-    cwd: Option<String>,
-    foreground_process: Option<String>,
-    active_controller: Option<NodeId>,
-    agent: AgentInfo,
-    created_at: i64,
-    last_activity_at: i64,
-    labels: BTreeMap<String, String>,
-    snapshot_vt: Vec<u8>,
-    ring_start_seq: u64,
-    ring_bytes: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct LegacyUpgradeHandoffStateV0 {
-    generation: u64,
-    listen_addr: String,
-    socket_path: String,
-    relay_url: Option<String>,
-    insecure_skip_tls_verify: bool,
-    windows: Vec<LegacyHandoffWindowV0>,
-}
-
-impl From<LegacyUpgradeHandoffStateV0> for UpgradeHandoffState {
-    fn from(legacy: LegacyUpgradeHandoffStateV0) -> Self {
-        Self {
-            generation: legacy.generation,
-            listen_addr: legacy.listen_addr,
-            socket_path: legacy.socket_path,
-            relay_url: legacy.relay_url,
-            insecure_skip_tls_verify: legacy.insecure_skip_tls_verify,
-            windows: legacy
-                .windows
-                .into_iter()
-                .map(|w| HandoffWindow {
-                    window_id: w.window_id,
-                    pty_fd: w.pty_fd,
-                    child_pid: w.child_pid,
-                    cols: w.cols,
-                    rows: w.rows,
-                    epoch: w.epoch,
-                    seq: w.seq,
-                    resize_gen: w.resize_gen,
-                    title: w.title,
-                    cwd: w.cwd,
-                    foreground_process: w.foreground_process,
-                    active_controller: w.active_controller,
-                    agent: w.agent,
-                    created_at: w.created_at,
-                    last_activity_at: w.last_activity_at,
-                    labels: w.labels,
-                    snapshot_vt: w.snapshot_vt,
-                    ring_start_seq: w.ring_start_seq,
-                    ring_bytes: w.ring_bytes,
-                })
-                .collect(),
-        }
-    }
-}
-
 impl UpgradeHandoffState {
-    /// Encodes the handoff state as a self-describing, forward-compatible versioned CBOR blob:
+    /// Encodes the handoff state as a self-describing versioned CBOR blob:
     /// `b"NYAH" || version:u16_be || cbor_payload`.
     pub fn encode_versioned(&self) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(4096);
@@ -338,27 +179,20 @@ impl UpgradeHandoffState {
         Ok(out)
     }
 
-    /// Decodes either the new versioned CBOR handoff format or a legacy v0.2.2 postcard handoff file.
-    pub fn decode_compat(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() >= 6 && &bytes[..4] == HANDOFF_MAGIC {
-            let ver = u16::from_be_bytes([bytes[4], bytes[5]]);
-            if ver != HANDOFF_FORMAT_VERSION {
-                return Err(anyhow!(
-                    "unsupported handoff state format version {ver} (supported: {HANDOFF_FORMAT_VERSION})"
-                ));
-            }
-            let state: Self = ciborium::from_reader(&bytes[6..])
-                .map_err(|e| anyhow!("cbor decode handoff state v{ver} failed: {e}"))?;
-            return Ok(state);
+    /// Decodes a versioned CBOR handoff state blob (`b"NYAH" || version:u16_be || cbor`).
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 6 || &bytes[..4] != HANDOFF_MAGIC {
+            return Err(anyhow!("invalid handoff state header (expected NYAH CBOR format)"));
         }
-
-        // Backward-compatibility fallbacks for live v0.2.2 and v0.2.1 -> newer daemon hot upgrades.
-        if let Ok(legacy_v022) = postcard::from_bytes::<LegacyUpgradeHandoffStateV0>(bytes) {
-            return Ok(legacy_v022.into());
+        let ver = u16::from_be_bytes([bytes[4], bytes[5]]);
+        if ver != HANDOFF_FORMAT_VERSION {
+            return Err(anyhow!(
+                "unsupported handoff state format version {ver} (supported: {HANDOFF_FORMAT_VERSION})"
+            ));
         }
-        let legacy_v021: LegacyUpgradeHandoffStateV021 = postcard::from_bytes(bytes)
-            .map_err(|e| anyhow!("legacy postcard decode handoff state (v0.2.2/v0.2.1) failed: {e}"))?;
-        Ok(legacy_v021.into())
+        let state: Self = ciborium::from_reader(&bytes[6..])
+            .map_err(|e| anyhow!("cbor decode handoff state v{ver} failed: {e}"))?;
+        Ok(state)
     }
 
     /// Atomically writes the handoff state to `path` with mode `0600` (`write temp -> sync -> rename`).
@@ -402,7 +236,7 @@ impl UpgradeHandoffState {
     /// previous daemon binary with all live PTYs still intact.
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path)?;
-        Self::decode_compat(&bytes)
+        Self::decode(&bytes)
     }
 
     /// Loads and removes the handoff state file (convenience helper for callers without rollback).
@@ -545,13 +379,12 @@ pub struct SelfCheckReport {
 #[derive(Debug, Clone)]
 pub struct CandidateBinaryInfo {
     pub version: String,
-    pub protocol_version: Option<u16>,
-    pub supports_self_check: bool,
+    pub protocol_version: u16,
 }
 
 /// Pre-flight checks a staged candidate binary BEFORE touching the installed binary or freezing PTYs.
-/// Executes `<binary> self-check` (with fallback to `<binary> --version` for legacy binaries) under a
-/// tight timeout to verify architecture compatibility, dynamic libs, and version match.
+/// Executes `<binary> self-check` under a tight timeout to verify architecture compatibility,
+/// dynamic libs, and version match.
 pub async fn verify_candidate_binary(
     binary_path: &Path,
     expected_version: Option<&str>,
@@ -570,64 +403,32 @@ pub async fn verify_candidate_binary(
     .await
     .map_err(|_| anyhow!("pre-flight self-check timed out for '{}'", binary_path.display()))??;
 
-    let info = if check_out.status.success() {
-        let stdout = String::from_utf8_lossy(&check_out.stdout);
-        let report: SelfCheckReport = serde_json::from_str(stdout.trim()).map_err(|e| {
-            anyhow!(
-                "candidate binary '{}' returned invalid self-check JSON: {e}",
-                binary_path.display()
-            )
-        })?;
-        if report.name != "nyaterminald" {
-            return Err(anyhow!(
-                "unexpected candidate binary name '{}' (expected 'nyaterminald')",
-                report.name
-            ));
-        }
-        CandidateBinaryInfo {
-            version: normalize_version_str(&report.version),
-            protocol_version: Some(report.protocol_version),
-            supports_self_check: true,
-        }
-    } else {
-        // Fallback for older nyaterminald releases (e.g. v0.2.2) that predate `self-check`.
-        let ver_out = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::process::Command::new(binary_path)
-                .arg("--version")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output(),
-        )
-        .await
-        .map_err(|_| anyhow!("pre-flight --version timed out for '{}'", binary_path.display()))??;
+    if !check_out.status.success() {
+        let stderr = String::from_utf8_lossy(&check_out.stderr);
+        return Err(anyhow!(
+            "candidate binary '{}' failed self-check ({}): {}",
+            binary_path.display(),
+            check_out.status,
+            stderr.trim()
+        ));
+    }
 
-        if !ver_out.status.success() {
-            let stderr = String::from_utf8_lossy(&ver_out.stderr);
-            return Err(anyhow!(
-                "candidate binary '{}' failed pre-flight execution ({}): {}",
-                binary_path.display(),
-                ver_out.status,
-                stderr.trim()
-            ));
-        }
-        let stdout = String::from_utf8_lossy(&ver_out.stdout);
-        let mut parts = stdout.split_whitespace();
-        let name = parts.next().unwrap_or_default();
-        let ver = parts.next().unwrap_or_default();
-        if name != "nyaterminald" || ver.is_empty() {
-            return Err(anyhow!(
-                "candidate binary '{}' returned unexpected --version output: '{}'",
-                binary_path.display(),
-                stdout.trim()
-            ));
-        }
-        CandidateBinaryInfo {
-            version: normalize_version_str(ver),
-            protocol_version: None,
-            supports_self_check: false,
-        }
+    let stdout = String::from_utf8_lossy(&check_out.stdout);
+    let report: SelfCheckReport = serde_json::from_str(stdout.trim()).map_err(|e| {
+        anyhow!(
+            "candidate binary '{}' returned invalid self-check JSON: {e}",
+            binary_path.display()
+        )
+    })?;
+    if report.name != "nyaterminald" {
+        return Err(anyhow!(
+            "unexpected candidate binary name '{}' (expected 'nyaterminald')",
+            report.name
+        ));
+    }
+    let info = CandidateBinaryInfo {
+        version: normalize_version_str(&report.version),
+        protocol_version: report.protocol_version,
     };
 
     if let Some(exp) = expected_version {
@@ -1214,7 +1015,7 @@ mod tests {
 
         let encoded = state.encode_versioned().unwrap();
         assert_eq!(&encoded[..4], HANDOFF_MAGIC);
-        let decoded = UpgradeHandoffState::decode_compat(&encoded).unwrap();
+        let decoded = UpgradeHandoffState::decode(&encoded).unwrap();
         assert_eq!(decoded.generation, 4);
         assert_eq!(decoded.windows.len(), 1);
         assert_eq!(decoded.windows[0].pty_fd, 17);
@@ -1243,96 +1044,10 @@ mod tests {
         future_bytes.extend_from_slice(&HANDOFF_FORMAT_VERSION.to_be_bytes());
         ciborium::into_writer(&future_val, &mut future_bytes).unwrap();
 
-        let decoded_future = UpgradeHandoffState::decode_compat(&future_bytes).unwrap();
+        let decoded_future = UpgradeHandoffState::decode(&future_bytes).unwrap();
         assert_eq!(decoded_future.generation, 9);
         assert_eq!(decoded_future.listen_addr, "127.0.0.1:7740");
         assert!(decoded_future.windows.is_empty());
-    }
-
-    #[test]
-    fn legacy_v022_postcard_handoff_is_still_decoded() {
-        let legacy = LegacyUpgradeHandoffStateV0 {
-            generation: 2,
-            listen_addr: "0.0.0.0:7740".into(),
-            socket_path: "/tmp/old.sock".into(),
-            relay_url: None,
-            insecure_skip_tls_verify: true,
-            windows: vec![LegacyHandoffWindowV0 {
-                window_id: WindowId("01LEGACY".into()),
-                pty_fd: 11,
-                child_pid: Some(1234),
-                cols: 80,
-                rows: 24,
-                epoch: 1,
-                seq: 42,
-                resize_gen: 1,
-                title: "zsh".into(),
-                cwd: Some("/tmp".into()),
-                foreground_process: None,
-                active_controller: None,
-                agent: AgentInfo::default(),
-                created_at: 100,
-                last_activity_at: 200,
-                labels: BTreeMap::new(),
-                snapshot_vt: b"legacy screen".to_vec(),
-                ring_start_seq: 0,
-                ring_bytes: b"ring".to_vec(),
-            }],
-        };
-        let raw = postcard::to_allocvec(&legacy).unwrap();
-        let decoded = UpgradeHandoffState::decode_compat(&raw).unwrap();
-        assert_eq!(decoded.generation, 2);
-        assert!(decoded.insecure_skip_tls_verify);
-        assert_eq!(decoded.windows.len(), 1);
-        assert_eq!(decoded.windows[0].window_id.0, "01LEGACY");
-        assert_eq!(decoded.windows[0].snapshot_vt, b"legacy screen");
-    }
-
-    #[test]
-    fn legacy_v021_postcard_handoff_is_still_decoded() {
-        let legacy = LegacyUpgradeHandoffStateV021 {
-            generation: 6,
-            listen_addr: "0.0.0.0:7740".into(),
-            socket_path: "/Users/lyn/.nyaterminal/nyaterminald.sock".into(),
-            relay_url: None,
-            insecure_skip_tls_verify: false,
-            windows: vec![LegacyHandoffWindowV021 {
-                window_id: WindowId("01LEGACY021".into()),
-                pty_fd: 14,
-                child_pid: Some(55562),
-                cols: 120,
-                rows: 36,
-                epoch: 1,
-                seq: 128,
-                resize_gen: 2,
-                title: "zsh".into(),
-                cwd: Some("/Users/lyn".into()),
-                foreground_process: Some("zsh".into()),
-                active_controller: None,
-                agent: LegacyAgentInfoV021 {
-                    status: AgentStatus::Idle,
-                    agent_name: None,
-                    summary: None,
-                    updated_at: 1700000000,
-                    unread: false,
-                },
-                created_at: 100,
-                last_activity_at: 200,
-                labels: BTreeMap::new(),
-                snapshot_vt: b"v021 screen".to_vec(),
-                ring_start_seq: 0,
-                ring_bytes: b"v021 ring".to_vec(),
-            }],
-        };
-        let raw = postcard::to_allocvec(&legacy).unwrap();
-        let decoded = UpgradeHandoffState::decode_compat(&raw).unwrap();
-        assert_eq!(decoded.generation, 6);
-        assert_eq!(decoded.windows.len(), 1);
-        assert_eq!(decoded.windows[0].window_id.0, "01LEGACY021");
-        assert_eq!(decoded.windows[0].pty_fd, 14);
-        assert_eq!(decoded.windows[0].snapshot_vt, b"v021 screen");
-        assert_eq!(decoded.windows[0].agent.blocked_kind, None);
-        assert_eq!(decoded.windows[0].agent.progress, None);
     }
 
     #[test]

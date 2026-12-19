@@ -1873,7 +1873,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "ulid",
  "uniffi",
 ]
 
@@ -2010,7 +2009,6 @@ dependencies = [
  "nyaterminal-proto",
  "nyaterminal-transport",
  "portable-pty",
- "postcard",
  "reqwest",
  "serde",
  "serde_json",

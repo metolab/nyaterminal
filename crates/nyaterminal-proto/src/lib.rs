@@ -4,9 +4,6 @@ use std::fmt;
 use thiserror::Error;
 
 pub const PROTOCOL_VERSION: u16 = 2;
-/// Minimum protocol version still accepted by `nyaterminal-relay` during rolling upgrades so
-/// older daemons remain reachable to receive remote upgrade commands when PROTOCOL_VERSION advances.
-pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 2;
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_DAEMON_PORT: u16 = 7740;
 pub const FILE_CHUNK_SIZE: usize = 16 * 1024; // 16KB chunks to avoid blocking P0 on TCP fallback
@@ -588,7 +585,6 @@ pub enum RpcOp {
         transfer_id: u64,
     },
     SubscribeEvents,
-    // Appended at end for postcard backward wire compatibility with v0.2.2 clients/hosts:
     GetHostInfo,
     PrepareUpgradeUpload {
         transfer_id: u64,
@@ -615,7 +611,6 @@ pub enum RpcValue {
     DownloadStarted {
         total_size: u64,
     },
-    // Appended at end for postcard backward wire compatibility with v0.2.2 clients/hosts:
     HostInfo(HostRuntimeInfo),
     UpgradeUploadPrepared {
         staged_path: String,
@@ -629,7 +624,6 @@ pub enum HostEvent {
     WindowUpserted(WindowInfo),
     WindowRemoved { window_id: WindowId },
     AgentUpdated { window_id: WindowId, agent: AgentInfo },
-    // Appended at end for postcard backward wire compatibility with v0.2.2 clients/hosts:
     UpgradeProgress(DaemonUpgradeProgress),
 }
 

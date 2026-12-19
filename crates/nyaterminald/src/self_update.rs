@@ -1125,7 +1125,13 @@ pub async fn resolve_release_target(
             if let Ok(resp) = client.get(&ver_url).send().await {
                 if resp.status().is_success() {
                     if let Ok(info) = resp.json::<RelayVersionInfo>().await {
-                        if resolved_ver.is_none() && !info.recommended_daemon_version.trim().is_empty()
+                        if resolved_ver.is_none()
+                            && !info.recommended_daemon_version.trim().is_empty()
+                            && (info.recommended_daemon_version.eq_ignore_ascii_case("latest")
+                                || crate::upgrade::compare_semver(
+                                    &info.recommended_daemon_version,
+                                    APP_VERSION,
+                                ) == Some(std::cmp::Ordering::Greater))
                         {
                             resolved_ver = Some(info.recommended_daemon_version);
                         }
