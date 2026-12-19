@@ -4,33 +4,33 @@ import UniformTypeIdentifiers
 
 #if canImport(AppKit)
 import AppKit
-#else
-import QuickLook
 #endif
 
-/// Native Files browser matching legacy NyaTerminal (`6c420ee`):
-/// - On macOS: Finder-style `FilePathBar` at the top (no extra header bar!) + real AppKit `NSTableView`
-///   with Finder icons, sortable/toggleable columns, `Space` Quick Look (`QLPreviewPanel`), type-to-select,
-///   drag-in upload, drag-out `NSFilePromiseProvider`, and native `NSMenu` context menus.
-/// - On iOS: Native `List` with Files-style icons, swipe actions, and system `.quickLookPreview`.
+/// Refactored, high-performance, Quick-Look-free File Browser view.
+///
+/// Key architecture improvements:
+/// - Accepts a persistent `FileBrowserModel` (reused across tab/window switches & panel toggles — zero `NSTableView` rebuilds!).
+/// - Keeps `FileTable` permanently mounted (overlaying a lightweight spinner on cold loads instead of tearing down AppKit views).
+/// - Integrates inline directory filter (`⌘F`), Go-to-Path bar (`⇧⌘G`), transient toast feedback,
+///   shortcut Copy/Paste (`⌘C`/`⌘V`/`⌥⌘C`), drag-in/out, and our Unified Floating Preview!
 public struct FileBrowserView: View {
-    @State private var model: FileBrowserModel
-    private let initialPath: String
-    private let highlightLine: Int?
+    @Bindable var model: FileBrowserModel
+    private let onTogglePreviewSpace: () -> Void
     private let onClosePanel: (() -> Void)?
 
     @State private var showUploadPicker: Bool = false
+    @State private var showGoToPathBar: Bool = false
+    @State private var goToPathInput: String = ""
+    @FocusState private var filterFocused: Bool
+    @FocusState private var goToPathFocused: Bool
 
     public init(
-        store: FleetStore,
-        nodeId: String,
-        initialPath: String = "~",
-        highlightLine: Int? = nil,
+        model: FileBrowserModel,
+        onTogglePreviewSpace: @escaping () -> Void = {},
         onClosePanel: (() -> Void)? = nil
     ) {
-        self._model = State(initialValue: FileBrowserModel(store: store, nodeId: nodeId, initialPath: initialPath))
-        self.initialPath = initialPath
-        self.highlightLine = highlightLine
+        self.model = model
+        self.onTogglePreviewSpace = onTogglePreviewSpace
         self.onClosePanel = onClosePanel
     }
 
@@ -40,9 +40,19 @@ public struct FileBrowserView: View {
             iOSHeaderBar
             #endif
 
-            FilePathBar(model: model, onUpload: { showUploadPicker = true })
+            FilePathBar(
+                model: model,
+                onUpload: { showUploadPicker = true },
+                onGoToPath: { openGoToPath() }
+            )
 
-            QuickLookFetchBar(quickLook: model.quickLook)
+            if showGoToPathBar {
+                goToPathStrip
+            }
+
+            if model.showFilterBar {
+                inlineFilterStrip
+            }
 
             if !model.exists {
                 HStack(spacing: 6) {
@@ -61,6 +71,9 @@ public struct FileBrowserView: View {
 
             if let err = model.errorMessage {
                 HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
                     Text(err)
                         .font(.caption2)
                         .foregroundStyle(.red)
@@ -70,22 +83,44 @@ public struct FileBrowserView: View {
                         .font(.caption2)
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
+                    Button {
+                        model.errorMessage = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.borderless)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
             }
 
-            contentList
+            ZStack(alignment: .bottom) {
+                contentList
 
-            if !model.store.transfers.items.isEmpty {
+                if model.loading && model.rows.isEmpty {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .allowsHitTesting(false)
+                } else if !model.loading && model.rows.isEmpty {
+                    emptyFolderOverlay
+                        .allowsHitTesting(false)
+                }
+
+                if let toast = model.toastMessage {
+                    toastPill(toast)
+                        .padding(.bottom, 10)
+                        .transition(.opacity)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            footerStatusBar
+
+            if !model.transfers.items.isEmpty {
                 Divider()
                 transferSection
-            }
-        }
-        .onAppear {
-            model.load(path: initialPath)
-            if highlightLine != nil {
-                model.openCodePreview(path: initialPath, line: highlightLine)
             }
         }
         .fileImporter(
@@ -97,37 +132,175 @@ public struct FileBrowserView: View {
                 model.upload(localURLs: urls)
             }
         }
-        .sheet(item: $model.codePreview) { doc in
-            CodePreviewSheet(doc: doc) {
-                model.codePreview = nil
+        .onChange(of: model.showFilterBar) { _, shown in
+            if shown {
+                filterFocused = true
             }
         }
-        #if !os(macOS)
-        .quickLookPreview(Binding(
-            get: { model.quickLook.iosPreviewURL },
-            set: { next in if next == nil { model.quickLook.end() } }
-        ))
-        #endif
     }
+
+    // MARK: - Inline Bars & Overlays
+
+    private var inlineFilterStrip: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            TextField("Filter files in folder…", text: $model.filterQuery)
+                .textFieldStyle(.plain)
+                .font(.caption)
+                .focused($filterFocused)
+                #if os(macOS)
+                .onExitCommand {
+                    model.showFilterBar = false
+                    model.filterQuery = ""
+                }
+                #endif
+            if !model.filterQuery.isEmpty {
+                Button {
+                    model.filterQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            Button("Done") {
+                model.showFilterBar = false
+                model.filterQuery = ""
+            }
+            .font(.caption2)
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.primary.opacity(0.05))
+        )
+        .padding(.horizontal, 8)
+        .padding(.bottom, 4)
+    }
+
+    private var goToPathStrip: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "folder.badge.questionmark")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            TextField("Go to path (e.g. /var/log or ~/Code)…", text: $goToPathInput)
+                .textFieldStyle(.plain)
+                .font(.caption.monospaced())
+                .focused($goToPathFocused)
+                .onSubmit {
+                    model.goToPath(goToPathInput)
+                    showGoToPathBar = false
+                }
+                #if os(macOS)
+                .onExitCommand {
+                    showGoToPathBar = false
+                }
+                #endif
+            Button("Go") {
+                model.goToPath(goToPathInput)
+                showGoToPathBar = false
+            }
+            .font(.caption2)
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            Button {
+                showGoToPathBar = false
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2)
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.accentColor.opacity(0.10))
+        )
+        .padding(.horizontal, 8)
+        .padding(.bottom, 4)
+    }
+
+    private func openGoToPath() {
+        goToPathInput = model.resolvedPath
+        showGoToPathBar = true
+        goToPathFocused = true
+    }
+
+    private var emptyFolderOverlay: some View {
+        VStack(spacing: 6) {
+            Image(systemName: model.filterQuery.isEmpty ? "folder" : "magnifyingglass")
+                .font(.title3)
+                .foregroundStyle(.tertiary)
+            Text(model.filterQuery.isEmpty ? "Empty Folder" : "No matches for \"\(model.filterQuery)\"")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func toastPill(_ message: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.caption2)
+                .foregroundStyle(.green)
+            Text(message)
+                .font(.caption2.weight(.medium))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(.separator.opacity(0.4), lineWidth: 0.5))
+    }
+
+    private var footerStatusBar: some View {
+        HStack(spacing: 8) {
+            if model.busyMessage != nil {
+                ProgressView()
+                    .controlSize(.mini)
+            }
+            Text(model.statusSummary)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 4)
+            #if os(macOS)
+            if model.loading && !model.rows.isEmpty {
+                ProgressView()
+                    .controlSize(.mini)
+            }
+            #endif
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 1)
+        }
+    }
+
+    // MARK: - Content List
 
     @ViewBuilder
     private var contentList: some View {
-        if model.loading && model.rawEntries.isEmpty {
-            ProgressView()
-                .controlSize(.small)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            #if canImport(AppKit)
-            FileTable(
-                model: model,
-                onDownload: { rows in downloadWithPanel(rows) },
-                onUpload: { showUploadPicker = true }
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            #else
-            iOSFileList
-            #endif
-        }
+        #if canImport(AppKit)
+        FileTable(
+            model: model,
+            onDownload: { rows in downloadWithPanel(rows) },
+            onUpload: { showUploadPicker = true },
+            onGoToPath: { openGoToPath() },
+            onTogglePreviewSpace: onTogglePreviewSpace
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #else
+        iOSFileList
+        #endif
     }
 
     #if !os(macOS)
@@ -136,9 +309,19 @@ public struct FileBrowserView: View {
             Label("Files", systemImage: "folder")
                 .font(.headline)
             Spacer()
+            Button {
+                model.showFilterBar.toggle()
+            } label: {
+                Image(systemName: "magnifyingglass")
+            }
             Menu {
                 Button { showUploadPicker = true } label: {
                     Label("Upload…", systemImage: "square.and.arrow.up")
+                }
+                if model.canPasteFromClipboard() {
+                    Button { model.pasteFromClipboard() } label: {
+                        Label("Paste Image", systemImage: "doc.on.clipboard")
+                    }
                 }
                 Divider()
                 Picker("Sort By", selection: $model.sort.key) {
@@ -180,8 +363,10 @@ public struct FileBrowserView: View {
             }
             .buttonStyle(.plain)
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                Button("Copy Path") { model.copyPaths([row]) }
+                    .tint(.indigo)
                 if !row.isDirectory {
-                    Button("Quick Look") { model.beginQuickLook(row, foldersToo: false) }
+                    Button("Preview") { model.preview(row) }
                         .tint(.blue)
                 }
             }
@@ -198,11 +383,11 @@ public struct FileBrowserView: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("Clear") { model.store.transfers.clearFinished() }
+                Button("Clear") { model.transfers.clearFinished() }
                     .font(.caption2)
                     .buttonStyle(.borderless)
             }
-            ForEach(model.store.transfers.items.prefix(4)) { item in
+            ForEach(model.transfers.items.prefix(4)) { item in
                 HStack(spacing: 6) {
                     Image(systemName: item.direction == .upload ? "arrow.up.circle" : "arrow.down.circle")
                         .font(.caption2)
@@ -216,7 +401,7 @@ public struct FileBrowserView: View {
                     case .running:
                         ProgressView().controlSize(.mini)
                     case .completed(let bytes):
-                        Text(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))
+                        Text(FileMetadataFormatter.formatSize(bytes, isDirectory: false))
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                     case .failed(let msg):
@@ -234,25 +419,26 @@ public struct FileBrowserView: View {
 
     #if canImport(AppKit)
     private func downloadWithPanel(_ rows: [FileRowItem]) {
-        let files = rows.filter { !$0.isDirectory }
-        guard !files.isEmpty else { return }
+        guard !rows.isEmpty else { return }
 
-        if files.count == 1, let single = files.first {
+        if rows.count == 1, let single = rows.first, !single.isDirectory {
             let panel = NSSavePanel()
             panel.nameFieldStringValue = single.name
             panel.begin { resp in
                 guard resp == .OK, let dest = panel.url else { return }
-                Task {
+                let nid = model.nodeId
+                let backend = model.backend
+                Task { @MainActor in
                     do {
-                        _ = try await model.store.downloadFile(
-                            nodeId: model.nodeId,
+                        _ = try await backend.downloadFile(
+                            nodeId: nid,
                             remotePath: single.path,
-                            localPath: dest.path
+                            localPath: dest.path,
+                            trackTransfer: true
                         )
+                        model.showToast("Saved \(dest.lastPathComponent)")
                     } catch {
-                        await MainActor.run {
-                            model.errorMessage = "Download failed: \(error.localizedDescription)"
-                        }
+                        model.errorMessage = "Download failed: \(error.localizedDescription)"
                     }
                 }
             }
@@ -264,248 +450,9 @@ public struct FileBrowserView: View {
             panel.prompt = "Download Here"
             panel.begin { resp in
                 guard resp == .OK, let dir = panel.url else { return }
-                model.download(rows: files, to: dir)
+                model.download(rows: rows, to: dir)
             }
         }
     }
     #endif
-}
-
-// MARK: - Quick Look Fetch Bar
-
-private struct QuickLookFetchBar: View {
-    let quickLook: FileQuickLookController
-
-    var body: some View {
-        switch quickLook.state {
-        case .fetching(let name):
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                Text("Loading \(name) for Quick Look…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 0)
-                Button("Cancel") { quickLook.end() }
-                    .font(.caption)
-                    .buttonStyle(.borderless)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-        case .failed(let why):
-            HStack(spacing: 8) {
-                Text(why)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .lineLimit(2)
-                Spacer(minLength: 0)
-                Button("OK") { quickLook.end() }
-                    .font(.caption)
-                    .buttonStyle(.borderless)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-        default:
-            EmptyView()
-        }
-    }
-}
-
-// MARK: - Direct Single-Sheet Jump Target (`file:line` Clicks from Terminal)
-
-/// Opens a file directly in `CodePreviewSheet` (or falls back to `FileBrowserView` for directories)
-/// so clicking a `file:line` link in the terminal shows ONE clean sheet instead of nested sheets.
-public struct FileJumpSheetView: View {
-    let store: FleetStore
-    let request: FileJumpRequest
-    let onClose: () -> Void
-
-    @State private var loading: Bool = true
-    @State private var doc: CodePreviewDocument?
-    @State private var fallbackDir: String?
-    @State private var errorMessage: String?
-
-    public init(store: FleetStore, request: FileJumpRequest, onClose: @escaping () -> Void) {
-        self.store = store
-        self.request = request
-        self.onClose = onClose
-    }
-
-    public var body: some View {
-        Group {
-            if let doc {
-                CodePreviewSheet(doc: doc, onClose: onClose)
-            } else if let dir = fallbackDir {
-                NavigationStack {
-                    FileBrowserView(store: store, nodeId: request.nodeId, initialPath: dir)
-                        .navigationTitle("Files")
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("Done", action: onClose)
-                                    .keyboardShortcut(.cancelAction)
-                            }
-                        }
-                }
-                #if os(macOS)
-                .frame(minWidth: 640, minHeight: 480)
-                #endif
-            } else {
-                NavigationStack {
-                    VStack(spacing: 12) {
-                        if loading {
-                            ProgressView("Loading \(URL(fileURLWithPath: request.path).lastPathComponent)…")
-                        } else if let err = errorMessage {
-                            Image(systemName: "exclamationmark.triangle")
-                                .font(.title2)
-                                .foregroundStyle(.orange)
-                            Text(err)
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .navigationTitle(URL(fileURLWithPath: request.path).lastPathComponent)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Done", action: onClose)
-                                .keyboardShortcut(.cancelAction)
-                        }
-                    }
-                }
-                #if os(macOS)
-                .frame(minWidth: 560, minHeight: 380)
-                #endif
-            }
-        }
-        .task(id: request.id) {
-            loading = true
-            doc = nil
-            fallbackDir = nil
-            errorMessage = nil
-
-            // Try reading as file when a line number was given or path looks like a file;
-            // if read fails (e.g. directory), fall back cleanly to FileBrowserView!
-            do {
-                let res = try await store.readFileRange(nodeId: request.nodeId, path: request.path)
-                let text = String(data: res.data, encoding: .utf8) ?? "<binary file (\(res.totalSize) bytes)>"
-                let lines = text.components(separatedBy: .newlines)
-                let ext = URL(fileURLWithPath: res.path).pathExtension
-                doc = CodePreviewDocument(
-                    path: res.path,
-                    ext: ext,
-                    lines: lines,
-                    totalSize: res.totalSize,
-                    truncated: !res.eof,
-                    highlightLine: request.line
-                )
-                loading = false
-            } catch {
-                // If path is a directory (or unreadable as a file), check listDir before giving up
-                if request.line == nil,
-                   let dirRes = try? await store.listDir(nodeId: request.nodeId, path: request.path),
-                   dirRes.exists {
-                    fallbackDir = dirRes.resolvedPath
-                    loading = false
-                } else {
-                    errorMessage = error.localizedDescription
-                    loading = false
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Code Preview Sheet (Terminal file:line Jump & Double-Click Preview)
-
-public struct CodePreviewSheet: View {
-    let doc: CodePreviewDocument
-    let onClose: () -> Void
-    @State private var copiedPath = false
-
-    public init(doc: CodePreviewDocument, onClose: @escaping () -> Void) {
-        self.doc = doc
-        self.onClose = onClose
-    }
-
-    public var body: some View {
-        NavigationStack {
-            ScrollViewReader { proxy in
-                ScrollView([.vertical, .horizontal]) {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(Array(doc.lines.enumerated()), id: \.offset) { idx, line in
-                            let lineNumber = idx + 1
-                            HStack(alignment: .top, spacing: 10) {
-                                Text("\(lineNumber)")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 44, alignment: .trailing)
-                                Text(SyntaxHighlighter.highlight(line: line, fileExtension: doc.ext))
-                                    .font(.caption.monospaced())
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 1)
-                            .background(
-                                doc.highlightLine == lineNumber
-                                    ? Color.accentColor.opacity(0.22)
-                                    : Color.clear
-                            )
-                            .id(lineNumber)
-                        }
-                    }
-                    .textSelection(.enabled)
-                    .padding(.vertical, 8)
-                }
-                .onAppear {
-                    if let target = doc.highlightLine {
-                        proxy.scrollTo(target, anchor: .center)
-                    }
-                }
-            }
-            .navigationTitle(URL(fileURLWithPath: doc.path).lastPathComponent)
-            #if os(macOS)
-            .navigationSubtitle(doc.path)
-            #endif
-            .toolbar {
-                ToolbarItemGroup(placement: .automatic) {
-                    if doc.truncated {
-                        Text("Truncated (256 KB)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Button(copiedPath ? "Copied" : "Copy Path") {
-                        #if canImport(AppKit)
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(doc.path, forType: .string)
-                        #else
-                        UIPasteboard.general.string = doc.path
-                        #endif
-                        copiedPath = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                            copiedPath = false
-                        }
-                    }
-                    Button("Copy All") {
-                        let content = doc.lines.joined(separator: "\n")
-                        #if canImport(AppKit)
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(content, forType: .string)
-                        #else
-                        UIPasteboard.general.string = content
-                        #endif
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done", action: onClose)
-                        .keyboardShortcut(.cancelAction)
-                }
-            }
-        }
-        #if os(macOS)
-        .frame(minWidth: 680, minHeight: 500)
-        #endif
-    }
 }

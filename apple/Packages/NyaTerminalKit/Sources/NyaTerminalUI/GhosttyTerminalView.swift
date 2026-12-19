@@ -132,6 +132,8 @@ public final class SharedGhosttyController {
         let overrides = TerminalConfiguration { builder in
             builder.withCustom("macos-option-as-alt", preferences.optionKey.ghosttyValue)
             builder.withCustom("copy-on-select", preferences.copyOnSelect ? "clipboard" : "false")
+            builder.withCustom("clipboard-read", preferences.clipboardRead.ghosttyValue)
+            builder.withCustom("clipboard-write", preferences.clipboardWrite.ghosttyValue)
             builder.withFontFamily(primary)
             if let cjk, cjk != primary {
                 builder.withFontFamily(cjk)
@@ -146,12 +148,13 @@ public final class SharedGhosttyController {
 }
 
 #if canImport(AppKit)
-/// macOS `TerminalView` subclass adding native file/image drag-and-drop, smart `⌘V` interception
-/// (uploading clipboard screenshots/Finder files to remote hosts while preserving bracketed text paste),
+/// macOS `TerminalView` subclass adding native file/image drag-and-drop (reusing `NyaCore`'s shared
+/// `FileClipboardService` & `FileTransferService`), smart `⌘V` interception (uploading clipboard
+/// screenshots/Finder files & handling in-app copied/dragged files while preserving bracketed text paste),
 /// and deferred programmatic focus replay when attached to a window.
 public final class NyaMacTerminalView: TerminalView {
-    var onDroppedURLs: (([URL]) -> Void)?
-    var onDroppedImageData: ((Data, String) -> Void)?
+    var onCanAcceptDrag: ((NSPasteboard) -> Bool)?
+    var onDroppedPasteboard: ((NSPasteboard) -> Bool)?
     /// Returns `true` if clipboard contained files or image handled natively; `false` falls back to Ghostty text paste.
     var onSmartPaste: (() -> Bool)?
 
@@ -159,7 +162,7 @@ public final class NyaMacTerminalView: TerminalView {
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        registerForDraggedTypes([.fileURL, .png, .tiff])
+        registerForDraggedTypes([NyaPasteboardType.fileRefs, .fileURL, .png, .tiff])
     }
 
     @available(*, unavailable)
@@ -211,33 +214,14 @@ public final class NyaMacTerminalView: TerminalView {
     }
 
     public override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        let pb = sender.draggingPasteboard
-        if pb.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) {
-            return .copy
-        }
-        if pb.data(forType: .png) != nil || pb.data(forType: .tiff) != nil {
+        if onCanAcceptDrag?(sender.draggingPasteboard) == true {
             return .copy
         }
         return super.draggingEntered(sender)
     }
 
     public override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-        let pb = sender.draggingPasteboard
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           !urls.isEmpty {
-            onDroppedURLs?(urls)
-            return true
-        }
-        if let png = pb.data(forType: .png) {
-            let name = "drop-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).png"
-            onDroppedImageData?(png, name)
-            return true
-        }
-        if let tiff = pb.data(forType: .tiff),
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]) {
-            let name = "drop-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).png"
-            onDroppedImageData?(png, name)
+        if onDroppedPasteboard?(sender.draggingPasteboard) == true {
             return true
         }
         return super.performDragOperation(sender)
@@ -248,7 +232,14 @@ public final class NyaMacTerminalView: TerminalView {
 /// Manages one live `libghostty` surface attached to a persistent `nyaterminald` window
 /// via our zero-overhead C-ABI fast path.
 @MainActor
-public final class GhosttyWindowSession: NSObject, ObservableObject, TerminalSurfaceOpenURLDelegate {
+public final class GhosttyWindowSession:
+    NSObject,
+    ObservableObject,
+    TerminalSurfaceOpenURLDelegate,
+    TerminalSurfaceHoverLinkDelegate,
+    TerminalSurfaceClipboardConfirmationDelegate,
+    TerminalSurfaceProgressReportDelegate
+{
     public let nodeId: String
     public let windowId: String
     public let session: InMemoryTerminalSession
@@ -266,8 +257,13 @@ public final class GhosttyWindowSession: NSObject, ObservableObject, TerminalSur
     @Published public private(set) var dropStatusMessage: String?
     @Published public private(set) var dropErrorMessage: String?
     @Published public private(set) var attachErrorMessage: String?
+    @Published public private(set) var hoveredURL: String?
+    @Published public private(set) var pendingClipboardRequest: TerminalClipboardConfirmationRequest?
+    @Published public private(set) var progressState: TerminalProgressState?
+    @Published public private(set) var progressPercent: Int?
 
     private weak var store: FleetStore?
+    private var clipboardRequestQueue: [TerminalClipboardConfirmationRequest] = []
     private let fastPathBox = OSAllocatedUnfairLock<TerminalFastPathBridge?>(initialState: nil)
     private let streamTokenBox = OSAllocatedUnfairLock<UInt64?>(initialState: nil)
     private var attachTask: Task<Void, Never>?
@@ -329,11 +325,11 @@ public final class GhosttyWindowSession: NSObject, ObservableObject, TerminalSur
         view.delegate = self
 
         #if canImport(AppKit)
-        view.onDroppedURLs = { [weak self] urls in
-            self?.handleDroppedFiles(urls)
+        view.onCanAcceptDrag = { [weak self] pb in
+            self?.store?.fileClipboard.hasPasteableFileOrImage(in: pb) ?? false
         }
-        view.onDroppedImageData = { [weak self] png, name in
-            self?.handleDroppedImage(png: png, fileName: name)
+        view.onDroppedPasteboard = { [weak self] pb in
+            self?.handleDroppedPasteboard(pb) ?? false
         }
         view.onSmartPaste = { [weak self] in
             self?.tryHandleClipboardFileOrImage() ?? false
@@ -433,124 +429,94 @@ public final class GhosttyWindowSession: NSObject, ObservableObject, TerminalSur
     }
 
     #if canImport(AppKit)
-    /// Handles files dragged onto the terminal: pastes local paths for local host, or uploads
-    /// via native File RPC and pastes escaped remote paths for remote hosts.
+    /// Unified file/folder/image ingestion shared with the File Manager via `NyaCore`:
+    /// - Same-node files copied/dragged from File Manager paste their escaped path with zero transfer!
+    /// - Local files targeting local host paste their path directly.
+    /// - Remote uploads, recursive folders, cross-host copies, and screenshots stream via `FileTransferService`.
     public func handleDroppedFiles(_ urls: [URL]) {
-        guard let store, !urls.isEmpty else { return }
-        if nodeId == "local" {
+        guard !urls.isEmpty else { return }
+        ingestTerminalPayload(.localURLs(urls))
+    }
+
+    private func handleDroppedPasteboard(_ pasteboard: NSPasteboard) -> Bool {
+        guard let store,
+              let payload = store.fileClipboard.readPayload(
+                  from: pasteboard,
+                  allowImageWhenPlainTextPresent: true
+              )
+        else { return false }
+        ingestTerminalPayload(payload)
+        return true
+    }
+
+    /// Checks whether the clipboard holds NyaTerminal files, Finder file URLs, or an image (screenshot).
+    /// Returns `true` if handled via shared `FileTransferService`, `false` if normal text should be pasted.
+    private func tryHandleClipboardFileOrImage() -> Bool {
+        guard let store,
+              let payload = store.fileClipboard.readPayload(
+                  from: .general,
+                  allowImageWhenPlainTextPresent: false
+              )
+        else { return false }
+        ingestTerminalPayload(payload)
+        return true
+    }
+
+    /// Menu command (⇧⌘V): explicitly pastes clipboard files or image via shared `FileTransferService`,
+    /// or delegates plain text to Ghostty's native bracketed paste.
+    public func pasteClipboardFileOrImage() {
+        if let store,
+           let payload = store.fileClipboard.readPayload(
+               from: .general,
+               allowImageWhenPlainTextPresent: true
+           ) {
+            ingestTerminalPayload(payload)
+            return
+        }
+        surfaceView.performBindingAction("paste_from_clipboard")
+    }
+
+    private func ingestTerminalPayload(_ payload: ClipboardFilePayload) {
+        guard let store else { return }
+        let targetNode = nodeId
+
+        // Instant zero-async fast path when all refs are already on this exact host (no transfer needed!).
+        if case .nyaFiles(let refs) = payload, refs.allSatisfy({ $0.nodeId == targetNode }) {
+            let escaped = refs.map { shellQuotePath($0.path) }.joined(separator: " ")
+            sendRawText(escaped)
+            return
+        }
+        if case .localURLs(let urls) = payload, targetNode == "local" {
             let escaped = urls.map { shellQuotePath($0.path) }.joined(separator: " ")
             sendRawText(escaped)
             return
         }
 
         dropErrorMessage = nil
-        dropStatusMessage = "Uploading \(urls.count) file(s)…"
-        let targetNode = nodeId
-        Task { @MainActor [weak self] in
-            var remotePaths: [String] = []
-            var failures: [String] = []
-            for url in urls {
-                let remoteDest = "/tmp/nyaterminal-drops/\(url.lastPathComponent)"
-                do {
-                    let res = try await store.uploadFile(
-                        nodeId: targetNode,
-                        localPath: url.path,
-                        remotePath: remoteDest,
-                        policy: "rename"
-                    )
-                    remotePaths.append(shellQuotePath(res.finalPath))
-                } catch {
-                    failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
-                }
-            }
-            if !remotePaths.isEmpty {
-                self?.sendRawText(remotePaths.joined(separator: " "))
-            }
-            self?.dropStatusMessage = nil
-            if let firstErr = failures.first {
-                self?.showDropError("Upload failed — \(firstErr)")
-            }
-        }
-    }
-
-    private func handleDroppedImage(png: Data, fileName: String) {
-        guard let store else { return }
-        if nodeId == "local" {
-            let dir = URL(fileURLWithPath: "/tmp/nyaterminal-drops", isDirectory: true)
-            do {
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                let fileURL = dir.appendingPathComponent(fileName)
-                try png.write(to: fileURL)
-                sendRawText(shellQuotePath(fileURL.path))
-            } catch {
-                showDropError("Could not save image: \(error.localizedDescription)")
-            }
-            return
+        switch payload {
+        case .imageData:
+            dropStatusMessage = "Uploading image…"
+        default:
+            let count = payload.itemCount
+            dropStatusMessage = count == 1 ? "Transferring 1 item…" : "Transferring \(count) items…"
         }
 
-        dropErrorMessage = nil
-        dropStatusMessage = "Uploading image…"
-        let remoteDest = "/tmp/nyaterminal-drops/\(fileName)"
-        let targetNode = nodeId
+        let transferSvc = store.fileTransfer
         Task { @MainActor [weak self] in
             do {
-                let res = try await store.uploadBytes(
-                    nodeId: targetNode,
-                    data: png,
-                    fileName: fileName,
-                    remotePath: remoteDest,
-                    policy: "rename"
+                let paths = try await transferSvc.ingestForTerminal(
+                    payload: payload,
+                    targetNodeId: targetNode
                 )
-                self?.sendRawText(shellQuotePath(res.finalPath))
+                if !paths.isEmpty {
+                    let escaped = paths.map(shellQuotePath).joined(separator: " ")
+                    self?.sendRawText(escaped)
+                }
             } catch {
-                self?.showDropError("Image upload failed: \(error.localizedDescription)")
+                self?.showDropError("Transfer failed — \(error.localizedDescription)")
             }
             self?.dropStatusMessage = nil
         }
-    }
-
-    /// Checks whether the clipboard holds Finder file URLs or an image (screenshot).
-    /// Returns `true` if handled (uploading if remote), `false` if normal text should be pasted.
-    private func tryHandleClipboardFileOrImage() -> Bool {
-        let pb = NSPasteboard.general
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           !urls.isEmpty {
-            handleDroppedFiles(urls)
-            return true
-        }
-        // Only treat clipboard as image when there isn't plain text (apps like Pages/browsers put
-        // both text and preview TIFF on the pasteboard when copying text).
-        let hasString = !(pb.string(forType: .string)?.isEmpty ?? true)
-        if !hasString,
-           let image = NSImage(pasteboard: pb),
-           let tiff = image.tiffRepresentation,
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]) {
-            let fileName = "clipboard-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).png"
-            handleDroppedImage(png: png, fileName: fileName)
-            return true
-        }
-        return false
-    }
-
-    /// Menu command (⇧⌘V): explicitly pastes clipboard files or image (uploading if remote),
-    /// or delegates plain text to Ghostty's native bracketed paste.
-    public func pasteClipboardFileOrImage() {
-        let pb = NSPasteboard.general
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           !urls.isEmpty {
-            handleDroppedFiles(urls)
-            return
-        }
-        if let image = NSImage(pasteboard: pb),
-           let tiff = image.tiffRepresentation,
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]) {
-            let fileName = "clipboard-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).png"
-            handleDroppedImage(png: png, fileName: fileName)
-            return
-        }
-        surfaceView.performBindingAction("paste_from_clipboard")
     }
     #endif
 
@@ -639,6 +605,8 @@ public final class GhosttyWindowSession: NSObject, ObservableObject, TerminalSur
         resizeDebounceTask = nil
         errorDismissTask?.cancel()
         errorDismissTask = nil
+        hoveredURL = nil
+        denyAllClipboardRequests()
 
         let bridge = fastPathBox.withLock { val -> TerminalFastPathBridge? in
             let prev = val
@@ -675,6 +643,53 @@ public final class GhosttyWindowSession: NSObject, ObservableObject, TerminalSur
             Task { @MainActor in
                 storeRef.detachTerminal(streamToken: token)
             }
+        }
+    }
+
+    // MARK: - TerminalSurfaceHoverLinkDelegate (OSC 8 hover preview)
+
+    public func terminalDidUpdateHoverLink(_ url: String?) {
+        let trimmed = url?.trimmingCharacters(in: .whitespacesAndNewlines)
+        hoveredURL = (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+
+    // MARK: - TerminalSurfaceClipboardConfirmationDelegate (OSC 52 read/write & unsafe paste)
+
+    public func terminalDidRequestClipboardConfirmation(_ request: TerminalClipboardConfirmationRequest) {
+        if pendingClipboardRequest == nil {
+            pendingClipboardRequest = request
+        } else {
+            clipboardRequestQueue.append(request)
+        }
+    }
+
+    public func resolveClipboardConfirmation(allow: Bool) {
+        guard let current = pendingClipboardRequest else { return }
+        pendingClipboardRequest = clipboardRequestQueue.isEmpty ? nil : clipboardRequestQueue.removeFirst()
+        current.respond(allow: allow)
+    }
+
+    private func denyAllClipboardRequests() {
+        if let current = pendingClipboardRequest {
+            pendingClipboardRequest = nil
+            current.respond(allow: false)
+        }
+        let queued = clipboardRequestQueue
+        clipboardRequestQueue.removeAll()
+        for req in queued {
+            req.respond(allow: false)
+        }
+    }
+
+    // MARK: - TerminalSurfaceProgressReportDelegate (OSC 9;4 live progress bar)
+
+    public func terminalDidReportProgress(state: TerminalProgressState, percent: Int?) {
+        if state == .remove {
+            progressState = nil
+            progressPercent = nil
+        } else {
+            progressState = state
+            progressPercent = percent
         }
     }
 
@@ -776,7 +791,48 @@ public struct NyaTerminalSurface: View {
                 GhosttyPlatformRepresentable(view: session.surfaceView)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+                if let pState = session.progressState {
+                    VStack(spacing: 0) {
+                        TerminalSurfaceProgressBar(state: pState, percent: session.progressPercent)
+                        Spacer(minLength: 0)
+                    }
+                    .allowsHitTesting(false)
+                }
+
+                if let hoverURL = session.hoveredURL {
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        HStack(spacing: 0) {
+                            HStack(spacing: 5) {
+                                Image(systemName: hoverURL.hasPrefix("http") ? "link" : "doc.text")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Text(hoverURL)
+                                    .font(.caption2.monospaced())
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(
+                                Capsule().strokeBorder(.separator.opacity(0.35), lineWidth: 0.5)
+                            )
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    .padding(.leading, 10)
+                    .padding(.bottom, 8)
+                    .allowsHitTesting(false)
+                }
+
                 VStack(spacing: 8) {
+                    if let clipReq = session.pendingClipboardRequest {
+                        ClipboardConfirmationCard(request: clipReq) { allowed in
+                            session.resolveClipboardConfirmation(allow: allowed)
+                        }
+                    }
+
                     if let dropErr = session.dropErrorMessage {
                         HStack(spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
@@ -872,5 +928,107 @@ public struct NyaTerminalSurface: View {
             session.focusTerminal()
             #endif
         }
+    }
+}
+
+private struct TerminalSurfaceProgressBar: View {
+    let state: TerminalProgressState
+    let percent: Int?
+
+    private var tint: Color {
+        switch state {
+        case .set, .indeterminate: return .accentColor
+        case .error: return .red
+        case .pause: return .orange
+        case .remove: return .clear
+        }
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Rectangle()
+                    .fill(tint.opacity(0.14))
+                if state == .indeterminate {
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+                        let phase = ctx.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.4) / 1.4
+                        let barWidth = max(geo.size.width * 0.28, 36)
+                        let travel = geo.size.width + barWidth
+                        Rectangle()
+                            .fill(tint)
+                            .frame(width: barWidth)
+                            .offset(x: CGFloat(phase) * travel - barWidth)
+                    }
+                } else {
+                    let frac = CGFloat(min(max(percent ?? 100, 0), 100)) / 100.0
+                    Rectangle()
+                        .fill(tint)
+                        .frame(width: geo.size.width * frac)
+                        .animation(.easeOut(duration: 0.15), value: frac)
+                }
+            }
+        }
+        .frame(height: 2.5)
+        .clipped()
+    }
+}
+
+private struct ClipboardConfirmationCard: View {
+    let request: TerminalClipboardConfirmationRequest
+    let onRespond: (Bool) -> Void
+
+    private var titleText: String {
+        switch request.kind {
+        case .osc52Read:
+            return "Terminal requested clipboard read (OSC 52)"
+        case .osc52Write:
+            return "Terminal requested clipboard copy (OSC 52)"
+        case .paste:
+            return "Confirm multiline clipboard paste"
+        }
+    }
+
+    private var previewText: String {
+        let cleaned = request.contents
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty { return "(empty)" }
+        if cleaned.count <= 90 { return cleaned }
+        return String(cleaned.prefix(90)) + "…"
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "doc.on.clipboard")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(titleText)
+                    .font(.caption.weight(.semibold))
+                Text(previewText)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 6)
+            Button("Deny") {
+                onRespond(false)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            Button("Allow") {
+                onRespond(true)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: 520)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(.separator.opacity(0.45), lineWidth: 0.5)
+        )
     }
 }

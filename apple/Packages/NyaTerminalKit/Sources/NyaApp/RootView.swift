@@ -63,7 +63,10 @@ public struct NyaRootView: View {
     private let onOpenSettings: (() -> Void)?
 
     @State private var activeSession: GhosttyWindowSession?
+    @State private var fileWorkspace = FileWorkspaceStore()
+    @State private var previewCoordinator: FilePreviewCoordinator
     @State private var showSettingsSheet: Bool = false
+    @State private var showIOSFilesSheet: Bool = false
     @State private var labelEditorTarget: LabelEditTarget?
     @State private var hoverState = SidebarHoverState()
     @AppStorage("nyaterminal.v2.sidebarWidth") private var savedSidebarWidth: Double = 200
@@ -81,6 +84,7 @@ public struct NyaRootView: View {
         self.store = store
         self.registry = registry ?? AppSessionRegistry()
         self.onOpenSettings = onOpenSettings
+        self._previewCoordinator = State(initialValue: FilePreviewCoordinator(store: store))
     }
 
     private func triggerSettings() {
@@ -100,6 +104,58 @@ public struct NyaRootView: View {
             store.fileJump = FileJumpRequest(nodeId: sel.nodeId, path: path, line: line)
         }
         activeSession = sess
+    }
+
+    private func wireFileModelCallbacks(_ model: FileBrowserModel) {
+        model.onRequestPreview = { [previewCoordinator] nodeId, siblings, row in
+            previewCoordinator.open(nodeId: nodeId, siblings: siblings, selected: row)
+        }
+        model.onSelectionChangedForPreview = { [previewCoordinator] nodeId, siblings, row in
+            previewCoordinator.followSelectionIfVisible(nodeId: nodeId, siblings: siblings, selected: row)
+        }
+        model.onInsertPathsInTerminal = { [registry, store] paths in
+            guard let sel = store.selection, let sess = registry.currentSession(for: sel) else { return }
+            let escaped = paths.map(shellQuotePath).joined(separator: " ")
+            sess.sendRawText(escaped)
+            #if os(macOS)
+            sess.focusTerminal()
+            #endif
+        }
+    }
+
+    private func syncFileWorkspace(overrideNodeId: String? = nil, overrideDirectory: String? = nil) {
+        guard let nodeId = overrideNodeId ?? store.selectedNode()?.nodeId else { return }
+        let windowId = (overrideNodeId == nil || overrideNodeId == store.selection?.nodeId)
+            ? store.selection?.windowId
+            : nil
+        let defaultPath = overrideDirectory ?? store.selectedWindow()?.cwd ?? "~"
+        let model = fileWorkspace.ensureModel(
+            store: store,
+            nodeId: nodeId,
+            windowId: windowId,
+            defaultPath: defaultPath
+        )
+        wireFileModelCallbacks(model)
+        if let overrideDirectory {
+            model.load(path: overrideDirectory, recordHistory: true)
+        }
+    }
+
+    private func openDirectoryInFiles(nodeId: String, path: String) {
+        syncFileWorkspace(overrideNodeId: nodeId, overrideDirectory: path)
+        #if os(macOS)
+        store.filesShown = true
+        #else
+        showIOSFilesSheet = true
+        #endif
+    }
+
+    private func handleFileJump(_ req: FileJumpRequest) {
+        if req.line == nil && (req.path == "~" || req.path == "/") {
+            openDirectoryInFiles(nodeId: req.nodeId, path: req.path)
+            return
+        }
+        previewCoordinator.openFromTerminalLink(nodeId: req.nodeId, path: req.path, line: req.line)
     }
 
     private func focusActiveTerminal() {
@@ -141,22 +197,54 @@ public struct NyaRootView: View {
         .sheet(item: $labelEditorTarget) { target in
             LabelEditorSheet(store: store, target: target)
         }
-        .sheet(item: $store.fileJump) { req in
-            FileJumpSheetView(store: store, request: req) {
-                store.fileJump = nil
+        #if !os(macOS)
+        .sheet(isPresented: $showIOSFilesSheet) {
+            NavigationStack {
+                if let model = fileWorkspace.activeModel {
+                    FileBrowserView(model: model)
+                        .navigationTitle("Files")
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { showIOSFilesSheet = false }
+                            }
+                        }
+                }
             }
-            .id(req.id)
+            .sheet(isPresented: $previewCoordinator.isPresented) {
+                UnifiedPreviewView(
+                    session: previewCoordinator.session,
+                    onClose: { previewCoordinator.close() }
+                )
+            }
         }
+        .sheet(isPresented: Binding(
+            get: { previewCoordinator.isPresented && !showIOSFilesSheet },
+            set: { next in if !next { previewCoordinator.close() } }
+        )) {
+            UnifiedPreviewView(
+                session: previewCoordinator.session,
+                onClose: { previewCoordinator.close() }
+            )
+        }
+        #endif
         .onAppear {
             liveSidebarWidth = CGFloat(savedSidebarWidth)
             liveFilesWidth = CGFloat(savedFilesWidth)
             BundledFonts.register()
+            previewCoordinator.onOpenDirectory = { nodeId, path in
+                openDirectoryInFiles(nodeId: nodeId, path: path)
+            }
             store.onNodeReconnected = { [registry] nodeId in
                 registry.reattachAll(onNode: nodeId)
             }
             SharedGhosttyController.shared.apply(store.preferences)
             store.start()
             syncActiveSession(for: store.selection)
+            #if canImport(AppKit)
+            DispatchQueue.main.async {
+                FileTypes.prewarmCommonIcons()
+            }
+            #endif
         }
         .onChange(of: store.preferences.revision) { _, _ in
             SharedGhosttyController.shared.apply(store.preferences)
@@ -171,11 +259,17 @@ public struct NyaRootView: View {
             syncActiveSession(for: next)
             if let sel = next {
                 store.acknowledgeAgent(nodeId: sel.nodeId, windowId: sel.windowId)
+                if store.filesShown {
+                    syncFileWorkspace()
+                }
                 focusActiveTerminal()
             }
         }
         .onChange(of: store.filesShown) { _, shown in
-            if !shown {
+            if shown {
+                syncFileWorkspace()
+            } else {
+                fileWorkspace.persistActiveState()
                 focusActiveTerminal()
             }
         }
@@ -185,8 +279,10 @@ public struct NyaRootView: View {
         .onChange(of: labelEditorTarget?.id) { _, id in
             if id == nil { focusActiveTerminal() }
         }
-        .onChange(of: store.fileJump?.id) { _, id in
-            if id == nil { focusActiveTerminal() }
+        .onChange(of: store.fileJump?.id) { _, _ in
+            guard let req = store.fileJump else { return }
+            store.fileJump = nil
+            handleFileJump(req)
         }
         .onChange(of: store.showRenameSheet) { _, shouldShow in
             guard shouldShow else { return }
@@ -221,7 +317,7 @@ public struct NyaRootView: View {
             terminalDetailArea
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if store.filesShown, let targetNode = store.selectedNode() {
+            if store.filesShown, let model = fileWorkspace.activeModel {
                 ColumnResizeEdge(
                     width: $liveFilesWidth,
                     range: 240...560,
@@ -230,19 +326,23 @@ public struct NyaRootView: View {
                 )
                 .ignoresSafeArea(.container, edges: [.top, .bottom])
                 FileBrowserView(
-                    store: store,
-                    nodeId: targetNode.nodeId,
-                    initialPath: store.selectedWindow()?.cwd ?? "~",
+                    model: model,
+                    onTogglePreviewSpace: {
+                        let siblings = model.singleSelection?.isDirectory == true
+                            ? model.rows
+                            : model.rows.filter { !$0.isDirectory }
+                        previewCoordinator.toggleFromSpace(
+                            nodeId: model.nodeId,
+                            siblings: siblings,
+                            selected: model.singleSelection
+                        )
+                    },
                     onClosePanel: {
-                        withAnimation(.snappy(duration: 0.16)) {
-                            store.filesShown = false
-                        }
+                        store.filesShown = false
                     }
                 )
-                .id("files:\(targetNode.nodeId):\(store.selection?.windowId ?? "")")
                 .frame(width: liveFilesWidth)
                 .background(NyaTheme.terminalBackground.ignoresSafeArea())
-                .transition(.move(edge: .trailing))
             }
         }
         .background(NyaTheme.terminalBackground.ignoresSafeArea())
@@ -251,7 +351,10 @@ public struct NyaRootView: View {
             showFilesToggle: store.selectedNode() != nil,
             filesOpen: store.filesShown,
             toggleFiles: {
-                withAnimation(.snappy(duration: 0.16)) { store.filesShown.toggle() }
+                if !store.filesShown {
+                    syncFileWorkspace()
+                }
+                store.filesShown.toggle()
             },
             moreMenu: { macMoreMenu }
         ))
@@ -461,9 +564,10 @@ public struct NyaRootView: View {
     }
 
     private func highestPriorityAgent(in wins: [CoreWindowInfo]) -> Color? {
+        if wins.contains(where: { $0.agent.status == "error" }) { return .red }
         if wins.contains(where: { $0.agent.status == "waiting" }) { return .orange }
         if wins.contains(where: { $0.agent.status == "done" && $0.agent.unread }) { return .green }
-        if wins.contains(where: { $0.agent.status == "working" }) { return .blue }
+        if wins.contains(where: { $0.agent.status == "working" || $0.progressState != nil }) { return .blue }
         return nil
     }
 
@@ -568,7 +672,7 @@ public struct NyaRootView: View {
                             }
                         }
                         Button {
-                            store.fileJump = FileJumpRequest(
+                            openDirectoryInFiles(
                                 nodeId: sel.nodeId,
                                 path: store.selectedWindow()?.cwd ?? "~"
                             )
@@ -618,10 +722,13 @@ public struct NyaRootView: View {
 
             ForEach(wins, id: \.windowId) { win in
                 let sel = WindowSelection(nodeId: node.nodeId, windowId: win.windowId)
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(displayTitle(for: win)).font(.callout).lineLimit(1)
                     if let detail = secondaryDetailText(for: win) {
                         Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    if let bar = sidebarProgressSpec(for: win) {
+                        SidebarMicroProgressBar(spec: bar)
                     }
                 }
                 .padding(.leading, 14)
@@ -665,19 +772,55 @@ public struct NyaRootView: View {
             let hasAgent = win.agent.status != "idle"
                 || (win.agent.agentName?.isEmpty == false)
                 || (win.agent.summary?.isEmpty == false)
-            guard hasAgent else { return nil }
-            let name = win.agent.agentName?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let summary = win.agent.summary?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let name, !name.isEmpty {
-                if let summary, !summary.isEmpty {
-                    return "\(name) · \(summary)"
+            if hasAgent {
+                let name = win.agent.agentName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let summary = win.agent.summary?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let statusLabel: String = {
+                    if win.agent.status == "waiting", let kind = win.agent.blockedKind {
+                        switch kind {
+                        case "permission": return "permission"
+                        case "question": return "question"
+                        case "auth": return "auth"
+                        default: return "waiting"
+                        }
+                    }
+                    if let pct = win.agent.progress {
+                        return "\(win.agent.status) \(pct)%"
+                    }
+                    return win.agent.status
+                }()
+
+                let detailBody: String = {
+                    if let summary, !summary.isEmpty {
+                        if win.agent.status == "waiting", let kind = win.agent.blockedKind {
+                            return "\(kind.capitalized): \(summary)"
+                        }
+                        if let pct = win.agent.progress {
+                            return "\(summary) (\(pct)%)"
+                        }
+                        return summary
+                    }
+                    return statusLabel
+                }()
+
+                if let name, !name.isEmpty {
+                    return "\(name) · \(detailBody)"
                 }
-                return "\(name) · \(win.agent.status)"
+                return detailBody
             }
-            if let summary, !summary.isEmpty {
-                return summary
+            if let pState = win.progressState {
+                switch pState {
+                case "error":
+                    return win.progressPercent.map { "Error · \($0)%" } ?? "Error"
+                case "paused":
+                    return win.progressPercent.map { "Paused · \($0)%" } ?? "Paused"
+                case "indeterminate":
+                    return "Running…"
+                default:
+                    return win.progressPercent.map { "Progress · \($0)%" } ?? "Running…"
+                }
             }
-            return win.agent.status
+            return nil
         case .cwd:
             return compactDisplayPath(win.cwd) ?? win.foregroundProcess
         case .process:
@@ -845,6 +988,12 @@ private struct MacWindowRowView: View {
                     .truncationMode(.middle)
                     .padding(.leading, 16)
             }
+
+            if let bar = sidebarProgressSpec(for: win) {
+                SidebarMicroProgressBar(spec: bar)
+                    .padding(.leading, 16)
+                    .padding(.top, 3)
+            }
         }
         .padding(.leading, -12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -870,6 +1019,10 @@ private struct MacWindowRowView: View {
     @ViewBuilder
     private func windowLeadingIndicator(_ agent: CoreAgentInfo, pinned: Bool) -> some View {
         switch agent.status {
+        case "error":
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 8.5, weight: .semibold))
+                .foregroundStyle(.red)
         case "working":
             Image(systemName: "circle.fill")
                 .font(.system(size: 7, weight: .semibold))
@@ -959,6 +1112,59 @@ private struct ChromelessMacToolbar<MoreMenu: View>: ViewModifier {
     }
 }
 #endif
+
+// MARK: - Cross-Platform Sidebar Progress Indicator (OSC 9;4 & OSC 7501)
+
+private struct SidebarProgressSpec {
+    let percent: Int?
+    let color: Color
+    let indeterminate: Bool
+}
+
+private func sidebarProgressSpec(for win: CoreWindowInfo) -> SidebarProgressSpec? {
+    // Prefer explicit OSC 9;4 terminal progress when present; otherwise reflect OSC 7501 progress.
+    if let state = win.progressState {
+        let color: Color = switch state {
+        case "error": .red
+        case "paused": .orange
+        default: .blue
+        }
+        return SidebarProgressSpec(
+            percent: win.progressPercent.map(Int.init),
+            color: color,
+            indeterminate: state == "indeterminate"
+        )
+    }
+    if let pct = win.agent.progress {
+        let color: Color = win.agent.status == "waiting" ? .orange : .blue
+        return SidebarProgressSpec(percent: Int(pct), color: color, indeterminate: false)
+    }
+    return nil
+}
+
+private struct SidebarMicroProgressBar: View {
+    let spec: SidebarProgressSpec
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(spec.color.opacity(0.18))
+                if spec.indeterminate {
+                    Capsule()
+                        .fill(spec.color.opacity(0.85))
+                        .frame(width: max(geo.size.width * 0.35, 16))
+                } else {
+                    let frac = CGFloat(min(max(spec.percent ?? 0, 0), 100)) / 100.0
+                    Capsule()
+                        .fill(spec.color)
+                        .frame(width: max(geo.size.width * frac, 2))
+                }
+            }
+        }
+        .frame(height: 2.5)
+    }
+}
 
 // MARK: - Universal Labels & Rename Sheet
 

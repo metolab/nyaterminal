@@ -1845,6 +1845,7 @@ name = "nyaterminal-e2e"
 version = "0.2.1"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "hex",
  "libc",
@@ -1941,6 +1942,7 @@ name = "nyaterminald"
 version = "0.2.1"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "clap",

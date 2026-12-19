@@ -12,6 +12,7 @@ import UIKit
 public enum NyaTheme {
     #if canImport(AppKit)
     public static let mainWindowIdentifier = NSUserInterfaceItemIdentifier("moe.lyn.nyaterminal.v2.main")
+    public static let previewWindowIdentifier = NSUserInterfaceItemIdentifier("moe.lyn.nyaterminal.v2.preview")
     #endif
 
     public static let terminalBackground: Color = adaptiveColor(

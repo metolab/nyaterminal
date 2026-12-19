@@ -1,16 +1,30 @@
 import SwiftUI
 
-/// Finder-style breadcrumb path bar matching legacy NyaTerminal (`FilePathBar.swift`):
-/// Up | Home | trailing-aligned breadcrumbs with automatic `•••` parent overflow menu,
-/// plus subtle trailing Refresh / Upload / View Options so every action stays reachable
-/// even when a folder has hundreds of rows.
+/// High-performance Finder-style breadcrumb path bar:
+/// Back / Forward | Up | Home | trailing-aligned breadcrumbs with `•••` ancestor menu |
+/// Filter (`⌘F`) | Go-to-Path (`⇧⌘G`) | Refresh (`⌘R`) | Upload | View Options.
 struct FilePathBar: View {
     let model: FileBrowserModel
     let onUpload: () -> Void
+    let onGoToPath: () -> Void
     @State private var hovered: String?
 
     var body: some View {
         HStack(spacing: 2) {
+            #if os(macOS)
+            barButton("files.back", help: "Back", action: model.goBack) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 10.5, weight: .semibold))
+            }
+            .disabled(!model.canGoBack)
+
+            barButton("files.forward", help: "Forward", action: model.goForward) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10.5, weight: .semibold))
+            }
+            .disabled(!model.canGoForward)
+            #endif
+
             barButton("files.up", help: "Enclosing Folder (⌘↑)", action: model.goUp) {
                 Image(systemName: "chevron.up")
                     .font(.caption.weight(.semibold))
@@ -29,6 +43,20 @@ struct FilePathBar: View {
 
             #if os(macOS)
             Divider().frame(height: 14)
+
+            barButton("files.filter", help: "Filter Folder (⌘F)", action: {
+                model.showFilterBar.toggle()
+            }) {
+                Image(systemName: "line.3.horizontal.decrease.circle")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(model.showFilterBar || !model.filterQuery.isEmpty ? Color.accentColor : Color.secondary)
+            }
+
+            barButton("files.goto", help: "Go to Folder… (⇧⌘G)", action: onGoToPath) {
+                Image(systemName: "arrow.right.doc.on.clipboard")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
 
             barButton("files.refresh", help: "Refresh (⌘R)", action: model.refresh) {
                 Image(systemName: "arrow.clockwise")
@@ -84,6 +112,12 @@ struct FilePathBar: View {
                 get: { model.showHidden },
                 set: { model.showHidden = $0 }
             ))
+            Divider()
+            Button("Go to Folder… (⇧⌘G)", action: onGoToPath)
+            Button("Copy Current Path") {
+                model.clipboardService.copyText(model.resolvedPath)
+                model.showToast("Copied folder path")
+            }
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 10.5, weight: .semibold))
@@ -211,8 +245,6 @@ struct FilePathBar: View {
     }
 }
 
-/// Trailing-aligned breadcrumb layout from legacy `6c420ee`: always shows the active folder and as many
-/// parents as fit, moving truncated ancestors into the leading `•••` overflow menu.
 private struct CrumbsLayout: Layout {
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let sizes = subviews.dropFirst().map { $0.sizeThatFits(.unspecified) }

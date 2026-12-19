@@ -44,5 +44,10 @@ let package = Package(
             dependencies: ["NyaCore", "NyaTerminalUI", "NyaFilesUI"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .testTarget(
+            name: "NyaTerminalKitTests",
+            dependencies: ["NyaCore", "NyaFilesUI"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
     ]
 )

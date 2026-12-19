@@ -67,16 +67,26 @@ public struct QuickSwitcherView: View {
                 }
 
                 let badge: String? = switch win.agent.status {
-                case "working": "Working"
-                case "waiting": "Waiting"
+                case "error": "Error"
+                case "working":
+                    win.agent.progress.map { "Working \($0)%" } ?? "Working"
+                case "waiting":
+                    switch win.agent.blockedKind {
+                    case "permission": "Permission"
+                    case "question": "Question"
+                    case "auth": "Auth"
+                    default: "Waiting"
+                    }
                 case "done" where win.agent.unread: "Done"
-                default: nil
+                default:
+                    win.progressPercent.map { "\($0)%" }
                 }
                 let tint: Color = switch win.agent.status {
+                case "error": .red
                 case "waiting": .orange
                 case "done" where win.agent.unread: .green
                 case "working": .blue
-                default: .secondary
+                default: win.progressState != nil ? .blue : .secondary
                 }
                 results.append(
                     QuickSwitcherItem(

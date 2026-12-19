@@ -1,6 +1,10 @@
 use crate::agent::{inspect_foreground_process, AgentDetector};
 use crate::files::{list_dir, read_file_range, UploadStore};
-use crate::terminal::{DualTrackTerminal, ScannedSignal, DEFAULT_RING_CAPACITY};
+use crate::osc::{
+    format_osc7501_probe_reply, strip_client_osc7501_replies, ColorQueryCache, OscEvent,
+    ShellMarker,
+};
+use crate::terminal::{DualTrackTerminal, DEFAULT_RING_CAPACITY};
 use crate::upgrade::{
     adopt_inherited_pty_fd, dup_cloexec_nonblock, dup_for_exec_handoff, reap_any_zombies,
     resize_pty_fd, try_reap_child, HandoffWindow,
@@ -213,6 +217,8 @@ impl HostManager {
                 },
                 active_controller: hw.active_controller,
                 agent: hw.agent.clone(),
+                progress: term.progress(),
+                last_command_exit_code: None,
                 exited: false,
                 exit_code: None,
                 created_at: hw.created_at,
@@ -318,6 +324,8 @@ impl HostManager {
             size: TerminalSize { cols, rows },
             active_controller: None,
             agent: AgentInfo::default(),
+            progress: None,
+            last_command_exit_code: None,
             exited: false,
             exit_code: None,
             created_at: now,
@@ -884,6 +892,7 @@ async fn run_window_actor(
     let mut read_buf = [0u8; 8192];
     let mut input_queue: VecDeque<u8> = VecDeque::new();
     let mut pending_title: Option<(String, tokio::time::Instant)> = None;
+    let mut color_cache = ColorQueryCache::new();
     let mut frozen_for_upgrade = false;
 
     loop {
@@ -1077,14 +1086,21 @@ async fn run_window_actor(
                             }
                         }
                         if !data.is_empty() {
-                            // Queue into async non-blocking PTY writer queue (never block Tokio worker!).
-                            let avail = MAX_PTY_INPUT_QUEUE_BYTES.saturating_sub(input_queue.len());
-                            if avail > 0 {
-                                let take = data.len().min(avail);
-                                input_queue.extend(&data[..take]);
+                            // Passively learn the attached client's actual OSC 10/11/12 colors
+                            // for detached query fallbacks, and strip any duplicate client OSC 7501
+                            // probe replies since `nyaterminald` answers `7501;?` authoritatively.
+                            color_cache.observe_client_input(&data);
+                            let cleaned = strip_client_osc7501_replies(&data);
+                            if !cleaned.is_empty() {
+                                // Queue into async non-blocking PTY writer queue (never block Tokio worker!).
+                                let avail = MAX_PTY_INPUT_QUEUE_BYTES.saturating_sub(input_queue.len());
+                                if avail > 0 {
+                                    let take = cleaned.len().min(avail);
+                                    input_queue.extend(&cleaned[..take]);
+                                }
+                                // Attempt immediate non-blocking write for minimum latency.
+                                drain_pty_input_nonblocking(raw_fd, &mut input_queue);
                             }
-                            // Attempt immediate non-blocking write for minimum latency.
-                            drain_pty_input_nonblocking(raw_fd, &mut input_queue);
                         }
                         if agent.on_user_input() {
                             publish_agent(&window_id, agent.info().clone(), &info_shared, &events_tx).await;
@@ -1220,12 +1236,13 @@ async fn run_window_actor(
                     let (_range, signals) = term.process_pty_bytes(&batch);
                     let now = Utc::now().timestamp();
                     let mut meta_changed = false;
+                    let mut pty_replies: Vec<Vec<u8>> = Vec::new();
                     {
                         let mut info = info_shared.write().await;
                         info.last_activity_at = now;
                         for sig in &signals {
                             match sig {
-                                ScannedSignal::Title(t) => {
+                                OscEvent::Title(t) => {
                                     let clean = normalize_osc_title(t);
                                     if !clean.is_empty() {
                                         if info.title == clean {
@@ -1240,15 +1257,59 @@ async fn run_window_actor(
                                         }
                                     }
                                 }
-                                ScannedSignal::Cwd(c) => {
+                                OscEvent::Cwd(c) => {
                                     if info.cwd.as_deref() != Some(c.as_str()) {
                                         info.cwd = Some(c.clone());
                                         meta_changed = true;
                                     }
                                 }
+                                OscEvent::Progress(p) => {
+                                    if info.progress != *p {
+                                        info.progress = *p;
+                                        meta_changed = true;
+                                    }
+                                }
+                                OscEvent::ShellIntegration(marker) => match marker {
+                                    ShellMarker::CommandEnd { exit_code } => {
+                                        if let Some(code) = *exit_code {
+                                            if info.last_command_exit_code != Some(code) {
+                                                info.last_command_exit_code = Some(code);
+                                                meta_changed = true;
+                                            }
+                                        }
+                                        if info.progress.take().is_some() {
+                                            meta_changed = true;
+                                        }
+                                    }
+                                    ShellMarker::PromptStart => {
+                                        if info.progress.take().is_some() {
+                                            meta_changed = true;
+                                        }
+                                    }
+                                    _ => {}
+                                },
+                                OscEvent::ProgramStatusQuery(terminator) => {
+                                    pty_replies.push(format_osc7501_probe_reply(*terminator));
+                                }
+                                OscEvent::ColorQuery { code, terminator } => {
+                                    // Only answer theme queries when no interactive client is attached;
+                                    // attached clients (libghostty) reply directly with live palette colors.
+                                    if subs.is_empty() {
+                                        pty_replies.push(color_cache.format_reply(*code, *terminator));
+                                    }
+                                }
                                 _ => {}
                             }
                         }
+                    }
+                    if !pty_replies.is_empty() {
+                        for reply in pty_replies {
+                            let avail = MAX_PTY_INPUT_QUEUE_BYTES.saturating_sub(input_queue.len());
+                            if avail >= reply.len() {
+                                input_queue.extend(reply);
+                            }
+                        }
+                        drain_pty_input_nonblocking(raw_fd, &mut input_queue);
                     }
                     if meta_changed {
                         let snapshot = info_shared.read().await.clone();
@@ -1258,11 +1319,14 @@ async fn run_window_actor(
                     let mut agent_changed = agent.on_pty_output();
                     for sig in signals {
                         match sig {
-                            ScannedSignal::OscNotification(text) => {
-                                agent_changed |= agent.on_osc_notification(text);
+                            OscEvent::ProgramStatus(report) => {
+                                agent_changed |= agent.on_program_status(report);
                             }
-                            ScannedSignal::Osc133(ch) => {
-                                agent_changed |= agent.on_osc_133(ch);
+                            OscEvent::Notification(notif) => {
+                                agent_changed |= agent.on_osc_notification(notif);
+                            }
+                            OscEvent::ShellIntegration(marker) => {
+                                agent_changed |= agent.on_osc_133(marker);
                             }
                             _ => {}
                         }

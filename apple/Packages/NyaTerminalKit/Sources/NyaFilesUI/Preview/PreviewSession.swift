@@ -1,0 +1,605 @@
+import Foundation
+import ImageIO
+import NyaCore
+import Observation
+import PDFKit
+
+/// Unified Preview controller shared across macOS floating popup and iOS preview sheet.
+/// Handles ALL file types (Image, Text/Code, Markdown, Video, Audio, PDF, Binary, Folder) in one
+/// cohesive, non-fragmented session with sibling prev/next navigation, caching, and prefetching.
+@MainActor
+@Observable
+public final class PreviewSession {
+    public let backend: any FileBackendProtocol
+    public let materializer: FileMaterializer
+    public let transferService: FileTransferService
+    public let clipboardService: FileClipboardService
+    public let preferences: AppPreferences
+
+    public private(set) var items: [PreviewItem] = []
+    public private(set) var currentIndex: Int = 0
+    public private(set) var contentState: PreviewContentState = .loading("Loading…")
+    public private(set) var toastMessage: String?
+
+    public var isInfoVisible: Bool = false
+    public var isPinned: Bool = false
+    public var markdownMode: MarkdownDisplayMode = .rendered
+    public var wordWrap: Bool = false
+    public var codeFontSize: CGFloat = 13
+    public var imageTransform = ImageTransformState()
+
+    /// Live media metadata reported asynchronously by `MediaPreviewPane` once AVAsset inspects tracks.
+    public var resolvedMediaMetadata: MediaMetadata?
+
+    /// Optional callback allowing `MarkdownPreviewPane` relative links or directory jumps to open seamlessly.
+    @ObservationIgnored public var onOpenDirectory: ((String, String) -> Void)?
+
+    public static let initialTextChunkBytes: UInt32 = 512 * 1024
+    public static let maxFullTextBytes: UInt64 = 16 * 1024 * 1024
+    public static let smallMediaDownloadThreshold: UInt64 = 12 * 1024 * 1024
+    public static let imagePrefetchLimitBytes: UInt64 = 20 * 1024 * 1024
+    public static let maxImageBytes: UInt64 = 128 * 1024 * 1024
+    public static let maxPDFBytes: UInt64 = 128 * 1024 * 1024
+
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var siblingsTask: Task<Void, Never>?
+    @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var loadGeneration: UInt64 = 0
+
+    public convenience init(store: FleetStore) {
+        self.init(
+            backend: store.fileBackend,
+            materializer: store.fileMaterializer,
+            transferService: store.fileTransfer,
+            clipboardService: store.fileClipboard,
+            preferences: store.preferences
+        )
+    }
+
+    public init(
+        backend: any FileBackendProtocol,
+        materializer: FileMaterializer,
+        transferService: FileTransferService,
+        clipboardService: FileClipboardService,
+        preferences: AppPreferences
+    ) {
+        self.backend = backend
+        self.materializer = materializer
+        self.transferService = transferService
+        self.clipboardService = clipboardService
+        self.preferences = preferences
+        self.codeFontSize = max(11, min(CGFloat(preferences.fontSize), 20))
+    }
+
+    deinit {
+        loadTask?.cancel()
+        siblingsTask?.cancel()
+        toastTask?.cancel()
+    }
+
+    // MARK: - Current Item & Sibling Navigation
+
+    public var currentItem: PreviewItem? {
+        guard items.indices.contains(currentIndex) else { return nil }
+        return items[currentIndex]
+    }
+
+    public var canGoPrevious: Bool {
+        currentIndex > 0 && items.count > 1
+    }
+
+    public var canGoNext: Bool {
+        currentIndex + 1 < items.count && items.count > 1
+    }
+
+    public var indexLabel: String? {
+        guard items.count > 1 else { return nil }
+        return "\(currentIndex + 1) / \(items.count)"
+    }
+
+    /// Opens a target file alongside its directory siblings (standard File Manager entry point).
+    public func open(items newItems: [PreviewItem], selected: PreviewItem, highlightLine: Int? = nil) {
+        siblingsTask?.cancel()
+        let list = newItems.isEmpty ? [selected] : (newItems.contains(where: { $0.id == selected.id }) ? newItems : [selected] + newItems)
+        self.items = list
+        self.currentIndex = list.firstIndex(where: { $0.id == selected.id }) ?? 0
+        loadCurrent(highlightLine: highlightLine, forceAsText: false)
+    }
+
+    /// Opens a standalone path (e.g. from a terminal `file:line` click or relative Markdown link).
+    /// Also populates sibling files in the parent directory asynchronously so `←`/`→` works seamlessly!
+    public func openPath(nodeId: String, path: String, highlightLine: Int? = nil) {
+        let item = PreviewItem(nodeId: nodeId, path: path)
+        self.items = [item]
+        self.currentIndex = 0
+        loadCurrent(highlightLine: highlightLine, forceAsText: false)
+        populateSiblingsInBackground(for: item)
+    }
+
+    /// Updates selection seamlessly while the preview window is already open (e.g. arrowing in FileTable).
+    public func followSelection(items newItems: [PreviewItem], selected: PreviewItem) {
+        guard selected.id != currentItem?.id else { return }
+        open(items: newItems, selected: selected, highlightLine: nil)
+    }
+
+    public func goPrevious() {
+        guard canGoPrevious else { return }
+        currentIndex -= 1
+        loadCurrent(highlightLine: nil, forceAsText: false)
+    }
+
+    public func goNext() {
+        guard canGoNext else { return }
+        currentIndex += 1
+        loadCurrent(highlightLine: nil, forceAsText: false)
+    }
+
+    public func toggleMarkdownMode() {
+        markdownMode = (markdownMode == .rendered) ? .source : .rendered
+    }
+
+    public func adjustCodeFontSize(delta: CGFloat) {
+        codeFontSize = min(max(codeFontSize + delta, 9), 28)
+    }
+
+    public func resetCodeFontSize() {
+        codeFontSize = 13
+    }
+
+    public func forceViewAsText() {
+        loadCurrent(highlightLine: nil, forceAsText: true)
+    }
+
+    public func reloadCurrent() {
+        loadCurrent(highlightLine: nil, forceAsText: false)
+    }
+
+    public func cancelAll() {
+        loadTask?.cancel()
+        siblingsTask?.cancel()
+        loadTask = nil
+        siblingsTask = nil
+    }
+
+    // MARK: - Unified Loading Pipeline
+
+    private func loadCurrent(highlightLine: Int?, forceAsText: Bool) {
+        guard let item = currentItem else { return }
+        loadGeneration &+= 1
+        let gen = loadGeneration
+        loadTask?.cancel()
+        imageTransform.resetAll()
+        resolvedMediaMetadata = nil
+
+        if item.isDirectory {
+            contentState = .folderInfo
+            return
+        }
+
+        let category = forceAsText ? .plainText : item.category
+
+        // Fast path: already-cached image/PDF renders without a loading flash if local/cached.
+        if category == .image, let cached = materializer.cachedURL(for: item.transferRef) {
+            contentState = .loading("Decoding \(item.name)…")
+            loadTask = Task { [weak self] in
+                await self?.finishImageLoad(url: cached, item: item, gen: gen)
+            }
+            prefetchAdjacentImages()
+            return
+        }
+
+        contentState = .loading("Loading \(item.name)…")
+
+        loadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                switch category {
+                case .directory:
+                    await MainActor.run {
+                        guard self.loadGeneration == gen else { return }
+                        self.contentState = .folderInfo
+                    }
+
+                case .image:
+                    try await self.loadImage(item: item, gen: gen)
+
+                case .markdown, .code, .plainText:
+                    try await self.loadText(item: item, highlightLine: highlightLine, gen: gen)
+
+                case .video, .audio:
+                    try await self.loadMedia(item: item, isAudioOnly: category == .audio, gen: gen)
+
+                case .pdf:
+                    try await self.loadPDF(item: item, gen: gen)
+
+                case .archive, .binary:
+                    try await self.loadBinaryOrSniffText(item: item, highlightLine: highlightLine, gen: gen)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                await MainActor.run {
+                    guard self.loadGeneration == gen else { return }
+                    self.contentState = .error(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    // MARK: - Type-Specific Loaders
+
+    private func loadImage(item: PreviewItem, gen: UInt64) async throws {
+        if item.size > Self.maxImageBytes {
+            let limit = FileMetadataFormatter.formatSize(Self.maxImageBytes, isDirectory: false)
+            contentState = .error("Image exceeds preview limit (\(limit))")
+            return
+        }
+        let localURL = try await materializer.materialize(item.transferRef, trackTransfer: false)
+        try Task.checkCancellation()
+        await finishImageLoad(url: localURL, item: item, gen: gen)
+        prefetchAdjacentImages()
+    }
+
+    private func finishImageLoad(url: URL, item: PreviewItem, gen: UInt64) async {
+        let isSVG = FileClassification.isSVG(name: item.name)
+        let sizeHint = item.size
+        let ext = item.fileExtension
+        let metadata = await Task.detached(priority: .userInitiated) {
+            Self.extractImageMetadata(at: url, fallbackSize: sizeHint, fileExtension: ext, isSVG: isSVG)
+        }.value
+
+        guard !Task.isCancelled, loadGeneration == gen else { return }
+        contentState = .image(ImagePreviewContent(localURL: url, isSVG: isSVG, metadata: metadata))
+    }
+
+    private func loadText(item: PreviewItem, highlightLine: Int?, gen: UInt64) async throws {
+        let res = try await backend.readFileRange(
+            nodeId: item.nodeId,
+            path: item.path,
+            offset: 0,
+            length: Self.initialTextChunkBytes
+        )
+        try Task.checkCancellation()
+
+        let decoded: String
+        if let utf8 = String(data: res.data, encoding: .utf8) {
+            decoded = utf8
+        } else if let latin1 = String(data: res.data, encoding: .isoLatin1) {
+            decoded = latin1
+        } else {
+            decoded = String(decoding: res.data, as: UTF8.self)
+        }
+
+        let isMd = item.category == .markdown
+        let lineCount = decoded.isEmpty ? 0 : decoded.reduce(1) { $0 + ($1 == "\n" ? 1 : 0) }
+        let content = TextPreviewContent(
+            text: decoded,
+            fileExtension: item.fileExtension,
+            language: FileClassification.languageDisplayName(for: item.name),
+            lineCount: lineCount,
+            characterCount: decoded.count,
+            totalSize: res.totalSize,
+            isTruncated: !res.eof,
+            isMarkdown: isMd,
+            highlightLine: highlightLine
+        )
+
+        guard loadGeneration == gen else { return }
+        // Default `.md` files to rendered view when switching into a markdown document unless user already explicitly toggled.
+        contentState = .text(content)
+    }
+
+    public func loadFullTextFile() {
+        guard let item = currentItem, case .text(let current) = contentState, current.isTruncated else { return }
+        guard current.totalSize <= Self.maxFullTextBytes else {
+            let limit = FileMetadataFormatter.formatSize(Self.maxFullTextBytes, isDirectory: false)
+            showToast("File exceeds \(limit) full-view limit — use Save As…")
+            return
+        }
+
+        let gen = loadGeneration
+        let highlight = current.highlightLine
+        loadTask?.cancel()
+        loadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let localURL = try await self.materializer.materialize(item.transferRef, trackTransfer: false)
+                try Task.checkCancellation()
+                let data = try Data(contentsOf: localURL)
+                let decoded = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+                let lineCount = decoded.isEmpty ? 0 : decoded.reduce(1) { $0 + ($1 == "\n" ? 1 : 0) }
+                guard self.loadGeneration == gen else { return }
+                self.contentState = .text(TextPreviewContent(
+                    text: decoded,
+                    fileExtension: current.fileExtension,
+                    language: current.language,
+                    lineCount: lineCount,
+                    characterCount: decoded.count,
+                    totalSize: UInt64(data.count),
+                    isTruncated: false,
+                    isMarkdown: current.isMarkdown,
+                    highlightLine: highlight
+                ))
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.loadGeneration == gen else { return }
+                self.showToast("Failed to load full file: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func loadMedia(item: PreviewItem, isAudioOnly: Bool, gen: UInt64) async throws {
+        // 1. Local file or already-materialized cache hit -> direct zero-latency local playback!
+        if let cached = materializer.cachedURL(for: item.transferRef) {
+            guard loadGeneration == gen else { return }
+            contentState = .media(MediaPreviewContent(
+                source: .localFile(cached),
+                isAudioOnly: isAudioOnly,
+                metadata: nil
+            ))
+            return
+        }
+
+        // 2. Small remote media -> materialize to cache once for ultra-smooth playback & instant copy hit.
+        if item.size > 0 && item.size <= Self.smallMediaDownloadThreshold {
+            let localURL = try await materializer.materialize(item.transferRef, trackTransfer: false)
+            try Task.checkCancellation()
+            guard loadGeneration == gen else { return }
+            contentState = .media(MediaPreviewContent(
+                source: .localFile(localURL),
+                isAudioOnly: isAudioOnly,
+                metadata: nil
+            ))
+            return
+        }
+
+        // 3. Large remote media -> stream on demand via RemoteAVAssetResourceLoader (byte-range RPC)!
+        var totalSize = item.size
+        if totalSize == 0 {
+            if let probe = try? await backend.readFileRange(nodeId: item.nodeId, path: item.path, offset: 0, length: 1) {
+                totalSize = probe.totalSize
+            }
+        }
+        try Task.checkCancellation()
+        guard loadGeneration == gen else { return }
+        contentState = .media(MediaPreviewContent(
+            source: .remoteStream(
+                nodeId: item.nodeId,
+                path: item.path,
+                fileName: item.name,
+                totalSize: totalSize
+            ),
+            isAudioOnly: isAudioOnly,
+            metadata: nil
+        ))
+    }
+
+    private func loadPDF(item: PreviewItem, gen: UInt64) async throws {
+        if item.size > Self.maxPDFBytes {
+            let limit = FileMetadataFormatter.formatSize(Self.maxPDFBytes, isDirectory: false)
+            contentState = .error("PDF exceeds preview limit (\(limit))")
+            return
+        }
+        let localURL = try await materializer.materialize(item.transferRef, trackTransfer: false)
+        try Task.checkCancellation()
+        let pageCount = await Task.detached(priority: .userInitiated) {
+            PDFDocument(url: localURL)?.pageCount ?? 0
+        }.value
+        try Task.checkCancellation()
+        guard loadGeneration == gen else { return }
+        contentState = .pdf(PDFPreviewContent(localURL: localURL, pageCount: pageCount))
+    }
+
+    private func loadBinaryOrSniffText(item: PreviewItem, highlightLine: Int?, gen: UInt64) async throws {
+        // Read first 8 KB to sniff whether an extensionless/unknown file is actually UTF-8 text.
+        let probe = try await backend.readFileRange(nodeId: item.nodeId, path: item.path, offset: 0, length: 8192)
+        try Task.checkCancellation()
+
+        let looksLikeText = item.category != .archive && FileClassification.detectTextContent(probe.data)
+        if looksLikeText || highlightLine != nil {
+            if probe.eof {
+                let decoded = String(data: probe.data, encoding: .utf8) ?? String(decoding: probe.data, as: UTF8.self)
+                let lineCount = decoded.isEmpty ? 0 : decoded.reduce(1) { $0 + ($1 == "\n" ? 1 : 0) }
+                guard loadGeneration == gen else { return }
+                contentState = .text(TextPreviewContent(
+                    text: decoded,
+                    fileExtension: item.fileExtension,
+                    language: FileClassification.languageDisplayName(for: item.name),
+                    lineCount: lineCount,
+                    characterCount: decoded.count,
+                    totalSize: probe.totalSize,
+                    isTruncated: false,
+                    isMarkdown: false,
+                    highlightLine: highlightLine
+                ))
+            } else {
+                try await loadText(item: item, highlightLine: highlightLine, gen: gen)
+            }
+            return
+        }
+
+        guard loadGeneration == gen else { return }
+        contentState = .binary(BinaryPreviewContent(
+            sampleBytes: Data(probe.data.prefix(4096)),
+            totalSize: probe.totalSize,
+            canTryText: !probe.data.isEmpty
+        ))
+    }
+
+    // MARK: - Background Sibling Discovery & Adjacent Image Prefetch
+
+    private func populateSiblingsInBackground(for item: PreviewItem) {
+        siblingsTask?.cancel()
+        let parent = item.parentDirectory
+        let nid = item.nodeId
+        let targetPath = item.path
+        let backendRef = backend
+
+        siblingsTask = Task { [weak self] in
+            guard let res = try? await backendRef.listDir(nodeId: nid, path: parent),
+                  !Task.isCancelled
+            else { return }
+
+            let now = Date()
+            let files = res.entries
+                .filter { $0.kind != "directory" }
+                .map { PreviewItem(nodeId: nid, row: FileRowItem(entry: $0, referenceNow: now)) }
+
+            await MainActor.run { [weak self] in
+                guard let self, self.currentItem?.path == targetPath, self.currentItem?.nodeId == nid else { return }
+                if let idx = files.firstIndex(where: { $0.path == targetPath }) {
+                    self.items = files
+                    self.currentIndex = idx
+                    self.prefetchAdjacentImages()
+                }
+            }
+        }
+    }
+
+    private func prefetchAdjacentImages() {
+        for delta in [1, -1] {
+            let idx = currentIndex + delta
+            guard items.indices.contains(idx) else { continue }
+            let candidate = items[idx]
+            if candidate.category == .image,
+               !candidate.isLocal,
+               candidate.size <= Self.imagePrefetchLimitBytes {
+                materializer.prefetch(candidate.transferRef, trackTransfer: false)
+            }
+        }
+    }
+
+    // MARK: - Image Metadata Extraction (Off Main Thread)
+
+    nonisolated static func extractImageMetadata(
+        at url: URL,
+        fallbackSize: UInt64,
+        fileExtension: String,
+        isSVG: Bool
+    ) -> ImageMetadata {
+        let actualSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? fallbackSize
+        let fmtUpper = fileExtension.isEmpty ? "Image" : fileExtension.uppercased()
+
+        if isSVG {
+            return ImageMetadata(
+                pixelWidth: 0,
+                pixelHeight: 0,
+                dpiWidth: nil,
+                colorModel: "Vector (SVG)",
+                colorProfile: nil,
+                bitDepth: nil,
+                hasAlpha: true,
+                formatName: "SVG",
+                frameCount: 1,
+                fileSize: actualSize,
+                exifFields: []
+            )
+        }
+
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return ImageMetadata(
+                pixelWidth: 0,
+                pixelHeight: 0,
+                dpiWidth: nil,
+                colorModel: nil,
+                colorProfile: nil,
+                bitDepth: nil,
+                hasAlpha: false,
+                formatName: fmtUpper,
+                frameCount: 1,
+                fileSize: actualSize,
+                exifFields: []
+            )
+        }
+
+        let frameCount = max(1, CGImageSourceGetCount(source))
+        let props = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
+        let width = (props[kCGImagePropertyPixelWidth] as? Int) ?? 0
+        let height = (props[kCGImagePropertyPixelHeight] as? Int) ?? 0
+        let dpi = (props[kCGImagePropertyDPIWidth] as? NSNumber)?.intValue
+        let colorModel = props[kCGImagePropertyColorModel] as? String
+        let profile = props[kCGImagePropertyProfileName] as? String
+        let depth = (props[kCGImagePropertyDepth] as? NSNumber)?.intValue
+        let hasAlpha = (props[kCGImagePropertyHasAlpha] as? Bool) ?? false
+
+        var exifFields: [(String, String)] = []
+        if let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+            let make = (tiff[kCGImagePropertyTIFFMake] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let model = (tiff[kCGImagePropertyTIFFModel] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let model, !model.isEmpty {
+                let camera = (make != nil && !model.lowercased().hasPrefix(make!.lowercased()))
+                    ? "\(make!) \(model)" : model
+                exifFields.append(("Camera", camera))
+            }
+        }
+        if let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+            if let lens = exif[kCGImagePropertyExifLensModel] as? String, !lens.isEmpty {
+                exifFields.append(("Lens", lens))
+            }
+            if let fNum = exif[kCGImagePropertyExifFNumber] as? Double {
+                exifFields.append(("Aperture", String(format: "ƒ/%.1f", fNum)))
+            }
+            if let exp = exif[kCGImagePropertyExifExposureTime] as? Double, exp > 0 {
+                let text = exp < 1 ? "1/\(Int((1.0 / exp).rounded()))s" : String(format: "%.1fs", exp)
+                exifFields.append(("Shutter", text))
+            }
+            if let isoArr = exif[kCGImagePropertyExifISOSpeedRatings] as? [Int], let iso = isoArr.first {
+                exifFields.append(("ISO", "\(iso)"))
+            }
+            if let dateStr = exif[kCGImagePropertyExifDateTimeOriginal] as? String, !dateStr.isEmpty {
+                exifFields.append(("Captured", dateStr))
+            }
+        }
+
+        return ImageMetadata(
+            pixelWidth: width,
+            pixelHeight: height,
+            dpiWidth: dpi,
+            colorModel: colorModel,
+            colorProfile: profile,
+            bitDepth: depth,
+            hasAlpha: hasAlpha,
+            formatName: fmtUpper,
+            frameCount: frameCount,
+            fileSize: actualSize,
+            exifFields: exifFields
+        )
+    }
+
+    // MARK: - Actions (Unified with NyaCore Clipboard & Transfer Services)
+
+    public func copyCurrentFile() {
+        guard let item = currentItem else { return }
+        #if canImport(AppKit)
+        clipboardService.copyFiles([item.transferRef])
+        showToast("Copied \(item.name)")
+        #else
+        copyCurrentPath()
+        #endif
+    }
+
+    public func copyCurrentPath() {
+        guard let item = currentItem else { return }
+        clipboardService.copyPaths([item.path])
+        showToast("Copied path")
+    }
+
+    public func copyCurrentTextContent() {
+        if case .text(let content) = contentState {
+            clipboardService.copyText(content.text)
+            showToast("Copied text")
+        }
+    }
+
+    public func showToast(_ message: String) {
+        toastMessage = message
+        toastTask?.cancel()
+        toastTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            if !Task.isCancelled, self?.toastMessage == message {
+                self?.toastMessage = nil
+            }
+        }
+    }
+}

@@ -3,7 +3,6 @@ import NyaApp
 import NyaCore
 import NyaFilesUI
 import NyaTerminalUI
-import Quartz
 import SwiftUI
 import UserNotifications
 
@@ -114,9 +113,7 @@ struct NyaTerminalMacApp: App {
 
                 Button(menuState.filesShown ? "Hide Files" : "Show Files") {
                     ensureMainWindowVisible()
-                    withAnimation(.easeInOut(duration: 0.14)) {
-                        store.filesShown.toggle()
-                    }
+                    store.filesShown.toggle()
                 }
                 .keyboardShortcut("f", modifiers: [.option, .command])
                 .disabled(!menuState.filesShown && !menuState.hasConnectedNode)
@@ -227,7 +224,7 @@ struct NyaTerminalMacApp: App {
         if keyWin.identifier != NyaTheme.mainWindowIdentifier {
             return false
         }
-        if keyWin.firstResponder is NSTextView {
+        if keyWin.firstResponder is NSTextView || keyWin.firstResponder is NSTableView {
             return false
         }
         return true
@@ -239,6 +236,7 @@ struct NyaTerminalMacApp: App {
             guard prefs.notificationsEnabled else { return }
             if alert.status == "done" && !prefs.notifyOnDone { return }
             if alert.status == "waiting" && !prefs.notifyOnWaiting { return }
+            if alert.status == "error" && !prefs.notifyOnError { return }
 
             // Suppress only when this exact window is actively visible & key in the foreground.
             let mainVisibleAndKey = NSApp.keyWindow?.identifier == NyaTheme.mainWindowIdentifier
@@ -281,12 +279,11 @@ struct NyaTerminalMacApp: App {
             return
         }
 
-        // 2. Close active Quick Look preview panel if open.
-        if QLPreviewPanel.sharedPreviewPanelExists(),
-           let panel = QLPreviewPanel.shared(),
-           panel.isVisible {
-            panel.orderOut(nil)
-            panel.close()
+        // 2. Close active Built-in Floating Preview panel if open.
+        if let previewWin = NSApp.windows.first(where: {
+            $0.identifier == NyaTheme.previewWindowIdentifier && $0.isVisible
+        }) {
+            previewWin.performClose(nil)
             return
         }
 
@@ -302,9 +299,7 @@ struct NyaTerminalMacApp: App {
             }
             // If focused inside the Files table, close the Files panel rather than destroying the running shell.
             if keyWin.firstResponder is NSTableView, store.filesShown {
-                withAnimation(.snappy(duration: 0.16)) {
-                    store.filesShown = false
-                }
+                store.filesShown = false
                 return
             }
             // If there is no selected terminal window, close the empty main window normally.
@@ -335,9 +330,23 @@ final class MacAgentNotifier: NSObject, UNUserNotificationCenterDelegate {
         guard Bundle.main.bundleURL.pathExtension == "app" else { return }
         let content = UNMutableNotificationContent()
         let actor = alert.agentName ?? "Agent"
-        content.title = alert.status == "waiting"
-            ? "\(actor) needs input · \(alert.nodeName)"
-            : "\(actor) finished · \(alert.nodeName)"
+        switch alert.status {
+        case "waiting":
+            switch alert.blockedKind {
+            case "permission":
+                content.title = "\(actor) needs permission · \(alert.nodeName)"
+            case "question":
+                content.title = "\(actor) has a question · \(alert.nodeName)"
+            case "auth":
+                content.title = "\(actor) needs authentication · \(alert.nodeName)"
+            default:
+                content.title = "\(actor) needs input · \(alert.nodeName)"
+            }
+        case "error":
+            content.title = "\(actor) failed · \(alert.nodeName)"
+        default:
+            content.title = "\(actor) finished · \(alert.nodeName)"
+        }
         content.body = alert.summary ?? alert.windowTitle
         if withSound {
             content.sound = .default

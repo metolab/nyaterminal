@@ -12,373 +12,376 @@ public enum FileSortKey: String, CaseIterable, Sendable {
 public struct FileSort: Equatable, Sendable {
     public var key: FileSortKey = .name
     public var ascending: Bool = true
+
+    public init(key: FileSortKey = .name, ascending: Bool = true) {
+        self.key = key
+        self.ascending = ascending
+    }
 }
 
 public struct FileBreadcrumb: Identifiable, Equatable, Sendable {
     public let id: String
     public let title: String
     public let path: String
+
+    public init(id: String, title: String, path: String) {
+        self.id = id
+        self.title = title
+        self.path = path
+    }
 }
 
+/// Precomputed, display-ready file entry.
+/// All display strings (`sizeText`, `modifiedText`, `kindText`, `permissionsText`) and `category`
+/// are computed ONCE off the main thread when a directory loads, making `NSTableView` cell binding `O(1)`.
 public struct FileRowItem: Identifiable, Equatable, Sendable {
     public let id: String
     public let name: String
+    public let lowercaseName: String
     public let path: String
     public let iconKind: FileIconKind
+    public let category: FileCategory
     public let size: UInt64
+    public let modifiedUnix: Int64
     public let modified: Date?
     public let mode: UInt32
     public let symlinkTarget: String?
 
+    public let sizeText: String
+    public let modifiedText: String
+    public let kindText: String
+    public let permissionsText: String
+
     public var isDirectory: Bool { iconKind == .folder }
 
-    public var sizeText: String {
-        guard !isDirectory else { return "--" }
-        return ByteCountFormatter.string(fromByteCount: Int64(clamping: size), countStyle: .file)
-    }
+    public init(entry: CoreFileEntry, referenceNow: Date = Date()) {
+        let iconKind = FileIconKind(coreKind: entry.kind)
+        let isDir = iconKind == .folder
+        let modDate = entry.modifiedUnix > 0
+            ? Date(timeIntervalSince1970: TimeInterval(entry.modifiedUnix))
+            : nil
 
-    public var kindText: String {
-        FileTypes.kindText(of: name, kind: iconKind)
-    }
-
-    public var permissionsText: String {
-        FileTypes.formatPermissions(mode, kind: iconKind)
-    }
-
-    public init(entry: CoreFileEntry) {
         self.id = entry.path
         self.name = entry.name
+        self.lowercaseName = entry.name.lowercased()
         self.path = entry.path
-        self.iconKind = FileIconKind(coreKind: entry.kind)
+        self.iconKind = iconKind
+        self.category = FileClassification.classify(name: entry.name, isDirectory: isDir)
         self.size = entry.size
-        self.modified = entry.modifiedUnix > 0 ? Date(timeIntervalSince1970: TimeInterval(entry.modifiedUnix)) : nil
+        self.modifiedUnix = entry.modifiedUnix
+        self.modified = modDate
         self.mode = entry.mode
         self.symlinkTarget = entry.symlinkTarget
+
+        self.sizeText = FileMetadataFormatter.formatSize(entry.size, isDirectory: isDir)
+        self.modifiedText = FileMetadataFormatter.formatCompactDate(modDate, referenceNow: referenceNow)
+        self.kindText = FileTypes.kindText(of: entry.name, kind: iconKind)
+        self.permissionsText = FileTypes.formatPermissions(entry.mode, kind: iconKind)
+    }
+
+    public func transferRef(nodeId: String) -> FileTransferRef {
+        FileTransferRef(
+            nodeId: nodeId,
+            path: path,
+            name: name,
+            isDirectory: isDirectory,
+            size: size,
+            modifiedUnix: modifiedUnix
+        )
     }
 }
 
-public struct CodePreviewDocument: Identifiable {
-    public let id = UUID()
-    public let path: String
-    public let ext: String
-    public let lines: [String]
-    public let totalSize: UInt64
-    public let truncated: Bool
-    public let highlightLine: Int?
-}
-
-/// Manages macOS `QLPreviewPanel` / iOS `quickLookPreview` state for both local and remote files.
-/// Local files preview directly with zero copy; remote files stream into a private `0700` temp cache
-/// without polluting the Transfers drawer and are cleaned up on cancellation, dismissal, and `deinit`.
-@MainActor
-@Observable
-public final class FileQuickLookController {
-    public enum State: Equatable {
-        case fetching(name: String)
-        case ready(URL, isTemp: Bool)
-        case icon(FileRowItem)
-        case failed(String)
+/// In-memory LRU directory cache supporting stale-while-revalidate instant navigation and zero-flicker
+/// panel toggles / terminal tab switches.
+public final class FileDirectoryCache: @unchecked Sendable {
+    public struct CachedListing: Sendable {
+        public let resolvedPath: String
+        public let exists: Bool
+        public let entries: [FileRowItem]
+        public let fetchedAt: Date
     }
 
-    public enum Shown: Equatable {
-        case file(URL, FileRowItem)
-        case icon(FileRowItem)
+    private struct Key: Hashable {
+        let nodeId: String
+        let path: String
+    }
 
-        public var row: FileRowItem {
-            switch self {
-            case .file(_, let r), .icon(let r): return r
+    private struct Storage {
+        var map: [Key: CachedListing] = [:]
+        var order: [Key] = []
+    }
+
+    private let maxEntries: Int
+    private let lock = OSAllocatedUnfairLock<Storage>(initialState: Storage())
+
+    public init(maxEntries: Int = 64) {
+        self.maxEntries = max(8, maxEntries)
+    }
+
+    public func get(nodeId: String, path: String) -> CachedListing? {
+        let key = Key(nodeId: nodeId, path: normalize(path))
+        return lock.withLock { st in
+            guard let item = st.map[key] else { return nil }
+            if let idx = st.order.firstIndex(of: key) {
+                st.order.remove(at: idx)
+                st.order.append(key)
+            }
+            return item
+        }
+    }
+
+    public func put(nodeId: String, requestedPath: String, listing: CachedListing) {
+        let keys = Set([
+            Key(nodeId: nodeId, path: normalize(requestedPath)),
+            Key(nodeId: nodeId, path: normalize(listing.resolvedPath)),
+        ])
+        lock.withLock { st in
+            for key in keys {
+                st.map[key] = listing
+                if let idx = st.order.firstIndex(of: key) {
+                    st.order.remove(at: idx)
+                }
+                st.order.append(key)
+            }
+            while st.order.count > maxEntries {
+                let oldest = st.order.removeFirst()
+                st.map.removeValue(forKey: oldest)
             }
         }
     }
 
-    public static let sizeLimit: UInt64 = 64 * 1024 * 1024
-
-    public private(set) var state: State?
-    public private(set) var subject: FileRowItem?
-    private var previous: Shown?
-
-    @ObservationIgnored private let store: FleetStore
-    @ObservationIgnored private let nodeId: String
-    @ObservationIgnored private let cacheRoot: URL
-    @ObservationIgnored private var task: Task<Void, Never>?
-    @ObservationIgnored private var token: UUID?
-    @ObservationIgnored private let tempFolders = OSAllocatedUnfairLock<(pending: URL?, shown: URL?)>(
-        initialState: (nil, nil)
-    )
-
-    public init(store: FleetStore, nodeId: String) {
-        self.store = store
-        self.nodeId = nodeId
-        self.cacheRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("nyaterminal-quicklook", isDirectory: true)
-    }
-
-    deinit {
-        task?.cancel()
-        let folders = tempFolders.withLock { st -> (URL?, URL?) in
-            let old = st
-            st = (nil, nil)
-            return old
-        }
-        if let p = folders.0 { try? FileManager.default.removeItem(at: p) }
-        if let s = folders.1 { try? FileManager.default.removeItem(at: s) }
-    }
-
-    public var iosPreviewURL: URL? {
-        if case .ready(let url, _) = state { return url }
-        return nil
-    }
-
-    public var shown: Shown? {
-        switch state {
-        case .ready(let url, _):
-            return subject.map { .file(url, $0) }
-        case .icon(let row):
-            return .icon(row)
-        case .failed:
-            // Show the inline failure bar instead of popping up a misleading 512px icon preview!
-            return nil
-        case .fetching:
-            return previous
-        case nil:
-            return nil
-        }
-    }
-
-    public func begin(_ row: FileRowItem) {
-        let currentShown = shown
-        stopFetch()
-        subject = row
-
-        guard !row.isDirectory else {
-            settle(.icon(row), tempFolder: nil)
-            return
-        }
-
-        // Fast zero-copy Quick Look for local Mac files!
-        if nodeId == "local", FileManager.default.fileExists(atPath: row.path) {
-            settle(.ready(URL(fileURLWithPath: row.path), isTemp: false), tempFolder: nil)
-            return
-        }
-
-        guard row.size <= Self.sizeLimit else {
-            let limit = ByteCountFormatter.string(fromByteCount: Int64(Self.sizeLimit), countStyle: .file)
-            settle(.failed("Too large for Quick Look (limit \(limit))"), tempFolder: nil)
-            return
-        }
-
-        let folder = cacheRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let safeName = row.name.replacingOccurrences(of: "/", with: "_")
-        let target = folder.appendingPathComponent(safeName.isEmpty ? "preview" : safeName)
-        tempFolders.withLock { $0.pending = folder }
-        previous = currentShown
-        state = .fetching(name: row.name)
-
-        let reqToken = UUID()
-        token = reqToken
-        let storeRef = store
-        let nid = nodeId
-        let remotePath = row.path
-
-        task = Task { @MainActor [weak self] in
-            do {
-                try FileManager.default.createDirectory(
-                    at: folder,
-                    withIntermediateDirectories: true,
-                    attributes: [.posixPermissions: 0o700]
-                )
-                _ = try await storeRef.downloadFile(
-                    nodeId: nid,
-                    remotePath: remotePath,
-                    localPath: target.path,
-                    trackTransfer: false
-                )
-                try Task.checkCancellation()
-                self?.finish(.ready(target, isTemp: true), token: reqToken)
-            } catch is CancellationError {
-                try? FileManager.default.removeItem(at: folder)
-                return
-            } catch {
-                try? FileManager.default.removeItem(at: folder)
-                self?.finish(.failed(error.localizedDescription), token: reqToken)
+    public func invalidate(nodeId: String, path: String? = nil) {
+        lock.withLock { st in
+            if let path {
+                let target = normalize(path)
+                let key = Key(nodeId: nodeId, path: target)
+                st.map.removeValue(forKey: key)
+                st.order.removeAll { $0 == key }
+            } else {
+                st.order.removeAll { $0.nodeId == nodeId }
+                st.map = st.map.filter { $0.key.nodeId != nodeId }
             }
         }
     }
 
-    public func end() {
-        stopFetch()
-        let oldShown = tempFolders.withLock { st -> URL? in
-            let s = st.shown
-            st.shown = nil
-            return s
-        }
-        remove(oldShown)
-        previous = nil
-        state = nil
-        subject = nil
-    }
-
-    private func finish(_ next: State, token: UUID) {
-        guard self.token == token else { return }
-        self.token = nil
-        task = nil
-        let folder = tempFolders.withLock { st -> URL? in
-            let p = st.pending
-            st.pending = nil
-            return p
-        }
-        if case .ready = next {
-            settle(next, tempFolder: folder)
-        } else {
-            remove(folder)
-            settle(next, tempFolder: nil)
-        }
-    }
-
-    private func settle(_ next: State, tempFolder: URL?) {
-        let oldShown = tempFolders.withLock { st -> URL? in
-            let old = st.shown
-            st.shown = tempFolder
-            return old
-        }
-        if let oldShown, oldShown != tempFolder {
-            remove(oldShown)
-        }
-        previous = nil
-        state = next
-    }
-
-    private func stopFetch() {
-        task?.cancel()
-        task = nil
-        token = nil
-        let oldPending = tempFolders.withLock { st -> URL? in
-            let p = st.pending
-            st.pending = nil
-            return p
-        }
-        remove(oldPending)
-    }
-
-    private func remove(_ folder: URL?) {
-        if let folder {
-            try? FileManager.default.removeItem(at: folder)
-        }
+    private func normalize(_ raw: String) -> String {
+        FileTransferService.normalizePath(raw.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 }
 
+/// High-performance, Quick-Look-free File Browser view model.
+///
+/// Key performance improvements over the legacy implementation:
+/// - **Stale-while-revalidate `FileDirectoryCache`**: reopening the Files drawer or switching tabs renders
+///   cached rows in <1ms, then refreshes silently in the background.
+/// - **Off-main-thread entry conversion & sorting**: prevents main-thread hitches on large folders.
+/// - **`rowsVersion: UInt64`**: lets `NSTableView` diff in `O(1)` instead of copying & comparing `[FileRowItem]`.
+/// - **Unified infrastructure**: clipboard copy/paste, drag-in/out, and preview all route through `NyaCore`
+///   (`FileMaterializer`, `FileTransferService`, `FileClipboardService`) and our Unified Floating Preview!
 @MainActor
 @Observable
 public final class FileBrowserModel {
-    public let store: FleetStore
-    public let nodeId: String
-    public let quickLook: FileQuickLookController
+    public let backend: any FileBackendProtocol
+    public let materializer: FileMaterializer
+    public let transferService: FileTransferService
+    public let clipboardService: FileClipboardService
+    public let preferences: AppPreferences
+    public let transfers: TransferQueue
+    public let directoryCache: FileDirectoryCache
 
+    public private(set) var nodeId: String
     public var currentPath: String
     public private(set) var resolvedPath: String
     public private(set) var exists: Bool = true
     public private(set) var rawEntries: [FileRowItem] = []
     public private(set) var rows: [FileRowItem] = []
+    public private(set) var rowsVersion: UInt64 = 0
     public private(set) var loading: Bool = false
+    public private(set) var busyMessage: String?
     public var errorMessage: String?
-    public var statusBanner: String?
+    public var toastMessage: String?
 
     public var sort = FileSort() {
         didSet {
             if sort != oldValue {
-                recomputeRows()
+                scheduleRecomputeRows()
+            }
+        }
+    }
+    public var filterQuery: String = "" {
+        didSet {
+            if filterQuery != oldValue {
+                scheduleRecomputeRows()
+            }
+        }
+    }
+    public var showFilterBar: Bool = false {
+        didSet {
+            if !showFilterBar && !filterQuery.isEmpty {
+                filterQuery = ""
             }
         }
     }
     public var selection: Set<String> = []
-    public var codePreview: CodePreviewDocument?
 
-    public var activeTables: Int = 0
+    /// Callbacks wired by the hosting workspace (`RootView` / `FileBrowserView`).
+    @ObservationIgnored public var onRequestPreview: ((String, [FileRowItem], FileRowItem) -> Void)?
+    @ObservationIgnored public var onSelectionChangedForPreview: ((String, [FileRowItem], FileRowItem?) -> Void)?
+    @ObservationIgnored public var onInsertPathsInTerminal: (([String]) -> Void)?
+
+    // Back / Forward navigation stack
+    public private(set) var backStack: [String] = []
+    public private(set) var forwardStack: [String] = []
 
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var loadGeneration: UInt64 = 0
-    @ObservationIgnored private var previewTask: Task<Void, Never>?
-    @ObservationIgnored private var previewGeneration: UInt64 = 0
+    @ObservationIgnored private var sortTask: Task<Void, Never>?
+    @ObservationIgnored private var sortGeneration: UInt64 = 0
+    @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var lastShowHidden: Bool
 
-    public init(store: FleetStore, nodeId: String, initialPath: String) {
-        self.store = store
+    public convenience init(
+        store: FleetStore,
+        nodeId: String,
+        initialPath: String,
+        directoryCache: FileDirectoryCache = FileDirectoryCache()
+    ) {
+        self.init(
+            backend: store.fileBackend,
+            materializer: store.fileMaterializer,
+            transferService: store.fileTransfer,
+            clipboardService: store.fileClipboard,
+            preferences: store.preferences,
+            transfers: store.transfers,
+            nodeId: nodeId,
+            initialPath: initialPath,
+            directoryCache: directoryCache
+        )
+    }
+
+    public init(
+        backend: any FileBackendProtocol,
+        materializer: FileMaterializer,
+        transferService: FileTransferService,
+        clipboardService: FileClipboardService,
+        preferences: AppPreferences,
+        transfers: TransferQueue,
+        nodeId: String,
+        initialPath: String,
+        directoryCache: FileDirectoryCache = FileDirectoryCache()
+    ) {
+        self.backend = backend
+        self.materializer = materializer
+        self.transferService = transferService
+        self.clipboardService = clipboardService
+        self.preferences = preferences
+        self.transfers = transfers
         self.nodeId = nodeId
         self.currentPath = initialPath
         self.resolvedPath = initialPath
-        self.lastShowHidden = store.preferences.showHiddenFiles
-        self.quickLook = FileQuickLookController(store: store, nodeId: nodeId)
+        self.directoryCache = directoryCache
+        self.lastShowHidden = preferences.showHiddenFiles
     }
 
     deinit {
         loadTask?.cancel()
-        previewTask?.cancel()
+        sortTask?.cancel()
+        toastTask?.cancel()
     }
 
+    // MARK: - Context Switching (Reuses Single NSTableView Across Windows!)
+
+    public struct SavedState: Sendable {
+        public let path: String
+        public let selection: Set<String>
+        public let filterQuery: String
+        public let backStack: [String]
+        public let forwardStack: [String]
+    }
+
+    public func captureState() -> SavedState {
+        SavedState(
+            path: resolvedPath,
+            selection: selection,
+            filterQuery: filterQuery,
+            backStack: backStack,
+            forwardStack: forwardStack
+        )
+    }
+
+    /// Rebinds this model to a new `(nodeId, path)` in place so the mounted `NSTableView` is reused
+    /// with zero destruction/recreation overhead!
+    public func switchContext(nodeId nextNodeId: String, saved: SavedState?, defaultPath: String) {
+        let targetPath = saved?.path ?? defaultPath
+        if self.nodeId == nextNodeId && self.resolvedPath == targetPath && !rawEntries.isEmpty {
+            // Same node & folder already loaded — do a silent background refresh only.
+            load(path: targetPath, recordHistory: false, preferCache: true, silentRefresh: true)
+            return
+        }
+
+        self.nodeId = nextNodeId
+        self.selection = saved?.selection ?? []
+        self.filterQuery = saved?.filterQuery ?? ""
+        self.showFilterBar = !self.filterQuery.isEmpty
+        self.backStack = saved?.backStack ?? []
+        self.forwardStack = saved?.forwardStack ?? []
+        self.errorMessage = nil
+
+        load(path: targetPath, recordHistory: false, preferCache: true, silentRefresh: false)
+    }
+
+    // MARK: - Preferences & Derived Properties
+
     public var showHidden: Bool {
-        get { store.preferences.showHiddenFiles }
+        get { preferences.showHiddenFiles }
         set {
-            if store.preferences.showHiddenFiles != newValue {
-                store.preferences.showHiddenFiles = newValue
+            if preferences.showHiddenFiles != newValue {
+                preferences.showHiddenFiles = newValue
             }
             if lastShowHidden != newValue {
                 lastShowHidden = newValue
-                recomputeRows()
+                scheduleRecomputeRows()
             }
         }
     }
 
-    /// Recomputes cached `rows` if `showHiddenFiles` changed externally (e.g. from Settings).
     public func syncPreferencesIfNeeded() {
-        let hidden = store.preferences.showHiddenFiles
+        let hidden = preferences.showHiddenFiles
         if hidden != lastShowHidden {
             lastShowHidden = hidden
-            recomputeRows()
+            scheduleRecomputeRows()
         }
     }
 
-    private func recomputeRows() {
-        let showDots = store.preferences.showHiddenFiles
-        lastShowHidden = showDots
-        let filtered = showDots ? rawEntries : rawEntries.filter { !$0.name.hasPrefix(".") }
-        rows = filtered.sorted { lhs, rhs in
-            if lhs.isDirectory != rhs.isDirectory {
-                return lhs.isDirectory
-            }
-            let cmp: ComparisonResult
-            switch sort.key {
-            case .name:
-                cmp = lhs.name.localizedStandardCompare(rhs.name)
-            case .size:
-                if lhs.size == rhs.size {
-                    cmp = lhs.name.localizedStandardCompare(rhs.name)
-                } else {
-                    cmp = lhs.size < rhs.size ? .orderedAscending : .orderedDescending
-                }
-            case .modified:
-                let ld = lhs.modified ?? .distantPast
-                let rd = rhs.modified ?? .distantPast
-                if ld == rd {
-                    cmp = lhs.name.localizedStandardCompare(rhs.name)
-                } else {
-                    cmp = ld < rd ? .orderedAscending : .orderedDescending
-                }
-            }
-            return sort.ascending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
-        }
-    }
+    public var canGoBack: Bool { !backStack.isEmpty }
+    public var canGoForward: Bool { !forwardStack.isEmpty }
+    public var isAtRoot: Bool { resolvedPath == "/" }
 
     public var selectedRows: [FileRowItem] {
-        rows.filter { selection.contains($0.id) }
+        guard !selection.isEmpty else { return [] }
+        return rows.filter { selection.contains($0.id) }
     }
 
     public var singleSelection: FileRowItem? {
-        let sel = selectedRows
-        return sel.count == 1 ? sel.first : nil
+        guard selection.count == 1, let firstId = selection.first else { return nil }
+        return rows.first { $0.id == firstId }
     }
 
-    public var isAtRoot: Bool {
-        resolvedPath == "/"
+    public var statusSummary: String {
+        if let busyMessage {
+            return busyMessage
+        }
+        let total = rows.count
+        let sel = selectedRows
+        if sel.isEmpty {
+            return total == 1 ? "1 item" : "\(total) items"
+        }
+        let fileBytes = sel.filter { !$0.isDirectory }.reduce(UInt64(0)) { $0 + $1.size }
+        if fileBytes > 0 {
+            let formatted = FileMetadataFormatter.formatSize(fileBytes, isDirectory: false)
+            return "\(sel.count) of \(total) selected · \(formatted)"
+        }
+        return "\(sel.count) of \(total) selected"
     }
 
     public var breadcrumbs: [FileBreadcrumb] {
@@ -396,170 +399,403 @@ public final class FileBrowserModel {
         return out
     }
 
-    public func load(path: String) {
+    // MARK: - Directory Loading (Stale-While-Revalidate + Off-Main-Thread Processing)
+
+    public func load(
+        path: String,
+        recordHistory: Bool = true,
+        preferCache: Bool = true,
+        silentRefresh: Bool = false
+    ) {
+        let previousResolved = resolvedPath
+        if recordHistory && !previousResolved.isEmpty && previousResolved != path {
+            if backStack.last != previousResolved {
+                backStack.append(previousResolved)
+                if backStack.count > 50 { backStack.removeFirst() }
+            }
+            forwardStack.removeAll()
+        }
+
         loadGeneration &+= 1
         let gen = loadGeneration
         loadTask?.cancel()
-        loading = true
         errorMessage = nil
+
+        let nid = nodeId
         let target = path
 
-        loadTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+        // 1. Instant cache hit (0ms first-frame render!)
+        var usedCache = false
+        if preferCache, let cached = directoryCache.get(nodeId: nid, path: target) {
+            usedCache = true
+            self.resolvedPath = cached.resolvedPath
+            self.currentPath = cached.resolvedPath
+            self.exists = cached.exists
+            self.rawEntries = cached.entries
+            self.applyComputedRowsSync(Self.filterAndSort(
+                entries: cached.entries,
+                showHidden: preferences.showHiddenFiles,
+                filterQuery: filterQuery,
+                sort: sort
+            ))
+            self.loading = false
+        } else if !silentRefresh {
+            self.loading = true
+        }
+
+        let showHiddenSnap = preferences.showHiddenFiles
+        let filterSnap = filterQuery
+        let sortSnap = sort
+        let backendRef = backend
+        let cacheRef = directoryCache
+
+        // 2. Async refresh + off-main-thread entry construction & sorting
+        loadTask = Task { [weak self] in
             do {
-                let res = try await self.store.listDir(nodeId: self.nodeId, path: target)
-                guard !Task.isCancelled, self.loadGeneration == gen else { return }
-                self.resolvedPath = res.resolvedPath
-                self.currentPath = res.resolvedPath
-                self.exists = res.exists
-                self.rawEntries = res.entries.map(FileRowItem.init(entry:))
-                self.recomputeRows()
-                let valid = Set(self.rawEntries.map(\.id))
-                self.selection = self.selection.intersection(valid)
-                self.loading = false
+                let res = try await backendRef.listDir(nodeId: nid, path: target)
+                try Task.checkCancellation()
+
+                // Process metadata & sort off the main thread so 5,000+ entries never drop a frame.
+                let processed: (entries: [FileRowItem], sorted: [FileRowItem]) = await Task.detached(priority: .userInitiated) {
+                    let now = Date()
+                    let items = res.entries.map { FileRowItem(entry: $0, referenceNow: now) }
+                    let sorted = Self.filterAndSort(
+                        entries: items,
+                        showHidden: showHiddenSnap,
+                        filterQuery: filterSnap,
+                        sort: sortSnap
+                    )
+                    return (items, sorted)
+                }.value
+
+                try Task.checkCancellation()
+
+                let listing = FileDirectoryCache.CachedListing(
+                    resolvedPath: res.resolvedPath,
+                    exists: res.exists,
+                    entries: processed.entries,
+                    fetchedAt: Date()
+                )
+                cacheRef.put(nodeId: nid, requestedPath: target, listing: listing)
+
+                await MainActor.run { [weak self] in
+                    guard let self, self.loadGeneration == gen, self.nodeId == nid else { return }
+                    self.resolvedPath = res.resolvedPath
+                    self.currentPath = res.resolvedPath
+                    self.exists = res.exists
+                    self.rawEntries = processed.entries
+                    // Re-apply with current filter/sort if user changed them while fetch was in flight.
+                    if self.preferences.showHiddenFiles == showHiddenSnap
+                        && self.filterQuery == filterSnap
+                        && self.sort == sortSnap {
+                        self.applyComputedRowsSync(processed.sorted)
+                    } else {
+                        self.scheduleRecomputeRows()
+                    }
+                    let validIds = Set(processed.entries.map(\.id))
+                    let prunedSelection = self.selection.intersection(validIds)
+                    if prunedSelection != self.selection {
+                        self.selection = prunedSelection
+                    }
+                    self.loading = false
+                }
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled, self.loadGeneration == gen else { return }
-                self.errorMessage = error.localizedDescription
-                self.loading = false
+                await MainActor.run { [weak self] in
+                    guard let self, self.loadGeneration == gen, self.nodeId == nid else { return }
+                    if !usedCache {
+                        self.errorMessage = error.localizedDescription
+                    }
+                    self.loading = false
+                }
             }
         }
     }
 
+    private func scheduleRecomputeRows() {
+        lastShowHidden = preferences.showHiddenFiles
+        let entries = rawEntries
+        let showDots = preferences.showHiddenFiles
+        let query = filterQuery
+        let sortSpec = sort
+
+        // Fast synchronous path for normal directories (< 400 entries) so UI feels instant with zero async hop.
+        if entries.count < 400 {
+            sortTask?.cancel()
+            let computed = Self.filterAndSort(
+                entries: entries,
+                showHidden: showDots,
+                filterQuery: query,
+                sort: sortSpec
+            )
+            applyComputedRowsSync(computed)
+            return
+        }
+
+        sortGeneration &+= 1
+        let gen = sortGeneration
+        sortTask?.cancel()
+        sortTask = Task { [weak self] in
+            let computed = await Task.detached(priority: .userInitiated) {
+                Self.filterAndSort(
+                    entries: entries,
+                    showHidden: showDots,
+                    filterQuery: query,
+                    sort: sortSpec
+                )
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.sortGeneration == gen else { return }
+                self.applyComputedRowsSync(computed)
+            }
+        }
+    }
+
+    private func applyComputedRowsSync(_ nextRows: [FileRowItem]) {
+        if nextRows != rows {
+            rows = nextRows
+            rowsVersion &+= 1
+        }
+    }
+
+    nonisolated static func filterAndSort(
+        entries: [FileRowItem],
+        showHidden: Bool,
+        filterQuery: String,
+        sort: FileSort
+    ) -> [FileRowItem] {
+        let trimmedQuery = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered: [FileRowItem]
+        if showHidden && trimmedQuery.isEmpty {
+            filtered = entries
+        } else {
+            filtered = entries.filter { item in
+                if !showHidden && item.name.hasPrefix(".") { return false }
+                if !trimmedQuery.isEmpty && !item.lowercaseName.contains(trimmedQuery) { return false }
+                return true
+            }
+        }
+
+        return filtered.sorted { lhs, rhs in
+            if lhs.isDirectory != rhs.isDirectory {
+                return lhs.isDirectory
+            }
+            let cmp: ComparisonResult
+            switch sort.key {
+            case .name:
+                cmp = lhs.name.localizedStandardCompare(rhs.name)
+            case .size:
+                if lhs.size == rhs.size {
+                    cmp = lhs.name.localizedStandardCompare(rhs.name)
+                } else {
+                    cmp = lhs.size < rhs.size ? .orderedAscending : .orderedDescending
+                }
+            case .modified:
+                if lhs.modifiedUnix == rhs.modifiedUnix {
+                    cmp = lhs.name.localizedStandardCompare(rhs.name)
+                } else {
+                    cmp = lhs.modifiedUnix < rhs.modifiedUnix ? .orderedAscending : .orderedDescending
+                }
+            }
+            return sort.ascending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+        }
+    }
+
+    // MARK: - Navigation
+
     public func refresh() {
-        load(path: resolvedPath)
+        directoryCache.invalidate(nodeId: nodeId, path: resolvedPath)
+        load(path: resolvedPath, recordHistory: false, preferCache: false, silentRefresh: false)
     }
 
     public func goHome() {
-        quickLook.end()
-        load(path: "~")
+        load(path: "~", recordHistory: true)
     }
 
     public func goUp() {
         guard !isAtRoot else { return }
-        quickLook.end()
         let parent = URL(fileURLWithPath: resolvedPath).deletingLastPathComponent().path
-        load(path: parent.isEmpty ? "/" : parent)
+        load(path: parent.isEmpty ? "/" : parent, recordHistory: true)
+    }
+
+    public func goBack() {
+        guard let prev = backStack.popLast() else { return }
+        forwardStack.append(resolvedPath)
+        load(path: prev, recordHistory: false)
+    }
+
+    public func goForward() {
+        guard let next = forwardStack.popLast() else { return }
+        backStack.append(resolvedPath)
+        load(path: next, recordHistory: false)
     }
 
     public func go(to crumb: FileBreadcrumb) {
-        quickLook.end()
-        load(path: crumb.path)
+        load(path: crumb.path, recordHistory: true)
     }
+
+    public func goToPath(_ rawPath: String) {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        load(path: trimmed, recordHistory: true)
+    }
+
+    // MARK: - Unified Open & Preview
 
     public func open(_ row: FileRowItem) {
         if row.isDirectory {
-            quickLook.end()
-            load(path: row.path)
-        } else if FileTypes.isLikelyTextFile(name: row.name, kind: row.iconKind) {
-            quickLook.end()
-            openCodePreview(path: row.path, line: nil)
+            filterQuery = ""
+            showFilterBar = false
+            load(path: row.path, recordHistory: true)
         } else {
-            // Non-text media/PDF/archive files preview natively via Quick Look!
-            beginQuickLook(row, foldersToo: false)
+            preview(row)
         }
     }
 
-    public func toggleQuickLook(foldersToo: Bool = false) {
-        if quickLook.state != nil {
-            quickLook.end()
-        } else if let row = singleSelection, foldersToo || !row.isDirectory {
-            quickLook.begin(row)
+    public func preview(_ row: FileRowItem) {
+        let previewableSiblings = rows.filter { !$0.isDirectory }
+        onRequestPreview?(nodeId, previewableSiblings, row)
+    }
+
+    public func previewSelection() {
+        guard let row = singleSelection else { return }
+        if row.isDirectory {
+            // Allow inspecting folder info in unified preview when Space is pressed on a folder.
+            onRequestPreview?(nodeId, rows, row)
+        } else {
+            preview(row)
         }
     }
 
-    public func beginQuickLook(_ row: FileRowItem, foldersToo: Bool = true) {
-        guard foldersToo || !row.isDirectory else { return }
-        quickLook.begin(row)
+    public func notifySelectionChangedForPreview() {
+        let previewableSiblings = rows.filter { !$0.isDirectory }
+        onSelectionChangedForPreview?(nodeId, previewableSiblings, singleSelection)
     }
 
-    public func quickLookFollowsSelection(foldersToo: Bool = false) {
-        guard quickLook.state != nil else { return }
-        guard let row = singleSelection, foldersToo || !row.isDirectory else {
-            quickLook.end()
+    // MARK: - Unified Clipboard (⌘C / ⌥⌘C / ⌘V) & Drag-and-Drop
+
+    public func copySelectedFiles() {
+        copyFiles(selectedRows)
+    }
+
+    public func copyFiles(_ targets: [FileRowItem]) {
+        guard !targets.isEmpty else { return }
+        #if canImport(AppKit)
+        let refs = targets.map { $0.transferRef(nodeId: nodeId) }
+        clipboardService.copyFiles(refs)
+        let countText = targets.count == 1 ? targets[0].name : "\(targets.count) items"
+        showToast("Copied \(countText)")
+        #else
+        copyPaths(targets)
+        #endif
+    }
+
+    public func copySelectedPaths() {
+        copyPaths(selectedRows)
+    }
+
+    public func copyPaths(_ targets: [FileRowItem]) {
+        guard !targets.isEmpty else { return }
+        clipboardService.copyPaths(targets.map(\.path))
+        let countText = targets.count == 1 ? "path" : "\(targets.count) paths"
+        showToast("Copied \(countText)")
+    }
+
+    public func canPasteFromClipboard() -> Bool {
+        #if canImport(AppKit)
+        clipboardService.hasPasteableFileOrImage()
+        #else
+        clipboardService.readPayload() != nil
+        #endif
+    }
+
+    public func pasteFromClipboard(intoDirectory overrideDir: String? = nil) {
+        guard let payload = clipboardService.readPayload(allowImageWhenPlainTextPresent: true) else {
             return
         }
-        if row.path != quickLook.subject?.path {
-            quickLook.begin(row)
-        }
+        ingestPayload(payload, intoDirectory: overrideDir ?? resolvedPath, verb: "Pasting")
     }
 
-    public func openCodePreview(path: String, line: Int?) {
-        previewGeneration &+= 1
-        let gen = previewGeneration
-        previewTask?.cancel()
-
-        previewTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                let res = try await self.store.readFileRange(nodeId: self.nodeId, path: path)
-                guard !Task.isCancelled, self.previewGeneration == gen else { return }
-                let text = String(data: res.data, encoding: .utf8) ?? "<binary file (\(res.totalSize) bytes)>"
-                let lines = text.components(separatedBy: .newlines)
-                let ext = URL(fileURLWithPath: res.path).pathExtension
-                self.codePreview = CodePreviewDocument(
-                    path: res.path,
-                    ext: ext,
-                    lines: lines,
-                    totalSize: res.totalSize,
-                    truncated: !res.eof,
-                    highlightLine: line
-                )
-            } catch is CancellationError {
-                return
-            } catch {
-                guard !Task.isCancelled, self.previewGeneration == gen else { return }
-                self.errorMessage = error.localizedDescription
-            }
-        }
+    public func handleDrop(payload: ClipboardFilePayload, intoDirectory overrideDir: String? = nil) {
+        ingestPayload(payload, intoDirectory: overrideDir ?? resolvedPath, verb: "Uploading")
     }
 
-    public func upload(localURLs: [URL]) {
+    public func upload(localURLs: [URL], intoDirectory overrideDir: String? = nil) {
         guard !localURLs.isEmpty else { return }
-        let folder = resolvedPath
+        ingestPayload(.localURLs(localURLs), intoDirectory: overrideDir ?? resolvedPath, verb: "Uploading")
+    }
+
+    private func ingestPayload(_ payload: ClipboardFilePayload, intoDirectory targetDir: String, verb: String) {
+        let count = payload.itemCount
+        let targetNode = nodeId
+        let svc = transferService
+        let cacheRef = directoryCache
+        busyMessage = count == 1 ? "\(verb) 1 item…" : "\(verb) \(count) items…"
+        errorMessage = nil
+
         Task { @MainActor [weak self] in
             guard let self else { return }
-            var uploadedCount = 0
-            for url in localURLs {
-                let accessed = url.startAccessingSecurityScopedResource()
-                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                let remotePath = URL(fileURLWithPath: folder)
-                    .appendingPathComponent(url.lastPathComponent).path
-                do {
-                    _ = try await self.store.uploadFile(
-                        nodeId: self.nodeId,
-                        localPath: url.path,
-                        remotePath: remotePath,
-                        policy: "rename"
-                    )
-                    uploadedCount += 1
-                } catch {
-                    self.errorMessage = "Upload failed: \(error.localizedDescription)"
+            do {
+                let createdPaths = try await svc.pasteIntoDirectory(
+                    payload: payload,
+                    targetNodeId: targetNode,
+                    targetDirectory: targetDir
+                )
+                cacheRef.invalidate(nodeId: targetNode, path: targetDir)
+                self.busyMessage = nil
+
+                let summary = createdPaths.count == 1
+                    ? URL(fileURLWithPath: createdPaths[0]).lastPathComponent
+                    : "\(createdPaths.count) items"
+                let pastVerb = (verb == "Pasting") ? "Pasted" : "Uploaded"
+                self.showToast("\(pastVerb) \(summary)")
+
+                if self.nodeId == targetNode && self.resolvedPath == targetDir {
+                    self.selection = Set(createdPaths)
+                    self.load(path: targetDir, recordHistory: false, preferCache: false, silentRefresh: true)
                 }
-            }
-            if uploadedCount > 0 {
-                self.load(path: folder)
+            } catch {
+                self.busyMessage = nil
+                self.errorMessage = error.localizedDescription
             }
         }
     }
 
     public func download(rows targets: [FileRowItem], to directory: URL) {
-        let files = targets.filter { !$0.isDirectory }
-        guard !files.isEmpty else { return }
+        guard !targets.isEmpty else { return }
+        let refs = targets.map { $0.transferRef(nodeId: nodeId) }
+        let svc = transferService
+        busyMessage = refs.count == 1 ? "Downloading \(refs[0].name)…" : "Downloading \(refs.count) items…"
+        errorMessage = nil
+
         Task { @MainActor [weak self] in
             guard let self else { return }
-            for row in files {
-                let dest = directory.appendingPathComponent(row.name)
-                do {
-                    _ = try await self.store.downloadFile(
-                        nodeId: self.nodeId,
-                        remotePath: row.path,
-                        localPath: dest.path
-                    )
-                } catch {
-                    self.errorMessage = "Download failed: \(error.localizedDescription)"
-                }
+            do {
+                let saved = try await svc.downloadItems(refs, to: directory)
+                self.busyMessage = nil
+                let label = saved.count == 1 ? saved[0].lastPathComponent : "\(saved.count) items"
+                self.showToast("Saved \(label)")
+            } catch {
+                self.busyMessage = nil
+                self.errorMessage = "Download failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    public func insertPathsInTerminal(_ targets: [FileRowItem]) {
+        guard !targets.isEmpty else { return }
+        onInsertPathsInTerminal?(targets.map(\.path))
+    }
+
+    public func showToast(_ message: String) {
+        toastMessage = message
+        toastTask?.cancel()
+        toastTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if !Task.isCancelled, self?.toastMessage == message {
+                self?.toastMessage = nil
             }
         }
     }

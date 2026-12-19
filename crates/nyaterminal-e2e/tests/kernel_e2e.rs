@@ -1,9 +1,10 @@
 use nyaterminal_core::{FleetEngine, FleetUpdate, PeerClient, TerminalStreamEvent};
 use nyaterminal_crypto::NodeIdentity;
 use nyaterminal_proto::{
-    AgentStatus, Capabilities, ConflictPolicy, EnrollRequest, EnrollResponse, EnrollStatusKind,
-    EnrollStatusResponse, LabelPatch, NodeId, NodeInfo, Platform, RelayVersionInfo, RpcOp,
-    APP_VERSION, LABEL_GROUP, LABEL_ORDER, LABEL_PINNED, PROTOCOL_VERSION,
+    AgentStatus, BlockedKind, Capabilities, ConflictPolicy, EnrollRequest, EnrollResponse,
+    EnrollStatusKind, EnrollStatusResponse, LabelPatch, NodeId, NodeInfo, Platform, ProgressState,
+    RelayVersionInfo, RpcOp, TerminalProgress, APP_VERSION, LABEL_GROUP, LABEL_ORDER, LABEL_PINNED,
+    PROTOCOL_VERSION,
 };
 use nyaterminal_relay::{start_relay_server, RelayConfig, RelayDb};
 use nyaterminal_transport::{connect_relay, CarrierKind, RelayConnectConfig, TransportError};
@@ -2348,4 +2349,324 @@ async fn test_11_container_background_daemon_supervise_init_hook_upgrade_and_sto
 
     gh_task.abort();
     relay.shutdown();
+}
+
+/// 12. Modern OSC protocols E2E:
+///     - OSC 7501 capability probe (`7501;?`) reply + structured status / hierarchy / error / clear
+///     - OSC 9;4 progress bar + OSC 133;D;<code> exit code + prompt auto-clear
+///     - OSC 99 chunked Base64 Kitty notification + tmux DCS passthrough
+///     - Detached OSC 11 background color query fallback
+///     - OSC 8 hyperlinks preserved across cold attach (scrollback + visible screen)
+#[tokio::test]
+async fn test_12_modern_osc_protocols_e2e() {
+    use base64::Engine as _;
+
+    let tmp = TempDirGuard::new("osc-modern");
+    let sock = tmp.path().join("nyaterminald.sock");
+    let daemon = start_daemon(DaemonOptions {
+        identity: NodeIdentity::generate(),
+        config_dir: tmp.path().join("daemon"),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        socket_path: sock.clone(),
+        relay_url: None,
+        insecure_skip_tls_verify: true,
+        generation: 1,
+        restore_state: None,
+        extra_trusted_peers: vec![],
+    })
+    .await
+    .unwrap();
+
+    let fleet = FleetEngine::new(NodeIdentity::generate());
+    let local_id = fleet.connect_local_unix(&sock, "Local").await.unwrap();
+    let mut updates = fleet.subscribe_updates();
+
+    let win = fleet
+        .create_window(
+            &local_id,
+            80,
+            12,
+            None,
+            Some(vec!["/bin/sh".into()]),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    let peer = fleet.peer_for(&local_id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 1. Detached OSC 7501;? probe + Detached OSC 11;? color query (NO terminal stream attached yet!)
+    let probe_file = tmp.path().join("probes.txt");
+    let probe_script = tmp.path().join("probe.py");
+    let probe_src = [
+        "import os, sys, termios, tty, select",
+        "fd = sys.stdin.fileno()",
+        "old = termios.tcgetattr(fd)",
+        "tty.setraw(fd)",
+        "try:",
+        r"    os.write(1, b'\x1b]7501;?\x1b\\\x1b]11;?\x07')",
+        "    buf = b''",
+        "    for _ in range(40):",
+        "        if select.select([fd], [], [], 0.1)[0]:",
+        "            buf += os.read(fd, 4096)",
+        "        if b'rgb:' in buf and b'states=' in buf:",
+        "            break",
+        &format!("    open({:?}, 'wb').write(buf)", probe_file.to_str().unwrap()),
+        "finally:",
+        "    termios.tcsetattr(fd, termios.TCSADRAIN, old)",
+        "",
+    ]
+    .join("\n");
+    std::fs::write(&probe_script, probe_src).unwrap();
+    peer.send_input(
+        win.window_id.clone(),
+        format!("python3 {}\n", probe_script.display()).into_bytes(),
+    )
+    .await
+    .unwrap();
+
+    let mut probe_reply = String::new();
+    let probe_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < probe_deadline {
+        if let Ok(bytes) = std::fs::read(&probe_file) {
+            probe_reply = String::from_utf8_lossy(&bytes).to_string();
+            if !probe_reply.is_empty() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    let history = match peer
+        .rpc(RpcOp::ReadHistory {
+            window_id: win.window_id.clone(),
+            before_line: None,
+            max_lines: 50,
+        })
+        .await
+    {
+        Ok(nyaterminal_proto::RpcValue::History { lines, .. }) => lines.join("\n"),
+        _ => String::new(),
+    };
+    assert!(
+        probe_reply.contains("7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth"),
+        "expected OSC 7501 probe reply, got: {probe_reply:?}\n--- PTY HISTORY ---\n{history}"
+    );
+    assert!(
+        probe_reply.contains("11;rgb:1c1c/1e1e/2222"),
+        "expected detached OSC 11 fallback reply, got: {probe_reply:?}"
+    );
+
+    // 2. OSC 7501 working -> nested blocked(permission) -> clear child -> error -> clear all
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let cmd_work = format!(
+        "printf '\\033]7501;state=working:progress=45:app=claude:msg={}\\033\\\\'\n",
+        b64("Refactoring parser")
+    );
+    peer.send_input(win.window_id.clone(), cmd_work.into_bytes())
+        .await
+        .unwrap();
+
+    let mut saw_working = false;
+    let d = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d {
+        let snap = fleet.snapshot().await;
+        if let Some(w) = snap.nodes[0].windows.iter().find(|w| w.window_id == win.window_id) {
+            if w.agent.status == AgentStatus::Working && w.agent.progress == Some(45) {
+                assert_eq!(w.agent.agent_name.as_deref(), Some("Claude Code"));
+                assert_eq!(w.agent.summary.as_deref(), Some("Refactoring parser"));
+                saw_working = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(saw_working, "OSC 7501 working + progress must propagate to Fleet snapshot");
+
+    let cmd_blocked = format!(
+        "printf '\\033]7501;id=tools/bash:state=blocked:kind=permission:app=claude:msg={}\\033\\\\'\n",
+        b64("Approve cargo test?")
+    );
+    peer.send_input(win.window_id.clone(), cmd_blocked.into_bytes())
+        .await
+        .unwrap();
+
+    let mut saw_perm_alert = false;
+    let d = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d {
+        if let Ok(Ok(FleetUpdate::AgentAlert(al))) =
+            tokio::time::timeout(Duration::from_millis(120), updates.recv()).await
+        {
+            if al.window_id == win.window_id
+                && al.status == AgentStatus::Waiting
+                && al.blocked_kind == Some(BlockedKind::Permission)
+            {
+                assert_eq!(al.summary.as_deref(), Some("Approve cargo test?"));
+                saw_perm_alert = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_perm_alert, "OSC 7501 blocked:kind=permission must emit AgentAlert");
+
+    // Clear nested `tools` prefix -> returns to root working(45%)
+    peer.send_input(
+        win.window_id.clone(),
+        b"printf '\\033]7501;id=tools:state=clear\\033\\\\'\n".to_vec(),
+    )
+    .await
+    .unwrap();
+    let mut restored_working = false;
+    let d = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d {
+        let snap = fleet.snapshot().await;
+        if let Some(w) = snap.nodes[0].windows.iter().find(|w| w.window_id == win.window_id) {
+            if w.agent.status == AgentStatus::Working && w.agent.blocked_kind.is_none() {
+                restored_working = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(restored_working, "OSC 7501 id=tools clear must fall back to root working record");
+
+    // Emit OSC 7501 error -> AgentAlert(Error)
+    let cmd_err = format!(
+        "printf '\\033]7501;state=error:app=claude:title={}:msg={}\\033\\\\'\n",
+        b64("Build failed"),
+        b64("3 compile errors")
+    );
+    peer.send_input(win.window_id.clone(), cmd_err.into_bytes())
+        .await
+        .unwrap();
+    let mut saw_err_alert = false;
+    let d = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d {
+        if let Ok(Ok(FleetUpdate::AgentAlert(al))) =
+            tokio::time::timeout(Duration::from_millis(120), updates.recv()).await
+        {
+            if al.window_id == win.window_id && al.status == AgentStatus::Error {
+                assert_eq!(al.summary.as_deref(), Some("Build failed: 3 compile errors"));
+                saw_err_alert = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_err_alert, "OSC 7501 error must emit Error AgentAlert");
+
+    // Clear all 7501 records so OSC 99 test runs cleanly
+    peer.send_input(
+        win.window_id.clone(),
+        b"printf '\\033]7501;state=clear\\033\\\\'\n".to_vec(),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 3. OSC 9;4 progress bar + OSC 133;D;42 exit code + prompt auto-clear
+    peer.send_input(
+        win.window_id.clone(),
+        b"printf '\\033]9;4;1;72\\007'\n".to_vec(),
+    )
+    .await
+    .unwrap();
+    let mut saw_progress = false;
+    let d = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d {
+        let snap = fleet.snapshot().await;
+        if let Some(w) = snap.nodes[0].windows.iter().find(|w| w.window_id == win.window_id) {
+            if w.progress
+                == Some(TerminalProgress {
+                    state: ProgressState::Normal,
+                    percent: Some(72),
+                })
+            {
+                saw_progress = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(saw_progress, "OSC 9;4 progress must propagate to WindowInfo.progress");
+
+    peer.send_input(
+        win.window_id.clone(),
+        b"printf '\\033]133;D;42\\007'\n".to_vec(),
+    )
+    .await
+    .unwrap();
+    let mut saw_exit_and_clear = false;
+    let d = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d {
+        let snap = fleet.snapshot().await;
+        if let Some(w) = snap.nodes[0].windows.iter().find(|w| w.window_id == win.window_id) {
+            if w.last_command_exit_code == Some(42) && w.progress.is_none() {
+                saw_exit_and_clear = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(
+        saw_exit_and_clear,
+        "OSC 133;D;42 must record exit code and auto-clear stale OSC 9;4 progress"
+    );
+
+    // 4. OSC 99 chunked Base64 Kitty notification inside tmux DCS passthrough
+    let cmd_osc99 = format!(
+        "printf '\\033Ptmux;\\033\\033]99;i=k1:d=0:p=title:e=1;{}\\033\\033\\\\\\033\\\\\\033Ptmux;\\033\\033]99;i=k1:d=1:p=body:e=1;{}\\033\\033\\\\\\033\\\\'\n",
+        b64("Deploy"),
+        b64("All green")
+    );
+    peer.send_input(win.window_id.clone(), cmd_osc99.into_bytes())
+        .await
+        .unwrap();
+    let mut saw_osc99 = false;
+    let d = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d {
+        if let Ok(Ok(FleetUpdate::AgentAlert(al))) =
+            tokio::time::timeout(Duration::from_millis(120), updates.recv()).await
+        {
+            if al.window_id == win.window_id
+                && al.status == AgentStatus::Done
+                && al.summary.as_deref() == Some("Deploy: All green")
+            {
+                saw_osc99 = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_osc99,
+        "chunked Base64 OSC 99 inside tmux DCS passthrough must trigger Done alert"
+    );
+
+    // 5. OSC 8 hyperlinks preserved across cold attach (both scrollback and visible screen!)
+    let cmd_osc8 = "printf 'Top \\033]8;id=top;https://nyaterminal.dev/top\\033\\\\TopLink\\033]8;;\\033\\\\\\n'; \
+        i=0; while [ $i -lt 15 ]; do printf 'pad %d\\n' $i; i=$((i+1)); done; \
+        printf 'Vis \\033]8;;file:///tmp/demo.rs:9\\033\\\\VisLink\\033]8;;\\033\\\\\\n'\n";
+    peer.send_input(win.window_id.clone(), cmd_osc8.as_bytes().to_vec())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let mut rx = peer
+        .attach_terminal(win.window_id.clone(), 80, 12, None, None, true)
+        .await
+        .unwrap();
+    let mut got_scroll_link = false;
+    let mut got_vis_link = false;
+    if let Ok(Some(TerminalStreamEvent::Snapshot { init_vt_bytes, .. })) =
+        tokio::time::timeout(Duration::from_secs(3), rx.recv()).await
+    {
+        let s = String::from_utf8_lossy(&init_vt_bytes);
+        got_scroll_link = s.contains("\x1b]8;id=top;https://nyaterminal.dev/top\x1b\\");
+        got_vis_link = s.contains("\x1b]8;;file:///tmp/demo.rs:9\x1b\\");
+    }
+    assert!(
+        got_scroll_link && got_vis_link,
+        "cold attach snapshot must preserve both scrollback ({got_scroll_link}) and visible ({got_vis_link}) OSC 8 hyperlinks"
+    );
+
+    drop(rx);
+    daemon.shutdown();
 }

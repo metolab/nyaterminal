@@ -415,8 +415,11 @@ async fn main() -> Result<()> {
                 "working" => AgentStatus::Working,
                 "waiting" | "blocked" => AgentStatus::Waiting,
                 "done" | "finished" => AgentStatus::Done,
+                "error" | "failed" => AgentStatus::Error,
                 other => {
-                    anyhow::bail!("unknown state '{other}'; expected idle|working|waiting|done")
+                    anyhow::bail!(
+                        "unknown state '{other}'; expected idle|working|waiting|done|error"
+                    )
                 }
             };
 

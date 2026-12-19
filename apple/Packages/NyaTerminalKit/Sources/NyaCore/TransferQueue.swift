@@ -13,13 +13,31 @@ public enum TransferState: Equatable, Sendable {
 }
 
 public struct TransferItem: Identifiable, Equatable, Sendable {
-    public let id = UUID()
+    public let id: UUID
     public let nodeId: String
     public let fileName: String
     public let remotePath: String
     public let direction: TransferDirection
     public var state: TransferState
-    public let startedAt: Date = Date()
+    public let startedAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        nodeId: String,
+        fileName: String,
+        remotePath: String,
+        direction: TransferDirection,
+        state: TransferState,
+        startedAt: Date = Date()
+    ) {
+        self.id = id
+        self.nodeId = nodeId
+        self.fileName = fileName
+        self.remotePath = remotePath
+        self.direction = direction
+        self.state = state
+        self.startedAt = startedAt
+    }
 }
 
 @MainActor
@@ -29,8 +47,16 @@ public final class TransferQueue {
 
     public init() {}
 
-    public func begin(nodeId: String, fileName: String, remotePath: String, direction: TransferDirection) -> UUID {
+    @discardableResult
+    public func begin(
+        id: UUID = UUID(),
+        nodeId: String,
+        fileName: String,
+        remotePath: String,
+        direction: TransferDirection
+    ) -> UUID {
         let item = TransferItem(
+            id: id,
             nodeId: nodeId,
             fileName: fileName,
             remotePath: remotePath,

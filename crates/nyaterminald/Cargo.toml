@@ -21,6 +21,7 @@ reqwest.workspace = true
 libc.workspace = true
 dirs.workspace = true
 chrono.workspace = true
+base64.workspace = true
 hex.workspace = true
 bytes.workspace = true
 futures.workspace = true

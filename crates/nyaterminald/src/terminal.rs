@@ -1,4 +1,6 @@
-use std::collections::VecDeque;
+use crate::osc::{parse_osc8, HyperlinkSpec, OscEvent, StreamScanner};
+use nyaterminal_proto::TerminalProgress;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroU16;
 
 fn nz(v: u16) -> NonZeroU16 {
@@ -8,6 +10,7 @@ fn nz(v: u16) -> NonZeroU16 {
 pub const DEFAULT_RING_CAPACITY: usize = 4 * 1024 * 1024; // 4 MiB raw byte ring buffer
 pub const SERVER_SCROLLBACK_LINES: usize = 10_000;
 pub const SNAPSHOT_SCROLLBACK_MAX_LINES: usize = 1_500;
+const MAX_INTERNED_LINKS: usize = 4096;
 
 /// Bounded raw byte ring buffer indexed by strictly monotonic 64-bit stream byte offsets.
 pub struct RawRingBuffer {
@@ -104,248 +107,339 @@ impl RawRingBuffer {
     }
 }
 
-/// Signals extracted from raw VT stream that `vt100::Parser` does not expose directly.
-#[derive(Debug, Clone)]
-pub enum ScannedSignal {
-    Title(String),
-    Cwd(String),
-    OscNotification(String),
-    Osc133(char),
+#[derive(Default)]
+struct VtCallbacks {
+    primary_evicted: u64,
+}
+
+impl vt100::Callbacks for VtCallbacks {
+    fn on_scroll(&mut self, _contents: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+        if !alternate_screen {
+            self.primary_evicted = self.primary_evicted.saturating_add(1);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScanState {
+enum LinkScanState {
     Normal,
     Esc,
     Osc,
     OscEsc,
     Csi,
+    Dcs,
+    DcsEsc,
 }
 
-/// Lightweight streaming OSC/CSI scanner tracking modern terminal state (CWD, OSC 9/99/777,
-/// OSC 133 shell markers, focus reporting ?1004, Kitty keyboard protocol stack).
-pub struct ModeScanner {
-    state: ScanState,
-    buf: Vec<u8>,
-    pub title: String,
-    pub cwd: Option<String>,
-    pub focus_reporting: bool,
-    pub kitty_kbd_stack: Vec<u32>,
+/// Sparse cell-level OSC 8 hyperlink store synchronized with `vt100::Parser`.
+///
+/// Primary screen rows are indexed by immutable absolute row ID (`evicted + scrollback_len + row`),
+/// so links follow their lines automatically into scrollback and survive viewport resizes.
+/// Each tagged cell also stores its first `char` so overwritten cells never retain stale links.
+struct HyperlinkTracker {
+    scan: LinkScanState,
+    osc_buf: Vec<u8>,
+    osc_overflow: bool,
+    utf8_buf: [u8; 4],
+    utf8_len: usize,
+    active: Option<u32>,
+    specs: Vec<HyperlinkSpec>,
+    intern: HashMap<HyperlinkSpec, u32>,
+    /// Primary screen + scrollback: `abs_row -> col -> (link_id, first_char)`
+    primary: BTreeMap<u64, HashMap<u16, (u32, char)>>,
+    /// Alternate screen: `visible_row -> col -> (link_id, first_char)`
+    alt: HashMap<u16, HashMap<u16, (u32, char)>>,
 }
 
-impl ModeScanner {
-    pub fn new() -> Self {
+impl HyperlinkTracker {
+    fn new() -> Self {
         Self {
-            state: ScanState::Normal,
-            buf: Vec::with_capacity(256),
-            title: String::new(),
-            cwd: None,
-            focus_reporting: false,
-            kitty_kbd_stack: Vec::new(),
+            scan: LinkScanState::Normal,
+            osc_buf: Vec::new(),
+            osc_overflow: false,
+            utf8_buf: [0; 4],
+            utf8_len: 0,
+            active: None,
+            specs: Vec::new(),
+            intern: HashMap::new(),
+            primary: BTreeMap::new(),
+            alt: HashMap::new(),
         }
     }
 
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<ScannedSignal> {
-        let mut signals = Vec::new();
-        for &b in bytes {
-            match self.state {
-                ScanState::Normal => {
-                    if b == 0x1b {
-                        self.state = ScanState::Esc;
-                    }
-                }
-                ScanState::Esc => match b {
-                    b']' => {
-                        self.buf.clear();
-                        self.state = ScanState::Osc;
-                    }
-                    b'[' => {
-                        self.buf.clear();
-                        self.state = ScanState::Csi;
-                    }
-                    b'c' => {
-                        // RIS hard reset clears extended modes
-                        self.focus_reporting = false;
-                        self.kitty_kbd_stack.clear();
-                        self.state = ScanState::Normal;
-                    }
-                    _ => self.state = ScanState::Normal,
-                },
-                ScanState::Osc => {
-                    if b == 0x07 {
-                        self.handle_osc(&mut signals);
-                        self.state = ScanState::Normal;
-                    } else if b == 0x1b {
-                        self.state = ScanState::OscEsc;
-                    } else if self.buf.len() < 4096 {
-                        self.buf.push(b);
-                    }
-                }
-                ScanState::OscEsc => {
-                    if b == b'\\' {
-                        self.handle_osc(&mut signals);
-                        self.state = ScanState::Normal;
-                    } else {
-                        self.state = ScanState::Normal;
-                    }
-                }
-                ScanState::Csi => {
-                    if (0x40..=0x7e).contains(&b) {
-                        self.buf.push(b);
-                        self.handle_csi();
-                        self.state = ScanState::Normal;
-                    } else if self.buf.len() < 128 {
-                        self.buf.push(b);
-                    } else {
-                        self.state = ScanState::Normal;
-                    }
-                }
-            }
-        }
-        signals
+    fn is_idle(&self) -> bool {
+        self.active.is_none() && self.scan == LinkScanState::Normal && self.utf8_len == 0
     }
 
-    fn handle_osc(&mut self, signals: &mut Vec<ScannedSignal>) {
-        let Ok(text) = std::str::from_utf8(&self.buf) else {
-            return;
-        };
-        let Some((code, body)) = text.split_once(';') else {
-            return;
-        };
-        match code {
-            "0" | "2" => {
-                self.title = body.to_string();
-                signals.push(ScannedSignal::Title(self.title.clone()));
-            }
-            "7" => {
-                if let Some(path) = parse_osc7_cwd(body) {
-                    self.cwd = Some(path.clone());
-                    signals.push(ScannedSignal::Cwd(path));
-                }
-            }
-            "9" => {
-                // iTerm2 / ConEmu notification (ignore progress codes starting with "4;")
-                if !body.starts_with("4;") && !body.trim().is_empty() {
-                    signals.push(ScannedSignal::OscNotification(body.trim().to_string()));
-                }
-            }
-            "99" => {
-                // Kitty notification OSC 99;...;payload
-                if let Some((_, payload)) = body.split_once(';') {
-                    if !payload.trim().is_empty() {
-                        signals.push(ScannedSignal::OscNotification(payload.trim().to_string()));
-                    }
-                }
-            }
-            "777" => {
-                // rxvt / Ghostty notify: 777;notify;title;body
-                if let Some(rest) = body.strip_prefix("notify;") {
-                    signals.push(ScannedSignal::OscNotification(rest.replace(';', ": ")));
-                }
-            }
-            "133" => {
-                if let Some(ch) = body.chars().next() {
-                    signals.push(ScannedSignal::Osc133(ch));
-                }
-            }
-            _ => {}
+    fn spec(&self, id: u32) -> Option<&HyperlinkSpec> {
+        self.specs.get(id as usize)
+    }
+
+    fn active_spec(&self) -> Option<&HyperlinkSpec> {
+        self.active.and_then(|id| self.spec(id))
+    }
+
+    fn intern_spec(&mut self, spec: HyperlinkSpec) -> Option<u32> {
+        if let Some(&id) = self.intern.get(&spec) {
+            return Some(id);
+        }
+        if self.specs.len() >= MAX_INTERNED_LINKS {
+            // Compact unused specs or fall back gracefully if full.
+            return None;
+        }
+        let id = self.specs.len() as u32;
+        self.intern.insert(spec.clone(), id);
+        self.specs.push(spec);
+        Some(id)
+    }
+
+    fn prune_evicted(&mut self, min_abs_row: u64) {
+        if self.primary.first_key_value().is_some_and(|(&k, _)| k < min_abs_row) {
+            self.primary = self.primary.split_off(&min_abs_row);
         }
     }
 
-    fn handle_csi(&mut self) {
-        let Ok(seq) = std::str::from_utf8(&self.buf) else {
-            return;
-        };
-        if seq == "?1004h" {
-            self.focus_reporting = true;
-        } else if seq == "?1004l" {
-            self.focus_reporting = false;
-        } else if let Some(rest) = seq.strip_prefix('>').and_then(|s| s.strip_suffix('u')) {
-            let flags: u32 = rest.parse().unwrap_or(0);
-            if self.kitty_kbd_stack.len() < 16 {
-                self.kitty_kbd_stack.push(flags);
-            }
-        } else if let Some(rest) = seq.strip_prefix('<').and_then(|s| s.strip_suffix('u')) {
-            let count: usize = rest.parse().unwrap_or(1).max(1);
-            let pop_n = count.min(self.kitty_kbd_stack.len());
-            let new_len = self.kitty_kbd_stack.len() - pop_n;
-            self.kitty_kbd_stack.truncate(new_len);
+    fn apply_screen_clear(
+        &mut self,
+        primary_visible: bool,
+        scrollback: bool,
+        alt_screen: bool,
+        top_abs: u64,
+    ) {
+        if alt_screen {
+            self.alt.clear();
+        }
+        if primary_visible && scrollback {
+            self.primary.clear();
+        } else if primary_visible {
+            let _ = self.primary.split_off(&top_abs);
+        } else if scrollback {
+            self.primary = self.primary.split_off(&top_abs);
         }
     }
 
-    pub fn emit_restoration_vt(&self, out: &mut Vec<u8>) {
-        if !self.title.is_empty() {
-            out.extend_from_slice(b"\x1b]0;");
-            out.extend_from_slice(self.title.as_bytes());
-            out.push(0x07);
-        }
-        if let Some(cwd) = &self.cwd {
-            out.extend_from_slice(b"\x1b]7;file://localhost");
-            out.extend_from_slice(percent_encode_path(cwd).as_bytes());
-            out.push(0x07);
-        }
-        if self.focus_reporting {
-            out.extend_from_slice(b"\x1b[?1004h");
-        }
-        for &flags in &self.kitty_kbd_stack {
-            out.extend_from_slice(format!("\x1b[>{flags}u").as_bytes());
-        }
-    }
-}
-
-fn percent_encode_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for &b in path.as_bytes() {
-        let safe = b.is_ascii_alphanumeric()
-            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
-        if safe {
-            out.push(b as char);
+    fn record_cell(&mut self, in_alt: bool, top_abs: u64, row: u16, col: u16, link_id: u32, ch: char) {
+        if in_alt {
+            self.alt.entry(row).or_default().insert(col, (link_id, ch));
         } else {
-            out.push_str(&format!("%{:02X}", b));
+            let abs_row = top_abs + row as u64;
+            self.primary
+                .entry(abs_row)
+                .or_default()
+                .insert(col, (link_id, ch));
         }
     }
-    out
-}
 
-fn parse_osc7_cwd(body: &str) -> Option<String> {
-    let stripped = body.strip_prefix("file://")?;
-    let slash = stripped.find('/')?;
-    let raw_path = &stripped[slash..];
-    Some(percent_decode(raw_path))
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
+    fn handle_osc_bytes(&mut self) {
+        if self.osc_overflow {
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(&self.osc_buf) else {
+            return;
+        };
+        if let Some(rest) = text.strip_prefix("8;") {
+            if let Some(parsed) = parse_osc8(rest) {
+                self.active = match parsed {
+                    Some(spec) => self.intern_spec(spec),
+                    None => None,
+                };
             }
         }
-        out.push(bytes[i]);
-        i += 1;
     }
-    String::from_utf8_lossy(&out).to_string()
+
+    /// Steps bytes through `parser` while maintaining exact cell-level OSC 8 tags.
+    fn process_with_parser(&mut self, parser: &mut vt100::Parser<VtCallbacks>, bytes: &[u8]) {
+        let mut i = 0;
+        while i < bytes.len() {
+            // Bulk fast-path while outside escape sequences and no active hyperlink.
+            if self.scan == LinkScanState::Normal && self.active.is_none() && self.utf8_len == 0 {
+                let start = i;
+                while i < bytes.len() && bytes[i] != 0x1b {
+                    i += 1;
+                }
+                if i > start {
+                    parser.process(&bytes[start..i]);
+                }
+                if i >= bytes.len() {
+                    break;
+                }
+            }
+
+            let b = bytes[i];
+            i += 1;
+
+            match self.scan {
+                LinkScanState::Normal => {
+                    if b == 0x1b {
+                        self.utf8_len = 0;
+                        self.scan = LinkScanState::Esc;
+                        parser.process(&[b]);
+                    } else if let Some(link_id) = self.active {
+                        if b < 0x20 || b == 0x7f {
+                            self.utf8_len = 0;
+                            parser.process(&[b]);
+                        } else if b < 0x80 {
+                            self.utf8_len = 0;
+                            self.write_linked_char(parser, &[b], b as char, link_id);
+                        } else {
+                            // Accumulate multi-byte UTF-8 sequence.
+                            if (b & 0xC0) != 0x80 {
+                                // Leading byte starts a fresh codepoint.
+                                self.utf8_len = 0;
+                            }
+                            if self.utf8_len < 4 {
+                                self.utf8_buf[self.utf8_len] = b;
+                                self.utf8_len += 1;
+                            }
+                            let expected = utf8_char_len(self.utf8_buf[0]);
+                            if self.utf8_len >= expected {
+                                let len = self.utf8_len;
+                                let mut local = [0u8; 4];
+                                local[..len].copy_from_slice(&self.utf8_buf[..len]);
+                                self.utf8_len = 0;
+                                if let Ok(s) = std::str::from_utf8(&local[..len]) {
+                                    if let Some(ch) = s.chars().next() {
+                                        self.write_linked_char(parser, &local[..len], ch, link_id);
+                                    } else {
+                                        parser.process(&local[..len]);
+                                    }
+                                } else {
+                                    parser.process(&local[..len]);
+                                }
+                            }
+                        }
+                    } else {
+                        parser.process(&[b]);
+                    }
+                }
+                LinkScanState::Esc => {
+                    parser.process(&[b]);
+                    match b {
+                        b']' => {
+                            self.osc_buf.clear();
+                            self.osc_overflow = false;
+                            self.scan = LinkScanState::Osc;
+                        }
+                        b'[' => self.scan = LinkScanState::Csi,
+                        b'P' => self.scan = LinkScanState::Dcs,
+                        b'c' => {
+                            self.active = None;
+                            self.scan = LinkScanState::Normal;
+                        }
+                        _ => self.scan = LinkScanState::Normal,
+                    }
+                }
+                LinkScanState::Osc => {
+                    parser.process(&[b]);
+                    if b == 0x07 {
+                        self.handle_osc_bytes();
+                        self.osc_buf.clear();
+                        self.osc_overflow = false;
+                        self.scan = LinkScanState::Normal;
+                    } else if b == 0x1b {
+                        self.scan = LinkScanState::OscEsc;
+                    } else if !self.osc_overflow {
+                        if self.osc_buf.len() < 4096 {
+                            self.osc_buf.push(b);
+                        } else {
+                            self.osc_overflow = true;
+                        }
+                    }
+                }
+                LinkScanState::OscEsc => {
+                    parser.process(&[b]);
+                    if b == b'\\' {
+                        self.handle_osc_bytes();
+                        self.osc_buf.clear();
+                        self.osc_overflow = false;
+                        self.scan = LinkScanState::Normal;
+                    } else {
+                        self.osc_buf.clear();
+                        self.osc_overflow = false;
+                        self.scan = match b {
+                            b']' => LinkScanState::Osc,
+                            b'[' => LinkScanState::Csi,
+                            b'P' => LinkScanState::Dcs,
+                            _ => LinkScanState::Normal,
+                        };
+                    }
+                }
+                LinkScanState::Csi => {
+                    parser.process(&[b]);
+                    if (0x40..=0x7e).contains(&b) {
+                        self.scan = LinkScanState::Normal;
+                    }
+                }
+                LinkScanState::Dcs => {
+                    parser.process(&[b]);
+                    if b == 0x1b {
+                        self.scan = LinkScanState::DcsEsc;
+                    }
+                }
+                LinkScanState::DcsEsc => {
+                    parser.process(&[b]);
+                    if b == b'\\' {
+                        self.scan = LinkScanState::Normal;
+                    } else {
+                        self.scan = LinkScanState::Dcs;
+                    }
+                }
+            }
+        }
+    }
+
+    fn write_linked_char(
+        &mut self,
+        parser: &mut vt100::Parser<VtCallbacks>,
+        raw: &[u8],
+        ch: char,
+        link_id: u32,
+    ) {
+        let in_alt = parser.screen().alternate_screen();
+        let (r0, c0) = parser.screen().cursor_position();
+        parser.process(raw);
+        let screen = parser.screen();
+        let top_abs = parser.callbacks().primary_evicted + screen.scrollback_len() as u64;
+        let (r1, _c1) = screen.cursor_position();
+
+        // Check where `vt100` actually placed the glyph (handles normal write, pending-wrap onto
+        // next line, and bottom-row scroll).
+        if screen
+            .cell(r0, c0)
+            .and_then(|cell| cell.contents().chars().next())
+            == Some(ch)
+        {
+            self.record_cell(in_alt, top_abs, r0, c0, link_id, ch);
+        } else if screen
+            .cell(r1, 0)
+            .and_then(|cell| cell.contents().chars().next())
+            == Some(ch)
+        {
+            self.record_cell(in_alt, top_abs, r1, 0, link_id, ch);
+        }
+    }
 }
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+fn utf8_char_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if (first & 0xE0) == 0xC0 {
+        2
+    } else if (first & 0xF0) == 0xE0 {
+        3
+    } else if (first & 0xF8) == 0xF0 {
+        4
+    } else {
+        1
     }
 }
 
 /// Authoritative dual-track terminal state owned by a single per-window actor.
 /// Guarantees zero race between snapshot generation and raw byte streaming.
 pub struct DualTrackTerminal {
-    parser: vt100::Parser,
-    scanner: ModeScanner,
+    parser: vt100::Parser<VtCallbacks>,
+    scanner: StreamScanner,
+    links: HyperlinkTracker,
     ring: RawRingBuffer,
     cols: u16,
     rows: u16,
@@ -356,8 +450,14 @@ pub struct DualTrackTerminal {
 impl DualTrackTerminal {
     pub fn new(cols: u16, rows: u16, ring_cap: usize) -> Self {
         Self {
-            parser: vt100::Parser::new(nz(rows), nz(cols), SERVER_SCROLLBACK_LINES),
-            scanner: ModeScanner::new(),
+            parser: vt100::Parser::new_with_callbacks(
+                nz(rows),
+                nz(cols),
+                SERVER_SCROLLBACK_LINES,
+                VtCallbacks::default(),
+            ),
+            scanner: StreamScanner::new(),
+            links: HyperlinkTracker::new(),
             ring: RawRingBuffer::new(ring_cap),
             cols: cols.max(1),
             rows: rows.max(1),
@@ -378,24 +478,29 @@ impl DualTrackTerminal {
         ring_bytes: Vec<u8>,
         ring_cap: usize,
     ) -> Self {
-        let mut parser = vt100::Parser::new(nz(rows), nz(cols), SERVER_SCROLLBACK_LINES);
-        parser.process(snapshot_vt);
-        let mut scanner = ModeScanner::new();
-        scanner.feed(snapshot_vt);
-        let mut ring = RawRingBuffer::from_restored(ring_cap, ring_start_seq, ring_bytes);
-        if ring.end_seq() < seq {
-            // Ensure seq never moves backwards even if ring was empty.
-            ring = RawRingBuffer::from_restored(ring_cap, seq, Vec::new());
-        }
-        Self {
-            parser,
-            scanner,
-            ring,
+        let mut term = Self {
+            parser: vt100::Parser::new_with_callbacks(
+                nz(rows),
+                nz(cols),
+                SERVER_SCROLLBACK_LINES,
+                VtCallbacks::default(),
+            ),
+            scanner: StreamScanner::new(),
+            links: HyperlinkTracker::new(),
+            ring: RawRingBuffer::from_restored(ring_cap, ring_start_seq, ring_bytes),
             cols: cols.max(1),
             rows: rows.max(1),
             epoch,
             resize_gen,
+        };
+        // Feed snapshot through parser + scanner + hyperlink tracker so OSC 8 links survive hot upgrades too!
+        let _ = term.scanner.feed(snapshot_vt);
+        term.links.process_with_parser(&mut term.parser, snapshot_vt);
+        if term.ring.end_seq() < seq {
+            // Ensure seq never moves backwards even if ring was empty.
+            term.ring = RawRingBuffer::from_restored(ring_cap, seq, Vec::new());
         }
+        term
     }
 
     pub fn cols(&self) -> u16 {
@@ -430,12 +535,53 @@ impl DualTrackTerminal {
         self.scanner.cwd.as_deref()
     }
 
-    /// Processes a fresh raw PTY chunk atomically: updates VT parser, OSC/mode scanner, and ring buffer.
-    pub fn process_pty_bytes(&mut self, bytes: &[u8]) -> ((u64, u64), Vec<ScannedSignal>) {
-        self.parser.process(bytes);
-        let signals = self.scanner.feed(bytes);
+    pub fn progress(&self) -> Option<TerminalProgress> {
+        self.scanner.progress
+    }
+
+    fn primary_top_abs(&self) -> u64 {
+        self.parser.callbacks().primary_evicted + self.parser.screen().scrollback_len() as u64
+    }
+
+    /// Processes a fresh raw PTY chunk atomically: updates VT parser, OSC/mode scanner,
+    /// OSC 8 hyperlink tracker, and ring buffer.
+    pub fn process_pty_bytes(&mut self, bytes: &[u8]) -> ((u64, u64), Vec<OscEvent>) {
+        let events = self.scanner.feed(bytes);
+        let has_osc8_event = events.iter().any(|e| matches!(e, OscEvent::Hyperlink(_)));
+        let maybe_partial_osc8 = bytes.contains(&0x1b);
+
+        if self.links.is_idle() && !has_osc8_event && !maybe_partial_osc8 {
+            self.parser.process(bytes);
+        } else if self.links.is_idle() && !has_osc8_event && !bytes.windows(2).any(|w| w == b"]8") {
+            // Fast path when chunk contains ANSI escapes (colors/cursor) but no OSC 8 opening.
+            // Still handle trailing `\x1b` / `\x1b]` split across chunks safely.
+            let ends_partial_osc = bytes.ends_with(b"\x1b") || bytes.ends_with(b"\x1b]");
+            if ends_partial_osc {
+                self.links.process_with_parser(&mut self.parser, bytes);
+            } else {
+                self.parser.process(bytes);
+            }
+        } else {
+            self.links.process_with_parser(&mut self.parser, bytes);
+        }
+
+        let top_abs = self.primary_top_abs();
+        self.links
+            .prune_evicted(self.parser.callbacks().primary_evicted);
+        for ev in &events {
+            if let OscEvent::ScreenCleared {
+                primary_visible,
+                scrollback,
+                alt_screen,
+            } = *ev
+            {
+                self.links
+                    .apply_screen_clear(primary_visible, scrollback, alt_screen, top_abs);
+            }
+        }
+
         let range = self.ring.push(bytes);
-        (range, signals)
+        (range, events)
     }
 
     /// Resizes the authoritative VT parser and advances `resize_gen`.
@@ -444,6 +590,8 @@ impl DualTrackTerminal {
         self.rows = rows.max(1);
         self.resize_gen += 1;
         self.parser.set_size(nz(self.rows), nz(self.cols));
+        self.links
+            .prune_evicted(self.parser.callbacks().primary_evicted);
         self.resize_gen
     }
 
@@ -497,9 +645,10 @@ impl DualTrackTerminal {
     /// standard VT escape sequences wrapped in `CSI ? 2026 h ... l` (Synchronized Update).
     ///
     /// Guarantees:
-    /// - Reconstructs recent scrollback lines in primary screen for Ghostty's native local scrollback.
-    /// - Reconstructs visible grid (primary or alternate screen) cell-for-cell with colors/attrs.
-    /// - Restores cursor position/visibility, DEC private modes, title, CWD, focus reporting & Kitty keyboard stack.
+    /// - Reconstructs recent scrollback lines (including OSC 8 hyperlinks) in primary screen.
+    /// - Reconstructs visible grid (primary or alternate screen) cell-for-cell with colors/attrs & OSC 8 hyperlinks.
+    /// - Restores cursor position/visibility, DEC private modes, title, CWD, progress (OSC 9;4),
+    ///   focus reporting, Kitty keyboard stack, and any still-open OSC 8 hyperlink.
     pub fn build_atomic_snapshot_vt(&mut self) -> Vec<u8> {
         const MAX_SNAPSHOT_SCROLLBACK_BYTES: usize = 2 * 1024 * 1024;
         let mut out = Vec::with_capacity(8192);
@@ -509,6 +658,7 @@ impl DualTrackTerminal {
         out.extend_from_slice(b"\x1b[?2026h");
 
         let in_alt = self.parser.screen().alternate_screen();
+        let top_abs = self.primary_top_abs();
 
         // 1. Push recent primary scrollback lines into client's local scrollback buffer,
         // bounded to 2 MiB so extreme truecolor grids never exceed MAX_FRAME_LEN (8 MiB).
@@ -521,8 +671,17 @@ impl DualTrackTerminal {
                 let mut budget_used = 0usize;
                 for rev in 1..=sb_take {
                     self.parser.screen_mut().set_scrollback(rev);
+                    let abs_row = top_abs.saturating_sub(rev as u64);
+                    let row_links = self.links.primary.get(&abs_row);
                     let mut line_buf = Vec::new();
-                    emit_row_sgr(self.parser.screen(), 0, self.cols, &mut line_buf);
+                    emit_row_sgr_with_links(
+                        self.parser.screen(),
+                        0,
+                        self.cols,
+                        row_links,
+                        &self.links,
+                        &mut line_buf,
+                    );
                     line_buf.extend_from_slice(b"\x1b[0m\r\n");
                     if budget_used + line_buf.len() > MAX_SNAPSHOT_SCROLLBACK_BYTES {
                         break;
@@ -548,12 +707,82 @@ impl DualTrackTerminal {
         // 2. Authoritative visible screen + cursor + DEC modes (bracketed paste, mouse, etc.).
         out.extend_from_slice(self.parser.screen().state_formatted().as_bytes());
 
-        // 3. Extra modern terminal modes tracked alongside vt100.
+        // 3. Overlay OSC 8 hyperlinks onto visible cells (0 extra bytes when none exist).
+        self.emit_visible_hyperlinks(in_alt, top_abs, &mut out);
+
+        // 4. Extra modern terminal modes tracked alongside vt100.
         self.scanner.emit_restoration_vt(&mut out);
+
+        // 5. Re-open any hyperlink still active at snapshot time so live deltas continue seamlessly.
+        if let Some(spec) = self.links.active_spec() {
+            emit_osc8_open(spec, &mut out);
+        }
 
         // End Synchronized Output.
         out.extend_from_slice(b"\x1b[?2026l");
         out
+    }
+
+    fn emit_visible_hyperlinks(&self, in_alt: bool, top_abs: u64, out: &mut Vec<u8>) {
+        let screen = self.parser.screen();
+        let mut emitted_any = false;
+
+        for row in 0..self.rows {
+            let row_links = if in_alt {
+                self.links.alt.get(&row)
+            } else {
+                self.links.primary.get(&(top_abs + row as u64))
+            };
+            let Some(row_links) = row_links else {
+                continue;
+            };
+            if row_links.is_empty() {
+                continue;
+            }
+
+            let mut c = 0u16;
+            while c < self.cols {
+                let Some(link_id) = valid_cell_link(screen, row, c, row_links) else {
+                    c += 1;
+                    continue;
+                };
+                let Some(spec) = self.links.spec(link_id) else {
+                    c += 1;
+                    continue;
+                };
+                // Gather contiguous run sharing the same hyperlink ID on this row.
+                let start_col = c;
+                let mut end_col = c;
+                c += 1;
+                while c < self.cols {
+                    if let Some(cell) = screen.cell(row, c) {
+                        if cell.is_wide_continuation() {
+                            end_col = c;
+                            c += 1;
+                            continue;
+                        }
+                    }
+                    if valid_cell_link(screen, row, c, row_links) == Some(link_id) {
+                        end_col = c;
+                        c += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                emitted_any = true;
+                out.extend_from_slice(format!("\x1b[{};{}H", row + 1, start_col + 1).as_bytes());
+                emit_osc8_open(spec, out);
+                emit_cell_range_sgr(screen, row, start_col, end_col, out);
+                out.extend_from_slice(b"\x1b]8;;\x1b\\");
+            }
+        }
+
+        if emitted_any {
+            // Restore exact cursor state & SGR attributes that `state_formatted()` left active.
+            out.extend_from_slice(screen.cursor_state_formatted().as_bytes());
+            out.extend_from_slice(screen.attributes_formatted().as_bytes());
+        }
     }
 
     #[cfg(test)]
@@ -562,7 +791,108 @@ impl DualTrackTerminal {
     }
 }
 
-fn emit_row_sgr(screen: &vt100::Screen, row: u16, cols: u16, out: &mut Vec<u8>) {
+fn valid_cell_link(
+    screen: &vt100::Screen,
+    row: u16,
+    col: u16,
+    row_links: &HashMap<u16, (u32, char)>,
+) -> Option<u32> {
+    let &(link_id, expected_ch) = row_links.get(&col)?;
+    let cell = screen.cell(row, col)?;
+    if cell.is_wide_continuation() {
+        return None;
+    }
+    if cell.contents().chars().next() == Some(expected_ch) {
+        Some(link_id)
+    } else {
+        None
+    }
+}
+
+fn emit_osc8_open(spec: &HyperlinkSpec, out: &mut Vec<u8>) {
+    out.extend_from_slice(b"\x1b]8;");
+    out.extend_from_slice(spec.params.as_bytes());
+    out.push(b';');
+    out.extend_from_slice(spec.uri.as_bytes());
+    out.extend_from_slice(b"\x1b\\");
+}
+
+fn emit_cell_range_sgr(
+    screen: &vt100::Screen,
+    row: u16,
+    start_col: u16,
+    end_col: u16,
+    out: &mut Vec<u8>,
+) {
+    let mut cur_fg = None;
+    let mut cur_bg = None;
+    let mut cur_bold = None;
+    let mut cur_italic = None;
+    let mut cur_underline = None;
+    let mut cur_inverse = None;
+
+    for c in start_col..=end_col {
+        let Some(cell) = screen.cell(row, c) else {
+            continue;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let fg = cell.fgcolor();
+        let bg = cell.bgcolor();
+        let bold = cell.bold();
+        let italic = cell.italic();
+        let underline = cell.underline();
+        let inverse = cell.inverse();
+
+        if cur_fg != Some(fg)
+            || cur_bg != Some(bg)
+            || cur_bold != Some(bold)
+            || cur_italic != Some(italic)
+            || cur_underline != Some(underline)
+            || cur_inverse != Some(inverse)
+        {
+            out.extend_from_slice(b"\x1b[0");
+            if bold {
+                out.extend_from_slice(b";1");
+            }
+            if italic {
+                out.extend_from_slice(b";3");
+            }
+            if underline {
+                out.extend_from_slice(b";4");
+            }
+            if inverse {
+                out.extend_from_slice(b";7");
+            }
+            emit_color(fg, true, out);
+            emit_color(bg, false, out);
+            out.push(b'm');
+            cur_fg = Some(fg);
+            cur_bg = Some(bg);
+            cur_bold = Some(bold);
+            cur_italic = Some(italic);
+            cur_underline = Some(underline);
+            cur_inverse = Some(inverse);
+        }
+
+        let txt = cell.contents();
+        if txt.is_empty() {
+            out.push(b' ');
+        } else {
+            out.extend_from_slice(txt.as_bytes());
+        }
+    }
+}
+
+fn emit_row_sgr_with_links(
+    screen: &vt100::Screen,
+    row: u16,
+    cols: u16,
+    row_links: Option<&HashMap<u16, (u32, char)>>,
+    tracker: &HyperlinkTracker,
+    out: &mut Vec<u8>,
+) {
     // Find rightmost non-empty/styled cell to keep scrollback payload compact.
     let mut last_used: Option<u16> = None;
     for c in (0..cols).rev() {
@@ -587,6 +917,7 @@ fn emit_row_sgr(screen: &vt100::Screen, row: u16, cols: u16, out: &mut Vec<u8>) 
     let mut cur_italic = false;
     let mut cur_underline = false;
     let mut cur_inverse = false;
+    let mut cur_link: Option<u32> = None;
 
     for c in 0..=end_col {
         let Some(cell) = screen.cell(row, c) else {
@@ -595,6 +926,19 @@ fn emit_row_sgr(screen: &vt100::Screen, row: u16, cols: u16, out: &mut Vec<u8>) 
         if cell.is_wide_continuation() {
             continue;
         }
+
+        let cell_link = row_links.and_then(|m| valid_cell_link(screen, row, c, m));
+        if cell_link != cur_link {
+            if let Some(id) = cell_link {
+                if let Some(spec) = tracker.spec(id) {
+                    emit_osc8_open(spec, out);
+                }
+            } else if cur_link.is_some() {
+                out.extend_from_slice(b"\x1b]8;;\x1b\\");
+            }
+            cur_link = cell_link;
+        }
+
         let fg = cell.fgcolor();
         let bg = cell.bgcolor();
         let bold = cell.bold();
@@ -639,6 +983,10 @@ fn emit_row_sgr(screen: &vt100::Screen, row: u16, cols: u16, out: &mut Vec<u8>) 
         } else {
             out.extend_from_slice(txt.as_bytes());
         }
+    }
+
+    if cur_link.is_some() {
+        out.extend_from_slice(b"\x1b]8;;\x1b\\");
     }
 }
 
@@ -760,5 +1108,53 @@ mod tests {
         let resync_snap = srv.build_atomic_snapshot_vt();
         client.process(&resync_snap);
         assert_screens_identical(srv.screen(), client.screen());
+    }
+
+    #[test]
+    fn osc8_hyperlinks_preserved_across_scrollback_visible_alt_and_handoff() {
+        let mut srv = DualTrackTerminal::new(80, 10, DEFAULT_RING_CAPACITY);
+        // Push an OSC 8 link into scrollback (split across two chunks to test chunk boundaries!)
+        srv.process_pty_bytes(b"Scroll link: \x1b]8;id=s1;https://ex");
+        srv.process_pty_bytes(b"ample.com/scroll\x1b\\\x1b[34mDocs\x1b[0m\x1b]8;;\x1b\\\r\n");
+        for i in 0..15 {
+            srv.process_pty_bytes(format!("filler line {i}\r\n").as_bytes());
+        }
+        // Visible OSC 8 link with CJK text
+        srv.process_pty_bytes(
+            "Open \x1b]8;;file:///tmp/main.rs:42\x1b\\打开文件\x1b]8;;\x1b\\ ok".as_bytes(),
+        );
+
+        let snap = srv.build_atomic_snapshot_vt();
+        let snap_str = String::from_utf8_lossy(&snap);
+        assert!(
+            snap_str.contains("\x1b]8;id=s1;https://example.com/scroll\x1b\\"),
+            "scrollback OSC 8 link must be preserved in snapshot"
+        );
+        assert!(
+            snap_str.contains("\x1b]8;;file:///tmp/main.rs:42\x1b\\"),
+            "visible OSC 8 link must be preserved in snapshot"
+        );
+
+        // Screen cells & cursor must remain bit-for-bit identical after snapshot replay!
+        let mut client = vt100::Parser::new(nz(10), nz(80), SERVER_SCROLLBACK_LINES);
+        client.process(&snap);
+        assert_screens_identical(srv.screen(), client.screen());
+
+        // Hot upgrade handoff must also retain OSC 8 links on subsequent snapshots!
+        let mut restored = DualTrackTerminal::from_handoff(
+            80,
+            10,
+            srv.epoch(),
+            srv.seq(),
+            srv.resize_gen(),
+            &snap,
+            srv.ring_start_seq(),
+            Vec::new(),
+            DEFAULT_RING_CAPACITY,
+        );
+        let snap2 = restored.build_atomic_snapshot_vt();
+        let snap2_str = String::from_utf8_lossy(&snap2);
+        assert!(snap2_str.contains("\x1b]8;id=s1;https://example.com/scroll\x1b\\"));
+        assert!(snap2_str.contains("\x1b]8;;file:///tmp/main.rs:42\x1b\\"));
     }
 }

@@ -2,9 +2,9 @@ use crate::peer::{PeerClient, TerminalStreamEvent};
 use anyhow::{anyhow, Result};
 use nyaterminal_crypto::NodeIdentity;
 use nyaterminal_proto::{
-    AgentInfo, AgentStatus, Capabilities, ConflictPolicy, EnrollRequest, EnrollResponse,
-    EnrollStatusResponse, HostEvent, LabelPatch, LaneId, ListDirResult, NodeId, NodeInfo, Platform,
-    ReadFileResult, RelayWire, UploadResult, WindowId, WindowInfo,
+    AgentInfo, AgentStatus, BlockedKind, Capabilities, ConflictPolicy, EnrollRequest,
+    EnrollResponse, EnrollStatusResponse, HostEvent, LabelPatch, LaneId, ListDirResult, NodeId,
+    NodeInfo, Platform, ReadFileResult, RelayWire, UploadResult, WindowId, WindowInfo,
 };
 use nyaterminal_transport::{connect_relay, CarrierKind, RelayConnectConfig, RelayConnection};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -24,6 +24,7 @@ pub struct AgentAlert {
     pub window_id: WindowId,
     pub window_title: String,
     pub status: AgentStatus,
+    pub blocked_kind: Option<BlockedKind>,
     pub agent_name: Option<String>,
     pub summary: Option<String>,
 }
@@ -95,7 +96,10 @@ impl AgentStateTracker {
         // Never fire alerts on the very first observation of an existing window.
         let (prev_status, prev_unread) = prev?;
         let transitioned_to_alert = window.agent.unread
-            && matches!(window.agent.status, AgentStatus::Done | AgentStatus::Waiting)
+            && matches!(
+                window.agent.status,
+                AgentStatus::Done | AgentStatus::Waiting | AgentStatus::Error
+            )
             && (prev_status != window.agent.status || !prev_unread);
         if transitioned_to_alert {
             Some(AgentAlert {
@@ -104,6 +108,7 @@ impl AgentStateTracker {
                 window_id: window.window_id.clone(),
                 window_title: window.title.clone(),
                 status: window.agent.status,
+                blocked_kind: window.agent.blocked_kind,
                 agent_name: window.agent.agent_name.clone(),
                 summary: window.agent.summary.clone(),
             })

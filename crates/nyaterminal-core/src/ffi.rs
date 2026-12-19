@@ -1,7 +1,7 @@
 use crate::fleet::{load_or_create_client_identity, FleetEngine, FleetUpdate};
 use nyaterminal_proto::{
-    decode_wire, encode_wire, AgentStatus, ConflictPolicy, EnrollStatusKind, FileKind, LabelPatch,
-    LocalIpcRequest, LocalIpcResponse, NodeId, WindowId,
+    decode_wire, encode_wire, AgentStatus, BlockedKind, ConflictPolicy, EnrollStatusKind,
+    FileKind, LabelPatch, LocalIpcRequest, LocalIpcResponse, NodeId, ProgressState, WindowId,
 };
 use nyaterminal_transport::{read_length_prefixed, write_length_prefixed};
 use std::collections::{BTreeMap, HashMap};
@@ -34,11 +34,13 @@ pub struct CoreEnrollmentTicket {
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct CoreAgentInfo {
-    pub status: String, // "idle" | "working" | "waiting" | "done"
+    pub status: String, // "idle" | "working" | "waiting" | "done" | "error"
     pub agent_name: Option<String>,
     pub summary: Option<String>,
     pub updated_at: i64,
     pub unread: bool,
+    pub blocked_kind: Option<String>, // "permission" | "question" | "auth"
+    pub progress: Option<u8>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -52,6 +54,9 @@ pub struct CoreWindowInfo {
     pub rows: u16,
     pub active_controller: Option<String>,
     pub agent: CoreAgentInfo,
+    pub progress_state: Option<String>, // "normal" | "error" | "indeterminate" | "paused"
+    pub progress_percent: Option<u8>,
+    pub last_command_exit_code: Option<i32>,
     pub exited: bool,
     pub created_at: i64,
     pub last_activity_at: i64,
@@ -90,6 +95,7 @@ pub struct CoreAgentAlert {
     pub window_id: String,
     pub window_title: String,
     pub status: String,
+    pub blocked_kind: Option<String>,
     pub agent_name: Option<String>,
     pub summary: Option<String>,
 }
@@ -202,6 +208,7 @@ impl NyaTerminalClient {
                             window_id: a.window_id.0,
                             window_title: a.window_title,
                             status: agent_status_str(a.status).into(),
+                            blocked_kind: a.blocked_kind.map(|k| blocked_kind_str(k).into()),
                             agent_name: a.agent_name,
                             summary: a.summary,
                         }),
@@ -608,6 +615,24 @@ fn agent_status_str(s: AgentStatus) -> &'static str {
         AgentStatus::Working => "working",
         AgentStatus::Waiting => "waiting",
         AgentStatus::Done => "done",
+        AgentStatus::Error => "error",
+    }
+}
+
+fn blocked_kind_str(k: BlockedKind) -> &'static str {
+    match k {
+        BlockedKind::Permission => "permission",
+        BlockedKind::Question => "question",
+        BlockedKind::Auth => "auth",
+    }
+}
+
+fn progress_state_str(s: ProgressState) -> &'static str {
+    match s {
+        ProgressState::Normal => "normal",
+        ProgressState::Error => "error",
+        ProgressState::Indeterminate => "indeterminate",
+        ProgressState::Paused => "paused",
     }
 }
 
@@ -641,7 +666,12 @@ fn to_core_window(w: nyaterminal_proto::WindowInfo) -> CoreWindowInfo {
             summary: w.agent.summary,
             updated_at: w.agent.updated_at,
             unread: w.agent.unread,
+            blocked_kind: w.agent.blocked_kind.map(|k| blocked_kind_str(k).into()),
+            progress: w.agent.progress,
         },
+        progress_state: w.progress.map(|p| progress_state_str(p.state).into()),
+        progress_percent: w.progress.and_then(|p| p.percent),
+        last_command_exit_code: w.last_command_exit_code,
         exited: w.exited,
         created_at: w.created_at,
         last_activity_at: w.last_activity_at,

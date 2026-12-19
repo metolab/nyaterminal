@@ -570,6 +570,32 @@ public struct SettingsWindowView: View {
                         set: { prefs.copyOnSelect = $0 }
                     ))
 
+                    LabeledContent("OSC 52 Clipboard Read") {
+                        Picker("", selection: Binding(
+                            get: { prefs.clipboardRead },
+                            set: { prefs.clipboardRead = $0 }
+                        )) {
+                            ForEach(ClipboardPolicy.allCases) { p in
+                                Text(p.title).tag(p)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 240)
+                    }
+
+                    LabeledContent("OSC 52 Clipboard Write") {
+                        Picker("", selection: Binding(
+                            get: { prefs.clipboardWrite },
+                            set: { prefs.clipboardWrite = $0 }
+                        )) {
+                            ForEach(ClipboardPolicy.allCases) { p in
+                                Text(p.title).tag(p)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 240)
+                    }
+
                     LabeledContent("Appearance") {
                         Picker("", selection: Binding(
                             get: { prefs.appearance },
@@ -634,6 +660,12 @@ public struct SettingsWindowView: View {
                 Toggle("Notify When Agent Completes Task (Done)", isOn: Binding(
                     get: { prefs.notifyOnDone },
                     set: { prefs.notifyOnDone = $0 }
+                ))
+                .disabled(!prefs.notificationsEnabled)
+
+                Toggle("Notify When Agent Reports Error (Error)", isOn: Binding(
+                    get: { prefs.notifyOnError },
+                    set: { prefs.notifyOnError = $0 }
                 ))
                 .disabled(!prefs.notificationsEnabled)
 

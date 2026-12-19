@@ -26,6 +26,25 @@ public enum OptionKeyPolicy: String, CaseIterable, Identifiable {
     }
 }
 
+/// Policy controlling OSC 52 terminal clipboard read/write access in `libghostty`.
+public enum ClipboardPolicy: String, CaseIterable, Identifiable {
+    case allow
+    case ask
+    case deny
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .allow: return "Allow"
+        case .ask: return "Ask Before Access"
+        case .deny: return "Deny"
+        }
+    }
+
+    public var ghosttyValue: String { rawValue }
+}
+
 /// Bundled open-source programming fonts matching legacy NyaTerminal.
 public enum TerminalFontPreset: String, CaseIterable, Identifiable {
     case jetBrainsMono = "JetBrains Mono"
@@ -126,6 +145,12 @@ public final class AppPreferences {
     public var copyOnSelect: Bool {
         didSet { save(copyOnSelect, key: "copyOnSelect") }
     }
+    public var clipboardRead: ClipboardPolicy {
+        didSet { save(clipboardRead.rawValue, key: "clipboardRead") }
+    }
+    public var clipboardWrite: ClipboardPolicy {
+        didSet { save(clipboardWrite.rawValue, key: "clipboardWrite") }
+    }
     public var appearance: AppearanceMode {
         didSet { save(appearance.rawValue, key: "appearance") }
     }
@@ -148,6 +173,9 @@ public final class AppPreferences {
     }
     public var notifyOnWaiting: Bool {
         didSet { save(notifyOnWaiting, key: "notifyOnWaiting") }
+    }
+    public var notifyOnError: Bool {
+        didSet { save(notifyOnError, key: "notifyOnError") }
     }
     public var notificationSound: Bool {
         didSet { save(notificationSound, key: "notificationSound") }
@@ -182,6 +210,8 @@ public final class AppPreferences {
         self.fontSize = sz > 0 ? min(max(sz, Self.fontSizeRange.lowerBound), Self.fontSizeRange.upperBound) : Self.defaultFontSize
         self.optionKey = d.string(forKey: p + "optionKey").flatMap(OptionKeyPolicy.init(rawValue:)) ?? .left
         self.copyOnSelect = d.object(forKey: p + "copyOnSelect") as? Bool ?? true
+        self.clipboardRead = d.string(forKey: p + "clipboardRead").flatMap(ClipboardPolicy.init(rawValue:)) ?? .ask
+        self.clipboardWrite = d.string(forKey: p + "clipboardWrite").flatMap(ClipboardPolicy.init(rawValue:)) ?? .allow
         self.appearance = d.string(forKey: p + "appearance").flatMap(AppearanceMode.init(rawValue:)) ?? .system
         self.sidebarDetail = d.string(forKey: p + "sidebarDetail").flatMap(SidebarDetailMode.init(rawValue:)) ?? .agent
         self.showCarrierPill = d.object(forKey: p + "showCarrierPill") as? Bool ?? true
@@ -189,6 +219,7 @@ public final class AppPreferences {
         self.notificationsEnabled = d.object(forKey: p + "notificationsEnabled") as? Bool ?? true
         self.notifyOnDone = d.object(forKey: p + "notifyOnDone") as? Bool ?? true
         self.notifyOnWaiting = d.object(forKey: p + "notifyOnWaiting") as? Bool ?? true
+        self.notifyOnError = d.object(forKey: p + "notifyOnError") as? Bool ?? true
         self.notificationSound = d.object(forKey: p + "notificationSound") as? Bool ?? true
     }
 
@@ -205,7 +236,7 @@ public final class AppPreferences {
 
     private func save(_ value: Any, key: String) {
         defaults.set(value, forKey: prefix + key)
-        if ["fontFamily", "cjkFontFamily", "fontSize", "optionKey", "copyOnSelect", "appearance"].contains(key) {
+        if ["fontFamily", "cjkFontFamily", "fontSize", "optionKey", "copyOnSelect", "clipboardRead", "clipboardWrite", "appearance"].contains(key) {
             revision += 1
         }
     }

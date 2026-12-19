@@ -399,6 +399,22 @@ fileprivate class UniffiHandleMap<T> {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt8: FfiConverterPrimitive {
+    typealias FfiType = UInt8
+    typealias SwiftType = UInt8
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt8 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: UInt8, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt16: FfiConverterPrimitive {
     typealias FfiType = UInt16
     typealias SwiftType = UInt16
@@ -424,6 +440,22 @@ fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
     }
 
     public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterInt32: FfiConverterPrimitive {
+    typealias FfiType = Int32
+    typealias SwiftType = Int32
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Int32 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: Int32, into buf: inout [UInt8]) {
         writeInt(&buf, lower(value))
     }
 }
@@ -950,17 +982,19 @@ public struct CoreAgentAlert {
     public var windowId: String
     public var windowTitle: String
     public var status: String
+    public var blockedKind: String?
     public var agentName: String?
     public var summary: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(nodeId: String, nodeName: String, windowId: String, windowTitle: String, status: String, agentName: String?, summary: String?) {
+    public init(nodeId: String, nodeName: String, windowId: String, windowTitle: String, status: String, blockedKind: String?, agentName: String?, summary: String?) {
         self.nodeId = nodeId
         self.nodeName = nodeName
         self.windowId = windowId
         self.windowTitle = windowTitle
         self.status = status
+        self.blockedKind = blockedKind
         self.agentName = agentName
         self.summary = summary
     }
@@ -985,6 +1019,9 @@ extension CoreAgentAlert: Equatable, Hashable {
         if lhs.status != rhs.status {
             return false
         }
+        if lhs.blockedKind != rhs.blockedKind {
+            return false
+        }
         if lhs.agentName != rhs.agentName {
             return false
         }
@@ -1000,6 +1037,7 @@ extension CoreAgentAlert: Equatable, Hashable {
         hasher.combine(windowId)
         hasher.combine(windowTitle)
         hasher.combine(status)
+        hasher.combine(blockedKind)
         hasher.combine(agentName)
         hasher.combine(summary)
     }
@@ -1018,6 +1056,7 @@ public struct FfiConverterTypeCoreAgentAlert: FfiConverterRustBuffer {
                 windowId: FfiConverterString.read(from: &buf), 
                 windowTitle: FfiConverterString.read(from: &buf), 
                 status: FfiConverterString.read(from: &buf), 
+                blockedKind: FfiConverterOptionString.read(from: &buf), 
                 agentName: FfiConverterOptionString.read(from: &buf), 
                 summary: FfiConverterOptionString.read(from: &buf)
         )
@@ -1029,6 +1068,7 @@ public struct FfiConverterTypeCoreAgentAlert: FfiConverterRustBuffer {
         FfiConverterString.write(value.windowId, into: &buf)
         FfiConverterString.write(value.windowTitle, into: &buf)
         FfiConverterString.write(value.status, into: &buf)
+        FfiConverterOptionString.write(value.blockedKind, into: &buf)
         FfiConverterOptionString.write(value.agentName, into: &buf)
         FfiConverterOptionString.write(value.summary, into: &buf)
     }
@@ -1056,15 +1096,19 @@ public struct CoreAgentInfo {
     public var summary: String?
     public var updatedAt: Int64
     public var unread: Bool
+    public var blockedKind: String?
+    public var progress: UInt8?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(status: String, agentName: String?, summary: String?, updatedAt: Int64, unread: Bool) {
+    public init(status: String, agentName: String?, summary: String?, updatedAt: Int64, unread: Bool, blockedKind: String?, progress: UInt8?) {
         self.status = status
         self.agentName = agentName
         self.summary = summary
         self.updatedAt = updatedAt
         self.unread = unread
+        self.blockedKind = blockedKind
+        self.progress = progress
     }
 }
 
@@ -1087,6 +1131,12 @@ extension CoreAgentInfo: Equatable, Hashable {
         if lhs.unread != rhs.unread {
             return false
         }
+        if lhs.blockedKind != rhs.blockedKind {
+            return false
+        }
+        if lhs.progress != rhs.progress {
+            return false
+        }
         return true
     }
 
@@ -1096,6 +1146,8 @@ extension CoreAgentInfo: Equatable, Hashable {
         hasher.combine(summary)
         hasher.combine(updatedAt)
         hasher.combine(unread)
+        hasher.combine(blockedKind)
+        hasher.combine(progress)
     }
 }
 
@@ -1111,7 +1163,9 @@ public struct FfiConverterTypeCoreAgentInfo: FfiConverterRustBuffer {
                 agentName: FfiConverterOptionString.read(from: &buf), 
                 summary: FfiConverterOptionString.read(from: &buf), 
                 updatedAt: FfiConverterInt64.read(from: &buf), 
-                unread: FfiConverterBool.read(from: &buf)
+                unread: FfiConverterBool.read(from: &buf), 
+                blockedKind: FfiConverterOptionString.read(from: &buf), 
+                progress: FfiConverterOptionUInt8.read(from: &buf)
         )
     }
 
@@ -1121,6 +1175,8 @@ public struct FfiConverterTypeCoreAgentInfo: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.summary, into: &buf)
         FfiConverterInt64.write(value.updatedAt, into: &buf)
         FfiConverterBool.write(value.unread, into: &buf)
+        FfiConverterOptionString.write(value.blockedKind, into: &buf)
+        FfiConverterOptionUInt8.write(value.progress, into: &buf)
     }
 }
 
@@ -1934,6 +1990,9 @@ public struct CoreWindowInfo {
     public var rows: UInt16
     public var activeController: String?
     public var agent: CoreAgentInfo
+    public var progressState: String?
+    public var progressPercent: UInt8?
+    public var lastCommandExitCode: Int32?
     public var exited: Bool
     public var createdAt: Int64
     public var lastActivityAt: Int64
@@ -1941,7 +2000,7 @@ public struct CoreWindowInfo {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(windowId: String, nodeId: String, title: String, cwd: String?, foregroundProcess: String?, cols: UInt16, rows: UInt16, activeController: String?, agent: CoreAgentInfo, exited: Bool, createdAt: Int64, lastActivityAt: Int64, labels: [String: String]) {
+    public init(windowId: String, nodeId: String, title: String, cwd: String?, foregroundProcess: String?, cols: UInt16, rows: UInt16, activeController: String?, agent: CoreAgentInfo, progressState: String?, progressPercent: UInt8?, lastCommandExitCode: Int32?, exited: Bool, createdAt: Int64, lastActivityAt: Int64, labels: [String: String]) {
         self.windowId = windowId
         self.nodeId = nodeId
         self.title = title
@@ -1951,6 +2010,9 @@ public struct CoreWindowInfo {
         self.rows = rows
         self.activeController = activeController
         self.agent = agent
+        self.progressState = progressState
+        self.progressPercent = progressPercent
+        self.lastCommandExitCode = lastCommandExitCode
         self.exited = exited
         self.createdAt = createdAt
         self.lastActivityAt = lastActivityAt
@@ -1989,6 +2051,15 @@ extension CoreWindowInfo: Equatable, Hashable {
         if lhs.agent != rhs.agent {
             return false
         }
+        if lhs.progressState != rhs.progressState {
+            return false
+        }
+        if lhs.progressPercent != rhs.progressPercent {
+            return false
+        }
+        if lhs.lastCommandExitCode != rhs.lastCommandExitCode {
+            return false
+        }
         if lhs.exited != rhs.exited {
             return false
         }
@@ -2014,6 +2085,9 @@ extension CoreWindowInfo: Equatable, Hashable {
         hasher.combine(rows)
         hasher.combine(activeController)
         hasher.combine(agent)
+        hasher.combine(progressState)
+        hasher.combine(progressPercent)
+        hasher.combine(lastCommandExitCode)
         hasher.combine(exited)
         hasher.combine(createdAt)
         hasher.combine(lastActivityAt)
@@ -2038,6 +2112,9 @@ public struct FfiConverterTypeCoreWindowInfo: FfiConverterRustBuffer {
                 rows: FfiConverterUInt16.read(from: &buf), 
                 activeController: FfiConverterOptionString.read(from: &buf), 
                 agent: FfiConverterTypeCoreAgentInfo.read(from: &buf), 
+                progressState: FfiConverterOptionString.read(from: &buf), 
+                progressPercent: FfiConverterOptionUInt8.read(from: &buf), 
+                lastCommandExitCode: FfiConverterOptionInt32.read(from: &buf), 
                 exited: FfiConverterBool.read(from: &buf), 
                 createdAt: FfiConverterInt64.read(from: &buf), 
                 lastActivityAt: FfiConverterInt64.read(from: &buf), 
@@ -2055,6 +2132,9 @@ public struct FfiConverterTypeCoreWindowInfo: FfiConverterRustBuffer {
         FfiConverterUInt16.write(value.rows, into: &buf)
         FfiConverterOptionString.write(value.activeController, into: &buf)
         FfiConverterTypeCoreAgentInfo.write(value.agent, into: &buf)
+        FfiConverterOptionString.write(value.progressState, into: &buf)
+        FfiConverterOptionUInt8.write(value.progressPercent, into: &buf)
+        FfiConverterOptionInt32.write(value.lastCommandExitCode, into: &buf)
         FfiConverterBool.write(value.exited, into: &buf)
         FfiConverterInt64.write(value.createdAt, into: &buf)
         FfiConverterInt64.write(value.lastActivityAt, into: &buf)
@@ -2314,6 +2394,54 @@ extension FfiConverterCallbackInterfaceFleetEventCallback : FfiConverter {
 #endif
     public static func write(_ v: SwiftType, into buf: inout [UInt8]) {
         writeInt(&buf, lower(v))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionUInt8: FfiConverterRustBuffer {
+    typealias SwiftType = UInt8?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt8.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt8.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionInt32: FfiConverterRustBuffer {
+    typealias SwiftType = Int32?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterInt32.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterInt32.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
     }
 }
 

@@ -1,69 +1,73 @@
 import Foundation
 import NyaCore
-import os
 import SwiftUI
 import UniformTypeIdentifiers
 
 #if canImport(AppKit)
 import AppKit
-import Quartz
 
-/// Native macOS Finder-style list view backed by AppKit `NSTableView` + `QLPreviewPanel` Quick Look:
-/// - Click selects and keeps keyboard focus
-/// - `Space` toggles native Quick Look (zooming from the row's icon; arrows move Quick Look across rows!)
-/// - Double-click / `⌘↓` / `⌘O` opens folder, code preview (text), or Quick Look (media/PDF/archive)
-/// - `⌘↑` opens enclosing folder; `⌘R` refreshes; `⌘C` copies selected path(s); `⇧⌘.` toggles hidden files; `Esc` closes Quick Look
-/// - Type-to-select jumps directly to matching filenames
-/// - Right-click header toggles columns (Name / Date Modified / Size / Kind / Permissions)
-/// - Drag files from Finder onto the list to upload; drag files out to Finder via `NSFilePromiseProvider`
+/// High-performance macOS Finder-style file table backed by AppKit `NSTableView`.
+///
+/// Performance & feature highlights:
+/// - **Zero Quick Look (`QLPreviewPanel`)**: completely replaced by our Unified Floating Preview (`Space` / double-click / `⌘O` / `⌘↓`).
+/// - **`O(1)` updates via `rowsVersion`**: never diffs `[FileRowItem]` arrays on SwiftUI re-renders.
+/// - **Zero per-cell formatting or string measurement**: all size/date/kind/permission strings are precomputed off-main-thread.
+/// - **Full native AppKit responder chain**: `copy:` (`⌘C`, lazy on-demand download for system paste!), `paste:` (`⌘V`),
+///   `selectAll:` (`⌘A`), `⌥⌘C` (Copy Path), `⌘F` (Filter), `⇧⌘G` (Go to Folder), `⇧⌘.` (Hidden files), `⌘↑` / `Backspace` (Up).
+/// - **Full Drag-and-Drop**: drag files & folders OUT to Finder/Chrome/Slack (on-demand `NSFilePromiseProvider`) OR directly
+///   into NyaTerminal's Terminal/FileTable (zero-download `NyaPasteboardType.fileRefs`); drag files, folders, or images IN
+///   onto the current folder OR directly onto any highlighted subfolder row!
 struct FileTable: View {
     let model: FileBrowserModel
     let onDownload: ([FileRowItem]) -> Void
     let onUpload: () -> Void
+    let onGoToPath: () -> Void
+    let onTogglePreviewSpace: () -> Void
 
     var body: some View {
         FileTableHost(
-            state: FileTableState(model),
+            snapshot: FileTableSnapshot(model),
             model: model,
             onDownload: onDownload,
-            onUpload: onUpload
+            onUpload: onUpload,
+            onGoToPath: onGoToPath,
+            onTogglePreviewSpace: onTogglePreviewSpace
         )
-        .onChange(of: model.selection) { _, _ in
-            model.quickLookFollowsSelection(foldersToo: true)
-        }
-        .onChange(of: model.store.preferences.showHiddenFiles) { _, _ in
+        .onChange(of: model.preferences.showHiddenFiles) { _, _ in
             model.syncPreferencesIfNeeded()
         }
     }
 }
 
-private struct FileTableState: Equatable {
+/// Lightweight O(1)-comparable view snapshot preventing redundant `NSTableView` updates.
+private struct FileTableSnapshot: Equatable {
+    let nodeId: String
     let path: String
-    let rows: [FileRowItem]
+    let rowsVersion: UInt64
     let selection: Set<String>
     let sort: FileSort
-    let shown: FileQuickLookController.Shown?
 
     @MainActor
     init(_ model: FileBrowserModel) {
         model.syncPreferencesIfNeeded()
+        self.nodeId = model.nodeId
         self.path = model.resolvedPath
-        self.rows = model.rows
+        self.rowsVersion = model.rowsVersion
         self.selection = model.selection
         self.sort = model.sort
-        self.shown = model.quickLook.shown
     }
 }
 
 private struct FileTableHost: NSViewRepresentable {
-    let state: FileTableState
+    let snapshot: FileTableSnapshot
     let model: FileBrowserModel
     let onDownload: ([FileRowItem]) -> Void
     let onUpload: () -> Void
+    let onGoToPath: () -> Void
+    let onTogglePreviewSpace: () -> Void
 
     func makeCoordinator() -> FileTableController {
-        model.activeTables += 1
-        return FileTableController(model: model)
+        FileTableController(model: model)
     }
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -72,25 +76,16 @@ private struct FileTableHost: NSViewRepresentable {
 
     func updateNSView(_ view: NSScrollView, context: Context) {
         let controller = context.coordinator
+        controller.model = model
         controller.onDownload = onDownload
         controller.onUpload = onUpload
-        controller.apply(state)
-    }
-
-    static func dismantleNSView(_ view: NSScrollView, coordinator: FileTableController) {
-        coordinator.look.show(nil)
-        coordinator.look.detachSharedPanelIfOwned()
-        let model = coordinator.model
-        model.activeTables = max(0, model.activeTables - 1)
-        Task { @MainActor in
-            if model.activeTables == 0 {
-                model.quickLook.end()
-            }
-        }
+        controller.onGoToPath = onGoToPath
+        controller.onTogglePreviewSpace = onTogglePreviewSpace
+        controller.apply(snapshot)
     }
 }
 
-// MARK: - NSTableView Subclass (Responder Chain + QLPreviewPanel Controller)
+// MARK: - NSTableView Subclass (Full Native Responder Chain: copy:, paste:, selectAll:)
 
 final class FileTableView: NSTableView {
     weak var controller: FileTableController?
@@ -105,16 +100,38 @@ final class FileTableView: NSTableView {
         super.keyDown(with: event)
     }
 
-    nonisolated override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
-        MainActor.assumeIsolated { controller != nil }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown, window?.firstResponder === self {
+            if controller?.handleKeyEquivalent(event) == true {
+                return true
+            }
+        }
+        return super.performKeyEquivalent(with: event)
     }
 
-    nonisolated override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        MainActor.assumeIsolated { controller?.look.beginControl(panel) }
+    @objc func copy(_ sender: Any?) {
+        controller?.copySelectedFiles()
     }
 
-    nonisolated override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        MainActor.assumeIsolated { controller?.look.endControl(panel) }
+    @objc func paste(_ sender: Any?) {
+        controller?.pasteFromClipboard()
+    }
+
+    @objc override func selectAll(_ sender: Any?) {
+        super.selectAll(sender)
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        switch item.action {
+        case #selector(copy(_:)):
+            return !(controller?.model.selection.isEmpty ?? true)
+        case #selector(paste(_:)):
+            return controller?.model.canPasteFromClipboard() ?? false
+        case #selector(selectAll(_:)):
+            return !(controller?.rows.isEmpty ?? true)
+        default:
+            return super.validateUserInterfaceItem(item)
+        }
     }
 }
 
@@ -160,10 +177,10 @@ private enum FileColumn: String, CaseIterable {
         let col = NSTableColumn(identifier: identifier)
         col.title = title
         let (minW, idealW): (CGFloat, CGFloat) = switch self {
-        case .name: (90, 200)
-        case .modified: (70, 126)
-        case .size: (52, 64)
-        case .kind: (64, 110)
+        case .name: (96, 200)
+        case .modified: (76, 114)
+        case .size: (54, 66)
+        case .kind: (68, 108)
         case .permissions: (80, 92)
         }
         col.minWidth = minW
@@ -179,12 +196,13 @@ private enum FileColumn: String, CaseIterable {
     }
 }
 
-// MARK: - Cells
+// MARK: - Lightweight Zero-Measure Cells
 
 final class FileNameCell: NSTableCellView {
     static let reuse = NSUserInterfaceItemIdentifier("nyaterminal.v2.files.cell.name")
     let label = NSTextField(labelWithString: "")
     private let iconView = NSImageView()
+    private let symlinkBadge = NSImageView()
 
     init() {
         super.init(frame: .zero)
@@ -194,7 +212,12 @@ final class FileNameCell: NSTableCellView {
         label.font = .systemFont(ofSize: NSFont.systemFontSize)
         label.cell?.isScrollable = false
 
-        for view in [iconView, label] as [NSView] {
+        symlinkBadge.image = NSImage(systemSymbolName: "arrowshape.turn.up.right.fill", accessibilityDescription: nil)
+        symlinkBadge.contentTintColor = .secondaryLabelColor
+        symlinkBadge.imageScaling = .scaleProportionallyDown
+        symlinkBadge.isHidden = true
+
+        for view in [iconView, label, symlinkBadge] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
@@ -207,8 +230,12 @@ final class FileNameCell: NSTableCellView {
             iconView.widthAnchor.constraint(equalToConstant: 16),
             iconView.heightAnchor.constraint(equalToConstant: 16),
             label.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 6),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: symlinkBadge.leadingAnchor, constant: -4),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            symlinkBadge.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
+            symlinkBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
+            symlinkBadge.widthAnchor.constraint(equalToConstant: 10),
+            symlinkBadge.heightAnchor.constraint(equalToConstant: 10),
         ])
     }
 
@@ -216,29 +243,28 @@ final class FileNameCell: NSTableCellView {
     required init?(coder: NSCoder) { fatalError() }
 
     func show(_ row: FileRowItem, icon: NSImage) {
-        iconView.image = icon
+        if iconView.image !== icon {
+            iconView.image = icon
+        }
         if label.stringValue != row.name {
             label.stringValue = row.name
         }
-    }
-
-    /// Screen-space frame of the icon for macOS Quick Look zoom animation.
-    var iconFrameOnScreen: NSRect? {
-        guard let window else { return nil }
-        return window.convertToScreen(iconView.convert(iconView.bounds, to: nil))
+        let isSymlink = row.symlinkTarget != nil
+        if symlinkBadge.isHidden == isSymlink {
+            symlinkBadge.isHidden = !isSymlink
+        }
     }
 }
 
 final class FileTextCell: NSTableCellView {
     let label = NSTextField(labelWithString: "")
-    private var choices: [String] = []
-    private var lastWidth: CGFloat = -1
 
     fileprivate init(_ column: FileColumn) {
         super.init(frame: .zero)
         identifier = column.identifier
         label.textColor = .secondaryLabelColor
         label.lineBreakMode = .byTruncatingTail
+        label.cell?.isScrollable = false
         switch column {
         case .size:
             label.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
@@ -261,78 +287,36 @@ final class FileTextCell: NSTableCellView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    func show(_ texts: [String]) {
-        if choices == texts && abs(bounds.width - lastWidth) < 0.5 {
-            return
-        }
-        choices = texts
-        lastWidth = -1
-        pickText()
-    }
-
-    override func layout() {
-        super.layout()
-        if choices.count > 1 && abs(bounds.width - lastWidth) >= 0.5 {
-            pickText()
-        }
-    }
-
-    private func pickText() {
-        lastWidth = bounds.width
-        if choices.count <= 1 {
-            let text = choices.first ?? ""
-            if label.stringValue != text {
-                label.stringValue = text
-            }
-            return
-        }
-        let room = bounds.width - 4
-        let attrs: [NSAttributedString.Key: Any] = [.font: label.font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize)]
-        let fits = choices.first { ($0 as NSString).size(withAttributes: attrs).width <= room }
-        let text = fits ?? choices.last ?? ""
+    func show(_ text: String) {
         if label.stringValue != text {
             label.stringValue = text
         }
     }
 }
 
-@MainActor
-final class FileDates {
-    private let formatters: [DateFormatter] = [
-        (.long, .short), (.medium, .short), (.short, .short), (.short, .none),
-    ].map { d, t in
-        let f = DateFormatter()
-        f.dateStyle = d
-        f.timeStyle = t
-        f.doesRelativeDateFormatting = true
-        return f
-    }
-
-    func texts(for date: Date?) -> [String] {
-        guard let date else { return ["--"] }
-        return formatters.map { $0.string(from: date) }
-    }
-}
-
-// MARK: - Table Controller (DataSource, Delegate, Menus, Drag-In Upload, Column Fit)
+// MARK: - Table Controller (DataSource, Delegate, Menus, Drag-In/Out, Coalesced Auto-Fit)
 
 @MainActor
 final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
-    let model: FileBrowserModel
+    var model: FileBrowserModel
     var onDownload: ([FileRowItem]) -> Void = { _ in }
     var onUpload: () -> Void = {}
+    var onGoToPath: () -> Void = {}
+    var onTogglePreviewSpace: () -> Void = {}
 
     let table = FileTableView()
     let scroll = NSScrollView()
-    private(set) lazy var look = FileTableLook(controller: self)
 
     private(set) var rows: [FileRowItem] = []
     private var rowIndex: [String: Int] = [:]
+    private var appliedRowsVersion: UInt64 = .max
+    private var currentNodeId: String = ""
     private var currentPath: String = ""
     private var applying = false
+    private var fitScheduled = false
     private var fitting = false
-    private let dates = FileDates()
-    private var latestState: FileTableState?
+
+    private static let hiddenColumnsDefaultsKey = "nyaterminal.v2.files.hiddenColumns"
 
     init(model: FileBrowserModel) {
         self.model = model
@@ -346,8 +330,15 @@ final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDel
 
     private func configure() {
         table.controller = self
-        for col in FileColumn.allCases {
-            table.addTableColumn(col.makeColumn())
+        let savedHidden = Set(UserDefaults.standard.stringArray(forKey: Self.hiddenColumnsDefaultsKey) ?? [
+            FileColumn.kind.rawValue, FileColumn.permissions.rawValue,
+        ])
+        for colKind in FileColumn.allCases {
+            let col = colKind.makeColumn()
+            if colKind != .name {
+                col.isHidden = savedHidden.contains(colKind.rawValue)
+            }
+            table.addTableColumn(col)
         }
         table.dataSource = self
         table.delegate = self
@@ -355,13 +346,14 @@ final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDel
         table.doubleAction = #selector(openClicked(_:))
         table.style = .inset
         table.rowSizeStyle = .custom
-        table.rowHeight = 22
+        table.rowHeight = 23
         table.usesAlternatingRowBackgroundColors = true
         table.allowsMultipleSelection = true
         table.allowsColumnReordering = true
         table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         table.setDraggingSourceOperationMask(.copy, forLocal: false)
-        table.registerForDraggedTypes([.fileURL])
+        table.setDraggingSourceOperationMask(.copy, forLocal: true)
+        table.registerForDraggedTypes([NyaPasteboardType.fileRefs, .fileURL, .png, .tiff])
 
         let rowMenu = NSMenu()
         rowMenu.delegate = self
@@ -371,65 +363,47 @@ final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDel
         headerMenu.delegate = self
         table.headerView?.menu = headerMenu
 
-        table.autosaveName = "nyaterminal.v2.files.table"
-        table.autosaveTableColumns = true
-
         scroll.documentView = table
         scroll.hasVerticalScroller = true
-        scroll.hasHorizontalScroller = true
+        scroll.hasHorizontalScroller = false
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
+        scroll.drawsBackground = false
 
         watchWidth()
     }
 
-    var nameColumnIndex: Int? {
-        let idx = table.column(withIdentifier: FileColumn.name.identifier)
-        return idx >= 0 ? idx : nil
-    }
-
-    func index(of row: FileRowItem?) -> Int? {
-        row.flatMap { rowIndex[$0.id] }
-    }
-
-    func icon(for row: FileRowItem) -> NSImage {
-        FileTypes.nsIcon(for: row.name, kind: row.iconKind)
-    }
-
-    fileprivate func apply(_ state: FileTableState) {
-        latestState = state
+    fileprivate func apply(_ snapshot: FileTableSnapshot) {
         applying = true
         defer { applying = false }
 
-        if state.rows != rows {
-            rows = state.rows
+        let contextChanged = (snapshot.nodeId != currentNodeId || snapshot.path != currentPath)
+        if snapshot.rowsVersion != appliedRowsVersion || contextChanged {
+            appliedRowsVersion = snapshot.rowsVersion
+            currentNodeId = snapshot.nodeId
+            currentPath = snapshot.path
+            rows = model.rows
             rowIndex = Dictionary(rows.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
             table.reloadData()
-        }
-        if state.path != currentPath {
-            currentPath = state.path
-            if !rows.isEmpty {
+            if contextChanged && !rows.isEmpty {
                 table.scrollRowToVisible(0)
             }
         }
-        let sortDesc = NSSortDescriptor(key: state.sort.key.rawValue, ascending: state.sort.ascending)
+
+        let sortDesc = NSSortDescriptor(key: snapshot.sort.key.rawValue, ascending: snapshot.sort.ascending)
         if table.sortDescriptors != [sortDesc] {
             table.sortDescriptors = [sortDesc]
         }
-        let selectedIndexes = IndexSet(state.selection.compactMap { rowIndex[$0] })
+
+        let selectedIndexes = IndexSet(snapshot.selection.compactMap { rowIndex[$0] })
         if selectedIndexes != table.selectedRowIndexes {
             table.selectRowIndexes(selectedIndexes, byExtendingSelection: false)
         }
-        look.show(state.shown)
     }
 
     func movedToWindow() {
-        if table.window == nil {
-            look.show(nil)
-            look.detachSharedPanelIfOwned()
-        } else {
-            look.show(latestState?.shown)
-            fitNameColumn()
+        if table.window != nil {
+            scheduleFitNameColumn()
         }
     }
 
@@ -449,7 +423,7 @@ final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDel
         if column == .name {
             let cell = (tableView.makeView(withIdentifier: FileNameCell.reuse, owner: nil) as? FileNameCell)
                 ?? FileNameCell()
-            cell.show(item, icon: icon(for: item))
+            cell.show(item, icon: FileTypes.nsIcon(for: item.name, kind: item.iconKind))
             return cell
         }
 
@@ -457,13 +431,13 @@ final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDel
             ?? FileTextCell(column)
         switch column {
         case .modified:
-            cell.show(dates.texts(for: item.modified))
+            cell.show(item.modifiedText)
         case .size:
-            cell.show([item.sizeText])
+            cell.show(item.sizeText)
         case .kind:
-            cell.show([item.kindText])
+            cell.show(item.kindText)
         case .permissions:
-            cell.show([item.permissionsText])
+            cell.show(item.permissionsText)
         case .name:
             break
         }
@@ -478,6 +452,7 @@ final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDel
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard !applying else { return }
         model.selection = Set(table.selectedRowIndexes.compactMap { rows.indices.contains($0) ? rows[$0].id : nil })
+        model.notifySelectionChangedForPreview()
     }
 
     func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
@@ -488,12 +463,17 @@ final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDel
         model.sort = FileSort(key: key, ascending: first.ascending)
     }
 
+    // MARK: - Drag-Out (Files & Folders to Finder / External Apps / Terminal / Subfolders)
+
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> (any NSPasteboardWriting)? {
-        guard rows.indices.contains(row), !rows[row].isDirectory else { return nil }
-        return FileDragOutPromise(row: rows[row], store: model.store, nodeId: model.nodeId)
+        guard rows.indices.contains(row) else { return nil }
+        let item = rows[row]
+        let ref = item.transferRef(nodeId: model.nodeId)
+        return model.clipboardService.makeDragOutWriter(for: ref)
     }
 
-    // Drag files from Finder onto table to upload
+    // MARK: - Drag-In (Finder Files/Folders, Web Images, Internal File Refs; Supports Dropping onto Folder Rows!)
+
     func tableView(
         _ tableView: NSTableView,
         validateDrop info: any NSDraggingInfo,
@@ -501,11 +481,28 @@ final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDel
         proposedDropOperation dropOperation: NSTableView.DropOperation
     ) -> NSDragOperation {
         let pb = info.draggingPasteboard
-        if pb.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) {
-            tableView.setDropRow(-1, dropOperation: .on)
+        guard model.clipboardService.hasPasteableFileOrImage(in: pb) else {
+            return []
+        }
+
+        // If hovering directly over a folder row, highlight THAT folder as the drop target!
+        if dropOperation == .on, rows.indices.contains(row), rows[row].isDirectory {
+            // Prevent dropping an internal item onto itself.
+            if let sourceTable = info.draggingSource as? NSTableView, sourceTable === tableView,
+               tableView.selectedRowIndexes.contains(row) {
+                tableView.setDropRow(-1, dropOperation: .on)
+                return []
+            }
             return .copy
         }
-        return []
+
+        // If dragging from this exact table onto the same folder's background, disallow redundant self-drop.
+        if let sourceTable = info.draggingSource as? NSTableView, sourceTable === tableView {
+            return []
+        }
+
+        tableView.setDropRow(-1, dropOperation: .on)
+        return .copy
     }
 
     func tableView(
@@ -514,20 +511,86 @@ final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDel
         row: Int,
         dropOperation: NSTableView.DropOperation
     ) -> Bool {
-        let pb = info.draggingPasteboard
-        guard let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-              !urls.isEmpty
-        else { return false }
-        model.upload(localURLs: urls)
+        guard let payload = model.clipboardService.readPayload(
+            from: info.draggingPasteboard,
+            allowImageWhenPlainTextPresent: true
+        ) else {
+            return false
+        }
+
+        let targetDir: String
+        if dropOperation == .on, rows.indices.contains(row), rows[row].isDirectory {
+            targetDir = rows[row].path
+        } else {
+            targetDir = model.resolvedPath
+        }
+
+        model.handleDrop(payload: payload, intoDirectory: targetDir)
         return true
     }
 
-    // MARK: - Finder Keyboard Navigation
+    // MARK: - Keyboard & Responder Actions
 
-    func handleKey(_ event: NSEvent) -> Bool {
+    func copySelectedFiles() {
+        model.copySelectedFiles()
+    }
+
+    func pasteFromClipboard() {
+        model.pasteFromClipboard()
+    }
+
+    func handleKeyEquivalent(_ event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
         let key = event.charactersIgnoringModifiers?.lowercased()
 
+        if flags == .command {
+            switch key {
+            case "c":
+                guard !model.selection.isEmpty else { return false }
+                model.copySelectedFiles()
+                return true
+            case "v":
+                guard model.canPasteFromClipboard() else { return false }
+                model.pasteFromClipboard()
+                return true
+            case "f":
+                model.showFilterBar = true
+                return true
+            case "o":
+                openSelection()
+                return true
+            case "r":
+                model.refresh()
+                return true
+            default:
+                break
+            }
+        }
+
+        if flags == [.command, .option], key == "c" {
+            guard !model.selection.isEmpty else { return false }
+            model.copySelectedPaths()
+            return true
+        }
+
+        if flags == [.command, .shift] {
+            if key == "." {
+                model.showHidden.toggle()
+                return true
+            }
+            if key == "g" {
+                onGoToPath()
+                return true
+            }
+        }
+
+        return false
+    }
+
+    func handleKey(_ event: NSEvent) -> Bool {
+        if handleKeyEquivalent(event) { return true }
+
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
         if flags == .command {
             switch event.specialKey {
             case .downArrow?:
@@ -537,42 +600,39 @@ final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDel
                 model.goUp()
                 return true
             default:
-                switch key {
-                case "o":
-                    openSelection()
-                    return true
-                case "r":
-                    model.refresh()
-                    return true
-                case "c":
-                    let sel = model.selectedRows
-                    guard !sel.isEmpty else { return false }
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(sel.map(\.path).joined(separator: "\n"), forType: .string)
-                    return true
-                default:
-                    return false
-                }
+                return false
             }
-        }
-
-        if flags == [.command, .shift], key == "." {
-            model.showHidden.toggle()
-            return true
         }
 
         guard flags.isEmpty else { return false }
 
+        // Space -> Toggle Unified Floating Preview!
         if event.charactersIgnoringModifiers == " " {
             if !event.isARepeat {
-                model.toggleQuickLook(foldersToo: true)
+                onTogglePreviewSpace()
             }
             return true
         }
-        if event.keyCode == 53, model.quickLook.state != nil {
-            model.quickLook.end()
+
+        // Return / Enter -> Open selected folder or preview selected file
+        if event.keyCode == 36 || event.keyCode == 76 {
+            openSelection()
             return true
         }
+
+        // Delete / Backspace -> Go up
+        if event.keyCode == 51 {
+            model.goUp()
+            return true
+        }
+
+        // Esc -> Clear active filter
+        if event.keyCode == 53, model.showFilterBar || !model.filterQuery.isEmpty {
+            model.showFilterBar = false
+            model.filterQuery = ""
+            return true
+        }
+
         return false
     }
 
@@ -590,14 +650,7 @@ final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDel
         model.open(rows[clicked])
     }
 
-    func lookAt(_ row: FileRowItem) {
-        if let idx = rowIndex[row.id] {
-            table.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
-        }
-        model.beginQuickLook(row, foldersToo: true)
-    }
-
-    // MARK: - NSMenuDelegate (Row, Empty Background, Table Header)
+    // MARK: - NSMenuDelegate (Unified Context Menus)
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
@@ -626,36 +679,60 @@ final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDel
         let single = targets.count == 1 ? targets.first : nil
 
         if let row = single {
-            menu.addItem(FileMenuActionItem("Open") { [weak self] in self?.model.open(row) })
-            menu.addItem(FileMenuActionItem("Quick Look") { [weak self] in self?.lookAt(row) })
-            if !row.isDirectory {
-                menu.addItem(FileMenuActionItem("Code Preview") { [weak self] in
-                    self?.model.openCodePreview(path: row.path, line: nil)
-                })
+            if row.isDirectory {
+                menu.addItem(FileMenuActionItem("Open Folder") { [weak self] in self?.model.open(row) })
+                if model.canPasteFromClipboard() {
+                    menu.addItem(FileMenuActionItem("Paste Into Folder") { [weak self] in
+                        self?.model.pasteFromClipboard(intoDirectory: row.path)
+                    })
+                }
+            } else {
+                menu.addItem(FileMenuActionItem("Preview", key: " ") { [weak self] in self?.model.preview(row) })
             }
             menu.addItem(.separator())
         }
 
-        if targets.contains(where: { !$0.isDirectory }) {
-            menu.addItem(FileMenuActionItem("Download…") { [weak self] in self?.onDownload(targets) })
+        let copyTitle = targets.count == 1 ? "Copy \"\(targets[0].name)\"" : "Copy \(targets.count) Items"
+        menu.addItem(FileMenuActionItem(copyTitle, key: "c", modifiers: .command) { [weak self] in
+            self?.model.copyFiles(targets)
+        })
+
+        let copyPathTitle = targets.count == 1 ? "Copy Path" : "Copy \(targets.count) Paths"
+        menu.addItem(FileMenuActionItem(copyPathTitle, key: "c", modifiers: [.command, .option]) { [weak self] in
+            self?.model.copyPaths(targets)
+        })
+
+        if model.onInsertPathsInTerminal != nil {
+            menu.addItem(FileMenuActionItem("Insert Path in Terminal") { [weak self] in
+                self?.model.insertPathsInTerminal(targets)
+            })
         }
 
-        if let row = single {
-            menu.addItem(FileMenuActionItem("Copy Path") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(row.path, forType: .string)
-            })
-        } else if targets.count > 1 {
-            menu.addItem(FileMenuActionItem("Copy Paths") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(targets.map(\.path).joined(separator: "\n"), forType: .string)
+        menu.addItem(.separator())
+
+        menu.addItem(FileMenuActionItem("Download…") { [weak self] in self?.onDownload(targets) })
+
+        if model.canPasteFromClipboard() {
+            menu.addItem(.separator())
+            menu.addItem(FileMenuActionItem("Paste Here", key: "v", modifiers: .command) { [weak self] in
+                self?.model.pasteFromClipboard()
             })
         }
     }
 
     private func fillBackgroundMenu(_ menu: NSMenu) {
-        menu.addItem(FileMenuActionItem("Upload File…") { [weak self] in self?.onUpload() })
-        menu.addItem(FileMenuActionItem("Refresh") { [weak self] in self?.model.refresh() })
+        if model.canPasteFromClipboard() {
+            menu.addItem(FileMenuActionItem("Paste Here", key: "v", modifiers: .command) { [weak self] in
+                self?.model.pasteFromClipboard()
+            })
+            menu.addItem(.separator())
+        }
+
+        menu.addItem(FileMenuActionItem("Upload Files…") { [weak self] in self?.onUpload() })
+        menu.addItem(FileMenuActionItem("Go to Folder…") { [weak self] in self?.onGoToPath() })
+        menu.addItem(FileMenuActionItem("Refresh", key: "r", modifiers: .command) { [weak self] in
+            self?.model.refresh()
+        })
         menu.addItem(.separator())
 
         let sortMenu = NSMenu(title: "Sort By")
@@ -683,14 +760,23 @@ final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDel
             guard let kind = FileColumn(col.identifier), kind != .name else { continue }
             let item = FileMenuActionItem(kind.title) { [weak self] in
                 col.isHidden.toggle()
-                self?.fitNameColumn()
+                self?.saveHiddenColumns()
+                self?.scheduleFitNameColumn()
             }
             item.state = col.isHidden ? .off : .on
             menu.addItem(item)
         }
     }
 
-    // MARK: - Finder Column Auto-Fit
+    private func saveHiddenColumns() {
+        let hidden = table.tableColumns.compactMap { col -> String? in
+            guard col.isHidden, let kind = FileColumn(col.identifier), kind != .name else { return nil }
+            return kind.rawValue
+        }
+        UserDefaults.standard.set(hidden, forKey: Self.hiddenColumnsDefaultsKey)
+    }
+
+    // MARK: - Coalesced Column Auto-Fit (Never Thrashes Layout During Resize!)
 
     private func watchWidth() {
         scroll.contentView.postsFrameChangedNotifications = true
@@ -700,277 +786,77 @@ final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDel
     }
 
     @objc private func widthChanged(_ note: Notification) {
-        fitNameColumn()
+        scheduleFitNameColumn()
     }
 
     @objc private func columnResized(_ note: Notification) {
         let col = note.userInfo?["NSTableColumn"] as? NSTableColumn
         if col?.identifier != FileColumn.name.identifier {
-            fitNameColumn()
+            scheduleFitNameColumn()
+        }
+    }
+
+    private func scheduleFitNameColumn() {
+        guard !fitScheduled else { return }
+        fitScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.fitScheduled = false
+            self.fitNameColumn()
         }
     }
 
     private func fitNameColumn() {
         guard !fitting, let nameCol = table.tableColumn(withIdentifier: FileColumn.name.identifier) else { return }
         let room = scroll.contentView.bounds.width
-        let shown = table.tableColumns.indices.filter { !table.tableColumns[$0].isHidden }
-        guard room > 0, let first = shown.first, let last = shown.last else { return }
+        let visibleCols = table.tableColumns.filter { !$0.isHidden }
+        guard room > 0, !visibleCols.isEmpty else { return }
 
         fitting = true
         defer { fitting = false }
-        table.tile()
-        let needed = table.rect(ofColumn: last).maxX + table.rect(ofColumn: first).minX
-        var width = nameCol.width + room - needed
+
+        let spacing = table.intercellSpacing.width
+        let insetPadding: CGFloat = 24 // `.inset` style horizontal padding
+        let otherWidth = visibleCols
+            .filter { $0 !== nameCol }
+            .reduce(CGFloat(0)) { $0 + $1.width + spacing }
+
+        var targetNameWidth = room - otherWidth - insetPadding
 
         if let dateCol = table.tableColumn(withIdentifier: FileColumn.modified.identifier), !dateCol.isHidden {
-            let ideal: CGFloat = 126
-            let comfortableName: CGFloat = 140
-            let change = width < comfortableName
-                ? -min(comfortableName - width, dateCol.width - dateCol.minWidth)
-                : min(width - comfortableName, max(0, ideal - dateCol.width))
-            dateCol.width += change
-            width -= change
-        }
-
-        width = max(nameCol.minWidth, width.rounded(.down))
-        if abs(nameCol.width - width) >= 1 {
-            nameCol.width = width
-        }
-    }
-}
-
-// MARK: - Native macOS QLPreviewPanel DataSource & Delegate (Safe Unretained-Pointer Cleanup)
-
-@MainActor
-final class FileTableLook: NSObject, @preconcurrency QLPreviewPanelDataSource, @preconcurrency QLPreviewPanelDelegate {
-    private unowned let controller: FileTableController
-    private var shown: FileQuickLookController.Shown?
-    private var feeds = false
-    private var controlling = false
-    private var closing = false
-    private let iconFolderLock = OSAllocatedUnfairLock<URL?>(initialState: nil)
-
-    init(controller: FileTableController) {
-        self.controller = controller
-    }
-
-    deinit {
-        let folder = iconFolderLock.withLock { f -> URL? in
-            let prev = f
-            f = nil
-            return prev
-        }
-        if let folder {
-            try? FileManager.default.removeItem(at: folder)
-        }
-        // `QLPreviewPanel.dataSource` and `delegate` are Obj-C `assign` (unsafe_unretained) pointers!
-        // Always nil them out if this instance is still attached when deallocated.
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared() {
-                    if panel.dataSource === self { panel.dataSource = nil }
-                    if panel.delegate === self { panel.delegate = nil }
-                }
+            let idealDate: CGFloat = 114
+            let comfortableName: CGFloat = 148
+            let delta = targetNameWidth < comfortableName
+                ? -min(comfortableName - targetNameWidth, dateCol.width - dateCol.minWidth)
+                : min(targetNameWidth - comfortableName, max(0, idealDate - dateCol.width))
+            if abs(delta) >= 1 {
+                dateCol.width += delta
+                targetNameWidth -= delta
             }
         }
-    }
 
-    private var table: FileTableView { controller.table }
-
-    func show(_ next: FileQuickLookController.Shown?) {
-        guard next != shown else { return }
-        guard next != nil else {
-            shown = nil
-            close()
-            return
-        }
-        guard let window = table.window, let panel = QLPreviewPanel.shared() else { return }
-        shown = next
-
-        if feeds, panel.isVisible {
-            panel.reloadData()
-            return
-        }
-        if window.firstResponder !== table {
-            window.makeFirstResponder(table)
-        }
-        panel.makeKeyAndOrderFront(nil)
-        if !feeds { panel.updateController() }
-        if !feeds { take(panel) }
-        panel.reloadData()
-    }
-
-    private func take(_ panel: QLPreviewPanel) {
-        panel.dataSource = self
-        panel.delegate = self
-        feeds = true
-    }
-
-    func detachSharedPanelIfOwned(_ panel: QLPreviewPanel? = nil) {
-        let target: QLPreviewPanel?
-        if let panel {
-            target = panel
-        } else if QLPreviewPanel.sharedPreviewPanelExists() {
-            target = QLPreviewPanel.shared()
-        } else {
-            target = nil
-        }
-        guard let p = target else { return }
-        if p.dataSource === self { p.dataSource = nil }
-        if p.delegate === self { p.delegate = nil }
-    }
-
-    func beginControl(_ panel: QLPreviewPanel) {
-        controlling = true
-        take(panel)
-    }
-
-    func endControl(_ panel: QLPreviewPanel? = nil) {
-        controlling = false
-        detachSharedPanelIfOwned(panel)
-        Task { @MainActor [weak self] in
-            guard let self, !self.controlling, self.feeds, self.shown != nil else { return }
-            self.shown = nil
-            self.close()
-            self.controller.model.quickLook.end()
+        let clamped = max(nameCol.minWidth, targetNameWidth.rounded(.down))
+        if abs(nameCol.width - clamped) >= 1 {
+            nameCol.width = clamped
         }
     }
-
-    private func close() {
-        removeIcons()
-        guard feeds else {
-            detachSharedPanelIfOwned()
-            return
-        }
-        feeds = false
-        closing = true
-        defer { closing = false }
-        guard QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared() else { return }
-        detachSharedPanelIfOwned(panel)
-        panel.orderOut(nil)
-        panel.close()
-    }
-
-    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
-        shown == nil ? 0 : 1
-    }
-
-    func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
-        guard let shown else { return nil }
-        switch shown {
-        case .file(let url, let row):
-            return QuickLookPreviewItem(url: url, title: row.name)
-        case .icon(let row):
-            return QuickLookPreviewItem(url: iconFile(for: row), title: row.name)
-        }
-    }
-
-    func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
-        guard let event, event.type == .keyDown else { return false }
-        table.keyDown(with: event)
-        return true
-    }
-
-    func previewPanel(_ panel: QLPreviewPanel!, sourceFrameOnScreenFor item: (any QLPreviewItem)!) -> NSRect {
-        iconFrameOnScreen() ?? .zero
-    }
-
-    func previewPanel(
-        _ panel: QLPreviewPanel!,
-        transitionImageFor item: (any QLPreviewItem)!,
-        contentRect: UnsafeMutablePointer<NSRect>!
-    ) -> Any! {
-        shown.map { controller.icon(for: $0.row) }
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        guard !closing, feeds else { return }
-        feeds = false
-        shown = nil
-        detachSharedPanelIfOwned(notification.object as? QLPreviewPanel)
-        removeIcons()
-        controller.model.quickLook.end()
-    }
-
-    private func iconFrameOnScreen() -> NSRect? {
-        guard let idx = controller.index(of: shown?.row),
-              let col = controller.nameColumnIndex,
-              Range(table.rows(in: table.visibleRect))?.contains(idx) == true,
-              let cell = table.view(atColumn: col, row: idx, makeIfNecessary: false) as? FileNameCell
-        else { return nil }
-        return cell.iconFrameOnScreen
-    }
-
-    private func iconFile(for row: FileRowItem) -> URL? {
-        let ut = FileTypes.type(of: row.name, kind: row.iconKind)
-        let folder = iconFolderLock.withLock { existing -> URL in
-            if let existing { return existing }
-            let created = FileManager.default.temporaryDirectory
-                .appendingPathComponent("nyaterminal-ql-icons-\(UUID().uuidString)", isDirectory: true)
-            existing = created
-            return created
-        }
-        let safe = ut.identifier.map { $0.isLetter || $0.isNumber ? $0 : "-" }
-        let file = folder.appendingPathComponent(String(safe)).appendingPathExtension("png")
-        if FileManager.default.fileExists(atPath: file.path) { return file }
-        do {
-            try FileManager.default.createDirectory(
-                at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
-            )
-            try Self.png(of: controller.icon(for: row), side: 512).write(to: file)
-            return file
-        } catch {
-            return nil
-        }
-    }
-
-    private static func png(of image: NSImage, side: Int) throws -> Data {
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side, bitsPerSample: 8, samplesPerPixel: 4,
-            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
-        ) else { throw CocoaError(.fileWriteUnknown) }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-        image.draw(in: NSRect(x: 0, y: 0, width: side, height: side))
-        NSGraphicsContext.restoreGraphicsState()
-        guard let data = rep.representation(using: .png, properties: [:]) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-        return data
-    }
-
-    private func removeIcons() {
-        let folder = iconFolderLock.withLock { f -> URL? in
-            let prev = f
-            f = nil
-            return prev
-        }
-        if let folder {
-            try? FileManager.default.removeItem(at: folder)
-        }
-    }
-}
-
-private final class QuickLookPreviewItem: NSObject, QLPreviewItem, Sendable {
-    private let url: URL?
-    private let title: String
-
-    init(url: URL?, title: String) {
-        self.url = url
-        self.title = title
-    }
-
-    var previewItemURL: URL! { url }
-    var previewItemTitle: String! { title }
 }
 
 @MainActor
 private final class FileMenuActionItem: NSMenuItem {
     private let run: @MainActor () -> Void
 
-    init(_ title: String, run: @escaping @MainActor () -> Void) {
+    init(
+        _ title: String,
+        key: String = "",
+        modifiers: NSEvent.ModifierFlags = [],
+        run: @escaping @MainActor () -> Void
+    ) {
         self.run = run
-        super.init(title: title, action: #selector(fire), keyEquivalent: "")
+        super.init(title: title, action: #selector(fire), keyEquivalent: key)
+        if !key.isEmpty {
+            self.keyEquivalentModifierMask = modifiers
+        }
         target = self
     }
 
@@ -979,63 +865,6 @@ private final class FileMenuActionItem: NSMenuItem {
 
     @objc private func fire() {
         run()
-    }
-}
-
-/// Native macOS `NSFilePromiseProvider` enabling drag-out from the remote/local Files table directly into Finder.
-private final class FileDragOutPromise: NSFilePromiseProvider, NSFilePromiseProviderDelegate {
-    private static let sharedWorkQueue: OperationQueue = {
-        let q = OperationQueue()
-        q.name = "moe.lyn.nyaterminal.v2.dragout"
-        q.maxConcurrentOperationCount = 4
-        q.qualityOfService = .userInitiated
-        return q
-    }()
-
-    private let row: FileRowItem
-    private let store: FleetStore
-    private let nodeId: String
-
-    @MainActor
-    init(row: FileRowItem, store: FleetStore, nodeId: String) {
-        self.row = row
-        self.store = store
-        self.nodeId = nodeId
-        super.init()
-        self.fileType = FileTypes.type(of: row.name, kind: row.iconKind).identifier
-        self.delegate = self
-    }
-
-    @MainActor
-    func filePromiseProvider(_ provider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
-        row.name.replacingOccurrences(of: "/", with: "_")
-    }
-
-    @MainActor
-    func operationQueue(for provider: NSFilePromiseProvider) -> OperationQueue {
-        Self.sharedWorkQueue
-    }
-
-    func filePromiseProvider(
-        _ provider: NSFilePromiseProvider,
-        writePromiseTo url: URL,
-        completionHandler: @escaping (Error?) -> Void
-    ) {
-        let storeRef = store
-        let nid = nodeId
-        let remotePath = row.path
-        Task {
-            do {
-                if nid == "local", FileManager.default.fileExists(atPath: remotePath) {
-                    try FileManager.default.copyItem(at: URL(fileURLWithPath: remotePath), to: url)
-                } else {
-                    _ = try await storeRef.downloadFile(nodeId: nid, remotePath: remotePath, localPath: url.path)
-                }
-                completionHandler(nil)
-            } catch {
-                completionHandler(error)
-            }
-        }
     }
 }
 #endif

@@ -34,12 +34,12 @@ All crates, binaries, environment variables, and label namespaces use `nyatermin
 ### 3. Persistent Terminal Daemon (`nyaterminald`)
 - Minimal two-level data model: **Node → Window**, extended with universal `labels: BTreeMap<String, String>`.
 - **Strict Single-Actor Dual-Track Engine** per window:
-  1. Single serialized actor owns PTY reader, `vt100::Parser` + OSC/DEC mode tracker, and 4MB raw byte ring buffer with strictly monotonic `seq`.
-  2. **Atomic Seq Barrier**: cold attach freezes `AttachSnapshot { epoch, seq: S, cols, rows, init_vt_bytes }` (hard reset + scrollback + primary/alt screen + complete mode restoration wrapped in `CSI ? 2026 h ... l`) and streams strictly `seq > S`.
+  1. Single serialized actor owns PTY reader, `vt100::Parser` + modular `osc.rs` scanner (`OSC 0/2/7/8/9/9;4/10-12/99/133/777/7501` + `tmux` DCS passthrough) + sparse OSC 8 hyperlink tracker, and 4MB raw byte ring buffer with strictly monotonic `seq`.
+  2. **Atomic Seq Barrier**: cold attach freezes `AttachSnapshot { epoch, seq: S, cols, rows, init_vt_bytes }` (hard reset + scrollback + primary/alt screen + OSC 8 hyperlinks + complete mode/progress restoration wrapped in `CSI ? 2026 h ... l`) and streams strictly `seq > S`.
   3. **Active-Writer-Wins Multi-Screen Resize**: active writer or explicit "Fit This Screen" takes `active_controller`, emitting an in-band `ResizeMarker` ordered at exact `seq`.
   4. **Zero-Corruption Backpressure**: never drops random bytes; slow consumers falling behind the ring buffer receive an atomic `AttachSnapshot` resync at the latest `seq`.
 - **Native File RPC**: `ListDir` (with nearest existing parent resolution), `ReadFileRange`, chunked `Upload`/`Download` with cancel & conflict policy.
-- **3-Layer Agent Detection**: (L1) `nyaterminald report` local IPC hook + OSC 9/99/777, (L2) OS foreground process inspection (`/proc` / `libproc`) + OSC 133, (L3) quietness heuristic, plus cross-client `AcknowledgeWindow`.
+- **3-Layer Agent Detection & Modern OSC**: (L1) Native `OSC 7501` Program Status Protocol (capability probe `?`, hierarchical records, `blocked` kind, `progress`, `error`) + `nyaterminald report` IPC + full `OSC 9/99/777` (chunked Base64), (L2) OS foreground process inspection (`/proc` / `libproc`) + `OSC 133` (`A/B/C/D;<exit_code>`), (L3) quietness heuristic, plus `OSC 9;4` progress bars, detached `OSC 10/11/12` theme query fallback, and cross-client `AcknowledgeWindow`.
 
 ### 4. Apple Native Apps (`apple/`)
 - Built from scratch in SwiftUI + AppKit/UIKit + `libghostty-spm` (`Metal`, native 120fps local scrollback).

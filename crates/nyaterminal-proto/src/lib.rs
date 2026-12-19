@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use thiserror::Error;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_DAEMON_PORT: u16 = 7740;
 pub const FILE_CHUNK_SIZE: usize = 16 * 1024; // 16KB chunks to avoid blocking P0 on TCP fallback
@@ -162,12 +162,40 @@ pub enum AgentStatus {
     Working,
     Waiting,
     Done,
+    Error,
 }
 
 impl Default for AgentStatus {
     fn default() -> Self {
         Self::Idle
     }
+}
+
+/// Optional OSC 7501 sub-kind explaining why an agent is blocked/waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlockedKind {
+    Permission,
+    Question,
+    Auth,
+}
+
+/// Terminal task progress state (OSC 9;4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProgressState {
+    Normal,
+    Error,
+    Indeterminate,
+    Paused,
+}
+
+/// Structured terminal progress report (OSC 9;4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalProgress {
+    pub state: ProgressState,
+    /// Percentage `0..=100` when determinate; `None` for indeterminate or unspecified.
+    pub percent: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -177,6 +205,10 @@ pub struct AgentInfo {
     pub summary: Option<String>,
     pub updated_at: i64,
     pub unread: bool,
+    #[serde(default)]
+    pub blocked_kind: Option<BlockedKind>,
+    #[serde(default)]
+    pub progress: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +221,10 @@ pub struct WindowInfo {
     pub size: TerminalSize,
     pub active_controller: Option<NodeId>,
     pub agent: AgentInfo,
+    #[serde(default)]
+    pub progress: Option<TerminalProgress>,
+    #[serde(default)]
+    pub last_command_exit_code: Option<i32>,
     pub exited: bool,
     pub exit_code: Option<i32>,
     pub created_at: i64,

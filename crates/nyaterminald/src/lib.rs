@@ -2,6 +2,7 @@ pub mod agent;
 pub mod daemon;
 pub mod files;
 pub mod manager;
+pub mod osc;
 pub mod terminal;
 pub mod upgrade;
 

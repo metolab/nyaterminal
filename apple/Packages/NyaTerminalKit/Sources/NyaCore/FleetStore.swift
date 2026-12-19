@@ -158,6 +158,11 @@ public final class FleetStore {
     public let preferences = AppPreferences()
     public let transfers = TransferQueue()
 
+    @ObservationIgnored public private(set) var fileBackend: any FileBackendProtocol
+    @ObservationIgnored public private(set) var fileMaterializer: FileMaterializer
+    @ObservationIgnored public private(set) var fileTransfer: FileTransferService
+    @ObservationIgnored public private(set) var fileClipboard: FileClipboardService
+
     public private(set) var dataDirectory: URL
     public private(set) var localNodeId: String = ""
     public private(set) var fingerprint: String = ""
@@ -261,12 +266,29 @@ public final class FleetStore {
         }
         self.dataDirectory = dataDir
 
+        let createdClient: NyaTerminalClient?
         do {
             let core = try NyaTerminalClient(dataDir: dataDir.path)
+            createdClient = core
             self.client = core
             self.localNodeId = core.nodeId()
             self.fingerprint = core.fingerprint()
+        } catch {
+            createdClient = nil
+            self.client = nil
+            self.relayError = "Core init failed: \(error.localizedDescription)"
+        }
 
+        let backend = FleetFileBackend(client: createdClient, ffiQueue: ffiQueue, transfers: transfers)
+        let materializer = FileMaterializer(backend: backend)
+        let transferSvc = FileTransferService(backend: backend, materializer: materializer)
+        let clipboardSvc = FileClipboardService(materializer: materializer)
+        self.fileBackend = backend
+        self.fileMaterializer = materializer
+        self.fileTransfer = transferSvc
+        self.fileClipboard = clipboardSvc
+
+        if let core = createdClient {
             let bridge = CallbackAdapter { [weak self] in
                 Task { @MainActor in self?.refreshSnapshot() }
             } onAlert: { [weak self] alert in
@@ -296,9 +318,6 @@ public final class FleetStore {
                 }
             }
             core.subscribeEvents(callback: bridge)
-        } catch {
-            self.client = nil
-            self.relayError = "Core init failed: \(error.localizedDescription)"
         }
     }
 
@@ -762,12 +781,7 @@ public final class FleetStore {
     // MARK: - File RPC & Transfer Queue
 
     public func listDir(nodeId: String, path: String) async throws -> CoreListDirResult {
-        guard let client else { throw NSError(domain: "NyaCore", code: 1) }
-        let box = UncheckedSendableBox(value: client)
-        let resBox: UncheckedSendableBox<CoreListDirResult> = try await runFFIThrowing {
-            UncheckedSendableBox(value: try box.value.listDir(nodeId: nodeId, path: path))
-        }
-        return resBox.value
+        try await fileBackend.listDir(nodeId: nodeId, path: path)
     }
 
     public func readFileRange(
@@ -776,17 +790,7 @@ public final class FleetStore {
         offset: UInt64 = 0,
         length: UInt32 = 262_144
     ) async throws -> CoreReadFileResult {
-        guard let client else { throw NSError(domain: "NyaCore", code: 1) }
-        let box = UncheckedSendableBox(value: client)
-        let resBox: UncheckedSendableBox<CoreReadFileResult> = try await runFFIThrowing {
-            UncheckedSendableBox(value: try box.value.readFileRange(
-                nodeId: nodeId,
-                path: path,
-                offset: offset,
-                length: length
-            ))
-        }
-        return resBox.value
+        try await fileBackend.readFileRange(nodeId: nodeId, path: path, offset: offset, length: length)
     }
 
     public func uploadFile(
@@ -795,26 +799,12 @@ public final class FleetStore {
         remotePath: String,
         policy: String = "rename"
     ) async throws -> CoreUploadResult {
-        guard let client else { throw NSError(domain: "NyaCore", code: 1) }
-        let name = URL(fileURLWithPath: localPath).lastPathComponent
-        let txId = transfers.begin(nodeId: nodeId, fileName: name, remotePath: remotePath, direction: .upload)
-        let box = UncheckedSendableBox(value: client)
-        do {
-            let resBox: UncheckedSendableBox<CoreUploadResult> = try await runFFIThrowing {
-                UncheckedSendableBox(value: try box.value.uploadFile(
-                    nodeId: nodeId,
-                    localPath: localPath,
-                    remotePath: remotePath,
-                    policy: policy
-                ))
-            }
-            let res = resBox.value
-            transfers.complete(id: txId, bytes: res.bytesWritten)
-            return res
-        } catch {
-            transfers.fail(id: txId, error: error.localizedDescription)
-            throw error
-        }
+        try await fileBackend.uploadFile(
+            nodeId: nodeId,
+            localPath: localPath,
+            remotePath: remotePath,
+            policy: policy
+        )
     }
 
     public func uploadBytes(
@@ -824,25 +814,13 @@ public final class FleetStore {
         remotePath: String,
         policy: String = "rename"
     ) async throws -> CoreUploadResult {
-        guard let client else { throw NSError(domain: "NyaCore", code: 1) }
-        let txId = transfers.begin(nodeId: nodeId, fileName: fileName, remotePath: remotePath, direction: .upload)
-        let box = UncheckedSendableBox(value: client)
-        do {
-            let resBox: UncheckedSendableBox<CoreUploadResult> = try await runFFIThrowing {
-                UncheckedSendableBox(value: try box.value.uploadBytes(
-                    nodeId: nodeId,
-                    data: data,
-                    remotePath: remotePath,
-                    policy: policy
-                ))
-            }
-            let res = resBox.value
-            transfers.complete(id: txId, bytes: res.bytesWritten)
-            return res
-        } catch {
-            transfers.fail(id: txId, error: error.localizedDescription)
-            throw error
-        }
+        try await fileBackend.uploadBytes(
+            nodeId: nodeId,
+            data: data,
+            fileName: fileName,
+            remotePath: remotePath,
+            policy: policy
+        )
     }
 
     public func downloadFile(
@@ -851,22 +829,12 @@ public final class FleetStore {
         localPath: String,
         trackTransfer: Bool = true
     ) async throws -> UInt64 {
-        guard let client else { throw NSError(domain: "NyaCore", code: 1) }
-        let name = URL(fileURLWithPath: remotePath).lastPathComponent
-        let txId = trackTransfer
-            ? transfers.begin(nodeId: nodeId, fileName: name, remotePath: remotePath, direction: .download)
-            : nil
-        let box = UncheckedSendableBox(value: client)
-        do {
-            let n = try await runFFIThrowing {
-                try box.value.downloadFile(nodeId: nodeId, remotePath: remotePath, localPath: localPath)
-            }
-            if let txId { transfers.complete(id: txId, bytes: n) }
-            return n
-        } catch {
-            if let txId { transfers.fail(id: txId, error: error.localizedDescription) }
-            throw error
-        }
+        try await fileBackend.downloadFile(
+            nodeId: nodeId,
+            remotePath: remotePath,
+            localPath: localPath,
+            trackTransfer: trackTransfer
+        )
     }
 
     // MARK: - macOS Local nyaterminald Host & Hot Upgrade
@@ -1047,5 +1015,178 @@ private final class CallbackAdapter: FleetEventCallback, @unchecked Sendable {
     }
     func onNodeReconnected(nodeId: String) {
         onReconnected(nodeId)
+    }
+}
+
+/// Non-isolated, thread-safe `FileBackendProtocol` adapter over `NyaTerminalClient` + `TransferQueue`.
+/// Executes Rust FFI strictly on `ffiQueue` (or caller's background thread for blocking calls) and updates
+/// `TransferQueue` asynchronously on `@MainActor`, preventing any MainActor deadlock during AppKit pasteboard callbacks.
+private final class FleetFileBackend: FileBackendProtocol, @unchecked Sendable {
+    private let client: NyaTerminalClient?
+    private let ffiQueue: DispatchQueue
+    private let transfers: TransferQueue
+
+    init(client: NyaTerminalClient?, ffiQueue: DispatchQueue, transfers: TransferQueue) {
+        self.client = client
+        self.ffiQueue = ffiQueue
+        self.transfers = transfers
+    }
+
+    private func runFFIThrowing<T: Sendable>(
+        _ work: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try await withCheckedThrowingContinuation { cont in
+            ffiQueue.async {
+                do {
+                    cont.resume(returning: try work())
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    func listDir(nodeId: String, path: String) async throws -> CoreListDirResult {
+        guard let client else { throw FileInfraError.backendUnavailable }
+        let box = UncheckedSendableBox(value: client)
+        return try await runFFIThrowing {
+            try box.value.listDir(nodeId: nodeId, path: path)
+        }
+    }
+
+    func readFileRange(nodeId: String, path: String, offset: UInt64, length: UInt32) async throws -> CoreReadFileResult {
+        guard let client else { throw FileInfraError.backendUnavailable }
+        let box = UncheckedSendableBox(value: client)
+        return try await runFFIThrowing {
+            try box.value.readFileRange(nodeId: nodeId, path: path, offset: offset, length: length)
+        }
+    }
+
+    func uploadFile(
+        nodeId: String,
+        localPath: String,
+        remotePath: String,
+        policy: String
+    ) async throws -> CoreUploadResult {
+        guard let client else { throw FileInfraError.backendUnavailable }
+        let name = URL(fileURLWithPath: localPath).lastPathComponent
+        let txId = await MainActor.run {
+            transfers.begin(nodeId: nodeId, fileName: name, remotePath: remotePath, direction: .upload)
+        }
+        let box = UncheckedSendableBox(value: client)
+        do {
+            let res = try await runFFIThrowing {
+                try box.value.uploadFile(
+                    nodeId: nodeId,
+                    localPath: localPath,
+                    remotePath: remotePath,
+                    policy: policy
+                )
+            }
+            await MainActor.run { transfers.complete(id: txId, bytes: res.bytesWritten) }
+            return res
+        } catch {
+            let msg = error.localizedDescription
+            await MainActor.run { transfers.fail(id: txId, error: msg) }
+            throw error
+        }
+    }
+
+    func uploadBytes(
+        nodeId: String,
+        data: Data,
+        fileName: String,
+        remotePath: String,
+        policy: String
+    ) async throws -> CoreUploadResult {
+        guard let client else { throw FileInfraError.backendUnavailable }
+        let txId = await MainActor.run {
+            transfers.begin(nodeId: nodeId, fileName: fileName, remotePath: remotePath, direction: .upload)
+        }
+        let box = UncheckedSendableBox(value: client)
+        do {
+            let res = try await runFFIThrowing {
+                try box.value.uploadBytes(
+                    nodeId: nodeId,
+                    data: data,
+                    remotePath: remotePath,
+                    policy: policy
+                )
+            }
+            await MainActor.run { transfers.complete(id: txId, bytes: res.bytesWritten) }
+            return res
+        } catch {
+            let msg = error.localizedDescription
+            await MainActor.run { transfers.fail(id: txId, error: msg) }
+            throw error
+        }
+    }
+
+    func downloadFile(
+        nodeId: String,
+        remotePath: String,
+        localPath: String,
+        trackTransfer: Bool
+    ) async throws -> UInt64 {
+        guard let client else { throw FileInfraError.backendUnavailable }
+        let name = URL(fileURLWithPath: remotePath).lastPathComponent
+        let txId: UUID? = trackTransfer
+            ? await MainActor.run {
+                transfers.begin(nodeId: nodeId, fileName: name, remotePath: remotePath, direction: .download)
+            }
+            : nil
+        let box = UncheckedSendableBox(value: client)
+        do {
+            let n = try await runFFIThrowing {
+                try box.value.downloadFile(nodeId: nodeId, remotePath: remotePath, localPath: localPath)
+            }
+            if let txId {
+                await MainActor.run { transfers.complete(id: txId, bytes: n) }
+            }
+            return n
+        } catch {
+            if let txId {
+                let msg = error.localizedDescription
+                await MainActor.run { transfers.fail(id: txId, error: msg) }
+            }
+            throw error
+        }
+    }
+
+    func listDirBlocking(nodeId: String, path: String) throws -> CoreListDirResult {
+        guard let client else { throw FileInfraError.backendUnavailable }
+        return try client.listDir(nodeId: nodeId, path: path)
+    }
+
+    func downloadFileBlocking(
+        nodeId: String,
+        remotePath: String,
+        localPath: String,
+        trackTransfer: Bool
+    ) throws -> UInt64 {
+        guard let client else { throw FileInfraError.backendUnavailable }
+        let name = URL(fileURLWithPath: remotePath).lastPathComponent
+        let txId = trackTransfer ? UUID() : nil
+        if let txId {
+            let q = transfers
+            Task { @MainActor in
+                q.begin(id: txId, nodeId: nodeId, fileName: name, remotePath: remotePath, direction: .download)
+            }
+        }
+        do {
+            let n = try client.downloadFile(nodeId: nodeId, remotePath: remotePath, localPath: localPath)
+            if let txId {
+                let q = transfers
+                Task { @MainActor in q.complete(id: txId, bytes: n) }
+            }
+            return n
+        } catch {
+            if let txId {
+                let q = transfers
+                let msg = error.localizedDescription
+                Task { @MainActor in q.fail(id: txId, error: msg) }
+            }
+            throw error
+        }
     }
 }
