@@ -24,6 +24,7 @@ apple/Packages/NyaTerminalKit/Frameworks/NyaTerminalCoreFFI.xcframework
 # OS / Editor / Local tools
 .DS_Store
 .claude/
+.local/
 .idea
 .vscode
 *.swp
