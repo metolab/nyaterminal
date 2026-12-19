@@ -206,6 +206,8 @@ public enum PreviewContentState: Equatable, Sendable {
 public struct ImageTransformState: Equatable, Sendable {
     public var scale: CGFloat = 1.0
     public var isFitMode: Bool = true
+    /// Last computed fit-to-window scale reported by the canvas so `+`/`-` zoom from Fit mode scales smoothly.
+    public var fitScale: CGFloat = 1.0
     /// Multiples of 90° clockwise (can be negative or positive for continuous spring animation).
     public var rotationSteps: Int = 0
     public var flippedHorizontally: Bool = false
@@ -215,6 +217,10 @@ public struct ImageTransformState: Equatable, Sendable {
     public static let maxScale: CGFloat = 16.0
 
     public init() {}
+
+    public var isDefaultView: Bool {
+        isFitMode && rotationSteps == 0 && !flippedHorizontally && offset == .zero
+    }
 
     public var rotationDegrees: Double {
         Double(rotationSteps) * 90.0
@@ -230,8 +236,9 @@ public struct ImageTransformState: Equatable, Sendable {
     }
 
     public mutating func zoom(by factor: CGFloat) {
+        let base = isFitMode ? fitScale : scale
         isFitMode = false
-        scale = min(max(scale * factor, Self.minScale), Self.maxScale)
+        scale = min(max(base * factor, Self.minScale), Self.maxScale)
     }
 
     public mutating func setScale(_ next: CGFloat) {

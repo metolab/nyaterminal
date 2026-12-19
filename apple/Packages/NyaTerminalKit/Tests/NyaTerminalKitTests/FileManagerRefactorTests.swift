@@ -4,6 +4,7 @@ import ImageIO
 import NyaCore
 @testable import NyaFilesUI
 import os
+import SwiftUI
 import UniformTypeIdentifiers
 import XCTest
 
@@ -959,6 +960,154 @@ final class PreviewSessionTests: XCTestCase {
         XCTAssertEqual(model.rows.map(\.name), ["a.txt"])
         XCTAssertEqual(model.selection, ["/alpha/a.txt"])
     }
+
+    #if canImport(AppKit)
+    func testMacCodeEditorViewLaysOutAndDrawsVisibleTextPixelsInFullPreviewPanel() async throws {
+        _ = NSApplication.shared
+        let sample = """
+        // Sample Rust file
+        pub fn greet(name: &str) -> String {
+            format!("Hello, {}! 中文 42", name)
+        }
+        """
+
+        let backend = MockFileBackend()
+        backend.putFile(nodeId: "host-a", path: "/repo/lib.rs", data: Data(sample.utf8), modifiedUnix: 100)
+        let mat = FileMaterializer(backend: backend, config: .init(cacheRoot: tempRoot.appendingPathComponent("cache")))
+        let session = PreviewSession(
+            backend: backend,
+            materializer: mat,
+            transferService: FileTransferService(backend: backend, materializer: mat),
+            clipboardService: FileClipboardService(materializer: mat),
+            preferences: AppPreferences()
+        )
+        let item = PreviewItem(nodeId: "host-a", path: "/repo/lib.rs", size: UInt64(sample.utf8.count), modifiedUnix: 100)
+
+        let panel = NSPanel(
+            contentRect: NSRect(x: 80, y: 80, width: 760, height: 520),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        panel.titlebarAppearsTransparent = true
+        panel.titleVisibility = .hidden
+        panel.appearance = NSAppearance(named: .darkAqua)
+        defer { panel.close() }
+
+        let hosting = NSHostingView(
+            rootView: UnifiedPreviewView(session: session, onClose: {}, onTogglePin: {})
+                .preferredColorScheme(.dark)
+        )
+        panel.contentView = hosting
+        panel.orderFrontRegardless()
+
+        session.open(items: [item], selected: item, highlightLine: 2)
+        try await waitUntil {
+            if case .text = session.contentState { return true }
+            return false
+        }
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        panel.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+
+        // Render the ENTIRE NSHostingView (NOT just textView in isolation!) so unclipped gutter/header regressions are caught!
+        let rep = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+        hosting.cacheDisplay(in: hosting.bounds, to: rep)
+        let scale = max(1, rep.pixelsWide / max(1, Int(hosting.bounds.width)))
+
+        func distinctColorsInRect(xRange: Range<Int>, yRange: Range<Int>) -> Int {
+            var colors = Set<UInt32>()
+            for y in stride(from: yRange.lowerBound * scale, to: min(rep.pixelsHigh, yRange.upperBound * scale), by: 2) {
+                for x in stride(from: xRange.lowerBound * scale, to: min(rep.pixelsWide, xRange.upperBound * scale), by: 2) {
+                    if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) {
+                        let key = (UInt32(c.redComponent * 255) << 16)
+                            | (UInt32(c.greenComponent * 255) << 8)
+                            | UInt32(c.blueComponent * 255)
+                        colors.insert(key)
+                    }
+                }
+            }
+            return colors.count
+        }
+
+        // 1. Header bar must be clearly drawn at top (not obscured by NSScrollView/gutter)
+        let headerColors = distinctColorsInRect(xRange: 80..<340, yRange: 4..<40)
+        XCTAssertGreaterThan(headerColors, 8, "Expected visible preview header bar pixels, got \(headerColors)")
+
+        // 2. Code text region (to the right of the line number gutter) must show rich syntax-highlighted text pixels!
+        let codeColors = distinctColorsInRect(xRange: 64..<460, yRange: 52..<180)
+        XCTAssertGreaterThan(codeColors, 8, "Expected visible syntax-highlighted text pixels inside NSHostingView, got \(codeColors)")
+
+        // 3. Find bar opens and dismisses cleanly via MacCodeEditorView
+        func findEditor(_ v: NSView) -> MacCodeEditorView? {
+            if let ed = v as? MacCodeEditorView { return ed }
+            for sub in v.subviews { if let f = findEditor(sub) { return f } }
+            return nil
+        }
+        let editor = try XCTUnwrap(findEditor(hosting))
+        XCTAssertEqual(editor.textView.string, sample)
+        editor.openFindBar()
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertTrue(editor.dismissFindBarIfVisible())
+        XCTAssertFalse(editor.dismissFindBarIfVisible())
+
+        // 4. Word wrap + Light mode toggle keeps layout valid
+        session.wordWrap = true
+        panel.appearance = NSAppearance(named: .aqua)
+        hosting.rootView = UnifiedPreviewView(session: session, onClose: {}, onTogglePin: {})
+            .preferredColorScheme(.light)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        panel.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThanOrEqual(editor.textView.frame.width, 400)
+        XCTAssertGreaterThan(editor.textView.layoutManager?.numberOfGlyphs ?? 0, 20)
+    }
+
+    func testSyntaxHighlighterBlockPreservesSwiftUIForegroundColors() {
+        let code = "public func answer() -> Int { return 42 }"
+        let highlightedDark = SyntaxHighlighter.highlightBlock(code, language: "swift", isDark: true, fontSize: 13)
+        let distinctDarkColors = Set(highlightedDark.runs.compactMap { $0.foregroundColor?.description })
+        XCTAssertGreaterThanOrEqual(distinctDarkColors.count, 3, "Markdown/SwiftUI highlighted code blocks must preserve syntax colors!")
+
+        let highlightedLight = SyntaxHighlighter.highlightBlock(code, language: "swift", isDark: false, fontSize: 13)
+        let distinctLightColors = Set(highlightedLight.runs.compactMap { $0.foregroundColor?.description })
+        XCTAssertGreaterThanOrEqual(distinctLightColors.count, 3)
+    }
+
+    func testPreviewSessionCancelStopsActiveMediaAndFitScaleZoomSmooth() async throws {
+        // 1. Zooming from Fit mode scales relative to `fitScale`, never jumping abruptly from 100%!
+        var transform = ImageTransformState()
+        transform.fitScale = 0.40
+        transform.zoom(by: 1.25)
+        XCTAssertFalse(transform.isFitMode)
+        XCTAssertEqual(transform.scale, 0.50, accuracy: 0.001)
+        XCTAssertFalse(transform.isDefaultView)
+        transform.resetAll()
+        XCTAssertTrue(transform.isDefaultView)
+
+        // 2. Closing preview (cancelAll) unmounts active media state immediately so audio stops!
+        let backend = MockFileBackend()
+        backend.putFile(nodeId: "host-a", path: "/media/clip.mp3", data: Data(repeating: 0xAA, count: 64), modifiedUnix: 10)
+        let mat = FileMaterializer(backend: backend, config: .init(cacheRoot: tempRoot.appendingPathComponent("cache-media")))
+        let session = PreviewSession(
+            backend: backend,
+            materializer: mat,
+            transferService: FileTransferService(backend: backend, materializer: mat),
+            clipboardService: FileClipboardService(materializer: mat),
+            preferences: AppPreferences()
+        )
+        let item = PreviewItem(nodeId: "host-a", path: "/media/clip.mp3", size: 64, modifiedUnix: 10)
+        session.open(items: [item], selected: item)
+        try await waitUntil {
+            if case .media = session.contentState { return true }
+            return false
+        }
+        session.cancelAll()
+        if case .media = session.contentState {
+            XCTFail("cancelAll() must unmount .media state so AVPlayer stops immediately on close")
+        }
+    }
+    #endif
 
     private func waitUntil(timeoutSec: Double = 3.0, condition: @MainActor () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeoutSec)

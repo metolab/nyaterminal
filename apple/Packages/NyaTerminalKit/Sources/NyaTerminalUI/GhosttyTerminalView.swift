@@ -220,6 +220,20 @@ public final class NyaMacTerminalView: TerminalView {
         return super.draggingEntered(sender)
     }
 
+    public override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if onCanAcceptDrag?(sender.draggingPasteboard) == true {
+            return .copy
+        }
+        return super.draggingUpdated(sender)
+    }
+
+    public override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        if onCanAcceptDrag?(sender.draggingPasteboard) == true {
+            return true
+        }
+        return super.prepareForDragOperation(sender)
+    }
+
     public override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
         if onDroppedPasteboard?(sender.draggingPasteboard) == true {
             return true

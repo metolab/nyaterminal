@@ -66,8 +66,11 @@ public final class FileClipboardService: @unchecked Sendable {
             if ref.isLocal, FileManager.default.fileExists(atPath: ref.path) {
                 let fileURL = URL(fileURLWithPath: ref.path, isDirectory: ref.isDirectory)
                 item.setData(fileURL.dataRepresentation, forType: .fileURL)
-                if isSingleImage, let png = Self.pngDataFromLocalImage(at: fileURL) {
-                    item.setData(png, forType: .png)
+                if isSingleImage {
+                    let sizeBytes = (try? FileManager.default.attributesOfItem(atPath: ref.path)[.size] as? UInt64) ?? ref.size
+                    if sizeBytes <= 4 * 1024 * 1024, let png = Self.pngDataFromLocalImage(at: fileURL) {
+                        item.setData(png, forType: .png)
+                    }
                 }
             } else {
                 let siblingRefs = refs.count > 1 ? Array(refs.dropFirst(idx + 1)) : []

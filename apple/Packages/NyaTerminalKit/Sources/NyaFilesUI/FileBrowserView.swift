@@ -154,6 +154,7 @@ public struct FileBrowserView: View {
                 .onExitCommand {
                     model.showFilterBar = false
                     model.filterQuery = ""
+                    model.requestTableFocus()
                 }
                 #endif
             if !model.filterQuery.isEmpty {
@@ -169,6 +170,7 @@ public struct FileBrowserView: View {
             Button("Done") {
                 model.showFilterBar = false
                 model.filterQuery = ""
+                model.requestTableFocus()
             }
             .font(.caption2)
             .buttonStyle(.borderless)
@@ -195,21 +197,25 @@ public struct FileBrowserView: View {
                 .onSubmit {
                     model.goToPath(goToPathInput)
                     showGoToPathBar = false
+                    model.requestTableFocus()
                 }
                 #if os(macOS)
                 .onExitCommand {
                     showGoToPathBar = false
+                    model.requestTableFocus()
                 }
                 #endif
             Button("Go") {
                 model.goToPath(goToPathInput)
                 showGoToPathBar = false
+                model.requestTableFocus()
             }
             .font(.caption2)
             .buttonStyle(.bordered)
             .controlSize(.mini)
             Button {
                 showGoToPathBar = false
+                model.requestTableFocus()
             } label: {
                 Image(systemName: "xmark")
                     .font(.caption2)

@@ -21,7 +21,29 @@ struct MarkdownPreviewPane: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openURL) private var openURL
-    @State private var document: MarkdownDocument = MarkdownDocument(blocks: [])
+    @State private var document: MarkdownDocument
+
+    init(
+        markdown: String,
+        nodeId: String,
+        documentDirectory: String,
+        materializer: FileMaterializer,
+        clipboardService: FileClipboardService,
+        onOpenRelativeLink: @escaping (String) -> Void
+    ) {
+        self.markdown = markdown
+        self.nodeId = nodeId
+        self.documentDirectory = documentDirectory
+        self.materializer = materializer
+        self.clipboardService = clipboardService
+        self.onOpenRelativeLink = onOpenRelativeLink
+        // Parse normal-sized Markdown (< 128 KB) synchronously in <1ms for zero initial blank flash.
+        if markdown.utf8.count < 128_000 {
+            self._document = State(initialValue: MarkdownParser.parse(markdown))
+        } else {
+            self._document = State(initialValue: MarkdownDocument(blocks: []))
+        }
+    }
 
     var body: some View {
         ScrollView {
@@ -36,6 +58,7 @@ struct MarkdownPreviewPane: View {
             .frame(maxWidth: 860, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
         }
+        .scrollContentBackground(.hidden)
         .environment(\.openURL, OpenURLAction { url in
             if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" || scheme == "mailto" {
                 openURL(url)
@@ -50,6 +73,10 @@ struct MarkdownPreviewPane: View {
             return .systemAction
         })
         .task(id: markdown) {
+            if markdown.utf8.count < 128_000 {
+                document = MarkdownParser.parse(markdown)
+                return
+            }
             let src = markdown
             let parsed = await Task.detached(priority: .userInitiated) {
                 MarkdownParser.parse(src)
@@ -75,6 +102,7 @@ struct MarkdownPreviewPane: View {
         case .paragraph(let text):
             inlineText(text)
                 .font(.system(size: 14))
+                .foregroundStyle(.primary)
                 .lineSpacing(4.5)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -122,6 +150,7 @@ struct MarkdownPreviewPane: View {
                             .frame(minWidth: 16, alignment: .trailing)
                         inlineText(item.text)
                             .font(.system(size: 14))
+                            .foregroundStyle(.primary)
                             .lineSpacing(3.5)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -262,10 +291,13 @@ private struct MarkdownCodeCard: View {
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .scrollContentBackground(.hidden)
         }
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isDark ? Color(white: 0.11) : Color(white: 0.96))
+                .fill(isDark
+                      ? Color(red: 0x15 / 255.0, green: 0x17 / 255.0, blue: 0x1B / 255.0)
+                      : Color(red: 0xF4 / 255.0, green: 0xF4 / 255.0, blue: 0xF2 / 255.0))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -295,7 +327,9 @@ private struct MarkdownTableView: View {
                 GridRow {
                     ForEach(Array(headers.enumerated()), id: \.offset) { col, title in
                         cellText(title, bold: true)
-                            .frame(minWidth: 90, maxWidth: 280, alignment: swiftAlignment(col))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(minWidth: 96, maxWidth: 280, alignment: swiftAlignment(col))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
                             .background(Color.primary.opacity(0.07))
@@ -307,14 +341,16 @@ private struct MarkdownTableView: View {
                         ForEach(0..<headers.count, id: \.self) { col in
                             let val = col < row.count ? row[col] : ""
                             cellText(val, bold: false)
-                                .frame(minWidth: 90, maxWidth: 280, alignment: swiftAlignment(col))
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(minWidth: 96, maxWidth: 280, alignment: swiftAlignment(col))
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 7)
-                                .background(rowIdx % 2 == 1 ? Color.primary.opacity(0.03) : Color.clear)
+                                .background(rowIdx % 2 == 1 ? Color.primary.opacity(0.035) : Color.clear)
                         }
                     }
                     if rowIdx < rows.count - 1 {
-                        Divider().opacity(0.4)
+                        Divider().opacity(0.45)
                     }
                 }
             }
@@ -324,12 +360,22 @@ private struct MarkdownTableView: View {
             )
             .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
+        .scrollContentBackground(.hidden)
     }
 
     private func cellText(_ raw: String, bold: Bool) -> Text {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        let attr = (try? AttributedString(markdown: raw, options: options)) ?? AttributedString(raw)
-        return Text(attr)
+        if var attr = try? AttributedString(markdown: raw, options: options) {
+            for run in attr.runs {
+                if run.inlinePresentationIntent?.contains(.code) == true {
+                    attr[run.range].font = .system(size: 12, design: .monospaced)
+                    attr[run.range].backgroundColor = Color.primary.opacity(0.08)
+                }
+            }
+            return Text(attr)
+                .font(.system(size: 13, weight: bold ? .semibold : .regular))
+        }
+        return Text(raw)
             .font(.system(size: 13, weight: bold ? .semibold : .regular))
     }
 }

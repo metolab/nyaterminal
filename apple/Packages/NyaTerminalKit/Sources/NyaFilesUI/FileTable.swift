@@ -33,6 +33,9 @@ struct FileTable: View {
             onGoToPath: onGoToPath,
             onTogglePreviewSpace: onTogglePreviewSpace
         )
+        .onAppear {
+            model.syncPreferencesIfNeeded()
+        }
         .onChange(of: model.preferences.showHiddenFiles) { _, _ in
             model.syncPreferencesIfNeeded()
         }
@@ -46,15 +49,16 @@ private struct FileTableSnapshot: Equatable {
     let rowsVersion: UInt64
     let selection: Set<String>
     let sort: FileSort
+    let focusTableToken: UInt64
 
     @MainActor
     init(_ model: FileBrowserModel) {
-        model.syncPreferencesIfNeeded()
         self.nodeId = model.nodeId
         self.path = model.resolvedPath
         self.rowsVersion = model.rowsVersion
         self.selection = model.selection
         self.sort = model.sort
+        self.focusTableToken = model.focusTableToken
     }
 }
 
@@ -121,6 +125,14 @@ final class FileTableView: NSTableView {
         super.selectAll(sender)
     }
 
+    @objc func refreshFiles(_ sender: Any?) {
+        controller?.model.refresh()
+    }
+
+    @objc func performFindPanelAction(_ sender: Any?) {
+        controller?.model.showFilterBar = true
+    }
+
     override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
         switch item.action {
         case #selector(copy(_:)):
@@ -129,6 +141,8 @@ final class FileTableView: NSTableView {
             return controller?.model.canPasteFromClipboard() ?? false
         case #selector(selectAll(_:)):
             return !(controller?.rows.isEmpty ?? true)
+        case #selector(refreshFiles(_:)), #selector(performFindPanelAction(_:)):
+            return true
         default:
             return super.validateUserInterfaceItem(item)
         }
@@ -310,6 +324,7 @@ final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDel
     private(set) var rows: [FileRowItem] = []
     private var rowIndex: [String: Int] = [:]
     private var appliedRowsVersion: UInt64 = .max
+    private var appliedFocusToken: UInt64 = 0
     private var currentNodeId: String = ""
     private var currentPath: String = ""
     private var applying = false
@@ -369,6 +384,9 @@ final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDel
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
         scroll.drawsBackground = false
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets = NSEdgeInsetsZero
+        scroll.clipsToBounds = true
 
         watchWidth()
     }
@@ -376,6 +394,14 @@ final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDel
     fileprivate func apply(_ snapshot: FileTableSnapshot) {
         applying = true
         defer { applying = false }
+
+        if snapshot.focusTableToken != appliedFocusToken {
+            appliedFocusToken = snapshot.focusTableToken
+            DispatchQueue.main.async { [weak table] in
+                guard let table else { return }
+                table.window?.makeFirstResponder(table)
+            }
+        }
 
         let contextChanged = (snapshot.nodeId != currentNodeId || snapshot.path != currentPath)
         if snapshot.rowsVersion != appliedRowsVersion || contextChanged {

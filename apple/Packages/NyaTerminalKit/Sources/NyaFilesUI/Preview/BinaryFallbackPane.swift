@@ -20,6 +20,9 @@ struct BinaryFallbackPane: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: item.id) { _, _ in
+            showHexDump = false
+        }
     }
 
     private var infoCardView: some View {
@@ -100,6 +103,7 @@ struct BinaryFallbackPane: View {
             .padding(28)
             .frame(maxWidth: .infinity)
         }
+        .scrollContentBackground(.hidden)
     }
 
     private func metaRow(_ label: String, _ value: String, mono: Bool = false) -> some View {
@@ -110,6 +114,7 @@ struct BinaryFallbackPane: View {
                 .frame(width: 96, alignment: .trailing)
             Text(value)
                 .font(mono ? .caption.monospaced() : .caption)
+                .foregroundStyle(.primary)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -136,10 +141,12 @@ struct BinaryFallbackPane: View {
             ScrollView([.vertical, .horizontal]) {
                 Text(Self.formatHexDump(data))
                     .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(.primary)
                     .textSelection(.enabled)
                     .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .scrollContentBackground(.hidden)
         }
     }
 

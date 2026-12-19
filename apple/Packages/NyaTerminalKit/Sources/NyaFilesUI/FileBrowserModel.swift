@@ -223,6 +223,12 @@ public final class FileBrowserModel {
         }
     }
     public var selection: Set<String> = []
+    /// Incremented to return keyboard focus smoothly to the AppKit file table (e.g. after dismissing Filter / Go-to-Path).
+    public var focusTableToken: UInt64 = 0
+
+    public func requestTableFocus() {
+        focusTableToken &+= 1
+    }
 
     /// Callbacks wired by the hosting workspace (`RootView` / `FileBrowserView`).
     @ObservationIgnored public var onRequestPreview: ((String, [FileRowItem], FileRowItem) -> Void)?

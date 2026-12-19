@@ -13,6 +13,8 @@ public struct UnifiedPreviewView: View {
     let onClose: () -> Void
     let onTogglePin: (() -> Void)?
 
+    @Environment(\.colorScheme) private var colorScheme
+
     public init(
         session: PreviewSession,
         onClose: @escaping () -> Void,
@@ -23,6 +25,18 @@ public struct UnifiedPreviewView: View {
         self.onTogglePin = onTogglePin
     }
 
+    private var surfaceBackground: Color {
+        colorScheme == .dark
+            ? Color(red: 0x1C / 255.0, green: 0x1E / 255.0, blue: 0x22 / 255.0)
+            : Color(red: 0xFB / 255.0, green: 0xFB / 255.0, blue: 0xFA / 255.0)
+    }
+
+    private var barBackground: Color {
+        colorScheme == .dark
+            ? Color(red: 0x22 / 255.0, green: 0x25 / 255.0, blue: 0x2B / 255.0)
+            : Color(red: 0xF3 / 255.0, green: 0xF3 / 255.0, blue: 0xF1 / 255.0)
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             headerBar
@@ -31,6 +45,7 @@ public struct UnifiedPreviewView: View {
             ZStack(alignment: .trailing) {
                 contentStage
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(surfaceBackground)
 
                 if session.isInfoVisible, let item = session.currentItem {
                     infoInspectorHUD(for: item)
@@ -64,6 +79,10 @@ public struct UnifiedPreviewView: View {
             Divider().opacity(0.55)
             footerBar
         }
+        .background(surfaceBackground)
+        #if os(macOS)
+        .ignoresSafeArea(.container, edges: .top)
+        #endif
         .animation(.easeOut(duration: 0.16), value: session.isInfoVisible)
         .animation(.easeOut(duration: 0.16), value: session.toastMessage)
     }
@@ -73,8 +92,9 @@ public struct UnifiedPreviewView: View {
     private var headerBar: some View {
         HStack(spacing: 8) {
             #if os(macOS)
-            // Reserve breathing room for macOS traffic-light window buttons in `.fullSizeContentView`!
+            // Reserve breathing room for macOS traffic-light window buttons aligned flush in `.fullSizeContentView`.
             Color.clear.frame(width: 68, height: 1)
+                .allowsHitTesting(false)
             #endif
 
             // Prev / Next sibling navigation
@@ -107,6 +127,7 @@ public struct UnifiedPreviewView: View {
                         HStack(spacing: 6) {
                             Text(item.name)
                                 .font(.callout.weight(.semibold))
+                                .foregroundStyle(.primary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             if let idxText = session.indexLabel {
@@ -129,9 +150,6 @@ public struct UnifiedPreviewView: View {
             }
 
             Spacer(minLength: 8)
-                #if canImport(AppKit)
-                .background(MacHeaderDragArea())
-                #endif
 
             // Mode-specific contextual controls
             contextualControls
@@ -173,8 +191,16 @@ public struct UnifiedPreviewView: View {
             #endif
         }
         .padding(.horizontal, 12)
+        #if os(macOS)
+        .frame(height: 44)
+        .background {
+            barBackground
+                .overlay(MacHeaderDragArea())
+        }
+        #else
         .padding(.vertical, 8)
-        .background(.bar)
+        .background(barBackground)
+        #endif
     }
 
     @ViewBuilder
@@ -189,7 +215,7 @@ public struct UnifiedPreviewView: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .frame(width: 158)
+                    .frame(width: 174)
                     .help("Switch Markdown Preview / Source (⌘M)")
                 }
 
@@ -371,129 +397,144 @@ public struct UnifiedPreviewView: View {
     // MARK: - Collapsible Frosted Info Inspector HUD
 
     private func infoInspectorHUD(for item: PreviewItem) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("File Info")
-                        .font(.caption.weight(.semibold))
-                    Spacer()
-                    Button {
-                        session.isInfoVisible = false
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Divider()
-
-                hudRow("Name", item.name)
-                hudRow("Path", item.path, mono: true)
-                hudRow("Host", item.nodeId == "local" ? "This Mac (Local)" : item.nodeId, mono: item.nodeId != "local")
-                hudRow("Kind", FileTypes.kindText(of: item.name, kind: item.iconKind))
-                if !item.isDirectory {
-                    let bytes = resolvedByteSize(for: item)
-                    hudRow("Size", "\(FileMetadataFormatter.formatSize(bytes, isDirectory: false)) (\(bytes) B)")
-                }
-                if let mod = item.modifiedDate {
-                    hudRow("Modified", FileMetadataFormatter.formatFullDate(mod))
-                }
-                if item.mode > 0 {
-                    hudRow("Mode", FileTypes.formatPermissions(item.mode, kind: item.iconKind), mono: true)
-                }
-                if let link = item.symlinkTarget {
-                    hudRow("Target", link, mono: true)
-                }
-
-                // Media-specific metadata sections
-                switch session.contentState {
-                case .image(let img):
-                    Divider()
-                    Text("Image Details")
+        VStack(alignment: .leading, spacing: 0) {
+            // Pinned HUD Header
+            HStack {
+                Text("File Info")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Button {
+                    session.isInfoVisible = false
+                } label: {
+                    Image(systemName: "xmark")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
-                    hudRow("Dimensions", img.metadata.dimensionsText)
-                    if let mp = img.metadata.megapixelsText {
-                        hudRow("Resolution", mp)
-                    }
-                    hudRow("Format", img.metadata.isAnimated ? "\(img.metadata.formatName) (\(img.metadata.frameCount) frames)" : img.metadata.formatName)
-                    if let model = img.metadata.colorModel {
-                        hudRow("Color", img.metadata.bitDepth.map { "\(model) · \($0)-bit" } ?? model)
-                    }
-                    if let profile = img.metadata.colorProfile {
-                        hudRow("Profile", profile)
-                    }
-                    if let dpi = img.metadata.dpiWidth {
-                        hudRow("DPI", "\(dpi)")
-                    }
-                    hudRow("Alpha", img.metadata.hasAlpha ? "Yes" : "No")
-                    if !img.metadata.exifFields.isEmpty {
-                        Divider()
-                        Text("EXIF")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        ForEach(Array(img.metadata.exifFields.enumerated()), id: \.offset) { _, pair in
-                            hudRow(pair.label, pair.value)
-                        }
-                    }
-
-                case .text(let txt):
-                    Divider()
-                    Text("Document")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    hudRow("Language", txt.language)
-                    hudRow("Lines", "\(txt.lineCount)")
-                    hudRow("Characters", "\(txt.characterCount)")
-                    hudRow("Encoding", "UTF-8")
-
-                case .media:
-                    if let meta = session.resolvedMediaMetadata {
-                        Divider()
-                        Text("Media Details")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        hudRow("Duration", meta.durationText)
-                        if let res = meta.resolutionText {
-                            hudRow("Resolution", res)
-                        }
-                        if let fps = meta.frameRate {
-                            hudRow("Frame Rate", String(format: "%.2f fps", fps))
-                        }
-                        hudRow("Tracks", [meta.hasVideo ? "Video" : nil, meta.hasAudio ? "Audio" : nil].compactMap { $0 }.joined(separator: " + "))
-                    }
-
-                case .pdf(let pdf):
-                    Divider()
-                    hudRow("Pages", "\(pdf.pageCount)")
-
-                default:
-                    EmptyView()
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
                 }
-
-                Divider()
-
-                HStack(spacing: 8) {
-                    Button("Copy Path") { session.copyCurrentPath() }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                    Button("Copy File") { session.copyCurrentFile() }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.mini)
-                }
+                .buttonStyle(.plain)
             }
-            .padding(12)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+
+            Divider().opacity(0.6)
+
+            // Scrollable metadata fields
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    hudRow("Name", item.name)
+                    hudRow("Path", item.path, mono: true)
+                    hudRow("Host", item.nodeId == "local" ? "This Mac (Local)" : item.nodeId, mono: item.nodeId != "local")
+                    hudRow("Kind", FileTypes.kindText(of: item.name, kind: item.iconKind))
+                    if !item.isDirectory {
+                        let bytes = resolvedByteSize(for: item)
+                        hudRow("Size", "\(FileMetadataFormatter.formatSize(bytes, isDirectory: false)) (\(bytes) B)")
+                    }
+                    if let mod = item.modifiedDate {
+                        hudRow("Modified", FileMetadataFormatter.formatFullDate(mod))
+                    }
+                    if item.mode > 0 {
+                        hudRow("Mode", FileTypes.formatPermissions(item.mode, kind: item.iconKind), mono: true)
+                    }
+                    if let link = item.symlinkTarget {
+                        hudRow("Target", link, mono: true)
+                    }
+
+                    // Media-specific metadata sections
+                    switch session.contentState {
+                    case .image(let img):
+                        Divider().opacity(0.5)
+                        Text("Image Details")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        hudRow("Dimensions", img.metadata.dimensionsText)
+                        if let mp = img.metadata.megapixelsText {
+                            hudRow("Resolution", mp)
+                        }
+                        hudRow("Format", img.metadata.isAnimated ? "\(img.metadata.formatName) (\(img.metadata.frameCount) frames)" : img.metadata.formatName)
+                        if let model = img.metadata.colorModel {
+                            hudRow("Color", img.metadata.bitDepth.map { "\(model) · \($0)-bit" } ?? model)
+                        }
+                        if let profile = img.metadata.colorProfile {
+                            hudRow("Profile", profile)
+                        }
+                        if let dpi = img.metadata.dpiWidth {
+                            hudRow("DPI", "\(dpi)")
+                        }
+                        hudRow("Alpha", img.metadata.hasAlpha ? "Yes" : "No")
+                        if !img.metadata.exifFields.isEmpty {
+                            Divider().opacity(0.5)
+                            Text("EXIF")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            ForEach(Array(img.metadata.exifFields.enumerated()), id: \.offset) { _, pair in
+                                hudRow(pair.label, pair.value)
+                            }
+                        }
+
+                    case .text(let txt):
+                        Divider().opacity(0.5)
+                        Text("Document")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        hudRow("Language", txt.language)
+                        hudRow("Lines", "\(txt.lineCount)")
+                        hudRow("Characters", "\(txt.characterCount)")
+                        hudRow("Encoding", "UTF-8")
+
+                    case .media:
+                        if let meta = session.resolvedMediaMetadata {
+                            Divider().opacity(0.5)
+                            Text("Media Details")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            hudRow("Duration", meta.durationText)
+                            if let res = meta.resolutionText {
+                                hudRow("Resolution", res)
+                            }
+                            if let fps = meta.frameRate {
+                                hudRow("Frame Rate", String(format: "%.2f fps", fps))
+                            }
+                            hudRow("Tracks", [meta.hasVideo ? "Video" : nil, meta.hasAudio ? "Audio" : nil].compactMap { $0 }.joined(separator: " + "))
+                        }
+
+                    case .pdf(let pdf):
+                        Divider().opacity(0.5)
+                        hudRow("Pages", "\(pdf.pageCount)")
+
+                    default:
+                        EmptyView()
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+            }
+            .scrollContentBackground(.hidden)
+
+            Divider().opacity(0.6)
+
+            // Pinned Action Footer (never clipped!)
+            HStack(spacing: 8) {
+                Button("Copy Path") { session.copyCurrentPath() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Spacer(minLength: 4)
+                Button("Copy File") { session.copyCurrentFile() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
         }
-        .frame(width: 268)
-        .frame(maxHeight: 460)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .frame(width: 272)
+        .frame(maxHeight: 500)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(.separator.opacity(0.45), lineWidth: 0.5)
+                .strokeBorder(.separator.opacity(0.5), lineWidth: 0.75)
         )
-        .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
+        .shadow(color: .black.opacity(0.26), radius: 16, y: 6)
     }
 
     private func hudRow(_ label: String, _ value: String, mono: Bool = false) -> some View {
@@ -608,7 +649,7 @@ public struct UnifiedPreviewView: View {
         .lineLimit(1)
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(.bar)
+        .background(barBackground)
     }
 
     // MARK: - Save As Helper (macOS)
@@ -672,7 +713,11 @@ private struct MacHeaderDragArea: NSViewRepresentable {
 
     private final class HeaderDragNSView: NSView {
         override func mouseDown(with event: NSEvent) {
-            window?.performDrag(with: event)
+            if event.clickCount == 2 {
+                window?.zoom(nil)
+            } else {
+                window?.performDrag(with: event)
+            }
         }
     }
 }

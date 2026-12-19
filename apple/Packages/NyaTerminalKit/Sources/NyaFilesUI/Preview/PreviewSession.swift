@@ -155,10 +155,17 @@ public final class PreviewSession {
     }
 
     public func cancelAll() {
+        loadGeneration &+= 1
         loadTask?.cancel()
         siblingsTask?.cancel()
         loadTask = nil
         siblingsTask = nil
+        resolvedMediaMetadata = nil
+        // Immediately unmount active video/audio/heavy panes when closing the floating preview window
+        // so AVPlayer never keeps playing audio in the background after `orderOut`.
+        if case .media = contentState {
+            contentState = .loading("")
+        }
     }
 
     // MARK: - Unified Loading Pipeline

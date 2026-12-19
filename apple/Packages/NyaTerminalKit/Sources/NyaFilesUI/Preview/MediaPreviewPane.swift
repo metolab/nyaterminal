@@ -59,13 +59,16 @@ struct MediaPreviewPane: View {
 
     @ViewBuilder
     private var videoPlayerView: some View {
-        #if canImport(AppKit)
-        MacAVPlayerContainer(player: playerController.player)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        #else
-        VideoPlayer(player: playerController.player)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        #endif
+        ZStack {
+            Color.black
+            #if canImport(AppKit)
+            MacAVPlayerContainer(player: playerController.player)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            #else
+            VideoPlayer(player: playerController.player)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            #endif
+        }
     }
 
     private var audioPlayerView: some View {
@@ -88,6 +91,7 @@ struct MediaPreviewPane: View {
             VStack(spacing: 4) {
                 Text(session.currentItem?.name ?? "Audio")
                     .font(.headline)
+                    .foregroundStyle(.primary)
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
                 if let meta = session.resolvedMediaMetadata {
@@ -166,6 +170,7 @@ struct MediaPreviewPane: View {
                 .foregroundStyle(.secondary)
             Text("Cannot Play Media Format Natively")
                 .font(.headline)
+                .foregroundStyle(.primary)
             Text(errorMsg)
                 .font(.caption)
                 .foregroundStyle(.secondary)

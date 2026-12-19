@@ -52,12 +52,6 @@ struct FilePathBar: View {
                     .foregroundStyle(model.showFilterBar || !model.filterQuery.isEmpty ? Color.accentColor : Color.secondary)
             }
 
-            barButton("files.goto", help: "Go to Folder… (⇧⌘G)", action: onGoToPath) {
-                Image(systemName: "arrow.right.doc.on.clipboard")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-            }
-
             barButton("files.refresh", help: "Refresh (⌘R)", action: model.refresh) {
                 Image(systemName: "arrow.clockwise")
                     .font(.system(size: 10.5, weight: .medium))

@@ -140,20 +140,21 @@ public enum SyntaxHighlighter {
         "html", "htm", "xhtml", "xml", "plist", "svg", "vue", "svelte", "astro",
     ]
 
-    // MARK: - Single-Line SwiftUI API (Backwards Compatible)
+    // MARK: - Single-Line & Block SwiftUI API
 
-    public static func highlight(line: String, fileExtension: String) -> AttributedString {
+    public static func highlight(line: String, fileExtension: String, isDark: Bool = true) -> AttributedString {
         let attr = highlightDocument(
             line,
             fileExtension: fileExtension,
-            isDark: true,
+            isDark: isDark,
             fontSize: 12,
             fontName: nil
         )
-        return (try? AttributedString(attr, including: \.swiftUI)) ?? AttributedString(line)
+        return toSwiftUIAttributedString(attr)
     }
 
-    /// Highlights a fenced code block for Markdown rendering or iOS display.
+    /// Highlights a fenced code block for Markdown rendering or iOS display, preserving all foreground colors
+    /// as native `SwiftUI.Color` attributes (avoiding `AttributedString(_:including: \.swiftUI)` dropping `NSColor`/`UIColor`).
     public static func highlightBlock(
         _ code: String,
         language: String,
@@ -168,7 +169,28 @@ public enum SyntaxHighlighter {
             fontSize: fontSize,
             fontName: nil
         )
-        return (try? AttributedString(ns, including: \.swiftUI)) ?? AttributedString(code)
+        return toSwiftUIAttributedString(ns)
+    }
+
+    private static func toSwiftUIAttributedString(_ ns: NSAttributedString) -> AttributedString {
+        let str = ns.string
+        var result = AttributedString(str)
+        let fullRange = NSRange(location: 0, length: (str as NSString).length)
+        guard fullRange.length > 0 else { return result }
+
+        ns.enumerateAttribute(.foregroundColor, in: fullRange, options: []) { value, nsRange, _ in
+            guard let color = value as? PlatformColor,
+                  let swiftRange = Range(nsRange, in: str),
+                  let attrStart = AttributedString.Index(swiftRange.lowerBound, within: result),
+                  let attrEnd = AttributedString.Index(swiftRange.upperBound, within: result)
+            else { return }
+            #if canImport(AppKit)
+            result[attrStart..<attrEnd].foregroundColor = Color(nsColor: color)
+            #elseif canImport(UIKit)
+            result[attrStart..<attrEnd].foregroundColor = Color(uiColor: color)
+            #endif
+        }
+        return result
     }
 
     // MARK: - Full Document Multi-Line NSAttributedString Highlighter
@@ -302,15 +324,61 @@ public enum SyntaxHighlighter {
         let range = NSRange(location: lineOffset, length: len)
         if trimmed.hasPrefix("#") {
             out.addAttribute(.foregroundColor, value: palette.heading, range: range)
-        } else if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+            return
+        }
+        if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
             out.addAttribute(.foregroundColor, value: palette.attribute, range: range)
-        } else if trimmed.hasPrefix(">") {
+            return
+        }
+        if trimmed.hasPrefix(">") {
             out.addAttribute(.foregroundColor, value: palette.comment, range: range)
+            return
+        }
+        if trimmed.hasPrefix("|") && trimmed.hasSuffix("|") {
+            out.addAttribute(.foregroundColor, value: palette.type, range: range)
         } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
             if let markerIdx = line.firstIndex(where: { $0 == "-" || $0 == "*" || $0 == "+" }) {
                 let u16Pos = line[..<markerIdx].utf16.count
                 out.addAttribute(.foregroundColor, value: palette.keyword, range: NSRange(location: lineOffset + u16Pos, length: 1))
             }
+        }
+
+        // Highlight inline `code`, **bold**, and [link](url) spans
+        let units = Array(line.utf16)
+        let n = units.count
+        var i = 0
+        while i < n {
+            if units[i] == 0x60 /* ` */ {
+                var j = i + 1
+                while j < n && units[j] != 0x60 { j += 1 }
+                if j < n {
+                    out.addAttribute(.foregroundColor, value: palette.string, range: NSRange(location: lineOffset + i, length: j - i + 1))
+                    i = j + 1
+                    continue
+                }
+            } else if units[i] == 0x2A /* * */ && i + 1 < n && units[i + 1] == 0x2A {
+                var j = i + 2
+                while j + 1 < n && !(units[j] == 0x2A && units[j + 1] == 0x2A) { j += 1 }
+                if j + 1 < n {
+                    out.addAttribute(.foregroundColor, value: palette.attribute, range: NSRange(location: lineOffset + i, length: j - i + 2))
+                    i = j + 2
+                    continue
+                }
+            } else if units[i] == 0x5B /* [ */ {
+                var j = i + 1
+                while j < n && units[j] != 0x5D /* ] */ { j += 1 }
+                if j + 1 < n && units[j + 1] == 0x28 /* ( */ {
+                    var k = j + 2
+                    while k < n && units[k] != 0x29 /* ) */ { k += 1 }
+                    if k < n {
+                        out.addAttribute(.foregroundColor, value: palette.property, range: NSRange(location: lineOffset + i, length: j - i + 1))
+                        out.addAttribute(.foregroundColor, value: palette.comment, range: NSRange(location: lineOffset + j + 1, length: k - j))
+                        i = k + 1
+                        continue
+                    }
+                }
+            }
+            i += 1
         }
     }
 

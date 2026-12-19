@@ -122,12 +122,16 @@ struct NyaTerminalMacApp: App {
             // Window menu: persistent terminal window controls (no Tabs)
             CommandGroup(before: .windowArrangement) {
                 Button("Rename / Edit Labels…") {
+                    if NSApp.keyWindow?.firstResponder is NSTableView {
+                        NSApp.sendAction(Selector(("refreshFiles:")), to: nil, from: nil)
+                        return
+                    }
                     guard isMainWindowContext() else { return }
                     ensureMainWindowVisible()
                     store.showRenameSheet = true
                 }
                 .keyboardShortcut("r", modifiers: .command)
-                .disabled(!menuState.hasSelection)
+                .disabled(!menuState.hasSelection && !menuState.filesShown)
 
                 Divider()
 
@@ -167,16 +171,19 @@ struct NyaTerminalMacApp: App {
             // Terminal menu: font zoom, clipboard file/image paste, multi-screen takeover
             CommandMenu("Terminal") {
                 Button("Larger Font") {
+                    guard NSApp.keyWindow?.identifier == NyaTheme.mainWindowIdentifier else { return }
                     store.preferences.changeFontSize(by: 1)
                 }
                 .keyboardShortcut("+", modifiers: .command)
 
                 Button("Smaller Font") {
+                    guard NSApp.keyWindow?.identifier == NyaTheme.mainWindowIdentifier else { return }
                     store.preferences.changeFontSize(by: -1)
                 }
                 .keyboardShortcut("-", modifiers: .command)
 
                 Button("Reset Font Size") {
+                    guard NSApp.keyWindow?.identifier == NyaTheme.mainWindowIdentifier else { return }
                     store.preferences.resetFontSize()
                 }
                 .keyboardShortcut("0", modifiers: .command)
@@ -297,8 +304,9 @@ struct NyaTerminalMacApp: App {
                 keyWin.performClose(nil)
                 return
             }
-            // If focused inside the Files table, close the Files panel rather than destroying the running shell.
-            if keyWin.firstResponder is NSTableView, store.filesShown {
+            // If focused inside the Files table or an inline Files panel text field (filter/go-to-path),
+            // close the Files panel rather than destroying the running shell.
+            if (keyWin.firstResponder is NSTableView || keyWin.firstResponder is NSTextView), store.filesShown {
                 store.filesShown = false
                 return
             }

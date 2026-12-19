@@ -19,11 +19,20 @@ struct ImagePreviewPane: View {
     @Bindable var session: PreviewSession
     let content: ImagePreviewContent
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isHoveringCanvas = false
     @State private var hoveredSide: String?
 
+    private var stageBackground: Color {
+        colorScheme == .dark
+            ? Color(red: 0x14 / 255.0, green: 0x16 / 255.0, blue: 0x1A / 255.0)
+            : Color(red: 0xEC / 255.0, green: 0xEC / 255.0, blue: 0xED / 255.0)
+    }
+
     var body: some View {
         ZStack {
+            stageBackground
+
             #if canImport(AppKit)
             if content.isSVG {
                 SVGPreviewCanvas(
@@ -34,6 +43,7 @@ struct ImagePreviewPane: View {
                 MacInteractiveImageCanvas(
                     url: content.localURL,
                     metadata: content.metadata,
+                    isDark: colorScheme == .dark,
                     transform: $session.imageTransform
                 )
             }
@@ -172,7 +182,7 @@ struct ImagePreviewPane: View {
                 }
             }
 
-            if session.imageTransform != ImageTransformState() {
+            if !session.imageTransform.isDefaultView {
                 Divider().frame(height: 14).padding(.horizontal, 2)
                 pillButton("arrow.counterclockwise", help: "Reset View") {
                     withAnimation(.snappy(duration: 0.18)) {
@@ -216,6 +226,7 @@ struct ImagePreviewPane: View {
 private struct MacInteractiveImageCanvas: NSViewRepresentable {
     let url: URL
     let metadata: ImageMetadata
+    let isDark: Bool
     @Binding var transform: ImageTransformState
 
     func makeCoordinator() -> Coordinator {
@@ -227,6 +238,7 @@ private struct MacInteractiveImageCanvas: NSViewRepresentable {
         view.onTransformChange = { next in
             context.coordinator.updateBinding(next)
         }
+        view.setCanvasAppearance(isDark: isDark)
         view.load(url: url, metadata: metadata)
         view.applyTransform(transform)
         return view
@@ -234,6 +246,7 @@ private struct MacInteractiveImageCanvas: NSViewRepresentable {
 
     func updateNSView(_ view: InteractiveImageHostView, context: Context) {
         context.coordinator.transform = $transform
+        view.setCanvasAppearance(isDark: isDark)
         if view.currentURL != url {
             view.load(url: url, metadata: metadata)
         }
@@ -262,16 +275,19 @@ private final class InteractiveImageHostView: NSView {
 
     private let checkerView = CheckerboardNSView()
     private let imageView = NSImageView()
+    private let errorLabel = NSTextField(labelWithString: "Unable to decode image")
     private var loadedImage: NSImage?
     private var naturalPixelSize: NSSize = .zero
     private var transformState = ImageTransformState()
     private var isDragging = false
+    private var isDarkCanvas = true
     private var dragStartPoint: NSPoint = .zero
     private var dragStartOffset: CGSize = .zero
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        clipsToBounds = true
         layer?.masksToBounds = true
 
         checkerView.wantsLayer = true
@@ -283,8 +299,15 @@ private final class InteractiveImageHostView: NSView {
         imageView.animates = true
         addSubview(imageView)
 
+        errorLabel.alignment = .center
+        errorLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        errorLabel.textColor = .secondaryLabelColor
+        errorLabel.isHidden = true
+        addSubview(errorLabel)
+
         let magnify = NSMagnificationGestureRecognizer(target: self, action: #selector(handleMagnify(_:)))
         addGestureRecognizer(magnify)
+        updateStageBackground()
     }
 
     @available(*, unavailable)
@@ -292,12 +315,40 @@ private final class InteractiveImageHostView: NSView {
 
     override var isFlipped: Bool { false }
 
+    func setCanvasAppearance(isDark: Bool) {
+        isDarkCanvas = isDark
+        checkerView.isDarkOverride = isDark
+        updateStageBackground()
+    }
+
+    private func updateStageBackground() {
+        let bg = isDarkCanvas
+            ? NSColor(srgbRed: 0x14 / 255.0, green: 0x16 / 255.0, blue: 0x1A / 255.0, alpha: 1)
+            : NSColor(srgbRed: 0xEC / 255.0, green: 0xEC / 255.0, blue: 0xED / 255.0, alpha: 1)
+        layer?.backgroundColor = bg.cgColor
+        checkerView.needsDisplay = true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateStageBackground()
+    }
+
     func load(url: URL, metadata: ImageMetadata) {
         currentURL = url
         let img = NSImage(contentsOf: url)
         loadedImage = img
         imageView.image = img
         imageView.animates = metadata.isAnimated
+
+        if img == nil {
+            naturalPixelSize = .zero
+            checkerView.isHidden = true
+            errorLabel.isHidden = false
+            needsLayout = true
+            return
+        }
+        errorLabel.isHidden = true
 
         if metadata.pixelWidth > 0 && metadata.pixelHeight > 0 {
             let backing = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
@@ -323,6 +374,15 @@ private final class InteractiveImageHostView: NSView {
 
     override func layout() {
         super.layout()
+        if !errorLabel.isHidden {
+            errorLabel.sizeToFit()
+            errorLabel.frame = NSRect(
+                x: (bounds.midX - errorLabel.frame.width / 2).rounded(),
+                y: (bounds.midY - errorLabel.frame.height / 2).rounded(),
+                width: errorLabel.frame.width,
+                height: errorLabel.frame.height
+            )
+        }
         layoutImageAndChecker()
     }
 
@@ -350,7 +410,16 @@ private final class InteractiveImageHostView: NSView {
             return
         }
 
-        let scale = effectiveScale()
+        let fit = computeFitScale()
+        if abs(transformState.fitScale - fit) > 0.005 {
+            transformState.fitScale = fit
+            let updated = transformState
+            DispatchQueue.main.async { [weak self] in
+                self?.onTransformChange?(updated)
+            }
+        }
+
+        let scale = transformState.isFitMode ? fit : transformState.scale
         let unrotatedW = (naturalPixelSize.width * scale).rounded()
         let unrotatedH = (naturalPixelSize.height * scale).rounded()
 
@@ -484,24 +553,35 @@ private final class InteractiveImageHostView: NSView {
 }
 
 private final class CheckerboardNSView: NSView {
+    var isDarkOverride: Bool?
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
+        let drawBounds = dirtyRect.intersection(bounds)
+        guard !drawBounds.isEmpty else { return }
         let cell: CGFloat = 10
-        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        let c1 = dark ? NSColor(white: 0.20, alpha: 1) : NSColor(white: 0.93, alpha: 1)
-        let c2 = dark ? NSColor(white: 0.27, alpha: 1) : NSColor(white: 0.84, alpha: 1)
+        let dark = isDarkOverride ?? (effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
+        let c1 = dark ? NSColor(white: 0.22, alpha: 1) : NSColor(white: 0.94, alpha: 1)
+        let c2 = dark ? NSColor(white: 0.29, alpha: 1) : NSColor(white: 0.85, alpha: 1)
 
         c1.setFill()
-        dirtyRect.fill()
+        drawBounds.fill()
 
         c2.setFill()
-        let startCol = Int(floor(dirtyRect.minX / cell))
-        let endCol = Int(ceil(dirtyRect.maxX / cell))
-        let startRow = Int(floor(dirtyRect.minY / cell))
-        let endRow = Int(ceil(dirtyRect.maxY / cell))
+        let startCol = Int(floor(drawBounds.minX / cell))
+        let endCol = Int(ceil(drawBounds.maxX / cell))
+        let startRow = Int(floor(drawBounds.minY / cell))
+        let endRow = Int(ceil(drawBounds.maxY / cell))
 
         for row in startRow..<endRow {
             for col in startCol..<endCol where (row + col) % 2 == 0 {
-                NSRect(x: CGFloat(col) * cell, y: CGFloat(row) * cell, width: cell, height: cell).fill()
+                NSRect(x: CGFloat(col) * cell, y: CGFloat(row) * cell, width: cell, height: cell)
+                    .intersection(bounds)
+                    .fill()
             }
         }
     }
@@ -553,7 +633,8 @@ private struct SVGPreviewCanvas: NSViewRepresentable {
         <!doctype html>
         <html><head><meta charset="utf-8"><style>
         html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:transparent;
-                     display:flex; align-items:center; justify-content:center; }
+                     display:flex; align-items:center; justify-content:center;
+                     user-select:none; -webkit-user-select:none; }
         #svg-wrap { max-width:90vw; max-height:85vh; display:flex; align-items:center; justify-content:center;
                     transition: transform 0.12s ease-out; }
         #svg-wrap svg { max-width:90vw; max-height:82vh; width:auto; height:auto; }

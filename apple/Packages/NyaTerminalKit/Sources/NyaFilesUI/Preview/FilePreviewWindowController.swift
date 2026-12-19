@@ -3,6 +3,7 @@ import NyaCore
 import Observation
 import SwiftUI
 
+import PDFKit
 #if canImport(AppKit)
 import AppKit
 #endif
@@ -88,15 +89,13 @@ public final class FilePreviewCoordinator {
                     return
                 }
             }
-            // Probe readFileRange(length: 1) vs listDir if path has no extension
-            let ext = (path as NSString).pathExtension
-            if ext.isEmpty {
-                if (try? await backend.readFileRange(nodeId: nodeId, path: path, offset: 0, length: 1)) == nil,
-                   let dirRes = try? await backend.listDir(nodeId: nodeId, path: path),
-                   dirRes.exists {
-                    self.onOpenDirectory?(nodeId, dirRes.resolvedPath)
-                    return
-                }
+            // On remote hosts, probe readFileRange(length: 1); if that fails (e.g. EISDIR),
+            // check listDir even if the folder name contains dots (like `.git` or `foo.d`).
+            if (try? await backend.readFileRange(nodeId: nodeId, path: path, offset: 0, length: 1)) == nil,
+               let dirRes = try? await backend.listDir(nodeId: nodeId, path: path),
+               dirRes.exists {
+                self.onOpenDirectory?(nodeId, dirRes.resolvedPath)
+                return
             }
             self.session.openPath(nodeId: nodeId, path: path, highlightLine: nil)
             self.presentWindow(makeKey: true)
@@ -192,6 +191,7 @@ private final class MacPreviewWindowController: NSObject, NSWindowDelegate {
         win.isMovableByWindowBackground = false
         win.hidesOnDeactivate = false
         win.isReleasedWhenClosed = false
+        win.isOpaque = true
         win.minSize = NSSize(width: 580, height: 420)
         win.collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace]
         win.setFrameAutosaveName(Self.frameAutosaveName)
@@ -201,8 +201,9 @@ private final class MacPreviewWindowController: NSObject, NSWindowDelegate {
             self?.closePanel()
             self?.onClosed()
         }
+        applyAppearance(session.preferences.appearance, to: win)
 
-        let root = UnifiedPreviewView(
+        let root = MacPreviewPanelRootView(
             session: session,
             onClose: { [weak self] in
                 self?.closePanel()
@@ -212,14 +213,31 @@ private final class MacPreviewWindowController: NSObject, NSWindowDelegate {
                 guard let self else { return }
                 self.session.isPinned.toggle()
                 self.updateWindowLevel()
+            },
+            onAppearanceChange: { [weak self, weak win] appearance in
+                guard let self, let win else { return }
+                self.applyAppearance(appearance, to: win)
             }
         )
-        .preferredColorScheme(session.preferences.appearance.swiftUIScheme)
 
         let hosting = NSHostingView(rootView: root)
         win.contentView = hosting
         self.panel = win
         return win
+    }
+
+    private func applyAppearance(_ pref: AppearanceMode, to win: NSWindow) {
+        switch pref {
+        case .dark:
+            win.appearance = NSAppearance(named: .darkAqua)
+            win.backgroundColor = NSColor(srgbRed: 0x1C / 255.0, green: 0x1E / 255.0, blue: 0x22 / 255.0, alpha: 1)
+        case .light:
+            win.appearance = NSAppearance(named: .aqua)
+            win.backgroundColor = NSColor(srgbRed: 0xFB / 255.0, green: 0xFB / 255.0, blue: 0xFA / 255.0, alpha: 1)
+        case .system:
+            win.appearance = nil
+            win.backgroundColor = .windowBackgroundColor
+        }
     }
 
     private func centerPanelRelativeToMainWindow(_ win: NSWindow) {
@@ -275,6 +293,30 @@ private final class MacPreviewWindowController: NSObject, NSWindowDelegate {
     }
 }
 
+/// Reactive SwiftUI root wrapper ensuring `PreviewFloatingPanel`'s `NSAppearance` and SwiftUI
+/// `preferredColorScheme` stay 100% synced even when the user changes Appearance live in Settings.
+private struct MacPreviewPanelRootView: View {
+    @Bindable var session: PreviewSession
+    let onClose: () -> Void
+    let onTogglePin: () -> Void
+    let onAppearanceChange: (AppearanceMode) -> Void
+
+    var body: some View {
+        UnifiedPreviewView(
+            session: session,
+            onClose: onClose,
+            onTogglePin: onTogglePin
+        )
+        .preferredColorScheme(session.preferences.appearance.swiftUIScheme)
+        .onAppear {
+            onAppearanceChange(session.preferences.appearance)
+        }
+        .onChange(of: session.preferences.appearance) { _, next in
+            onAppearanceChange(next)
+        }
+    }
+}
+
 /// Custom `NSPanel` routing unified preview keyboard shortcuts cleanly without conflicting with
 /// `NSTextView` selection or the native `⌘F` Find bar.
 private final class PreviewFloatingPanel: NSPanel {
@@ -285,6 +327,10 @@ private final class PreviewFloatingPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     override func cancelOperation(_ sender: Any?) {
+        if let editor = findFirstDescendant(ofType: MacCodeEditorView.self),
+           editor.dismissFindBarIfVisible() {
+            return
+        }
         onRequestClose?()
     }
 
@@ -293,6 +339,18 @@ private final class PreviewFloatingPanel: NSPanel {
             return
         }
         super.sendEvent(event)
+    }
+
+    private func findFirstDescendant<T: NSView>(ofType type: T.Type) -> T? {
+        func search(_ view: NSView) -> T? {
+            if let match = view as? T { return match }
+            for sub in view.subviews {
+                if let found = search(sub) { return found }
+            }
+            return nil
+        }
+        guard let root = contentView else { return nil }
+        return search(root)
     }
 
     private var isEditingTextInput: Bool {
@@ -307,10 +365,15 @@ private final class PreviewFloatingPanel: NSPanel {
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
         let key = event.charactersIgnoringModifiers?.lowercased()
 
-        // Never hijack typing inside the Find bar or editable search fields (except Esc / ⌘W).
+        // Never hijack typing inside the Find bar or editable search fields (except Esc -> close Find bar, ⌘W -> close).
         if isEditingTextInput {
             if mods == .command && key == "w" {
                 onRequestClose?()
+                return true
+            }
+            if mods.isEmpty && event.keyCode == 53,
+               let editor = findFirstDescendant(ofType: MacCodeEditorView.self),
+               editor.dismissFindBarIfVisible() {
                 return true
             }
             return false
@@ -322,9 +385,18 @@ private final class PreviewFloatingPanel: NSPanel {
             case "w":
                 onRequestClose?()
                 return true
+            case "f":
+                if let editor = findFirstDescendant(ofType: MacCodeEditorView.self) {
+                    editor.openFindBar()
+                    return true
+                }
             case "c":
-                // If user selected text inside NSTextView, let NSTextView copy the selection!
+                // If user selected text inside NSTextView or PDFView, let the native view copy the selection!
                 if let tv = firstResponder as? NSTextView, tv.selectedRange().length > 0 {
+                    return false
+                }
+                if let pdf = findFirstDescendant(ofType: PDFView.self),
+                   let sel = pdf.currentSelection, !(sel.string?.isEmpty ?? true) {
                     return false
                 }
                 session.copyCurrentFile()
@@ -343,6 +415,10 @@ private final class PreviewFloatingPanel: NSPanel {
                     session.adjustCodeFontSize(delta: 1)
                     return true
                 }
+                if case .pdf = session.contentState, let pdf = findFirstDescendant(ofType: PDFView.self) {
+                    pdf.zoomIn(nil)
+                    return true
+                }
             case "-":
                 if case .image = session.contentState {
                     session.imageTransform.zoom(by: 1.0 / 1.25)
@@ -352,6 +428,10 @@ private final class PreviewFloatingPanel: NSPanel {
                     session.adjustCodeFontSize(delta: -1)
                     return true
                 }
+                if case .pdf = session.contentState, let pdf = findFirstDescendant(ofType: PDFView.self) {
+                    pdf.zoomOut(nil)
+                    return true
+                }
             case "0":
                 if case .image = session.contentState {
                     session.imageTransform.fitToWindow()
@@ -359,6 +439,10 @@ private final class PreviewFloatingPanel: NSPanel {
                 }
                 if case .text = session.contentState {
                     session.resetCodeFontSize()
+                    return true
+                }
+                if case .pdf = session.contentState, let pdf = findFirstDescendant(ofType: PDFView.self) {
+                    pdf.autoScales = true
                     return true
                 }
             case "1":
@@ -388,8 +472,12 @@ private final class PreviewFloatingPanel: NSPanel {
 
         guard mods.isEmpty else { return false }
 
-        // Escape -> close floating preview
+        // Escape -> dismiss Find bar first if visible, otherwise close floating preview
         if event.keyCode == 53 {
+            if let editor = findFirstDescendant(ofType: MacCodeEditorView.self),
+               editor.dismissFindBarIfVisible() {
+                return true
+            }
             onRequestClose?()
             return true
         }
