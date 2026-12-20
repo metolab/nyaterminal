@@ -15,7 +15,6 @@ public struct PreviewItem: Identifiable, Equatable, Sendable {
     public let symlinkTarget: String?
 
     public var isDirectory: Bool { iconKind == .folder }
-    public var isLocal: Bool { nodeId == "local" }
     public var modifiedDate: Date? {
         modifiedUnix > 0 ? Date(timeIntervalSince1970: TimeInterval(modifiedUnix)) : nil
     }

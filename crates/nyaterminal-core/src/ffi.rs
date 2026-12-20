@@ -1,16 +1,13 @@
 use crate::fleet::{load_or_create_client_identity, FleetEngine, FleetUpdate};
 use nyaterminal_proto::{
-    decode_wire, encode_wire, AgentStatus, BlockedKind, ConflictPolicy, DaemonUpgradeProgress,
-    EnrollStatusKind, FileKind, LabelPatch, LocalIpcRequest, LocalIpcResponse, NodeId,
-    ProgressState, StartUpgradeRequest, UpgradeArchiveFormat, UpgradeSource, UpgradeStage,
-    WindowId, APP_VERSION, LABEL_AGENT_TITLE, LABEL_GIT_BRANCH,
+    AgentStatus, BlockedKind, ConflictPolicy, DaemonUpgradeProgress, EnrollStatusKind, FileKind,
+    LabelPatch, NodeId, ProgressState, StartUpgradeRequest, UpgradeArchiveFormat, UpgradeSource,
+    UpgradeStage, WindowId, APP_VERSION, LABEL_AGENT_TITLE, LABEL_GIT_BRANCH,
 };
-use nyaterminal_transport::{read_length_prefixed, write_length_prefixed};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::runtime::Runtime;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -176,18 +173,6 @@ pub struct CoreUploadResult {
     pub skipped: bool,
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct CoreLocalDaemonStatus {
-    pub node_id: String,
-    pub pid: u32,
-    pub generation: u64,
-    pub version: String,
-    pub window_count: u64,
-    pub lan_endpoints: Vec<String>,
-    pub relay_connected: bool,
-    pub relay_carrier: Option<String>,
-}
-
 #[uniffi::export(callback_interface)]
 pub trait FleetEventCallback: Send + Sync {
     fn on_fleet_changed(&self);
@@ -336,18 +321,6 @@ impl NyaTerminalClient {
             EnrollStatusKind::Expired => "expired",
         };
         Ok(s.into())
-    }
-
-    pub fn connect_local(
-        &self,
-        socket_path: String,
-        display_name: String,
-    ) -> Result<String, CoreError> {
-        let id = self.rt.block_on(
-            self.engine
-                .connect_local_unix(&PathBuf::from(socket_path), &display_name),
-        )?;
-        Ok(id.0)
     }
 
     pub fn connect_relay(&self, relay_url: String, insecure: bool) {
@@ -594,54 +567,6 @@ impl NyaTerminalClient {
         Ok(())
     }
 
-    pub fn local_daemon_status(
-        &self,
-        socket_path: String,
-    ) -> Result<CoreLocalDaemonStatus, CoreError> {
-        let resp = self
-            .rt
-            .block_on(send_local_ipc(&socket_path, &LocalIpcRequest::Status))?;
-        match resp {
-            LocalIpcResponse::Status {
-                node_id,
-                pid,
-                generation,
-                version,
-                window_count,
-                lan_endpoints,
-                relay_connected,
-                relay_carrier,
-            } => Ok(CoreLocalDaemonStatus {
-                node_id: node_id.0,
-                pid,
-                generation,
-                version,
-                window_count: window_count as u64,
-                lan_endpoints,
-                relay_connected,
-                relay_carrier,
-            }),
-            LocalIpcResponse::Error(e) => Err(CoreError::Message(e)),
-            _ => Err(CoreError::Message("unexpected daemon status reply".into())),
-        }
-    }
-
-    pub fn upgrade_local_daemon(
-        &self,
-        socket_path: String,
-        binary_path: Option<String>,
-    ) -> Result<(), CoreError> {
-        let resp = self.rt.block_on(send_local_ipc(
-            &socket_path,
-            &LocalIpcRequest::Upgrade { binary_path },
-        ))?;
-        match resp {
-            LocalIpcResponse::Ok => Ok(()),
-            LocalIpcResponse::Error(e) => Err(CoreError::Message(e)),
-            _ => Ok(()),
-        }
-    }
-
     pub fn download_file(
         &self,
         node_id: String,
@@ -876,20 +801,6 @@ fn progress_state_str(s: ProgressState) -> &'static str {
         ProgressState::Indeterminate => "indeterminate",
         ProgressState::Paused => "paused",
     }
-}
-
-async fn send_local_ipc(socket_path: &str, req: &LocalIpcRequest) -> anyhow::Result<LocalIpcResponse> {
-    use tokio::io::AsyncWriteExt;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let mut stream = tokio::net::UnixStream::connect(socket_path).await?;
-        stream.write_all(&[0x01u8]).await?;
-        let bytes = encode_wire(req)?;
-        write_length_prefixed(&mut stream, &bytes).await?;
-        let resp = read_length_prefixed(&mut stream).await?;
-        Ok(decode_wire(&resp)?)
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("local daemon IPC timed out"))?
 }
 
 fn to_core_window(w: nyaterminal_proto::WindowInfo) -> CoreWindowInfo {

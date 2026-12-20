@@ -89,27 +89,11 @@ final class TerminalOwnershipTests: XCTestCase {
             )
         )
 
-        // Local daemon unix socket: local client identity uses `<host>-local-<pid>`
-        XCTAssertTrue(
-            GhosttyWindowSession.controllerMatchesSelf(
-                controller: "lyn-mac-local-12345",
-                nodeId: "local",
-                localNodeId: "mac-client-abc"
-            )
-        )
-        // Remote iPhone controlling Mac's local daemon should NOT match local Mac as self
-        XCTAssertFalse(
-            GhosttyWindowSession.controllerMatchesSelf(
-                controller: "ios-iphone-999",
-                nodeId: "local",
-                localNodeId: "mac-client-abc"
-            )
-        )
         // Nil / empty controller never matches
         XCTAssertFalse(
             GhosttyWindowSession.controllerMatchesSelf(
                 controller: nil,
-                nodeId: "local",
+                nodeId: "aya-1_main",
                 localNodeId: "mac-client-abc"
             )
         )

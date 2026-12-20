@@ -590,8 +590,6 @@ public protocol NyaTerminalClientProtocol : AnyObject {
     
     func closeWindow(nodeId: String, windowId: String) throws 
     
-    func connectLocal(socketPath: String, displayName: String) throws  -> String
-    
     func connectRelay(relayUrl: String, insecure: Bool) 
     
     func createWindow(nodeId: String, cols: UInt16, rows: UInt16, cwd: String?, labels: [String: String]) throws  -> CoreWindowInfo
@@ -607,8 +605,6 @@ public protocol NyaTerminalClientProtocol : AnyObject {
     func getHostInfo(nodeId: String) throws  -> CoreHostRuntimeInfo
     
     func listDir(nodeId: String, path: String) throws  -> CoreListDirResult
-    
-    func localDaemonStatus(socketPath: String) throws  -> CoreLocalDaemonStatus
     
     func nodeId()  -> String
     
@@ -637,8 +633,6 @@ public protocol NyaTerminalClientProtocol : AnyObject {
      * safely call back into UniFFI (`rt.block_on`) without panicking or starving the Tokio pool.
      */
     func subscribeEvents(callback: FleetEventCallback) 
-    
-    func upgradeLocalDaemon(socketPath: String, binaryPath: String?) throws 
     
     /**
      * Mode 3: Triggers remote daemon direct pull upgrade from GitHub Releases / mirror.
@@ -762,15 +756,6 @@ open func closeWindow(nodeId: String, windowId: String)throws  {try rustCallWith
 }
 }
     
-open func connectLocal(socketPath: String, displayName: String)throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_connect_local(self.uniffiClonePointer(),
-        FfiConverterString.lower(socketPath),
-        FfiConverterString.lower(displayName),$0
-    )
-})
-}
-    
 open func connectRelay(relayUrl: String, insecure: Bool) {try! rustCall() {
     uniffi_nyaterminal_core_fn_method_nyaterminalclient_connect_relay(self.uniffiClonePointer(),
         FfiConverterString.lower(relayUrl),
@@ -837,14 +822,6 @@ open func listDir(nodeId: String, path: String)throws  -> CoreListDirResult {
     uniffi_nyaterminal_core_fn_method_nyaterminalclient_list_dir(self.uniffiClonePointer(),
         FfiConverterString.lower(nodeId),
         FfiConverterString.lower(path),$0
-    )
-})
-}
-    
-open func localDaemonStatus(socketPath: String)throws  -> CoreLocalDaemonStatus {
-    return try  FfiConverterTypeCoreLocalDaemonStatus.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_local_daemon_status(self.uniffiClonePointer(),
-        FfiConverterString.lower(socketPath),$0
     )
 })
 }
@@ -954,14 +931,6 @@ open func startEnrollment(relayUrl: String, displayName: String, insecure: Bool)
 open func subscribeEvents(callback: FleetEventCallback) {try! rustCall() {
     uniffi_nyaterminal_core_fn_method_nyaterminalclient_subscribe_events(self.uniffiClonePointer(),
         FfiConverterCallbackInterfaceFleetEventCallback.lower(callback),$0
-    )
-}
-}
-    
-open func upgradeLocalDaemon(socketPath: String, binaryPath: String?)throws  {try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_upgrade_local_daemon(self.uniffiClonePointer(),
-        FfiConverterString.lower(socketPath),
-        FfiConverterOptionString.lower(binaryPath),$0
     )
 }
 }
@@ -1914,120 +1883,6 @@ public func FfiConverterTypeCoreListDirResult_lift(_ buf: RustBuffer) throws -> 
 #endif
 public func FfiConverterTypeCoreListDirResult_lower(_ value: CoreListDirResult) -> RustBuffer {
     return FfiConverterTypeCoreListDirResult.lower(value)
-}
-
-
-public struct CoreLocalDaemonStatus {
-    public var nodeId: String
-    public var pid: UInt32
-    public var generation: UInt64
-    public var version: String
-    public var windowCount: UInt64
-    public var lanEndpoints: [String]
-    public var relayConnected: Bool
-    public var relayCarrier: String?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(nodeId: String, pid: UInt32, generation: UInt64, version: String, windowCount: UInt64, lanEndpoints: [String], relayConnected: Bool, relayCarrier: String?) {
-        self.nodeId = nodeId
-        self.pid = pid
-        self.generation = generation
-        self.version = version
-        self.windowCount = windowCount
-        self.lanEndpoints = lanEndpoints
-        self.relayConnected = relayConnected
-        self.relayCarrier = relayCarrier
-    }
-}
-
-
-
-extension CoreLocalDaemonStatus: Equatable, Hashable {
-    public static func ==(lhs: CoreLocalDaemonStatus, rhs: CoreLocalDaemonStatus) -> Bool {
-        if lhs.nodeId != rhs.nodeId {
-            return false
-        }
-        if lhs.pid != rhs.pid {
-            return false
-        }
-        if lhs.generation != rhs.generation {
-            return false
-        }
-        if lhs.version != rhs.version {
-            return false
-        }
-        if lhs.windowCount != rhs.windowCount {
-            return false
-        }
-        if lhs.lanEndpoints != rhs.lanEndpoints {
-            return false
-        }
-        if lhs.relayConnected != rhs.relayConnected {
-            return false
-        }
-        if lhs.relayCarrier != rhs.relayCarrier {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(nodeId)
-        hasher.combine(pid)
-        hasher.combine(generation)
-        hasher.combine(version)
-        hasher.combine(windowCount)
-        hasher.combine(lanEndpoints)
-        hasher.combine(relayConnected)
-        hasher.combine(relayCarrier)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeCoreLocalDaemonStatus: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CoreLocalDaemonStatus {
-        return
-            try CoreLocalDaemonStatus(
-                nodeId: FfiConverterString.read(from: &buf), 
-                pid: FfiConverterUInt32.read(from: &buf), 
-                generation: FfiConverterUInt64.read(from: &buf), 
-                version: FfiConverterString.read(from: &buf), 
-                windowCount: FfiConverterUInt64.read(from: &buf), 
-                lanEndpoints: FfiConverterSequenceString.read(from: &buf), 
-                relayConnected: FfiConverterBool.read(from: &buf), 
-                relayCarrier: FfiConverterOptionString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: CoreLocalDaemonStatus, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.nodeId, into: &buf)
-        FfiConverterUInt32.write(value.pid, into: &buf)
-        FfiConverterUInt64.write(value.generation, into: &buf)
-        FfiConverterString.write(value.version, into: &buf)
-        FfiConverterUInt64.write(value.windowCount, into: &buf)
-        FfiConverterSequenceString.write(value.lanEndpoints, into: &buf)
-        FfiConverterBool.write(value.relayConnected, into: &buf)
-        FfiConverterOptionString.write(value.relayCarrier, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeCoreLocalDaemonStatus_lift(_ buf: RustBuffer) throws -> CoreLocalDaemonStatus {
-    return try FfiConverterTypeCoreLocalDaemonStatus.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeCoreLocalDaemonStatus_lower(_ value: CoreLocalDaemonStatus) -> RustBuffer {
-    return FfiConverterTypeCoreLocalDaemonStatus.lower(value)
 }
 
 
@@ -3156,9 +3011,6 @@ private var initializationResult: InitializationResult = {
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_close_window() != 45576) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_connect_local() != 9661) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_connect_relay() != 29190) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3181,9 +3033,6 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_list_dir() != 27417) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_local_daemon_status() != 34074) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_node_id() != 38383) {
@@ -3220,9 +3069,6 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_subscribe_events() != 39890) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upgrade_local_daemon() != 37483) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upgrade_remote_daemon_pull() != 57174) {

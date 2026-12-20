@@ -303,7 +303,7 @@ final class SidebarPresentationTests: XCTestCase {
         CoreNodeInfo(
             nodeId: id,
             displayName: name,
-            platform: id == "local" ? "macos" : "linux",
+            platform: "linux",
             isHost: true,
             isClient: false,
             online: true,
@@ -331,7 +331,7 @@ final class SidebarPresentationTests: XCTestCase {
     }
 
     func testCloseWindowSelectsPreviousPreferringSameDirectoryThenSameMachine() {
-        let localW = makeWindow(id: "loc1", nodeId: "local", cwd: "/Users/lyn/Code/nyaterminal", createdAt: 1)
+        let alphaW = makeWindow(id: "alp1", nodeId: "alpha", cwd: "/Users/lyn/Code/nyaterminal", createdAt: 1)
         let ayaDirA1 = makeWindow(id: "a1", nodeId: "aya1", cwd: "/home/lyn/workspace/aigc", createdAt: 1)
         let ayaDirA2 = makeWindow(id: "a2", nodeId: "aya1", cwd: "/home/lyn/workspace/aigc", createdAt: 2)
         let ayaDirA3 = makeWindow(id: "a3", nodeId: "aya1", cwd: "/home/lyn/workspace/aigc", createdAt: 3)
@@ -339,7 +339,7 @@ final class SidebarPresentationTests: XCTestCase {
         let tbW1 = makeWindow(id: "tb1", nodeId: "tb", cwd: "/root", createdAt: 1)
 
         let nodes = [
-            makeNode(id: "local", name: "This Mac", windows: [localW]),
+            makeNode(id: "alpha", name: "alpha-mac", windows: [alphaW]),
             makeNode(id: "aya1", name: "aya-1_main", windows: [ayaDirA1, ayaDirA2, ayaDirA3, ayaDirB1]),
             makeNode(id: "tb", name: "tencent-b", windows: [tbW1]),
         ]
@@ -358,23 +358,23 @@ final class SidebarPresentationTests: XCTestCase {
             WindowSelection(nodeId: "aya1", windowId: "a1")
         )
 
-        // 3. Closing first window in same directory (a1) -> stays in same directory (a2) instead of jumping to local!
+        // 3. Closing first window in same directory (a1) -> stays in same directory (a2) instead of jumping to previous machine!
         let closeA1 = WindowSelection(nodeId: "aya1", windowId: "a1")
         XCTAssertEqual(
             resolveSelectionAfterWindowRemoved(closed: closeA1, previousNodes: nodes, nextNodes: removing(closeA1, from: nodes)),
             WindowSelection(nodeId: "aya1", windowId: "a2")
         )
 
-        // 4. Closing sole window of dirB (b1) on aya1 -> goes to previous window on SAME machine (a3), NOT local!
+        // 4. Closing sole window of dirB (b1) on aya1 -> goes to previous window on SAME machine (a3)
         let closeB1 = WindowSelection(nodeId: "aya1", windowId: "b1")
         XCTAssertEqual(
             resolveSelectionAfterWindowRemoved(closed: closeB1, previousNodes: nodes, nextNodes: removing(closeB1, from: nodes)),
             WindowSelection(nodeId: "aya1", windowId: "a3")
         )
 
-        // 5. Closing first dir's sole window on aya1 when dirB exists -> stays on SAME machine (b1), NOT local!
+        // 5. Closing first dir's sole window on aya1 when dirB exists -> stays on SAME machine (b1)
         let ayaTwoDirs = [
-            makeNode(id: "local", name: "This Mac", windows: [localW]),
+            makeNode(id: "alpha", name: "alpha-mac", windows: [alphaW]),
             makeNode(id: "aya1", name: "aya-1_main", windows: [ayaDirA1, ayaDirB1]),
             makeNode(id: "tb", name: "tencent-b", windows: [tbW1]),
         ]
@@ -383,24 +383,24 @@ final class SidebarPresentationTests: XCTestCase {
             WindowSelection(nodeId: "aya1", windowId: "b1")
         )
 
-        // 6. Closing the only window on tencent-b (tb1) -> goes to previous window globally (b1 on aya1), NOT local!
+        // 6. Closing the only window on tencent-b (tb1) -> goes to previous window globally (b1 on aya1)
         let closeTb1 = WindowSelection(nodeId: "tb", windowId: "tb1")
         XCTAssertEqual(
             resolveSelectionAfterWindowRemoved(closed: closeTb1, previousNodes: nodes, nextNodes: removing(closeTb1, from: nodes)),
             WindowSelection(nodeId: "aya1", windowId: "b1")
         )
 
-        // 7. Closing the very first window globally (loc1) -> moves to next surviving window (a1 on aya1)
-        let closeLoc1 = WindowSelection(nodeId: "local", windowId: "loc1")
+        // 7. Closing the very first window globally (alp1) -> moves to next surviving window (a1 on aya1)
+        let closeAlpha1 = WindowSelection(nodeId: "alpha", windowId: "alp1")
         XCTAssertEqual(
-            resolveSelectionAfterWindowRemoved(closed: closeLoc1, previousNodes: nodes, nextNodes: removing(closeLoc1, from: nodes)),
+            resolveSelectionAfterWindowRemoved(closed: closeAlpha1, previousNodes: nodes, nextNodes: removing(closeAlpha1, from: nodes)),
             WindowSelection(nodeId: "aya1", windowId: "a1")
         )
 
         // 8. Closing the last remaining window anywhere -> nil
-        let onlyOne = [makeNode(id: "local", name: "This Mac", windows: [localW])]
+        let onlyOne = [makeNode(id: "alpha", name: "alpha-mac", windows: [alphaW])]
         XCTAssertNil(
-            resolveSelectionAfterWindowRemoved(closed: closeLoc1, previousNodes: onlyOne, nextNodes: removing(closeLoc1, from: onlyOne))
+            resolveSelectionAfterWindowRemoved(closed: closeAlpha1, previousNodes: onlyOne, nextNodes: removing(closeAlpha1, from: onlyOne))
         )
     }
 }

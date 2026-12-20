@@ -576,9 +576,6 @@ public struct NyaRootView: View {
                                 },
                                 onReload: { store.reloadNode(node.nodeId) },
                                 onEditLabels: { labelEditorTarget = .node(node) },
-                                onUpgradeLocal: {
-                                    Task { try? await store.upgradeLocalDaemon() }
-                                },
                                 onUpgradePull: { force in
                                     Task { await store.upgradeRemoteNodePull(node.nodeId, force: force) }
                                 },
@@ -1217,7 +1214,6 @@ public struct NyaRootView: View {
 
     @ViewBuilder
     private func iOSNodeBlock(_ node: CoreNodeInfo) -> some View {
-        let isLocal = node.nodeId == "local"
         let q = iOSSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let wins = store.orderedWindows(for: node).filter { w in
             q.isEmpty
@@ -1230,7 +1226,7 @@ public struct NyaRootView: View {
         }
 
         if q.isEmpty || node.displayName.lowercased().contains(q) || !wins.isEmpty {
-            let isRemoteHost = node.isHost && !isLocal
+            let isRemoteHost = node.isHost
             let upgrading = store.isNodeUpgrading(node)
             let outdated = store.isNodeOutdated(node)
             let upgradeMsg = store.nodeUpgradeMessages[node.nodeId]
@@ -1339,7 +1335,7 @@ public struct NyaRootView: View {
                 }
             } header: {
                 HStack(spacing: 8) {
-                    Image(systemName: isLocal ? "laptopcomputer" : "server.rack")
+                    Image(systemName: "server.rack")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text(node.displayName)
@@ -1669,7 +1665,6 @@ public struct NyaRootView: View {
 
     private func humanCarrier(_ carrier: String) -> String {
         switch carrier {
-        case "local-unix": return "Local"
         case "direct-tcp": return "Direct"
         case "relay-wss": return "Relay (WSS)"
         default: return carrier
@@ -1677,12 +1672,6 @@ public struct NyaRootView: View {
     }
 
     private func machineTooltip(_ node: CoreNodeInfo) -> String {
-        if node.nodeId == "local" {
-            if let st = store.localDaemonStatus {
-                return "\(node.displayName) · Local Mac (v\(st.version) · gen \(st.generation))"
-            }
-            return "\(node.displayName) · Local Mac"
-        }
         var parts: [String] = [node.displayName]
         if let ver = node.version, !ver.isEmpty {
             let norm = FleetStore.normalizeVersion(ver)
@@ -1717,7 +1706,6 @@ private struct MacMachineRowView: View {
     let onShowFiles: () -> Void
     let onReload: () -> Void
     let onEditLabels: () -> Void
-    let onUpgradeLocal: () -> Void
     let onUpgradePull: (Bool) -> Void
     let onUpgradePush: (Bool) -> Void
     let onUpgradePushFile: () -> Void
@@ -1726,17 +1714,9 @@ private struct MacMachineRowView: View {
     private var rowKey: String { "node:\(node.nodeId)" }
 
     var body: some View {
-        let isLocal = node.nodeId == "local"
-        let isRemoteHost = node.isHost && !isLocal
         let isHovered = hoverState.hoveredId == rowKey
 
         HStack(spacing: 6) {
-            if isLocal {
-                Image(systemName: "laptopcomputer")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
-
             Text(node.displayName)
                 .font(.body.weight(.semibold))
                 .foregroundStyle(node.online ? Color.primary : Color.secondary)
@@ -1793,10 +1773,7 @@ private struct MacMachineRowView: View {
                 Button("Show Files", action: onShowFiles)
             }
             Button("Reload", action: onReload)
-            if isLocal && node.connected {
-                Divider()
-                Button("Hot Upgrade Local Daemon", action: onUpgradeLocal)
-            } else if isRemoteHost && node.connected {
+            if node.isHost && node.connected {
                 Divider()
                 if isUpgrading {
                     Button("Cancel Daemon Upgrade", role: .destructive, action: onCancelUpgrade)

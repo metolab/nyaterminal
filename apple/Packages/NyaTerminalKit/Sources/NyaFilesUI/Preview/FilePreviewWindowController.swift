@@ -82,14 +82,7 @@ public final class FilePreviewCoordinator {
         let backend = session.backend
         Task { @MainActor [weak self] in
             guard let self else { return }
-            if nodeId == "local" {
-                var isDir: ObjCBool = false
-                if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
-                    self.onOpenDirectory?(nodeId, path)
-                    return
-                }
-            }
-            // On remote hosts, probe readFileRange(length: 1); if that fails (e.g. EISDIR),
+            // Probe readFileRange(length: 1); if that fails (e.g. EISDIR),
             // check listDir even if the folder name contains dots (like `.git` or `foo.d`).
             if (try? await backend.readFileRange(nodeId: nodeId, path: path, offset: 0, length: 1)) == nil,
                let dirRes = try? await backend.listDir(nodeId: nodeId, path: path),

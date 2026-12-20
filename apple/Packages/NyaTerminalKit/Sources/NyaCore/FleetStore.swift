@@ -275,8 +275,6 @@ public func buildSidebarDirectoryEntries(
 /// Canonical machine ordering shared by Sidebar, `⌘[`/`⌘]`, Quick Switcher, and close-window fallback.
 public func canonicalOrderedNodes(_ nodes: [CoreNodeInfo]) -> [CoreNodeInfo] {
     nodes.sorted { a, b in
-        if a.nodeId == "local" { return true }
-        if b.nodeId == "local" { return false }
         let oa = a.labels[LabelKey.order] ?? ""
         let ob = b.labels[LabelKey.order] ?? ""
         if oa != ob { return oa < ob }
@@ -572,8 +570,6 @@ public final class FleetStore {
     public private(set) var lastAlert: CoreAgentAlert?
     public private(set) var pendingEnrollment: CoreEnrollmentTicket?
     public private(set) var enrollmentStatus: String?
-    public private(set) var localSocketPath: String?
-    public private(set) var localDaemonStatus: CoreLocalDaemonStatus?
     public private(set) var appVersion: String = ""
     public private(set) var relayVersionInfo: CoreRelayVersionInfo?
     public private(set) var latestReleaseTag: String?
@@ -657,8 +653,6 @@ public final class FleetStore {
     @ObservationIgnored private var lastPathStatus: NWPath.Status?
     @ObservationIgnored private var lastPokeAt: Date = .distantPast
     #if os(macOS)
-    @ObservationIgnored private var managedDaemonProcess: Process?
-    @ObservationIgnored private var localDaemonTask: Task<Void, Never>?
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     #endif
 
@@ -738,11 +732,6 @@ public final class FleetStore {
                 Task { @MainActor in
                     guard let self else { return }
                     self.refreshSnapshot()
-                    #if os(macOS)
-                    if nodeId == "local" {
-                        self.refreshLocalDaemonStatus()
-                    }
-                    #endif
                     self.onNodeReconnected?(nodeId)
                 }
             }
@@ -758,7 +747,6 @@ public final class FleetStore {
         hasStarted = true
 
         #if os(macOS)
-        connectOrStartLocalDaemon()
         startSleepWakeObserver()
         #endif
         startNetworkPathMonitor()
@@ -935,7 +923,7 @@ public final class FleetStore {
     }
 
     /// Single source of truth for machine ordering across Settings:
-    /// Local Mac first, then explicit `nyaterminal.order` label, then display name.
+    /// explicit `nyaterminal.order` label, then display name.
     public func orderedNodes() -> [CoreNodeInfo] {
         canonicalOrderedNodes(nodes)
     }
@@ -943,7 +931,7 @@ public final class FleetStore {
     /// Host machines capable of running persistent terminal windows (excludes client-only devices
     /// such as iPhones/iPads from the terminal sidebar and Quick Switcher).
     public func orderedHostNodes() -> [CoreNodeInfo] {
-        canonicalOrderedNodes(nodes.filter { $0.isHost || $0.nodeId == "local" })
+        canonicalOrderedNodes(nodes.filter { $0.isHost })
     }
 
     /// Single source of truth for window ordering under a machine:
@@ -995,9 +983,7 @@ public final class FleetStore {
         }
 
         return buckets.keys.sorted { lhs, rhs in
-            if lhs == "Local" { return true }
-            if rhs == "Local" { return false }
-            return lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
+            lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
         }.map { key in
             NodeGroupSection(id: key, name: key, nodes: buckets[key] ?? [])
         }
@@ -1069,12 +1055,6 @@ public final class FleetStore {
     }
 
     public func reloadNode(_ nodeId: String) {
-        if nodeId == "local" {
-            #if os(macOS)
-            connectOrStartLocalDaemon(notifyReconnect: true)
-            #endif
-            return
-        }
         guard let client else { return }
         let box = UncheckedSendableBox(value: client)
         Task { @MainActor [weak self] in
@@ -1330,194 +1310,6 @@ public final class FleetStore {
         )
     }
 
-    // MARK: - macOS Local nyaterminald Host & Hot Upgrade
-
-    #if os(macOS)
-    public func connectOrStartLocalDaemon(notifyReconnect: Bool = false) {
-        guard let client else { return }
-        if localDaemonTask != nil { return }
-
-        let env = ProcessInfo.processInfo.environment
-        let explicitSock = env["NYATERMINAL_LOCAL_SOCKET"]
-
-        // Keep default local socket path short for macOS SUN_LEN (104 bytes)
-        let shortDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".nyaterminal")
-        try? FileManager.default.createDirectory(at: shortDir, withIntermediateDirectories: true)
-        let defaultSock = shortDir.appendingPathComponent("nyaterminald.sock").path
-        let sockPath = explicitSock ?? defaultSock
-        let daemonConfigDir = ephemeralEnvConfig
-            ? dataDirectory.appendingPathComponent("local-daemon", isDirectory: true)
-            : shortDir
-        let listenAddr = ephemeralEnvConfig ? "127.0.0.1:0" : "0.0.0.0:7740"
-        try? FileManager.default.createDirectory(at: daemonConfigDir, withIntermediateDirectories: true)
-
-        let displayName = Self.localMachineDisplayName
-        let box = UncheckedSendableBox(value: client)
-
-        localDaemonTask = Task { @MainActor [weak self] in
-            defer { self?.localDaemonTask = nil }
-            guard let self else { return }
-
-            let bundledBin = Self.findLocalDaemonBinary()
-            let bundledVer = self.appVersion
-
-            let connectedExisting = await self.runFFI {
-                FileManager.default.fileExists(atPath: sockPath)
-                    && (try? box.value.connectLocal(socketPath: sockPath, displayName: displayName)) != nil
-            }
-            if connectedExisting {
-                self.localSocketPath = sockPath
-                await self.refreshSnapshotNow()
-                self.refreshLocalDaemonStatus()
-                if notifyReconnect {
-                    self.onNodeReconnected?("local")
-                }
-                return
-            }
-
-            // If an existing local daemon is alive on the Unix socket and differs in version
-            // from the bundled `nyaterminald`, automatically trigger a zero-downtime `execve`
-            // hot upgrade so all live local terminal windows are preserved.
-            if FileManager.default.fileExists(atPath: sockPath), let daemonBin = bundledBin {
-                let liveStatusBox: UncheckedSendableBox<CoreLocalDaemonStatus?> = await self.runFFI {
-                    UncheckedSendableBox(value: try? box.value.localDaemonStatus(socketPath: sockPath))
-                }
-                if let liveStatus = liveStatusBox.value {
-                    self.localSocketPath = sockPath
-                    self.localDaemonStatus = liveStatus
-                    let needsHotUpgrade = !bundledVer.isEmpty
-                        && Self.normalizeVersion(liveStatus.version) != Self.normalizeVersion(bundledVer)
-                    if needsHotUpgrade || !connectedExisting {
-                        let triggered: Bool = await self.runFFI {
-                            (try? box.value.upgradeLocalDaemon(
-                                socketPath: sockPath,
-                                binaryPath: daemonBin.path
-                            )) != nil
-                        }
-                        if triggered {
-                            for _ in 0..<30 {
-                                try? await Task.sleep(nanoseconds: 120_000_000)
-                                let ok = await self.runFFI {
-                                    (try? box.value.connectLocal(
-                                        socketPath: sockPath,
-                                        displayName: displayName
-                                    )) != nil
-                                }
-                                if ok {
-                                    self.localSocketPath = sockPath
-                                    await self.refreshSnapshotNow()
-                                    self.refreshLocalDaemonStatus()
-                                    self.onNodeReconnected?("local")
-                                    return
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if let daemonBin = bundledBin {
-                if self.managedDaemonProcess?.isRunning != true {
-                    let proc = Process()
-                    proc.executableURL = daemonBin
-                    proc.arguments = [
-                        "--config-dir", daemonConfigDir.path,
-                        "serve",
-                        "--socket", sockPath,
-                        "--listen", listenAddr,
-                    ]
-                    // Detach stdio so child daemon never holds app pipes open or stalls on SIGPIPE
-                    proc.standardInput = FileHandle.nullDevice
-                    proc.standardOutput = FileHandle.nullDevice
-                    proc.standardError = FileHandle.nullDevice
-                    try? proc.run()
-                    self.managedDaemonProcess = proc
-                }
-
-                for _ in 0..<30 {
-                    try? await Task.sleep(nanoseconds: 100_000_000)
-                    let ok = await self.runFFI {
-                        FileManager.default.fileExists(atPath: sockPath)
-                            && (try? box.value.connectLocal(socketPath: sockPath, displayName: displayName)) != nil
-                    }
-                    if ok {
-                        self.localSocketPath = sockPath
-                        await self.refreshSnapshotNow()
-                        self.refreshLocalDaemonStatus()
-                        if notifyReconnect {
-                            self.onNodeReconnected?("local")
-                        }
-                        return
-                    }
-                }
-            }
-        }
-    }
-
-    public func refreshLocalDaemonStatus() {
-        guard let client, let sock = localSocketPath else { return }
-        let box = UncheckedSendableBox(value: client)
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let stBox: UncheckedSendableBox<CoreLocalDaemonStatus?> = await self.runFFI {
-                UncheckedSendableBox(value: try? box.value.localDaemonStatus(socketPath: sock))
-            }
-            if let st = stBox.value, self.localDaemonStatus != st {
-                self.localDaemonStatus = st
-            }
-        }
-    }
-
-    public func upgradeLocalDaemon() async throws {
-        guard let client, let sock = localSocketPath else {
-            throw NSError(domain: "NyaCore", code: 2, userInfo: [NSLocalizedDescriptionKey: "Local nyaterminald not connected"])
-        }
-        let binPath = Self.findLocalDaemonBinary()?.path
-        let displayName = Self.localMachineDisplayName
-        let box = UncheckedSendableBox(value: client)
-
-        try await runFFIThrowing {
-            try box.value.upgradeLocalDaemon(socketPath: sock, binaryPath: binPath)
-        }
-        // Reconnect seamlessly after execv (~150ms)
-        for _ in 0..<25 {
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            let stBox: UncheckedSendableBox<CoreLocalDaemonStatus?> = await runFFI {
-                UncheckedSendableBox(value: try? box.value.localDaemonStatus(socketPath: sock))
-            }
-            if let st = stBox.value {
-                self.localDaemonStatus = st
-                _ = await runFFI {
-                    try? box.value.connectLocal(socketPath: sock, displayName: displayName)
-                }
-                await self.refreshSnapshotNow()
-                self.onNodeReconnected?("local")
-                return
-            }
-        }
-    }
-
-    private nonisolated static func findLocalDaemonBinary() -> URL? {
-        if let envBin = ProcessInfo.processInfo.environment["NYATERMINALD_BIN"],
-           FileManager.default.isExecutableFile(atPath: envBin) {
-            return URL(fileURLWithPath: envBin)
-        }
-        if let bundled = Bundle.main.url(forAuxiliaryExecutable: "nyaterminald") {
-            return bundled
-        }
-        let candidates = [
-            "/usr/local/bin/nyaterminald",
-            "/opt/homebrew/bin/nyaterminald",
-            NSHomeDirectory() + "/.local/bin/nyaterminald",
-            NSHomeDirectory() + "/.cargo/bin/nyaterminald",
-        ]
-        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
-            return URL(fileURLWithPath: path)
-        }
-        return nil
-    }
-    #endif
-
     // MARK: - Remote Daemon Upgrade (Mode 3 Pull & Mode 2 Client E2EE Push)
 
     public nonisolated static func normalizeVersion(_ raw: String?) -> String {
@@ -1571,7 +1363,7 @@ public final class FleetStore {
     }
 
     public func isNodeOutdated(_ node: CoreNodeInfo) -> Bool {
-        guard node.isHost, node.nodeId != "local" else { return false }
+        guard node.isHost else { return false }
         guard let target = recommendedDaemonVersion else { return false }
         guard let cur = node.version, !Self.normalizeVersion(cur).isEmpty else { return false }
         return Self.compareSemVer(cur, target) == .orderedAscending
@@ -1585,7 +1377,7 @@ public final class FleetStore {
 
     public func outdatedOnlineHostNodes() -> [CoreNodeInfo] {
         orderedNodes().filter { node in
-            node.isHost && node.nodeId != "local" && node.connected && isNodeOutdated(node)
+            node.isHost && node.connected && isNodeOutdated(node)
         }
     }
 

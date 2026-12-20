@@ -20,8 +20,7 @@ public final class FileTransferService: Sendable {
     ///
     /// Fast paths:
     /// - NyaTerminal file refs already on `targetNodeId` return their remote path immediately (zero transfer!).
-    /// - Local Finder URLs targeting `"local"` return their local path immediately (zero copy!).
-    /// - Cross-node refs & remote uploads stream seamlessly via `FileMaterializer` + recursive upload.
+    /// - Cross-node refs & local Finder uploads stream seamlessly via `FileMaterializer` + recursive upload.
     public func ingestForTerminal(
         payload: ClipboardFilePayload,
         targetNodeId: String,
@@ -47,9 +46,6 @@ public final class FileTransferService: Sendable {
             return resultPaths
 
         case .localURLs(let urls):
-            if targetNodeId == "local" {
-                return urls.map(\.path)
-            }
             var resultPaths: [String] = []
             for url in urls {
                 let accessed = url.startAccessingSecurityScopedResource()
@@ -136,7 +132,7 @@ public final class FileTransferService: Sendable {
 
     // MARK: - Explicit Download to Local Destination
 
-    /// Downloads one or more remote/local refs (files or folders) into `localDirectory`.
+    /// Downloads one or more remote refs (files or folders) into `localDirectory`.
     public func downloadItems(_ refs: [FileTransferRef], to localDirectory: URL) async throws -> [URL] {
         let fm = FileManager.default
         try fm.createDirectory(at: localDirectory, withIntermediateDirectories: true)
@@ -144,10 +140,7 @@ public final class FileTransferService: Sendable {
 
         for ref in refs {
             let destURL = Self.uniqueLocalURL(in: localDirectory, preferredName: ref.name)
-            if ref.isLocal {
-                try fm.copyItem(at: URL(fileURLWithPath: ref.path), to: destURL)
-                outputs.append(destURL)
-            } else if ref.isDirectory {
+            if ref.isDirectory {
                 let cachedDir = try await materializer.materialize(ref, trackTransfer: true)
                 try fm.copyItem(at: cachedDir, to: destURL)
                 outputs.append(destURL)
@@ -164,7 +157,7 @@ public final class FileTransferService: Sendable {
         return outputs
     }
 
-    // MARK: - Low-Level Helpers (Local Copy + Recursive Remote Upload)
+    // MARK: - Low-Level Helpers (Recursive Remote Upload)
 
     private func transferLocalURL(
         _ localURL: URL,
@@ -176,14 +169,6 @@ public final class FileTransferService: Sendable {
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: localURL.path, isDirectory: &isDir) else {
             throw FileInfraError.fileNotFound(localURL.path)
-        }
-
-        if targetNodeId == "local" {
-            let destDir = URL(fileURLWithPath: Self.expandLocalTilde(targetDirectory), isDirectory: true)
-            try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
-            let destURL = Self.uniqueLocalURL(in: destDir, preferredName: preferredName)
-            try fm.copyItem(at: localURL, to: destURL)
-            return destURL.path
         }
 
         if !isDir.boolValue {
@@ -229,14 +214,6 @@ public final class FileTransferService: Sendable {
         toNodeId targetNodeId: String,
         targetDirectory: String
     ) async throws -> String {
-        if targetNodeId == "local" {
-            let dir = URL(fileURLWithPath: Self.expandLocalTilde(targetDirectory), isDirectory: true)
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let dest = Self.uniqueLocalURL(in: dir, preferredName: fileName)
-            try pngData.write(to: dest, options: .atomic)
-            return dest.path
-        }
-
         let remotePath = Self.joinPath(targetDirectory, fileName)
         let res = try await backend.uploadBytes(
             nodeId: targetNodeId,
@@ -328,13 +305,5 @@ public final class FileTransferService: Sendable {
             s.removeLast()
         }
         return s
-    }
-
-    private static func expandLocalTilde(_ path: String) -> String {
-        #if os(macOS)
-        if path == "~" { return NSHomeDirectory() }
-        if path.hasPrefix("~/") { return NSHomeDirectory() + String(path.dropFirst()) }
-        #endif
-        return path
     }
 }

@@ -63,32 +63,21 @@ public final class FileClipboardService: @unchecked Sendable {
                 item.setData(refsData, forType: NyaPasteboardType.fileRefs)
             }
 
-            if ref.isLocal, FileManager.default.fileExists(atPath: ref.path) {
-                let fileURL = URL(fileURLWithPath: ref.path, isDirectory: ref.isDirectory)
-                item.setData(fileURL.dataRepresentation, forType: .fileURL)
-                if isSingleImage {
-                    let sizeBytes = (try? FileManager.default.attributesOfItem(atPath: ref.path)[.size] as? UInt64) ?? ref.size
-                    if sizeBytes <= 4 * 1024 * 1024, let png = Self.pngDataFromLocalImage(at: fileURL) {
-                        item.setData(png, forType: .png)
-                    }
-                }
-            } else {
-                let siblingRefs = refs.count > 1 ? Array(refs.dropFirst(idx + 1)) : []
-                let provider = LazyRemoteFileDataProvider(
-                    ref: ref,
-                    siblingPrefetchRefs: siblingRefs,
-                    materializer: materializer
-                ) { [weak self] finished in
-                    self?.releaseProvider(finished)
-                }
-                retainProvider(provider)
-
-                var providedTypes: [NSPasteboard.PasteboardType] = [.fileURL]
-                if isSingleImage {
-                    providedTypes.append(.png)
-                }
-                item.setDataProvider(provider, forTypes: providedTypes)
+            let siblingRefs = refs.count > 1 ? Array(refs.dropFirst(idx + 1)) : []
+            let provider = LazyRemoteFileDataProvider(
+                ref: ref,
+                siblingPrefetchRefs: siblingRefs,
+                materializer: materializer
+            ) { [weak self] finished in
+                self?.releaseProvider(finished)
             }
+            retainProvider(provider)
+
+            var providedTypes: [NSPasteboard.PasteboardType] = [.fileURL]
+            if isSingleImage {
+                providedTypes.append(.png)
+            }
+            item.setDataProvider(provider, forTypes: providedTypes)
 
             pbItems.append(item)
         }
@@ -180,21 +169,12 @@ public final class FileClipboardService: @unchecked Sendable {
     }
 
     /// Creates a native AppKit drag writer supporting BOTH:
-    /// - External drops to Finder / Desktop / Chrome / Slack (direct `.fileURL` for local, on-demand
-    ///   `NSFilePromiseProvider` for remote files & folders!)
+    /// - External drops to Finder / Desktop / Chrome / Slack (on-demand `NSFilePromiseProvider`
+    ///   for remote files & folders!)
     /// - Internal drops into NyaTerminal's Terminal or File Manager (`NyaPasteboardType.fileRefs` with zero download!).
     @MainActor
     public func makeDragOutWriter(for ref: FileTransferRef) -> any NSPasteboardWriting {
-        if ref.isLocal, FileManager.default.fileExists(atPath: ref.path) {
-            let item = NSPasteboardItem()
-            let fileURL = URL(fileURLWithPath: ref.path, isDirectory: ref.isDirectory)
-            item.setData(fileURL.dataRepresentation, forType: .fileURL)
-            if let encoded = try? JSONEncoder().encode([ref]) {
-                item.setData(encoded, forType: NyaPasteboardType.fileRefs)
-            }
-            return item
-        }
-        return NyaRemoteFilePromiseProvider(ref: ref, materializer: materializer)
+        NyaRemoteFilePromiseProvider(ref: ref, materializer: materializer)
     }
 
     private func retainProvider(_ provider: LazyRemoteFileDataProvider) {

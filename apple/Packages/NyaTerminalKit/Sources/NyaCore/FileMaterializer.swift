@@ -5,7 +5,6 @@ import os
 /// Unified on-demand file materialization & content-addressed LRU disk cache.
 ///
 /// Design invariants:
-/// - **Local files (`nodeId == "local"`)**: Zero-copy direct `URL(fileURLWithPath:)` when present on disk.
 /// - **Remote files**: Downloaded atomically into `<cacheRoot>/<sha256(node|path|mtime|size)>/<originalName>`
 ///   so Finder paste, drag-out, preview, and cross-node transfer preserve the exact filename and share one cache.
 /// - **Coalescing**: Concurrent callers requesting the same `(nodeId, path, mtime, size)` share a single in-flight transfer.
@@ -70,11 +69,8 @@ public final class FileMaterializer: @unchecked Sendable {
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Returns a ready-to-use local `URL` immediately if the item is local or already materialized in cache.
+    /// Returns a ready-to-use local `URL` immediately if the item is already materialized in cache.
     public func cachedURL(for ref: FileTransferRef) -> URL? {
-        if ref.isLocal, FileManager.default.fileExists(atPath: ref.path) {
-            return URL(fileURLWithPath: ref.path, isDirectory: ref.isDirectory)
-        }
         let target = materializedTargetURL(for: ref)
         var isDir: ObjCBool = false
         if FileManager.default.fileExists(atPath: target.path, isDirectory: &isDir),
@@ -208,13 +204,6 @@ public final class FileMaterializer: @unchecked Sendable {
     }
 
     private func performDownloadBlocking(ref: FileTransferRef, trackTransfer: Bool) throws -> URL {
-        if ref.isLocal {
-            guard FileManager.default.fileExists(atPath: ref.path) else {
-                throw FileInfraError.fileNotFound(ref.path)
-            }
-            return URL(fileURLWithPath: ref.path, isDirectory: ref.isDirectory)
-        }
-
         let target = materializedTargetURL(for: ref)
         let bucket = target.deletingLastPathComponent()
         let fm = FileManager.default

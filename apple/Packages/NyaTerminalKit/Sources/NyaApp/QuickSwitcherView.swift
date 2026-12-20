@@ -118,14 +118,14 @@ public struct QuickSwitcherView: View {
         // 2. Online hosts → Quick New Window
         for node in store.orderedHostNodes() where node.connected {
             let title = "New Window on \(node.displayName)"
-            let subtitle = node.nodeId == "local" ? "This Mac" : "Remote host"
+            let subtitle = "Remote host"
             if q.isEmpty || title.lowercased().contains(q) || node.displayName.lowercased().contains(q) {
                 results.append(
                     QuickSwitcherItem(
                         id: "new:\(node.nodeId)",
                         title: title,
                         subtitle: subtitle,
-                        icon: node.nodeId == "local" ? "laptopcomputer" : "plus.rectangle.on.rectangle",
+                        icon: "plus.rectangle.on.rectangle",
                         tint: .secondary,
                         badge: nil,
                         kind: .newWindowOnNode(node: node)
@@ -136,19 +136,11 @@ public struct QuickSwitcherView: View {
 
         // 3. Built-in workspace actions
         #if os(macOS)
-        var actions: [(String, String, String, String)] = [
+        let actions: [(String, String, String, String)] = [
             ("toggle_files", "Toggle Files Browser", "Show or hide right-hand remote file browser (⌥⌘F)", "folder"),
             ("toggle_sidebar", "Toggle Sidebar", "Show or hide machine and window sidebar (⌃⌘S)", "sidebar.left"),
             ("open_settings", "Open Settings", "Configure Relay, Passkey, Terminal font, and Workspace (⌘,)", "gearshape"),
         ]
-        if store.localSocketPath != nil {
-            actions.append((
-                "hot_upgrade_local",
-                "Hot Upgrade Local nyaterminald",
-                "Zero-downtime execv upgrade keeping all local shells alive",
-                "arrow.triangle.2.circlepath"
-            ))
-        }
         #else
         let actions: [(String, String, String, String)] = [
             ("toggle_files", "Browse Files", "Open remote file browser & previewer", "folder"),
@@ -417,10 +409,6 @@ public struct QuickSwitcherView: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
                     onOpenSettings()
                 }
-                #endif
-            case "hot_upgrade_local":
-                #if os(macOS)
-                Task { try? await store.upgradeLocalDaemon() }
                 #endif
             default:
                 break

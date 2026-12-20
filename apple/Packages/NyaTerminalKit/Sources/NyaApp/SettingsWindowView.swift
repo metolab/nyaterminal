@@ -70,8 +70,6 @@ public struct SettingsWindowView: View {
     }()
     @State private var enrollBusy: Bool = false
     @State private var enrollError: String?
-    @State private var upgradeBusy: Bool = false
-    @State private var upgradeMessage: String?
     @State private var testNotificationSent: Bool = false
     @State private var copiedAddCommand: Bool = false
     @State private var systemMonoFonts: [String] = []
@@ -99,9 +97,6 @@ public struct SettingsWindowView: View {
                 useCustomFontField = !knownPrimary.contains(store.preferences.fontFamily)
                 let knownCJK = Set(TerminalCJKFontPreset.allCases.map(\.family))
                 useCustomCJKField = !knownCJK.contains(store.preferences.cjkFontFamily)
-                #if os(macOS)
-                store.refreshLocalDaemonStatus()
-                #endif
                 store.refreshRelayVersionInfo()
             }
     }
@@ -445,61 +440,6 @@ public struct SettingsWindowView: View {
                 }
             }
 
-            #if os(macOS)
-            settingsCard("Local nyaterminald Host") {
-                VStack(alignment: .leading, spacing: 10) {
-                    if let st = store.localDaemonStatus {
-                        LabeledContent("Status") {
-                            HStack(spacing: 6) {
-                                Circle().fill(.green).frame(width: 8, height: 8)
-                                Text("Running (PID \(st.pid))").monospacedDigit()
-                            }
-                        }
-                        LabeledContent("Generation") {
-                            Text("v\(st.version) · gen \(st.generation)")
-                                .font(.callout.monospaced())
-                        }
-                        LabeledContent("Persistent Windows") {
-                            Text("\(st.windowCount)")
-                                .monospacedDigit()
-                        }
-                    } else {
-                        Text("Local nyaterminald is not connected yet.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    if let sock = store.localSocketPath {
-                        LabeledContent("Socket") {
-                            Text(sock)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                        }
-                    }
-
-                    HStack(spacing: 10) {
-                        Button(upgradeBusy ? "Upgrading…" : "Hot Upgrade Local Daemon (Zero Downtime)") {
-                            triggerHotUpgrade()
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(upgradeBusy || store.localSocketPath == nil)
-
-                        Button("Refresh Status") {
-                            store.refreshLocalDaemonStatus()
-                        }
-                        .buttonStyle(.borderless)
-                    }
-
-                    if let msg = upgradeMessage {
-                        Text(msg)
-                            .font(.caption)
-                            .foregroundStyle(msg.hasPrefix("Failed") ? .red : .green)
-                    }
-                }
-            }
-            #endif
-
             settingsCard("Approved Fleet Nodes (\(ordered.count))") {
                 let outdated = store.outdatedOnlineHostNodes()
                 if let recVer = store.recommendedDaemonVersion {
@@ -557,8 +497,8 @@ public struct SettingsWindowView: View {
                 } else {
                     VStack(spacing: 8) {
                         ForEach(ordered, id: \.nodeId) { node in
-                            let isHostNode = node.isHost || node.nodeId == "local"
-                            let isRemoteHost = node.isHost && node.nodeId != "local"
+                            let isHostNode = node.isHost
+                            let isRemoteHost = node.isHost
                             let upgrading = store.isNodeUpgrading(node)
                             let outdatedNode = store.isNodeOutdated(node)
                             let statusNote = store.nodeUpgradeMessages[node.nodeId] ?? node.upgrade?.message
@@ -1287,27 +1227,6 @@ public struct SettingsWindowView: View {
         if panel.runModal() == .OK, let url = panel.url {
             Task {
                 await store.upgradeRemoteNodePushFile(nodeId, fileURL: url, force: true)
-            }
-        }
-    }
-
-    private func triggerHotUpgrade() {
-        upgradeBusy = true
-        upgradeMessage = nil
-        Task {
-            do {
-                let beforeGen = store.localDaemonStatus?.generation ?? 0
-                try await store.upgradeLocalDaemon()
-                let afterGen = store.localDaemonStatus?.generation ?? beforeGen
-                await MainActor.run {
-                    upgradeBusy = false
-                    upgradeMessage = "Upgraded cleanly (generation \(beforeGen) → \(afterGen)), all shells preserved."
-                }
-            } catch {
-                await MainActor.run {
-                    upgradeBusy = false
-                    upgradeMessage = "Failed: \(error.localizedDescription)"
-                }
             }
         }
     }

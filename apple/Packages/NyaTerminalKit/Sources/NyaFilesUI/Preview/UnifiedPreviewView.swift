@@ -507,7 +507,7 @@ public struct UnifiedPreviewView: View {
                 Section("General") {
                     iOSInfoRow("Name", item.name)
                     iOSInfoRow("Path", item.path, mono: true)
-                    iOSInfoRow("Host", item.nodeId == "local" ? "This Device" : item.nodeId, mono: item.nodeId != "local")
+                    iOSInfoRow("Host", item.nodeId, mono: true)
                     iOSInfoRow("Kind", FileTypes.kindText(of: item.name, kind: item.iconKind))
                     if !item.isDirectory {
                         let bytes = resolvedByteSize(for: item)
@@ -879,7 +879,7 @@ public struct UnifiedPreviewView: View {
             if textContent.isMarkdown && session.markdownMode == .rendered {
                 MarkdownPreviewPane(
                     markdown: textContent.text,
-                    nodeId: session.currentItem?.nodeId ?? "local",
+                    nodeId: session.currentItem?.nodeId ?? "",
                     documentDirectory: session.currentItem?.parentDirectory ?? "/",
                     materializer: session.materializer,
                     clipboardService: session.clipboardService,
@@ -1002,7 +1002,7 @@ public struct UnifiedPreviewView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     hudRow("Name", item.name)
                     hudRow("Path", item.path, mono: true)
-                    hudRow("Host", item.nodeId == "local" ? "This Mac (Local)" : item.nodeId, mono: item.nodeId != "local")
+                    hudRow("Host", item.nodeId, mono: true)
                     hudRow("Kind", FileTypes.kindText(of: item.name, kind: item.iconKind))
                     if !item.isDirectory {
                         let bytes = resolvedByteSize(for: item)

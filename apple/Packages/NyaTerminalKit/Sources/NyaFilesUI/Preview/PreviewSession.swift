@@ -503,7 +503,6 @@ public final class PreviewSession {
             guard items.indices.contains(idx) else { continue }
             let candidate = items[idx]
             if candidate.category == .image,
-               !candidate.isLocal,
                candidate.size <= Self.imagePrefetchLimitBytes {
                 materializer.prefetch(candidate.transferRef, trackTransfer: false)
             }

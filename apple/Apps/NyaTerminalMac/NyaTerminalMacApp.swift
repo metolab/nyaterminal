@@ -467,28 +467,15 @@ enum MacSmokeTestRunner {
         let bundleId = Bundle.main.bundleIdentifier ?? ""
         record("bundle_id_distinct", bundleId == "moe.lyn.nyaterminal.v2", "bundleId=\(bundleId)")
 
-        // 1. Wait for local nyaterminald connection
-        let localConnected = await waitUntil(timeoutSec: 12) {
-            store.refreshSnapshot()
-            return store.nodes.contains(where: { $0.nodeId == "local" && $0.connected })
-                && store.localDaemonStatus != nil
-        }
-        let initialStatus = store.localDaemonStatus
-        record(
-            "local_daemon_connect",
-            localConnected,
-            "pid=\(initialStatus?.pid ?? 0) gen=\(initialStatus?.generation ?? 0) sock=\(store.localSocketPath ?? "nil")"
-        )
-
-        // 2. Wait for remote host via WSS relay (if configured)
+        // 1. Wait for remote host via WSS relay (if configured)
         var remoteNodeId: String? = nil
         if expectRemote {
             let remoteReady = await waitUntil(timeoutSec: 15) {
                 store.refreshSnapshot()
                 return store.relayConnected
-                    && store.nodes.contains(where: { $0.nodeId != "local" && $0.isHost && $0.connected })
+                    && store.nodes.contains(where: { $0.isHost && $0.connected })
             }
-            let rNode = store.nodes.first(where: { $0.nodeId != "local" && $0.isHost && $0.connected })
+            let rNode = store.nodes.first(where: { $0.isHost && $0.connected })
             remoteNodeId = rNode?.nodeId
             record(
                 "remote_host_connect",
@@ -497,47 +484,7 @@ enum MacSmokeTestRunner {
             )
         }
 
-        // 3. Create local window + apply universal labels (group, custom name, pinned) + verify Metal libghostty I/O
-        var localWinId: String? = nil
-        if localConnected {
-            do {
-                let win = try await store.createWindow(on: "local", group: "mac-smoke")
-                localWinId = win.windowId
-                try await store.patchWindowLabels(
-                    nodeId: "local",
-                    windowId: win.windowId,
-                    set: [LabelKey.name: "Local Smoke Shell", LabelKey.pinned: "true"]
-                )
-                let sel = WindowSelection(nodeId: "local", windowId: win.windowId)
-                store.selection = sel
-
-                let attached = await waitUntil(timeoutSec: 8) {
-                    registry.currentSession(for: sel)?.isAttached == true
-                }
-                if let sess = registry.currentSession(for: sel), attached {
-                    try? await Task.sleep(nanoseconds: 300_000_000)
-                    sess.sendRawText("export MAC_GUI_SECRET=alive_after_upgrade_777; echo \"GUI_LOCAL_OK_中文_$MAC_GUI_SECRET\"\r")
-                    let rendered = await waitUntil(timeoutSec: 8) {
-                        (sess.viewportText() ?? "").contains("GUI_LOCAL_OK_中文_alive_after_upgrade_777")
-                    }
-                    let labeledWin = store.nodes
-                        .first(where: { $0.nodeId == "local" })?
-                        .windows.first(where: { $0.windowId == win.windowId })
-                    let titleOk = labeledWin.map(displayTitle(for:)) == "Local Smoke Shell"
-                    record(
-                        "local_ghostty_io_and_labels",
-                        rendered && titleOk,
-                        "rendered=\(rendered) title=\(labeledWin.map(displayTitle(for:)) ?? "nil")"
-                    )
-                } else {
-                    record("local_ghostty_io_and_labels", false, "GhosttyWindowSession failed to attach")
-                }
-            } catch {
-                record("local_ghostty_io_and_labels", false, "error=\(error.localizedDescription)")
-            }
-        }
-
-        // 4. Live Preferences, Quick Switcher, SyntaxHighlighter & Sidebar Navigation
+        // 2. Live Preferences & SyntaxHighlighter
         do {
             let origSize = store.preferences.fontSize
             store.preferences.changeFontSize(by: 2)
@@ -546,25 +493,28 @@ enum MacSmokeTestRunner {
             store.preferences.resetFontSize()
             let resetOk = store.preferences.fontSize == AppPreferences.defaultFontSize
 
-            let qsItems = QuickSwitcherView.buildItems(store: store, query: "Local Smoke")
-            let qsOk = qsItems.contains(where: { $0.title == "Local Smoke Shell" })
-
             let highlighted = SyntaxHighlighter.highlight(line: "func hello() -> Int { return 42 }", fileExtension: "swift")
             let hlOk = !highlighted.characters.isEmpty
 
             record(
-                "ui_prefs_quickswitcher_highlighter",
-                bumped && resetOk && qsOk && hlOk,
-                "bumped=\(bumped) reset=\(resetOk) qsMatches=\(qsItems.count) hlLen=\(highlighted.characters.count)"
+                "ui_prefs_and_highlighter",
+                bumped && resetOk && hlOk,
+                "bumped=\(bumped) reset=\(resetOk) hlLen=\(highlighted.characters.count)"
             )
         }
 
-        // 5. Remote host (lyn) Ghostty Terminal I/O + File RPC + uploadBytes (clipboard PNG sim) + Agent OSC 9
+        // 3. Remote host Ghostty Terminal I/O + Labels + Quick Switcher + File RPC + Agent OSC 9
         var remoteWinId: String? = nil
+        var remoteWinId2: String? = nil
         if let rId = remoteNodeId {
             do {
-                let rWin = try await store.createWindow(on: rId, group: "remote-lyn")
+                let rWin = try await store.createWindow(on: rId, group: "remote-smoke")
                 remoteWinId = rWin.windowId
+                try await store.patchWindowLabels(
+                    nodeId: rId,
+                    windowId: rWin.windowId,
+                    set: [LabelKey.name: "Remote Smoke Shell", LabelKey.pinned: "true"]
+                )
                 let rSel = WindowSelection(nodeId: rId, windowId: rWin.windowId)
                 store.selection = rSel
 
@@ -574,12 +524,14 @@ enum MacSmokeTestRunner {
                 var termOk = false
                 if let rSess = registry.currentSession(for: rSel), rAttached {
                     try? await Task.sleep(nanoseconds: 350_000_000)
-                    rSess.sendRawText("echo \"LYN_GUI_RENDER_OK_$(uname -s)\"\r")
+                    rSess.sendRawText("echo \"REMOTE_GUI_RENDER_OK_$(uname -s)\"\r")
                     termOk = await waitUntil(timeoutSec: 8) {
-                        (rSess.viewportText() ?? "").contains("LYN_GUI_RENDER_OK_Linux")
+                        (rSess.viewportText() ?? "").contains("REMOTE_GUI_RENDER_OK_")
                     }
                 }
-                record("remote_lyn_ghostty_io", termOk, "attached=\(rAttached) renderedLinux=\(termOk)")
+                let qsItems = QuickSwitcherView.buildItems(store: store, query: "Remote Smoke")
+                let qsOk = qsItems.contains(where: { $0.title == "Remote Smoke Shell" })
+                record("remote_ghostty_io_and_labels", termOk && qsOk, "attached=\(rAttached) rendered=\(termOk) qsOk=\(qsOk)")
 
                 // File RPC: uploadBytes + listDir + readFileRange + downloadFile
                 let samplePayload = Data("fn main() { println!(\"hello from mac gui\"); }\n".utf8)
@@ -606,12 +558,12 @@ enum MacSmokeTestRunner {
                     && dlData == samplePayload
                     && store.transfers.items.count >= 2
                 record(
-                    "remote_lyn_file_rpc_and_transfers",
+                    "remote_file_rpc_and_transfers",
                     filesOk,
                     "up=\(upRes.bytesWritten) dl=\(dlBytes) transfers=\(store.transfers.items.count)"
                 )
 
-                // Agent OSC 9 detection + Acknowledge on remote lyn
+                // Agent OSC 9 detection + Acknowledge on remote host
                 if let rSess = registry.currentSession(for: rSel) {
                     rSess.sendRawText("printf '\\033]9;Mac GUI Agent Finished\\007'\r")
                     let unreadSeen = await waitUntil(timeoutSec: 8) {
@@ -629,67 +581,35 @@ enum MacSmokeTestRunner {
                             .windows.first(where: { $0.windowId == rWin.windowId })
                         return w?.agent.unread == false
                     }
-                    record("remote_lyn_agent_osc9_and_ack", unreadSeen && ackCleared, "unreadSeen=\(unreadSeen) ackCleared=\(ackCleared)")
+                    record("remote_agent_osc9_and_ack", unreadSeen && ackCleared, "unreadSeen=\(unreadSeen) ackCleared=\(ackCleared)")
                 }
 
-                // Cleanup remote temp file on lyn via shell
+                // Cleanup remote temp file via shell
                 if let rSess = registry.currentSession(for: rSel) {
                     rSess.sendRawText("rm -f \(shellQuotePath(upRes.finalPath))\r")
                     try? await Task.sleep(nanoseconds: 250_000_000)
                 }
-            } catch {
-                record("remote_lyn_suite", false, "error=\(error.localizedDescription)")
-            }
-        }
 
-        // 6. Zero-Downtime Local nyaterminald Hot Upgrade directly through FleetStore + Ghostty auto-reattach!
-        if let lWid = localWinId, let before = initialStatus {
-            let lSel = WindowSelection(nodeId: "local", windowId: lWid)
-            store.selection = lSel
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            do {
-                try await store.upgradeLocalDaemon()
-                let after = store.localDaemonStatus
-                let genUp = (after?.pid == before.pid) && ((after?.generation ?? 0) == before.generation + 1)
-                let reattached = await waitUntil(timeoutSec: 8) {
-                    registry.currentSession(for: lSel)?.isAttached == true
-                }
-                var survivedEnv = false
-                if let sess = registry.currentSession(for: lSel), reattached {
-                    try? await Task.sleep(nanoseconds: 350_000_000)
-                    sess.sendRawText("echo \"HOT_UPGRADE_GUI_SURVIVED_$MAC_GUI_SECRET\"\r")
-                    survivedEnv = await waitUntil(timeoutSec: 8) {
-                        (sess.viewportText() ?? "").contains("HOT_UPGRADE_GUI_SURVIVED_alive_after_upgrade_777")
-                    }
-                }
-                record(
-                    "local_daemon_zero_downtime_hot_upgrade_in_gui",
-                    genUp && reattached && survivedEnv,
-                    "pid \(before.pid)->\(after?.pid ?? 0) gen \(before.generation)->\(after?.generation ?? 0) reattached=\(reattached) survivedEnv=\(survivedEnv)"
-                )
+                // 4. Adjacent Window Cycling (⌘[ / ⌘])
+                let rWin2 = try await store.createWindow(on: rId, group: "remote-smoke")
+                remoteWinId2 = rWin2.windowId
+                store.selection = rSel
+                store.selectAdjacentWindow(delta: 1)
+                let cycled = store.selection != rSel
+                record("window_cycling_no_tabs", cycled, "afterCycle=\(store.selection?.windowId ?? "nil")")
             } catch {
-                record("local_daemon_zero_downtime_hot_upgrade_in_gui", false, "error=\(error.localizedDescription)")
+                record("remote_suite", false, "error=\(error.localizedDescription)")
             }
-        }
-
-        // 7. Adjacent Window Cycling (⌘[ / ⌘]) & Window Closing Cleanup
-        if let lWid = localWinId, let rId = remoteNodeId, let rWid = remoteWinId {
-            let lSel = WindowSelection(nodeId: "local", windowId: lWid)
-            let rSel = WindowSelection(nodeId: rId, windowId: rWid)
-            store.selection = lSel
-            store.selectAdjacentWindow(delta: 1)
-            let cycled = store.selection == rSel || store.selection != lSel
-            record("window_cycling_no_tabs", cycled, "afterCycle=\(store.selection?.windowId ?? "nil")")
         }
 
         // Clean up windows we created
-        if let lWid = localWinId {
-            registry.detachAndRemove(WindowSelection(nodeId: "local", windowId: lWid))
-            try? await store.closeWindow(nodeId: "local", windowId: lWid)
-        }
         if let rId = remoteNodeId, let rWid = remoteWinId {
             registry.detachAndRemove(WindowSelection(nodeId: rId, windowId: rWid))
             try? await store.closeWindow(nodeId: rId, windowId: rWid)
+        }
+        if let rId = remoteNodeId, let rWid2 = remoteWinId2 {
+            registry.detachAndRemove(WindowSelection(nodeId: rId, windowId: rWid2))
+            try? await store.closeWindow(nodeId: rId, windowId: rWid2)
         }
 
         let passedAll = !checks.isEmpty && checks.allSatisfy(\.passed)

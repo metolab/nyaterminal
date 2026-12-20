@@ -56,10 +56,6 @@ public struct FileTransferRef: Codable, Hashable, Sendable {
         self.modifiedUnix = modifiedUnix
     }
 
-    public var isLocal: Bool {
-        nodeId == "local"
-    }
-
     public var category: FileCategory {
         FileClassification.classify(name: name, isDirectory: isDirectory)
     }

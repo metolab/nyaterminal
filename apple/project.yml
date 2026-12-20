@@ -30,7 +30,6 @@ targets:
       path: Apps/NyaTerminalMac/NyaTerminalMac.entitlements
       properties:
         com.apple.security.network.client: true
-        com.apple.security.network.server: true
     info:
       path: Apps/NyaTerminalMac/Info.plist
       properties:
@@ -57,32 +56,6 @@ targets:
         product: NyaTerminalUI
       - package: NyaTerminalKit
         product: NyaFilesUI
-    postCompileScripts:
-      - name: Embed Local nyaterminald Binary
-        basedOnDependencyAnalysis: false
-        outputFiles:
-          - $(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/nyaterminald
-        script: |
-          set -e
-          DEST="${TARGET_BUILD_DIR}/${EXECUTABLE_FOLDER_PATH}/nyaterminald"
-          SRC=""
-          if [ "${CONFIGURATION}" = "Debug" ] && [ -x "${SRCROOT}/../target/debug/nyaterminald" ]; then
-            SRC="${SRCROOT}/../target/debug/nyaterminald"
-          elif [ -x "${SRCROOT}/../target/release/nyaterminald" ]; then
-            SRC="${SRCROOT}/../target/release/nyaterminald"
-          elif [ -x "${SRCROOT}/../target/debug/nyaterminald" ]; then
-            SRC="${SRCROOT}/../target/debug/nyaterminald"
-          fi
-          if [ -n "$SRC" ]; then
-            rm -f "$DEST"
-            cp "$SRC" "$DEST"
-            chmod +x "$DEST"
-            if [ -n "${EXPANDED_CODE_SIGN_IDENTITY}" ] && [ "${EXPANDED_CODE_SIGN_IDENTITY}" != "-" ]; then
-              /usr/bin/codesign --force --sign "${EXPANDED_CODE_SIGN_IDENTITY}" --options runtime --timestamp=none "$DEST"
-            else
-              /usr/bin/codesign --force --sign - "$DEST"
-            fi
-          fi
   NyaTerminalIOS:
     type: application
     platform: iOS

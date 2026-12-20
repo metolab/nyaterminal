@@ -433,9 +433,6 @@ public final class GhosttyWindowSession:
         if let local = localNodeId, !local.isEmpty, ctrl == local {
             return true
         }
-        if nodeId == "local", ctrl.contains("-local-") {
-            return true
-        }
         return false
     }
 
@@ -532,7 +529,6 @@ public final class GhosttyWindowSession:
     #if canImport(AppKit)
     /// Unified file/folder/image ingestion shared with the File Manager via `NyaCore`:
     /// - Same-node files copied/dragged from File Manager paste their escaped path with zero transfer!
-    /// - Local files targeting local host paste their path directly.
     /// - Remote uploads, recursive folders, cross-host copies, and screenshots stream via `FileTransferService`.
     public func handleDroppedFiles(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
@@ -584,11 +580,6 @@ public final class GhosttyWindowSession:
         // Instant zero-async fast path when all refs are already on this exact host (no transfer needed!).
         if case .nyaFiles(let refs) = payload, refs.allSatisfy({ $0.nodeId == targetNode }) {
             let escaped = refs.map { shellQuotePath($0.path) }.joined(separator: " ")
-            sendRawText(escaped)
-            return
-        }
-        if case .localURLs(let urls) = payload, targetNode == "local" {
-            let escaped = urls.map { shellQuotePath($0.path) }.joined(separator: " ")
             sendRawText(escaped)
             return
         }

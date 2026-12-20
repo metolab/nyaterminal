@@ -261,19 +261,6 @@ final class FileMaterializerTests: XCTestCase {
         super.tearDown()
     }
 
-    func testLocalZeroCopyMaterialization() async throws {
-        let localFile = tempRoot.appendingPathComponent("hello.txt")
-        try Data("local content".utf8).write(to: localFile)
-
-        let backend = MockFileBackend()
-        let mat = FileMaterializer(backend: backend, config: .init(cacheRoot: tempRoot.appendingPathComponent("cache")))
-        let ref = FileTransferRef(nodeId: "local", path: localFile.path, name: "hello.txt", isDirectory: false, size: 13)
-
-        let url = try await mat.materialize(ref)
-        XCTAssertEqual(url.path, localFile.path)
-        XCTAssertEqual(backend.downloadCalls, 0)
-    }
-
     func testRemoteCacheHitAndInvalidationOnMtimeChange() async throws {
         let backend = MockFileBackend()
         backend.putFile(nodeId: "host-a", path: "/srv/report.txt", data: Data("v1".utf8), modifiedUnix: 100)
