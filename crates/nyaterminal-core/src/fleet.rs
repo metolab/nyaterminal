@@ -1008,9 +1008,15 @@ impl FleetEngine {
         relay
             .send(&RelayWire::PatchNodeLabels {
                 node_id: node_id.clone(),
-                patch,
+                patch: patch.clone(),
             })
             .await?;
+        // Optimistically update local cached node labels so immediate snapshot reads reflect the
+        // change without waiting for the relay's broadcast DirectoryUpdate roundtrip.
+        if let Some(n) = self.nodes.write().await.get_mut(node_id) {
+            patch.apply(&mut n.labels);
+        }
+        let _ = self.update_tx.send(FleetUpdate::SnapshotChanged);
         Ok(())
     }
 
@@ -1021,7 +1027,18 @@ impl FleetEngine {
         patch: LabelPatch,
     ) -> Result<WindowInfo> {
         let peer = self.peer_for(node_id).await?;
-        peer.patch_window_labels(window_id.clone(), patch).await
+        let updated = peer.patch_window_labels(window_id.clone(), patch).await?;
+        {
+            let mut wins_map = self.windows.write().await;
+            let list = wins_map.entry(node_id.clone()).or_default();
+            if let Some(existing) = list.iter_mut().find(|x| x.window_id == updated.window_id) {
+                *existing = updated.clone();
+            } else {
+                list.push(updated.clone());
+            }
+        }
+        let _ = self.update_tx.send(FleetUpdate::SnapshotChanged);
+        Ok(updated)
     }
 
     pub async fn acknowledge_agent(&self, node_id: &NodeId, window_id: &WindowId) -> Result<()> {

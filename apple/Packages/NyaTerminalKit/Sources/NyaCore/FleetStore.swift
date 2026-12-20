@@ -14,6 +14,7 @@ public enum LabelKey {
     public static let name = "nyaterminal.name"
     public static let group = "nyaterminal.group"
     public static let order = "nyaterminal.order"
+    public static let dirOrder = "nyaterminal.dir_order"
     public static let color = "nyaterminal.color"
     public static let pinned = "nyaterminal.pinned"
     public static let gitBranch = "nyaterminal.git_branch"
@@ -233,12 +234,15 @@ public func sidebarWindowLines(
 /// Groups an already-ordered list of windows on a node by directory:
 /// - 1 window in a directory → `.single(win)`
 /// - 2+ windows in the same directory → `.directoryGroup(...)`
+/// Top-level entries are ordered by explicit `nyaterminal.dir_order` (when valid for that
+/// directory/window scope), falling back to default first-seen window order.
 public func buildSidebarDirectoryEntries(
     nodeId: String,
     orderedWindows: [CoreWindowInfo]
 ) -> [SidebarDirectoryEntry] {
     struct Slot {
         let key: String?
+        let defaultIndex: Int
         var windows: [CoreWindowInfo]
     }
     var slots: [Slot] = []
@@ -250,14 +254,21 @@ public func buildSidebarDirectoryEntries(
                 slots[idx].windows.append(win)
             } else {
                 indexByKey[key] = slots.count
-                slots.append(Slot(key: key, windows: [win]))
+                slots.append(Slot(key: key, defaultIndex: slots.count, windows: [win]))
             }
         } else {
-            slots.append(Slot(key: nil, windows: [win]))
+            slots.append(Slot(key: nil, defaultIndex: slots.count, windows: [win]))
         }
     }
 
-    return slots.compactMap { slot in
+    let sortedSlots = slots.sorted { a, b in
+        let ra = a.windows.map(effectiveDirOrderRank(for:)).min() ?? .unset
+        let rb = b.windows.map(effectiveDirOrderRank(for:)).min() ?? .unset
+        if ra != rb { return ra < rb }
+        return a.defaultIndex < b.defaultIndex
+    }
+
+    return sortedSlots.compactMap { slot in
         guard let first = slot.windows.first else { return nil }
         if slot.windows.count == 1 || slot.key == nil {
             return .single(first)
@@ -273,25 +284,29 @@ public func buildSidebarDirectoryEntries(
 }
 
 /// Canonical machine ordering shared by Sidebar, `⌘[`/`⌘]`, Quick Switcher, and close-window fallback.
+/// Explicit `nyaterminal.order` (numeric first, then lexical) sorts before unordered hosts; tie-breaks by name.
 public func canonicalOrderedNodes(_ nodes: [CoreNodeInfo]) -> [CoreNodeInfo] {
     nodes.sorted { a, b in
-        let oa = a.labels[LabelKey.order] ?? ""
-        let ob = b.labels[LabelKey.order] ?? ""
+        let oa = OrderRankKey(a.labels[LabelKey.order])
+        let ob = OrderRankKey(b.labels[LabelKey.order])
         if oa != ob { return oa < ob }
-        return a.displayName.localizedCaseInsensitiveCompare(b.displayName) == .orderedAscending
+        let cmp = a.displayName.localizedCaseInsensitiveCompare(b.displayName)
+        if cmp != .orderedSame { return cmp == .orderedAscending }
+        return a.nodeId < b.nodeId
     }
 }
 
-/// Canonical window ordering under a machine (pinned first, then `nyaterminal.order`, then creation time).
+/// Canonical window ordering under a machine (explicit `nyaterminal.order`, then pinned, then creation time).
 public func canonicalOrderedWindows(for node: CoreNodeInfo) -> [CoreWindowInfo] {
     node.windows.sorted { a, b in
+        let oa = OrderRankKey(a.labels[LabelKey.order])
+        let ob = OrderRankKey(b.labels[LabelKey.order])
+        if oa != ob { return oa < ob }
         let pa = (a.labels[LabelKey.pinned] == "true") ? 0 : 1
         let pb = (b.labels[LabelKey.pinned] == "true") ? 0 : 1
         if pa != pb { return pa < pb }
-        let oa = a.labels[LabelKey.order] ?? ""
-        let ob = b.labels[LabelKey.order] ?? ""
-        if oa != ob { return oa < ob }
-        return a.createdAt < b.createdAt
+        if a.createdAt != b.createdAt { return a.createdAt < b.createdAt }
+        return a.windowId < b.windowId
     }
 }
 
@@ -619,6 +634,17 @@ public final class FleetStore {
     /// Tracks collapsed multi-window directory groups in sidebar (expanded by default).
     private var collapsedDirectories: Set<String> = []
 
+    private struct PendingLabelOverlay {
+        var set: [String: String]
+        var expiresAt: Date
+    }
+
+    /// Short-lived optimistic label overlays preventing snap-back flicker while multi-patch
+    /// drag-to-reorder batches are in flight over WSS / E2EE.
+    @ObservationIgnored private var pendingNodeLabelOverrides: [String: PendingLabelOverlay] = [:]
+    @ObservationIgnored private var pendingWindowLabelOverrides: [WindowSelection: PendingLabelOverlay] = [:]
+    @ObservationIgnored private var reorderChainTask: Task<Void, Never>?
+
     private static let relayURLKey = "nyaterminal.v2.relay_url"
     private static let insecureKey = "nyaterminal.v2.insecure_tls"
     private static let upgradeMirrorKey = "nyaterminal.v2.upgrade_mirror"
@@ -811,7 +837,9 @@ public final class FleetStore {
         }
         if self.relayConnected != snap.relayConnected { self.relayConnected = snap.relayConnected }
         if self.relayCarrier != snap.relayCarrier { self.relayCarrier = snap.relayCarrier }
-        if self.nodes != snap.nodes { self.nodes = snap.nodes }
+
+        let mergedNodes = mergePendingLabelOverrides(into: snap.nodes)
+        if self.nodes != mergedNodes { self.nodes = mergedNodes }
 
         if let sel = selection {
             let exists = nodes.contains { n in
@@ -826,6 +854,99 @@ public final class FleetStore {
             }
         } else if autoSelectFirstWindow, let first = flatOrderedWindows().first {
             selection = first
+        }
+    }
+
+    /// Merges still-in-flight optimistic sort label patches onto an incoming Rust snapshot,
+    /// automatically clearing each override as soon as the authoritative snapshot converges
+    /// (or expires after a short safety window).
+    private func mergePendingLabelOverrides(into incoming: [CoreNodeInfo]) -> [CoreNodeInfo] {
+        guard !pendingNodeLabelOverrides.isEmpty || !pendingWindowLabelOverrides.isEmpty else {
+            return incoming
+        }
+        let now = Date()
+        pendingNodeLabelOverrides = pendingNodeLabelOverrides.filter { $0.value.expiresAt > now }
+        pendingWindowLabelOverrides = pendingWindowLabelOverrides.filter { $0.value.expiresAt > now }
+        guard !pendingNodeLabelOverrides.isEmpty || !pendingWindowLabelOverrides.isEmpty else {
+            return incoming
+        }
+
+        var result = incoming
+        for nIdx in result.indices {
+            let nid = result[nIdx].nodeId
+            if var overlay = pendingNodeLabelOverrides[nid] {
+                var remaining: [String: String] = [:]
+                for (k, v) in overlay.set {
+                    if result[nIdx].labels[k] != v {
+                        result[nIdx].labels[k] = v
+                        remaining[k] = v
+                    }
+                }
+                if remaining.isEmpty {
+                    pendingNodeLabelOverrides.removeValue(forKey: nid)
+                } else {
+                    overlay.set = remaining
+                    pendingNodeLabelOverrides[nid] = overlay
+                }
+            }
+
+            if !pendingWindowLabelOverrides.isEmpty {
+                for wIdx in result[nIdx].windows.indices {
+                    let sel = WindowSelection(nodeId: nid, windowId: result[nIdx].windows[wIdx].windowId)
+                    if var overlay = pendingWindowLabelOverrides[sel] {
+                        var remaining: [String: String] = [:]
+                        for (k, v) in overlay.set {
+                            if result[nIdx].windows[wIdx].labels[k] != v {
+                                result[nIdx].windows[wIdx].labels[k] = v
+                                remaining[k] = v
+                            }
+                        }
+                        if remaining.isEmpty {
+                            pendingWindowLabelOverrides.removeValue(forKey: sel)
+                        } else {
+                            overlay.set = remaining
+                            pendingWindowLabelOverrides[sel] = overlay
+                        }
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    private func applyOptimisticNodeLabels(_ updates: [String: [String: String]]) {
+        guard !updates.isEmpty else { return }
+        let expiry = Date().addingTimeInterval(4.0)
+        for (nid, setMap) in updates {
+            var merged = pendingNodeLabelOverrides[nid]?.set ?? [:]
+            for (k, v) in setMap { merged[k] = v }
+            pendingNodeLabelOverrides[nid] = PendingLabelOverlay(set: merged, expiresAt: expiry)
+            if let idx = nodes.firstIndex(where: { $0.nodeId == nid }) {
+                for (k, v) in setMap { nodes[idx].labels[k] = v }
+            }
+        }
+    }
+
+    private func applyOptimisticWindowLabels(nodeId: String, updates: [(windowId: String, set: [String: String])]) {
+        guard !updates.isEmpty else { return }
+        let expiry = Date().addingTimeInterval(4.0)
+        let nIdx = nodes.firstIndex(where: { $0.nodeId == nodeId })
+        for (wid, setMap) in updates {
+            let sel = WindowSelection(nodeId: nodeId, windowId: wid)
+            var merged = pendingWindowLabelOverrides[sel]?.set ?? [:]
+            for (k, v) in setMap { merged[k] = v }
+            pendingWindowLabelOverrides[sel] = PendingLabelOverlay(set: merged, expiresAt: expiry)
+            if let nIdx, let wIdx = nodes[nIdx].windows.firstIndex(where: { $0.windowId == wid }) {
+                for (k, v) in setMap { nodes[nIdx].windows[wIdx].labels[k] = v }
+            }
+        }
+    }
+
+    private func enqueueReorderWork(_ work: @escaping @MainActor () async -> Void) {
+        let prev = reorderChainTask
+        reorderChainTask = Task { @MainActor in
+            await prev?.value
+            await work()
         }
     }
 
@@ -1129,6 +1250,10 @@ public final class FleetStore {
         if let g = group?.trimmingCharacters(in: .whitespacesAndNewlines), !g.isEmpty {
             labels[LabelKey.group] = g
         }
+        if let node = nodes.first(where: { $0.nodeId == nodeId }),
+           let inheritedDirOrder = SidebarOrderPlanner.inheritedDirOrderLabel(for: node, cwd: cwd) {
+            labels[LabelKey.dirOrder] = inheritedDirOrder
+        }
         let box = UncheckedSendableBox(value: client)
         let labelsCopy = labels
         let safeCols = max(cols, 10)
@@ -1183,6 +1308,144 @@ public final class FleetStore {
             try box.value.patchNodeLabels(nodeId: nodeId, set: set, remove: remove)
         }
         await refreshSnapshotNow()
+    }
+
+    // MARK: - Multi-Device Synced Drag-to-Reorder
+
+    /// Level 1: Reorders a host node among all host nodes and syncs via Relay SQLite (`nyaterminal.order`).
+    public func reorderHostNode(_ nodeId: String, toFinalIndex targetIndex: Int) {
+        let updates = SidebarOrderPlanner.planHostReorder(
+            nodes: nodes,
+            movingNodeId: nodeId,
+            toFinalIndex: targetIndex
+        )
+        guard !updates.isEmpty else { return }
+
+        let overlayMap = Dictionary(uniqueKeysWithValues: updates.map { ($0.key, [LabelKey.order: $0.value]) })
+        applyOptimisticNodeLabels(overlayMap)
+
+        let orderedPatches = updates.sorted { OrderRankKey($0.value) < OrderRankKey($1.value) }
+        enqueueReorderWork { [weak self] in
+            guard let self, let client = self.client else { return }
+            let box = UncheckedSendableBox(value: client)
+            for (nid, rank) in orderedPatches {
+                do {
+                    try await self.runFFIThrowing {
+                        try box.value.patchNodeLabels(nodeId: nid, set: [LabelKey.order: rank], remove: [])
+                    }
+                } catch {
+                    self.pendingNodeLabelOverrides.removeValue(forKey: nid)
+                }
+            }
+            await self.refreshSnapshotNow()
+        }
+    }
+
+    /// Level 2: Reorders a folder or standalone session strictly within its parent host and syncs
+    /// over E2EE via `nyaterminal.dir_order`.
+    public func reorderHostEntry(nodeId: String, entryId: String, toFinalIndex targetIndex: Int) {
+        guard let node = nodes.first(where: { $0.nodeId == nodeId }), node.connected else { return }
+        let patches = SidebarOrderPlanner.planHostEntryReorder(
+            node: node,
+            movingEntryId: entryId,
+            toFinalIndex: targetIndex
+        )
+        guard !patches.isEmpty else { return }
+
+        applyOptimisticWindowLabels(
+            nodeId: nodeId,
+            updates: patches.map { (windowId: $0.windowId, set: [LabelKey.dirOrder: $0.dirOrder]) }
+        )
+
+        enqueueReorderWork { [weak self] in
+            guard let self, let client = self.client else { return }
+            let box = UncheckedSendableBox(value: client)
+            for (wid, dirOrder) in patches {
+                do {
+                    _ = try await self.runFFIThrowing {
+                        UncheckedSendableBox(value: try box.value.patchWindowLabels(
+                            nodeId: nodeId,
+                            windowId: wid,
+                            set: [LabelKey.dirOrder: dirOrder],
+                            remove: []
+                        ))
+                    }
+                } catch {
+                    self.pendingWindowLabelOverrides.removeValue(
+                        forKey: WindowSelection(nodeId: nodeId, windowId: wid)
+                    )
+                }
+            }
+            await self.refreshSnapshotNow()
+        }
+    }
+
+    /// Level 3: Reorders a session strictly within its parent directory folder on `nodeId` and syncs
+    /// over E2EE via `nyaterminal.order`.
+    public func reorderWindowInDirectory(
+        nodeId: String,
+        directoryPath: String,
+        windowId: String,
+        toFinalIndex targetIndex: Int
+    ) {
+        guard let node = nodes.first(where: { $0.nodeId == nodeId }), node.connected else { return }
+        let patches = SidebarOrderPlanner.planDirectoryWindowReorder(
+            node: node,
+            directoryPath: directoryPath,
+            movingWindowId: windowId,
+            toFinalIndex: targetIndex
+        )
+        guard !patches.isEmpty else { return }
+
+        applyOptimisticWindowLabels(
+            nodeId: nodeId,
+            updates: patches.map { (windowId: $0.windowId, set: [LabelKey.order: $0.order]) }
+        )
+
+        enqueueReorderWork { [weak self] in
+            guard let self, let client = self.client else { return }
+            let box = UncheckedSendableBox(value: client)
+            for (wid, order) in patches {
+                do {
+                    _ = try await self.runFFIThrowing {
+                        UncheckedSendableBox(value: try box.value.patchWindowLabels(
+                            nodeId: nodeId,
+                            windowId: wid,
+                            set: [LabelKey.order: order],
+                            remove: []
+                        ))
+                    }
+                } catch {
+                    self.pendingWindowLabelOverrides.removeValue(
+                        forKey: WindowSelection(nodeId: nodeId, windowId: wid)
+                    )
+                }
+            }
+            await self.refreshSnapshotNow()
+        }
+    }
+
+    /// Toggles `nyaterminal.pinned` on a window; when pinning, also promotes its order rank if
+    /// siblings already have explicit manual sort ranks so pinning still moves it to the top.
+    public func toggleWindowPinned(nodeId: String, windowId: String) {
+        guard let node = nodes.first(where: { $0.nodeId == nodeId }),
+              let win = node.windows.first(where: { $0.windowId == windowId }) else { return }
+        let currentlyPinned = win.labels[LabelKey.pinned] == "true"
+        let setMap: [String: String] = currentlyPinned
+            ? [LabelKey.pinned: "false"]
+            : SidebarOrderPlanner.pinPromotionLabels(for: win, in: node)
+        applyOptimisticWindowLabels(nodeId: nodeId, updates: [(windowId: windowId, set: setMap)])
+        enqueueReorderWork { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.patchWindowLabels(nodeId: nodeId, windowId: windowId, set: setMap)
+            } catch {
+                self.pendingWindowLabelOverrides.removeValue(
+                    forKey: WindowSelection(nodeId: nodeId, windowId: windowId)
+                )
+                await self.refreshSnapshotNow()
+            }
+        }
     }
 
     public func acknowledgeAgent(nodeId: String, windowId: String) {

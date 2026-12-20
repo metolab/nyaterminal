@@ -10,6 +10,7 @@ pub const FILE_CHUNK_SIZE: usize = 16 * 1024; // 16KB chunks to avoid blocking P
 
 pub const LABEL_GROUP: &str = "nyaterminal.group";
 pub const LABEL_ORDER: &str = "nyaterminal.order";
+pub const LABEL_DIR_ORDER: &str = "nyaterminal.dir_order";
 pub const LABEL_COLOR: &str = "nyaterminal.color";
 pub const LABEL_PINNED: &str = "nyaterminal.pinned";
 /// Runtime-managed window label carrying the active Git branch detected for `cwd`.

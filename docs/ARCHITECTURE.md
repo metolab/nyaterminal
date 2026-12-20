@@ -10,7 +10,7 @@ All crates, binaries, environment variables, and label namespaces use `nyatermin
 - Relay server: `nyaterminal-relay` (embeds compiled React SPA from `web/dist`)
 - Shared crates: `nyaterminal-proto`, `nyaterminal-crypto`, `nyaterminal-transport`, `nyaterminal-core`
 - CLI client: `nyaterminal-cli`
-- Label namespace: `nyaterminal.group`, `nyaterminal.order`, `nyaterminal.color`, `nyaterminal.pinned`
+- Label namespace: `nyaterminal.group`, `nyaterminal.order`, `nyaterminal.dir_order`, `nyaterminal.color`, `nyaterminal.pinned`
 - Env vars inside managed PTYs: `NYATERMINAL_WINDOW_ID`, `NYATERMINAL_LOCAL_SOCK`
 - Apple Bundle IDs: `moe.lyn.nyaterminal.v2` (macOS), `moe.lyn.nyaterminal.v2.ios` (iOS)
 

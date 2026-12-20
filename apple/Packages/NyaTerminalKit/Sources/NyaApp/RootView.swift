@@ -80,6 +80,9 @@ public struct NyaRootView: View {
     @State private var previewCoordinator: FilePreviewCoordinator
     @State private var showSettingsSheet: Bool = false
     @State private var showIOSFilesSheet: Bool = false
+    #if !os(macOS)
+    @State private var iosCompactColumn: NavigationSplitViewColumn = .sidebar
+    #endif
     @State private var labelEditorTarget: LabelEditTarget?
     @State private var hoverState = SidebarHoverState()
     @AppStorage("nyaterminal.v2.sidebarWidth") private var savedSidebarWidth: Double = 200
@@ -441,14 +444,7 @@ public struct NyaRootView: View {
                     labelEditorTarget = .window(win)
                 }
                 Button(win.labels[LabelKey.pinned] == "true" ? "Unpin Window" : "Pin Window") {
-                    let next = win.labels[LabelKey.pinned] == "true" ? "false" : "true"
-                    Task {
-                        try? await store.patchWindowLabels(
-                            nodeId: win.nodeId,
-                            windowId: win.windowId,
-                            set: [LabelKey.pinned: next]
-                        )
-                    }
+                    store.toggleWindowPinned(nodeId: win.nodeId, windowId: win.windowId)
                 }
             }
 
@@ -481,197 +477,41 @@ public struct NyaRootView: View {
         .focusEffectDisabled()
     }
 
-    /// Dense macOS source-list sidebar matching legacy NyaTerminal (`nyaSidebarList`):
-    /// flat on `terminalBackground`, compact rows, native disclosure triangles, zero chrome noise.
-    /// Individual rows are isolated subviews so hover updates never invalidate the main view tree.
+    /// Dense macOS sidebar with long-press drag-to-reorder (hosts, folders, and sessions).
     private var macSidebar: some View {
-        let nodes = store.orderedHostNodes()
-        return VStack(spacing: 0) {
-            List {
-                if nodes.isEmpty {
-                    Button {
-                        triggerSettings()
-                    } label: {
-                        Label("Connect Relay…", systemImage: "plus")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.borderless)
+        MacSidebarView(
+            store: store,
+            hoverState: hoverState,
+            onTriggerSettings: { triggerSettings() },
+            onCreateWindow: { nodeId, cwd in
+                createWindowUsingActiveViewport(on: nodeId, cwd: cwd)
+            },
+            onSelectWindow: { sel in
+                if store.selection == sel {
+                    store.acknowledgeAgent(nodeId: sel.nodeId, windowId: sel.windowId)
+                    focusActiveTerminal()
                 } else {
-                    ForEach(nodes, id: \.nodeId) { node in
-                        let wins = store.orderedWindows(for: node)
-                        let expanded = store.isExpanded(node.nodeId)
-                        DisclosureGroup(isExpanded: expansionBinding(for: node.nodeId)) {
-                            if wins.isEmpty && node.connected {
-                                Button {
-                                    createWindowUsingActiveViewport(on: node.nodeId)
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: "plus")
-                                            .font(.system(size: 10, weight: .medium))
-                                        Text("New Window")
-                                            .font(.callout)
-                                    }
-                                    .foregroundStyle(.secondary)
-                                    .padding(.leading, -10)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .focusEffectDisabled()
-                            } else {
-                                let entries = store.sidebarDirectoryEntries(for: node, filteredWindows: wins)
-                                ForEach(entries) { entry in
-                                    switch entry {
-                                    case .single(let win):
-                                        macWindowRow(node: node, win: win, groupedUnderDirectory: false)
-                                    case .directoryGroup(let groupId, let dirPath, let displayName, let groupWins):
-                                        let dirExpanded = store.isDirectoryExpanded(groupId)
-                                        DisclosureGroup(isExpanded: directoryExpansionBinding(for: groupId)) {
-                                            ForEach(groupWins, id: \.windowId) { win in
-                                                macWindowRow(node: node, win: win, groupedUnderDirectory: true)
-                                            }
-                                        } label: {
-                                            MacDirectoryGroupRowView(
-                                                groupId: groupId,
-                                                displayName: displayName,
-                                                path: dirPath,
-                                                count: groupWins.count,
-                                                connected: node.connected,
-                                                rolledUpDot: dirExpanded ? nil : highestPriorityDotColor(in: groupWins),
-                                                hoverState: hoverState,
-                                                onToggleExpand: { store.toggleDirectoryExpanded(groupId) },
-                                                onNewWindowInDir: {
-                                                    createWindowUsingActiveViewport(on: node.nodeId, cwd: dirPath)
-                                                },
-                                                onShowFilesInDir: {
-                                                    openDirectoryInFiles(nodeId: node.nodeId, path: dirPath)
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        } label: {
-                            MacMachineRowView(
-                                node: node,
-                                isExpanded: expanded,
-                                rolledUpAgent: expanded ? nil : highestPriorityDotColor(in: wins),
-                                isOutdated: store.isNodeOutdated(node),
-                                isUpgrading: store.isNodeUpgrading(node),
-                                tooltip: machineTooltip(node),
-                                hoverState: hoverState,
-                                onToggleExpand: { store.toggleExpanded(node.nodeId) },
-                                onNewWindow: {
-                                    createWindowUsingActiveViewport(on: node.nodeId)
-                                },
-                                onShowFiles: {
-                                    if let first = wins.first {
-                                        store.selection = WindowSelection(nodeId: node.nodeId, windowId: first.windowId)
-                                        store.filesShown = true
-                                    } else {
-                                        store.fileJump = FileJumpRequest(nodeId: node.nodeId, path: "~")
-                                    }
-                                },
-                                onReload: { store.reloadNode(node.nodeId) },
-                                onEditLabels: { labelEditorTarget = .node(node) },
-                                onUpgradePull: { force in
-                                    Task { await store.upgradeRemoteNodePull(node.nodeId, force: force) }
-                                },
-                                onUpgradePush: { force in
-                                    Task { await store.upgradeRemoteNodePush(node.nodeId, force: force) }
-                                },
-                                onUpgradePushFile: {
-                                    pickAndPushBinaryFromSidebar(to: node.nodeId)
-                                },
-                                onCancelUpgrade: {
-                                    Task { await store.cancelRemoteNodeUpgrade(node.nodeId) }
-                                }
-                            )
-                        }
-                    }
+                    store.selection = sel
                 }
-            }
-            .listStyle(.sidebar)
-            .environment(\.sidebarRowSize, .small)
-            .scrollContentBackground(.hidden)
-            .onHover { inside in
-                if !inside { hoverState.clear() }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-                hoverState.clear()
-            }
-
-            if let (upgNodeId, upgMsg) = activeSidebarUpgradeStatus {
-                let upgNodeName = store.nodes.first(where: { $0.nodeId == upgNodeId })?.displayName ?? upgNodeId
-                let stillBusy = store.nodes.first(where: { $0.nodeId == upgNodeId }).map { store.isNodeUpgrading($0) } ?? false
-                Rectangle().fill(NyaTheme.hairline).frame(height: 1)
-                HStack(spacing: 6) {
-                    if stillBusy {
-                        ProgressView()
-                            .controlSize(.mini)
-                    } else {
-                        Image(systemName: upgMsg.hasPrefix("Failed") ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                            .font(.caption2)
-                            .foregroundStyle(upgMsg.hasPrefix("Failed") ? Color.red : Color.green)
-                    }
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(upgNodeName)
-                            .font(.caption2.weight(.semibold))
-                            .lineLimit(1)
-                        Text(upgMsg)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                    Spacer(minLength: 4)
-                    if !stillBusy {
-                        Button {
-                            store.clearNodeUpgradeMessage(upgNodeId)
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                        .buttonStyle(.plain)
-                        .focusEffectDisabled()
-                    }
+            },
+            onCloseWindow: { sel in
+                Task {
+                    registry.detachAndRemove(sel)
+                    try? await store.closeWindow(nodeId: sel.nodeId, windowId: sel.windowId)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-            }
-
-            if !store.relayURL.isEmpty, !store.relayConnected {
-                Rectangle().fill(NyaTheme.hairline).frame(height: 1)
-                Button {
-                    triggerSettings()
-                } label: {
-                    HStack(spacing: 6) {
-                        Circle().fill(Color.orange).frame(width: 6, height: 6)
-                        Text(store.relayError == nil ? "Reconnecting…" : "Relay offline")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .focusEffectDisabled()
-                .help(store.relayError ?? "Click to check Relay settings")
-            }
-        }
-    }
-
-    private var activeSidebarUpgradeStatus: (String, String)? {
-        for node in store.orderedHostNodes() {
-            if let msg = store.nodeUpgradeMessages[node.nodeId], !msg.isEmpty {
-                return (node.nodeId, msg)
-            }
-        }
-        return nil
+            },
+            onOpenDirectoryInFiles: { nodeId, dirPath in
+                openDirectoryInFiles(nodeId: nodeId, path: dirPath)
+            },
+            onEditLabels: { target in
+                labelEditorTarget = target
+            },
+            onPickAndPushBinary: { nodeId in
+                pickAndPushBinaryFromSidebar(to: nodeId)
+            },
+            machineTooltip: { machineTooltip($0) },
+            windowTooltip: { windowTooltip($0) }
+        )
     }
 
     private func pickAndPushBinaryFromSidebar(to nodeId: String) {
@@ -685,86 +525,6 @@ public struct NyaRootView: View {
                 await store.upgradeRemoteNodePushFile(nodeId, fileURL: url, force: true)
             }
         }
-    }
-
-    @ViewBuilder
-    private func macWindowRow(
-        node: CoreNodeInfo,
-        win: CoreWindowInfo,
-        groupedUnderDirectory: Bool
-    ) -> some View {
-        let sel = WindowSelection(nodeId: node.nodeId, windowId: win.windowId)
-        MacWindowRowView(
-            node: node,
-            win: win,
-            lines: sidebarWindowLines(for: win, groupedUnderDirectory: groupedUnderDirectory),
-            isSelected: store.selection == sel,
-            groupedUnderDirectory: groupedUnderDirectory,
-            tooltip: windowTooltip(win),
-            hoverState: hoverState,
-            onSelect: {
-                if store.selection == sel {
-                    store.acknowledgeAgent(nodeId: sel.nodeId, windowId: sel.windowId)
-                    focusActiveTerminal()
-                } else {
-                    store.selection = sel
-                }
-            },
-            onRename: { labelEditorTarget = .window(win) },
-            onTogglePin: {
-                let next = win.labels[LabelKey.pinned] == "true" ? "false" : "true"
-                Task {
-                    try? await store.patchWindowLabels(
-                        nodeId: node.nodeId,
-                        windowId: win.windowId,
-                        set: [LabelKey.pinned: next]
-                    )
-                }
-            },
-            onShowFiles: {
-                store.selection = sel
-                store.filesShown = true
-            },
-            onNewWindowInDir: {
-                createWindowUsingActiveViewport(
-                    on: node.nodeId,
-                    cwd: normalizedDirectoryKey(for: win)
-                )
-            },
-            onClose: {
-                Task {
-                    registry.detachAndRemove(sel)
-                    try? await store.closeWindow(nodeId: node.nodeId, windowId: win.windowId)
-                }
-            }
-        )
-    }
-
-    private func expansionBinding(for nodeId: String) -> Binding<Bool> {
-        Binding(
-            get: { store.isExpanded(nodeId) },
-            set: { wantExpanded in
-                if store.isExpanded(nodeId) != wantExpanded {
-                    store.toggleExpanded(nodeId)
-                }
-            }
-        )
-    }
-
-    private func directoryExpansionBinding(for groupId: String) -> Binding<Bool> {
-        Binding(
-            get: { store.isDirectoryExpanded(groupId) },
-            set: { wantExpanded in
-                if store.isDirectoryExpanded(groupId) != wantExpanded {
-                    store.toggleDirectoryExpanded(groupId)
-                }
-            }
-        )
-    }
-
-    private func highestPriorityDotColor(in wins: [CoreWindowInfo]) -> Color? {
-        guard let st = highestPriorityDotState(in: wins) else { return nil }
-        return sidebarDotColor(for: st)
     }
 
     /// Full-bleed terminal extending all the way up under the transparent toolbar (zero header!).
@@ -829,67 +589,35 @@ public struct NyaRootView: View {
 
     #if !os(macOS)
     private var iOSBody: some View {
-        let nodes = store.orderedHostNodes()
-
-        return NavigationSplitView {
-            List(selection: $store.selection) {
-                if !store.relayURL.isEmpty, !store.relayConnected {
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(Color.orange)
-                            .frame(width: 7, height: 7)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(store.relayError == nil ? "Reconnecting to Relay…" : "Relay Offline")
-                                .font(.footnote.weight(.medium))
-                            if let err = store.relayError, !err.isEmpty {
-                                Text(err)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                            }
-                        }
-                        Spacer(minLength: 4)
-                        Button("Retry") {
-                            store.pokeConnectivity()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+        NavigationSplitView(preferredCompactColumn: $iosCompactColumn) {
+            IOSSidebarView(
+                store: store,
+                onTriggerSettings: { triggerSettings() },
+                onSelectWindow: { sel in
+                    if store.selection == sel {
+                        store.acknowledgeAgent(nodeId: sel.nodeId, windowId: sel.windowId)
+                    } else {
+                        store.selection = sel
                     }
-                    .padding(.vertical, 4)
-                    .padding(.horizontal, 10)
-                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .listRowSeparator(.hidden)
-                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 4, trailing: 16))
+                    iosCompactColumn = .detail
+                },
+                onCloseWindow: { sel in
+                    registry.detachAndRemove(sel)
+                    Task { try? await store.closeWindow(nodeId: sel.nodeId, windowId: sel.windowId) }
+                },
+                onCreateWindow: { nodeId, cwd in
+                    createWindowUsingActiveViewport(on: nodeId, cwd: cwd)
+                },
+                onOpenDirectoryInFiles: { nodeId, dirPath in
+                    openDirectoryInFiles(nodeId: nodeId, path: dirPath)
+                },
+                onEditLabels: { target in
+                    labelEditorTarget = target
                 }
-
-                if nodes.isEmpty {
-                    ContentUnavailableView {
-                        Label("No Machines", systemImage: "network")
-                    } description: {
-                        Text("Configure your self-hosted Relay server in Settings to connect.")
-                    } actions: {
-                        Button("Open Settings") {
-                            triggerSettings()
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-                } else {
-                    ForEach(Array(nodes.enumerated()), id: \.element.nodeId) { index, node in
-                        iOSNodeRows(node, gapAbove: index > 0)
-                    }
-                }
-            }
-            .listStyle(.plain)
-            .environment(\.defaultMinListRowHeight, 36)
+            )
             .navigationTitle(Brand.name)
             .navigationBarTitleDisplayMode(.inline)
             .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 340)
-            .refreshable {
-                store.pokeConnectivity()
-                await store.refreshSnapshotNow()
-            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button { triggerSettings() } label: {
@@ -914,6 +642,9 @@ public struct NyaRootView: View {
                     .navigationTitle(Brand.name)
                     .navigationBarTitleDisplayMode(.inline)
             }
+        }
+        .onChange(of: store.selection) { _, next in
+            iosCompactColumn = (next != nil) ? .detail : .sidebar
         }
     }
 
@@ -1013,14 +744,7 @@ public struct NyaRootView: View {
                             Label("Rename / Edit Labels…", systemImage: "tag")
                         }
                         Button {
-                            let next = isPinned ? "false" : "true"
-                            Task {
-                                try? await store.patchWindowLabels(
-                                    nodeId: win.nodeId,
-                                    windowId: win.windowId,
-                                    set: [LabelKey.pinned: next]
-                                )
-                            }
+                            store.toggleWindowPinned(nodeId: win.nodeId, windowId: win.windowId)
                         } label: {
                             Label(isPinned ? "Unpin Window" : "Pin Window", systemImage: isPinned ? "pin.slash" : "pin")
                         }
@@ -1187,470 +911,6 @@ public struct NyaRootView: View {
         }
     }
 
-    @ViewBuilder
-    private func iOSNodeRows(_ node: CoreNodeInfo, gapAbove: Bool) -> some View {
-        let wins = store.orderedWindows(for: node)
-        let expanded = store.isExpanded(node.nodeId)
-        let isRemoteHost = node.isHost
-        let upgrading = store.isNodeUpgrading(node)
-        let outdated = store.isNodeOutdated(node)
-        let upgradeMsg = store.nodeUpgradeMessages[node.nodeId]
-
-        HStack(spacing: 4) {
-            Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 20, height: 28)
-
-            Text(node.displayName)
-                .font(.body.weight(.semibold))
-                .foregroundStyle(node.online ? Color.primary : Color.secondary)
-                .lineLimit(1)
-
-            Spacer(minLength: 4)
-
-            if upgrading {
-                ProgressView()
-                    .controlSize(.mini)
-            } else if outdated {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.orange)
-            } else if !expanded, let rolledDot = highestPriorityDotState(in: wins) {
-                Circle()
-                    .fill(sidebarDotColor(for: rolledDot))
-                    .frame(width: 6.5, height: 6.5)
-            }
-
-            if node.connected {
-                Button {
-                    createWindowUsingActiveViewport(on: node.nodeId)
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 26)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("New Window on \(node.displayName)")
-            }
-
-            iOSMachineStatusDot(node: node)
-        }
-        .padding(.vertical, 1)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            withAnimation(.snappy) {
-                store.toggleExpanded(node.nodeId)
-            }
-        }
-        .listRowSeparator(.hidden)
-        .listRowInsets(EdgeInsets(top: gapAbove ? 12 : 4, leading: 12, bottom: 3, trailing: 16))
-        .contextMenu {
-            if node.connected {
-                Button {
-                    createWindowUsingActiveViewport(on: node.nodeId)
-                } label: {
-                    Label("New Window", systemImage: "plus")
-                }
-                Button {
-                    openDirectoryInFiles(nodeId: node.nodeId, path: "~")
-                } label: {
-                    Label("Show Files", systemImage: "folder")
-                }
-            }
-            if isRemoteHost && node.connected {
-                if upgrading {
-                    Button(role: .destructive) {
-                        Task { await store.cancelRemoteNodeUpgrade(node.nodeId) }
-                    } label: {
-                        Label("Cancel Upgrade", systemImage: "xmark.circle")
-                    }
-                } else {
-                    Menu("Upgrade Daemon") {
-                        Button("Pull from GitHub Releases") {
-                            Task { await store.upgradeRemoteNodePull(node.nodeId) }
-                        }
-                        Button("Push from This Device (E2EE)") {
-                            Task { await store.upgradeRemoteNodePush(node.nodeId) }
-                        }
-                        Divider()
-                        Button("Force Reinstall (Pull)") {
-                            Task { await store.upgradeRemoteNodePull(node.nodeId, force: true) }
-                        }
-                    }
-                }
-            }
-            Button {
-                store.reloadNode(node.nodeId)
-            } label: {
-                Label("Reload", systemImage: "arrow.clockwise")
-            }
-            Divider()
-            Button {
-                labelEditorTarget = .node(node)
-            } label: {
-                Label("Edit Labels…", systemImage: "tag")
-            }
-        }
-
-        if let upgradeMsg, !upgradeMsg.isEmpty {
-            HStack(spacing: 6) {
-                if upgrading {
-                    ProgressView().controlSize(.mini)
-                } else {
-                    Image(systemName: upgradeMsg.hasPrefix("Failed") ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(upgradeMsg.hasPrefix("Failed") ? Color.red : Color.green)
-                }
-                Text(upgradeMsg)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                Spacer(minLength: 4)
-                if !upgrading {
-                    Button {
-                        store.clearNodeUpgradeMessage(node.nodeId)
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .buttonStyle(.borderless)
-                }
-            }
-            .padding(.leading, 24)
-            .listRowSeparator(.hidden)
-            .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 16))
-        }
-
-        if expanded {
-            if wins.isEmpty {
-                if node.connected {
-                    Button {
-                        createWindowUsingActiveViewport(on: node.nodeId)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 11, weight: .medium))
-                            Text("New Window")
-                                .font(.callout)
-                        }
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, 24)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .listRowSeparator(.hidden)
-                    .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 16))
-                } else {
-                    HStack(spacing: 8) {
-                        Text(node.online ? "Connecting…" : "Offline")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Reload") {
-                            store.reloadNode(node.nodeId)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                    }
-                    .padding(.leading, 24)
-                    .listRowSeparator(.hidden)
-                    .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 16))
-                }
-            } else {
-                let entries = store.sidebarDirectoryEntries(for: node, filteredWindows: wins)
-                ForEach(entries) { entry in
-                    switch entry {
-                    case .single(let win):
-                        iOSWindowRow(node: node, win: win, groupedUnderDirectory: false)
-                    case .directoryGroup(let groupId, let dirPath, let displayName, let groupWins):
-                        let dirExpanded = store.isDirectoryExpanded(groupId)
-                        HStack(spacing: 5) {
-                            Image(systemName: dirExpanded ? "chevron.down" : "chevron.right")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.tertiary)
-                                .frame(width: 14, height: 22)
-                            Image(systemName: "folder")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(.secondary)
-                            Text(displayName)
-                                .font(.callout.weight(.medium))
-                                .foregroundStyle(Color.primary.opacity(0.88))
-                                .lineLimit(1)
-                            Text("\(groupWins.count)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.tertiary)
-                            Spacer(minLength: 4)
-                            if !dirExpanded, let dot = highestPriorityDotState(in: groupWins) {
-                                Circle()
-                                    .fill(sidebarDotColor(for: dot))
-                                    .frame(width: 6.5, height: 6.5)
-                            }
-                            if node.connected {
-                                Button {
-                                    createWindowUsingActiveViewport(on: node.nodeId, cwd: dirPath)
-                                } label: {
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 24, height: 24)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.borderless)
-                                .accessibilityLabel("New Window in \(displayName)")
-                            }
-                        }
-                        .padding(.leading, 24)
-                        .padding(.vertical, 1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            withAnimation(.snappy) {
-                                store.toggleDirectoryExpanded(groupId)
-                            }
-                        }
-                        .listRowSeparator(.hidden)
-                        .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 16))
-                        .contextMenu {
-                            if node.connected {
-                                Button {
-                                    createWindowUsingActiveViewport(on: node.nodeId, cwd: dirPath)
-                                } label: {
-                                    Label("New Window in \(displayName)", systemImage: "plus")
-                                }
-                                Button {
-                                    openDirectoryInFiles(nodeId: node.nodeId, path: dirPath)
-                                } label: {
-                                    Label("Show Files", systemImage: "folder")
-                                }
-                            }
-                        }
-
-                        if dirExpanded {
-                            ForEach(groupWins, id: \.windowId) { win in
-                                iOSWindowRow(node: node, win: win, groupedUnderDirectory: true)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func iOSMachineStatusDot(node: CoreNodeInfo) -> some View {
-        if node.connected {
-            Circle()
-                .fill(Color.green.opacity(0.9))
-                .frame(width: 6.5, height: 6.5)
-        } else if node.online {
-            Circle()
-                .fill(Color.orange)
-                .frame(width: 6.5, height: 6.5)
-        } else {
-            Image(systemName: "minus.circle")
-                .font(.system(size: 10))
-                .foregroundStyle(.tertiary)
-        }
-    }
-
-    @ViewBuilder
-    private func iOSWindowRow(
-        node: CoreNodeInfo,
-        win: CoreWindowInfo,
-        groupedUnderDirectory: Bool
-    ) -> some View {
-        let sel = WindowSelection(nodeId: node.nodeId, windowId: win.windowId)
-        let lines = sidebarWindowLines(for: win, groupedUnderDirectory: groupedUnderDirectory)
-        let isPinned = win.labels[LabelKey.pinned] == "true"
-        let isSelected = store.selection == sel
-
-        VStack(alignment: .leading, spacing: 1.5) {
-            if let dirLine = lines.directoryLine {
-                HStack(spacing: 0) {
-                    Circle()
-                        .fill(sidebarDotColor(for: lines.dotState))
-                        .frame(width: 7, height: 7)
-                        .frame(width: 15, alignment: .leading)
-                    Text(dirLine)
-                        .font(.callout.weight(isSelected ? .semibold : .medium))
-                        .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.86))
-                        .lineLimit(1)
-                    if isPinned {
-                        Spacer(minLength: 4)
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 9))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                if let branch = lines.branchLine {
-                    HStack(spacing: 3) {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 9, weight: .medium))
-                        Text(branch)
-                            .font(.caption.monospaced())
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    .foregroundStyle(.secondary.opacity(0.85))
-                    .padding(.leading, 15)
-                }
-                if let title = lines.titleLine {
-                    Text(title)
-                        .font(.footnote)
-                        .foregroundStyle(isSelected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .padding(.leading, 15)
-                }
-            } else if let branch = lines.branchLine {
-                HStack(spacing: 0) {
-                    Circle()
-                        .fill(sidebarDotColor(for: lines.dotState))
-                        .frame(width: 7, height: 7)
-                        .frame(width: 15, alignment: .leading)
-                    HStack(spacing: 3) {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.system(size: 9, weight: .medium))
-                        Text(branch)
-                            .font(.caption.monospaced())
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    .foregroundStyle(.secondary.opacity(0.85))
-                    if isPinned {
-                        Spacer(minLength: 4)
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 9))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                if let title = lines.titleLine {
-                    Text(title)
-                        .font(.footnote)
-                        .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.80))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .padding(.leading, 15)
-                }
-            } else if let title = lines.titleLine {
-                HStack(spacing: 0) {
-                    Circle()
-                        .fill(sidebarDotColor(for: lines.dotState))
-                        .frame(width: 7, height: 7)
-                        .frame(width: 15, alignment: .leading)
-                    Text(title)
-                        .font(.footnote.weight(isSelected ? .semibold : .regular))
-                        .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.82))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    if isPinned {
-                        Spacer(minLength: 4)
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 9))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-            }
-            if let bar = sidebarProgressSpec(for: win) {
-                SidebarMicroProgressBar(spec: bar)
-                    .padding(.leading, 15)
-                    .padding(.top, 1)
-            }
-        }
-        .padding(.leading, groupedUnderDirectory ? 40 : 24)
-        .padding(.vertical, 1)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-        .opacity(win.exited ? 0.55 : (node.connected ? 1.0 : 0.6))
-        .hoverEffect(.highlight)
-        .tag(sel)
-        .listRowSeparator(.hidden)
-        .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 16))
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button(role: .destructive) {
-                registry.detachAndRemove(sel)
-                Task { try? await store.closeWindow(nodeId: node.nodeId, windowId: win.windowId) }
-            } label: {
-                Label("Close", systemImage: "xmark.circle")
-            }
-            Button {
-                labelEditorTarget = .window(win)
-            } label: {
-                Label("Rename", systemImage: "tag")
-            }
-            .tint(.blue)
-        }
-        .swipeActions(edge: .leading, allowsFullSwipe: true) {
-            Button {
-                let next = isPinned ? "false" : "true"
-                Task {
-                    try? await store.patchWindowLabels(
-                        nodeId: node.nodeId,
-                        windowId: win.windowId,
-                        set: [LabelKey.pinned: next]
-                    )
-                }
-            } label: {
-                Label(isPinned ? "Unpin" : "Pin", systemImage: isPinned ? "pin.slash" : "pin")
-            }
-            .tint(.orange)
-            if node.connected {
-                Button {
-                    openDirectoryInFiles(nodeId: node.nodeId, path: win.cwd ?? "~")
-                } label: {
-                    Label("Files", systemImage: "folder")
-                }
-                .tint(.indigo)
-            }
-        }
-        .contextMenu {
-            Button {
-                labelEditorTarget = .window(win)
-            } label: {
-                Label("Rename / Edit Labels…", systemImage: "tag")
-            }
-            Button {
-                let next = isPinned ? "false" : "true"
-                Task {
-                    try? await store.patchWindowLabels(
-                        nodeId: node.nodeId,
-                        windowId: win.windowId,
-                        set: [LabelKey.pinned: next]
-                    )
-                }
-            } label: {
-                Label(isPinned ? "Unpin" : "Pin", systemImage: isPinned ? "pin.slash" : "pin")
-            }
-            if node.connected {
-                Button {
-                    openDirectoryInFiles(nodeId: node.nodeId, path: win.cwd ?? "~")
-                } label: {
-                    Label("Show Files", systemImage: "folder")
-                }
-                Button {
-                    createWindowUsingActiveViewport(
-                        on: node.nodeId,
-                        cwd: normalizedDirectoryKey(for: win)
-                    )
-                } label: {
-                    Label("New Window in Directory", systemImage: "plus.square.on.square")
-                }
-            }
-            Divider()
-            Button(role: .destructive) {
-                registry.detachAndRemove(sel)
-                Task { try? await store.closeWindow(nodeId: node.nodeId, windowId: win.windowId) }
-            } label: {
-                Label("Close Window", systemImage: "xmark.circle")
-            }
-        }
-    }
     #endif
 
     // MARK: - Shared Helpers
@@ -1745,356 +1005,7 @@ public struct NyaRootView: View {
     }
 }
 
-// MARK: - Isolated Sidebar Row Subviews (Zero Whole-Tree Re-Renders on Hover)
-
 #if os(macOS)
-private struct MacMachineRowView: View {
-    let node: CoreNodeInfo
-    let isExpanded: Bool
-    let rolledUpAgent: Color?
-    let isOutdated: Bool
-    let isUpgrading: Bool
-    let tooltip: String
-    let hoverState: SidebarHoverState
-    let onToggleExpand: () -> Void
-    let onNewWindow: () -> Void
-    let onShowFiles: () -> Void
-    let onReload: () -> Void
-    let onEditLabels: () -> Void
-    let onUpgradePull: (Bool) -> Void
-    let onUpgradePush: (Bool) -> Void
-    let onUpgradePushFile: () -> Void
-    let onCancelUpgrade: () -> Void
-
-    private var rowKey: String { "node:\(node.nodeId)" }
-
-    var body: some View {
-        let isHovered = hoverState.hoveredId == rowKey
-
-        HStack(spacing: 6) {
-            Text(node.displayName)
-                .font(.body.weight(.semibold))
-                .foregroundStyle(node.online ? Color.primary : Color.secondary)
-                .lineLimit(1)
-
-            Spacer(minLength: 4)
-
-            if isUpgrading {
-                ProgressView()
-                    .controlSize(.mini)
-            } else if isOutdated {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.orange)
-            } else if let agentColor = rolledUpAgent {
-                Circle()
-                    .fill(agentColor)
-                    .frame(width: 6, height: 6)
-            }
-
-            if node.connected {
-                Button(action: onNewWindow) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 16, height: 16)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .focusEffectDisabled()
-                .opacity(isHovered ? 1 : 0)
-                .allowsHitTesting(isHovered)
-                .animation(.easeOut(duration: 0.12), value: isHovered)
-                .help("New Window on \(node.displayName)")
-            }
-
-            machineStatusDot
-        }
-        .padding(.vertical, 1)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onToggleExpand)
-        .listRowBackground(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isHovered ? Color.primary.opacity(0.06) : Color.clear)
-                .padding(.horizontal, 10)
-                .animation(.easeOut(duration: 0.12), value: isHovered)
-        )
-        .onHover { hoverState.setHovered(rowKey, inside: $0) }
-        .help(tooltip)
-        .contextMenu {
-            if node.connected {
-                Button("New Window", action: onNewWindow)
-                Button("Show Files", action: onShowFiles)
-            }
-            Button("Reload", action: onReload)
-            if node.isHost && node.connected {
-                Divider()
-                if isUpgrading {
-                    Button("Cancel Daemon Upgrade", role: .destructive, action: onCancelUpgrade)
-                } else {
-                    Menu("Upgrade Daemon") {
-                        Button("Pull from GitHub Releases") { onUpgradePull(false) }
-                        Button("Push from This Mac (E2EE)") { onUpgradePush(false) }
-                        Button("Push Local Binary / Archive…", action: onUpgradePushFile)
-                        Divider()
-                        Button("Force Reinstall (Pull)") { onUpgradePull(true) }
-                        Button("Force Push Release (E2EE)") { onUpgradePush(true) }
-                    }
-                }
-            }
-            Divider()
-            Button("Edit Labels…", action: onEditLabels)
-        }
-    }
-
-    @ViewBuilder
-    private var machineStatusDot: some View {
-        if node.connected {
-            Circle()
-                .fill(Color.green.opacity(0.9))
-                .frame(width: 6.5, height: 6.5)
-        } else if node.online {
-            Circle()
-                .fill(Color.orange)
-                .frame(width: 6.5, height: 6.5)
-        } else {
-            Image(systemName: "minus.circle")
-                .font(.system(size: 10))
-                .foregroundStyle(.tertiary)
-        }
-    }
-}
-
-private struct MacDirectoryGroupRowView: View {
-    let groupId: String
-    let displayName: String
-    let path: String
-    let count: Int
-    let connected: Bool
-    let rolledUpDot: Color?
-    let hoverState: SidebarHoverState
-    let onToggleExpand: () -> Void
-    let onNewWindowInDir: () -> Void
-    let onShowFilesInDir: () -> Void
-
-    var body: some View {
-        let isHovered = hoverState.hoveredId == groupId
-
-        HStack(spacing: 5) {
-            Image(systemName: "folder")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-
-            Text(displayName)
-                .font(.body.weight(.medium))
-                .foregroundStyle(Color.primary.opacity(0.88))
-                .lineLimit(1)
-
-            Spacer(minLength: 4)
-
-            if let rolledUpDot {
-                Circle()
-                    .fill(rolledUpDot)
-                    .frame(width: 6.5, height: 6.5)
-            }
-
-            if connected {
-                Button(action: onNewWindowInDir) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 16, height: 16)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .focusEffectDisabled()
-                .opacity(isHovered ? 1 : 0)
-                .allowsHitTesting(isHovered)
-                .animation(.easeOut(duration: 0.12), value: isHovered)
-                .help("New Window in \(displayName)")
-            }
-        }
-        .padding(.vertical, 1)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onToggleExpand)
-        .listRowBackground(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isHovered ? Color.primary.opacity(0.06) : Color.clear)
-                .padding(.horizontal, 10)
-                .animation(.easeOut(duration: 0.12), value: isHovered)
-        )
-        .onHover { hoverState.setHovered(groupId, inside: $0) }
-        .help("\(compactDisplayPath(path) ?? path) (\(count))")
-        .contextMenu {
-            if connected {
-                Button("New Window in \(displayName)", action: onNewWindowInDir)
-                Button("Show Files", action: onShowFilesInDir)
-            }
-        }
-    }
-}
-
-private struct MacWindowRowView: View {
-    let node: CoreNodeInfo
-    let win: CoreWindowInfo
-    let lines: SidebarWindowLines
-    let isSelected: Bool
-    let groupedUnderDirectory: Bool
-    let tooltip: String
-    let hoverState: SidebarHoverState
-    let onSelect: () -> Void
-    let onRename: () -> Void
-    let onTogglePin: () -> Void
-    let onShowFiles: () -> Void
-    let onNewWindowInDir: () -> Void
-    let onClose: () -> Void
-
-    private var rowKey: String { "win:\(node.nodeId):\(win.windowId)" }
-
-    var body: some View {
-        let isHovered = hoverState.hoveredId == rowKey
-        let isPinned = win.labels[LabelKey.pinned] == "true"
-        let rowOpacity: Double = win.exited ? 0.50 : (node.connected ? 1.0 : 0.55)
-
-        VStack(alignment: .leading, spacing: 1.5) {
-            if let dirLine = lines.directoryLine {
-                // Single window in directory:
-                // Line 1: [state dot] Directory name
-                // Line 2 (optional): Git branch
-                // Line 3: Conversation title (or terminal name)
-                HStack(spacing: 0) {
-                    stateLeadingDot(lines.dotState)
-                        .frame(width: 15, alignment: .leading)
-
-                    Text(dirLine)
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.84))
-                        .lineLimit(1)
-
-                    if isPinned {
-                        Spacer(minLength: 4)
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 8))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-
-                if let branch = lines.branchLine {
-                    branchLabel(branch)
-                        .padding(.leading, 15)
-                }
-
-                if let title = lines.titleLine {
-                    Text(title)
-                        .font(.subheadline)
-                        .foregroundStyle(isSelected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .padding(.leading, 15)
-                }
-            } else if let branch = lines.branchLine {
-                // Grouped under parent directory level (has branch):
-                // Line 1: [state dot] Git branch
-                // Line 2 (only if agent running): Conversation title (or terminal name)
-                HStack(spacing: 0) {
-                    stateLeadingDot(lines.dotState)
-                        .frame(width: 15, alignment: .leading)
-
-                    branchLabel(branch)
-
-                    if isPinned {
-                        Spacer(minLength: 4)
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 8))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-
-                if let title = lines.titleLine {
-                    Text(title)
-                        .font(.subheadline)
-                        .foregroundStyle(isSelected ? AnyShapeStyle(Color.primary) : AnyShapeStyle(Color.primary.opacity(0.78)))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .padding(.leading, 15)
-                }
-            } else if let title = lines.titleLine {
-                // Grouped under parent directory level (no branch, agent running):
-                // Line 1: [state dot] Conversation title (or terminal name)
-                HStack(spacing: 0) {
-                    stateLeadingDot(lines.dotState)
-                        .frame(width: 15, alignment: .leading)
-
-                    Text(title)
-                        .font(.subheadline)
-                        .foregroundStyle(isSelected ? AnyShapeStyle(Color.primary) : AnyShapeStyle(Color.primary.opacity(0.78)))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    if isPinned {
-                        Spacer(minLength: 4)
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 8))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-            }
-
-            if let bar = sidebarProgressSpec(for: win) {
-                SidebarMicroProgressBar(spec: bar)
-                    .padding(.leading, 15)
-                    .padding(.top, 2)
-            }
-        }
-        .padding(.leading, groupedUnderDirectory ? -10 : -12)
-        .padding(.vertical, 2)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-        .opacity(rowOpacity)
-        .listRowBackground(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.primary.opacity(isSelected ? 0.11 : (isHovered ? 0.06 : 0)))
-                .padding(.horizontal, 10)
-                .animation(.easeOut(duration: 0.12), value: isHovered)
-        )
-        .onTapGesture(perform: onSelect)
-        .onHover { hoverState.setHovered(rowKey, inside: $0) }
-        .help(tooltip)
-        .contextMenu {
-            Button("Rename…", action: onRename)
-            Button(isPinned ? "Unpin" : "Pin", action: onTogglePin)
-            Button("Show Files", action: onShowFiles)
-            if node.connected {
-                Button("New Window in Directory", action: onNewWindowInDir)
-            }
-            Divider()
-            Button("Close Window", role: .destructive, action: onClose)
-        }
-    }
-
-    @ViewBuilder
-    private func stateLeadingDot(_ state: SidebarAgentDotState) -> some View {
-        Circle()
-            .fill(sidebarDotColor(for: state))
-            .frame(width: 7, height: 7)
-    }
-
-    @ViewBuilder
-    private func branchLabel(_ branch: String) -> some View {
-        HStack(spacing: 3) {
-            Image(systemName: "arrow.triangle.branch")
-                .font(.system(size: 9, weight: .medium))
-            Text(branch)
-                .font(.caption.monospaced())
-                .lineLimit(1)
-                .truncationMode(.middle)
-        }
-        .foregroundStyle(.secondary.opacity(0.85))
-    }
-}
-
 // MARK: - Original NyaTerminal Chromeless Floating macOS Toolbar (No Sidebar Toggle Button)
 
 private struct ChromelessMacToolbar<MoreMenu: View>: ViewModifier {
@@ -2161,7 +1072,7 @@ private struct ChromelessMacToolbar<MoreMenu: View>: ViewModifier {
 
 // MARK: - Cross-Platform Sidebar State Dot Color & Progress Indicator (OSC 9;4 & OSC 7501)
 
-private func sidebarDotColor(for state: SidebarAgentDotState) -> Color {
+func sidebarDotColor(for state: SidebarAgentDotState) -> Color {
     switch state {
     case .error: return .red
     case .waiting: return .orange
@@ -2171,13 +1082,13 @@ private func sidebarDotColor(for state: SidebarAgentDotState) -> Color {
     }
 }
 
-private struct SidebarProgressSpec {
+struct SidebarProgressSpec {
     let percent: Int?
     let color: Color
     let indeterminate: Bool
 }
 
-private func sidebarProgressSpec(for win: CoreWindowInfo) -> SidebarProgressSpec? {
+func sidebarProgressSpec(for win: CoreWindowInfo) -> SidebarProgressSpec? {
     // Prefer explicit OSC 9;4 terminal progress when present; otherwise reflect OSC 7501 progress.
     if let state = win.progressState {
         let color: Color = switch state {
@@ -2198,7 +1109,7 @@ private func sidebarProgressSpec(for win: CoreWindowInfo) -> SidebarProgressSpec
     return nil
 }
 
-private struct SidebarMicroProgressBar: View {
+struct SidebarMicroProgressBar: View {
     let spec: SidebarProgressSpec
 
     var body: some View {
@@ -2224,7 +1135,7 @@ private struct SidebarMicroProgressBar: View {
 
 // MARK: - Universal Labels & Rename Sheet
 
-private enum LabelEditTarget: Identifiable {
+enum LabelEditTarget: Identifiable {
     case node(CoreNodeInfo)
     case window(CoreWindowInfo)
 
@@ -2268,6 +1179,7 @@ private struct LabelEditorSheet: View {
             LabelKey.name,
             LabelKey.group,
             LabelKey.order,
+            LabelKey.dirOrder,
             LabelKey.pinned,
             LabelKey.gitBranch,
             LabelKey.agentTitle,
@@ -2344,6 +1256,7 @@ private struct LabelEditorSheet: View {
             LabelKey.name,
             LabelKey.group,
             LabelKey.order,
+            LabelKey.dirOrder,
             LabelKey.pinned,
             LabelKey.gitBranch,
             LabelKey.agentTitle,

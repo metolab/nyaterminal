@@ -3733,3 +3733,247 @@ async fn test_16_osc7501_poll_stability_done_ack_and_git_branch_e2e() {
 
     daemon.shutdown();
 }
+
+/// 17. Multi-device real-time sync for host ordering (`LABEL_ORDER` via Relay SQLite + DirectoryUpdate),
+///     directory/folder ordering (`LABEL_DIR_ORDER` via E2EE WindowUpserted), and intra-folder session
+///     ordering (`LABEL_ORDER` via E2EE WindowUpserted), plus persistence for late-joining clients.
+#[tokio::test]
+async fn test_17_multi_client_sort_order_sync_e2e() {
+    use nyaterminal_proto::LABEL_DIR_ORDER;
+
+    let tmp = TempDirGuard::new("sort-sync");
+    let db = RelayDb::open(&tmp.path().join("relay.sqlite")).unwrap();
+    let relay = start_relay_server(
+        db.clone(),
+        RelayConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            public_url: None,
+            rp_id: Some("localhost".into()),
+            enable_tls: true,
+            tls_cert_pem: None,
+            tls_key_pem: None,
+            github_repo: None,
+            daemon_version: None,
+            download_base_url: None,
+        },
+    )
+    .await
+    .unwrap();
+    let relay_url = format!("https://127.0.0.1:{}", relay.local_addr.port());
+
+    let host_a = NodeIdentity::generate();
+    let host_b = NodeIdentity::generate();
+    let client_mac = NodeIdentity::generate();
+    let client_ios = NodeIdentity::generate();
+    let client_late = NodeIdentity::generate();
+    approve(&db, &host_a, "alpha-host", true, false);
+    approve(&db, &host_b, "beta-host", true, false);
+    approve(&db, &client_mac, "mac-client", false, true);
+    approve(&db, &client_ios, "ios-client", false, true);
+    approve(&db, &client_late, "late-client", false, true);
+
+    let daemon_a = start_daemon(DaemonOptions {
+        identity: host_a.clone(),
+        config_dir: tmp.path().join("daemon-a"),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        socket_path: tmp.path().join("daemon-a/nyaterminald.sock"),
+        relay_url: Some(relay_url.clone()),
+        insecure_skip_tls_verify: true,
+        generation: 1,
+        restore_state: None,
+        extra_trusted_peers: vec![],
+    })
+    .await
+    .unwrap();
+
+    let fleet_mac = FleetEngine::new(client_mac);
+    let fleet_ios = FleetEngine::new(client_ios);
+    fleet_mac.connect_relay_loop(relay_url.clone(), true).await;
+    fleet_ios.connect_relay_loop(relay_url.clone(), true).await;
+
+    let _ = wait_peer_connected(&fleet_mac, host_a.node_id()).await;
+    let _ = wait_peer_connected(&fleet_ios, host_a.node_id()).await;
+
+    // 1. Reorder hosts from Mac client (even though host_b is offline!) -> iOS sees it live!
+    let mut patch_b = LabelPatch::default();
+    patch_b.set.insert(LABEL_ORDER.into(), "10000".into());
+    fleet_mac
+        .patch_node_labels(host_b.node_id(), patch_b)
+        .await
+        .unwrap();
+
+    let mut patch_a = LabelPatch::default();
+    patch_a.set.insert(LABEL_ORDER.into(), "20000".into());
+    fleet_mac
+        .patch_node_labels(host_a.node_id(), patch_a)
+        .await
+        .unwrap();
+
+    // Verify immediate optimistic visibility on Mac
+    let snap_mac_now = fleet_mac.snapshot().await;
+    let mac_b_ord = snap_mac_now
+        .nodes
+        .iter()
+        .find(|n| n.info.node_id == *host_b.node_id())
+        .and_then(|n| n.info.labels.get(LABEL_ORDER))
+        .cloned();
+    assert_eq!(mac_b_ord.as_deref(), Some("10000"));
+
+    // Verify real-time broadcast to iOS client via Relay DirectoryUpdate
+    let mut ios_saw_host_order = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        let snap = fleet_ios.snapshot().await;
+        let ord_a = snap
+            .nodes
+            .iter()
+            .find(|n| n.info.node_id == *host_a.node_id())
+            .and_then(|n| n.info.labels.get(LABEL_ORDER))
+            .map(String::as_str);
+        let ord_b = snap
+            .nodes
+            .iter()
+            .find(|n| n.info.node_id == *host_b.node_id())
+            .and_then(|n| n.info.labels.get(LABEL_ORDER))
+            .map(String::as_str);
+        if ord_b == Some("10000") && ord_a == Some("20000") {
+            ios_saw_host_order = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        ios_saw_host_order,
+        "iOS client must receive real-time host order sync via Relay"
+    );
+
+    // 2. Create windows on host_a and reorder both folder (LABEL_DIR_ORDER) and session (LABEL_ORDER)
+    let dir1 = tmp.path().join("proj-a");
+    let dir2 = tmp.path().join("proj-b");
+    std::fs::create_dir_all(&dir1).unwrap();
+    std::fs::create_dir_all(&dir2).unwrap();
+
+    let w1 = fleet_mac
+        .create_window(
+            host_a.node_id(),
+            80,
+            24,
+            Some(dir1.to_string_lossy().to_string()),
+            Some(vec!["/bin/sh".into()]),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    let w2 = fleet_mac
+        .create_window(
+            host_a.node_id(),
+            80,
+            24,
+            Some(dir1.to_string_lossy().to_string()),
+            Some(vec!["/bin/sh".into()]),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    let w3 = fleet_mac
+        .create_window(
+            host_a.node_id(),
+            80,
+            24,
+            Some(dir2.to_string_lossy().to_string()),
+            Some(vec!["/bin/sh".into()]),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+
+    // iOS client reorders: proj-b before proj-a, and w2 before w1 inside proj-a
+    let mut p_w3 = LabelPatch::default();
+    p_w3.set.insert(LABEL_DIR_ORDER.into(), "10000@d:projb".into());
+    fleet_ios
+        .patch_window_labels(host_a.node_id(), &w3.window_id, p_w3)
+        .await
+        .unwrap();
+
+    let mut p_w2 = LabelPatch::default();
+    p_w2.set.insert(LABEL_DIR_ORDER.into(), "20000@d:proja".into());
+    p_w2.set.insert(LABEL_ORDER.into(), "10000".into());
+    fleet_ios
+        .patch_window_labels(host_a.node_id(), &w2.window_id, p_w2)
+        .await
+        .unwrap();
+
+    let mut p_w1 = LabelPatch::default();
+    p_w1.set.insert(LABEL_DIR_ORDER.into(), "20000@d:proja".into());
+    p_w1.set.insert(LABEL_ORDER.into(), "20000".into());
+    fleet_ios
+        .patch_window_labels(host_a.node_id(), &w1.window_id, p_w1)
+        .await
+        .unwrap();
+
+    // Mac client must immediately see all updated window sort labels via E2EE HostEvent
+    let mut mac_saw_window_order = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        let snap = fleet_mac.snapshot().await;
+        if let Some(node) = snap.nodes.iter().find(|n| n.info.node_id == *host_a.node_id()) {
+            let l1 = node.windows.iter().find(|w| w.window_id == w1.window_id);
+            let l2 = node.windows.iter().find(|w| w.window_id == w2.window_id);
+            let l3 = node.windows.iter().find(|w| w.window_id == w3.window_id);
+            if l3.and_then(|w| w.labels.get(LABEL_DIR_ORDER)).map(String::as_str)
+                == Some("10000@d:projb")
+                && l2.and_then(|w| w.labels.get(LABEL_ORDER)).map(String::as_str) == Some("10000")
+                && l1.and_then(|w| w.labels.get(LABEL_ORDER)).map(String::as_str) == Some("20000")
+            {
+                mac_saw_window_order = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        mac_saw_window_order,
+        "Mac client must receive live E2EE folder & session order updates from iOS"
+    );
+
+    // 3. A third client connecting later receives BOTH persisted host orders & window orders
+    let fleet_late = FleetEngine::new(client_late);
+    fleet_late.connect_relay_loop(relay_url.clone(), true).await;
+    let _ = wait_peer_connected(&fleet_late, host_a.node_id()).await;
+
+    let snap_late = fleet_late.snapshot().await;
+    let late_node_b = snap_late
+        .nodes
+        .iter()
+        .find(|n| n.info.node_id == *host_b.node_id())
+        .unwrap();
+    assert_eq!(
+        late_node_b.info.labels.get(LABEL_ORDER).map(String::as_str),
+        Some("10000")
+    );
+    let late_node_a = snap_late
+        .nodes
+        .iter()
+        .find(|n| n.info.node_id == *host_a.node_id())
+        .unwrap();
+    assert_eq!(
+        late_node_a.info.labels.get(LABEL_ORDER).map(String::as_str),
+        Some("20000")
+    );
+    let late_w2 = late_node_a
+        .windows
+        .iter()
+        .find(|w| w.window_id == w2.window_id)
+        .unwrap();
+    assert_eq!(
+        late_w2.labels.get(LABEL_DIR_ORDER).map(String::as_str),
+        Some("20000@d:proja")
+    );
+    assert_eq!(
+        late_w2.labels.get(LABEL_ORDER).map(String::as_str),
+        Some("10000")
+    );
+
+    daemon_a.shutdown();
+    relay.shutdown();
+}
