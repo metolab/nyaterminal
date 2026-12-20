@@ -211,7 +211,7 @@ jobs:
       - name: Checkout channels branch
         run: |
           set -euo pipefail
-          git clone --depth=1 --branch channels "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" channels-work
+          git clone --branch channels "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" channels-work
       - name: Reconcile & mirror signed releases + channels to cnb.cool
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

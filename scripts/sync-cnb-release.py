@@ -119,20 +119,47 @@ def ensure_cnb_tag(repo_dir: Path, cnb_repo: str, token: str, tag: str, dry_run:
     # Check whether local repo has the tag; if not, fetch it from origin first.
     res = subprocess.run(
         ["git", "-C", str(repo_dir), "rev-parse", "--verify", f"refs/tags/{tag}"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
     )
     if res.returncode != 0:
         subprocess.run(
             ["git", "-C", str(repo_dir), "fetch", "origin", f"refs/tags/{tag}:refs/tags/{tag}"],
             check=True,
         )
+    local_tag_sha = subprocess.check_output(
+        ["git", "-C", str(repo_dir), "rev-parse", f"refs/tags/{tag}"],
+        text=True,
+    ).strip()
+    local_commit_sha = subprocess.check_output(
+        ["git", "-C", str(repo_dir), "rev-parse", f"refs/tags/{tag}^{{commit}}"],
+        text=True,
+    ).strip()
+
     if dry_run:
-        print(f"[dry-run] would push git tag {tag} to cnb.cool/{cnb_repo}")
+        print(f"[dry-run] would ensure git tag {tag} ({local_commit_sha[:12]}) on cnb.cool/{cnb_repo}")
         return
+
+    # Check if tag already exists on CNB (CNB may peel annotated tags to lightweight tags).
+    ls_proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "ls-remote", remote_url, f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"],
+        capture_output=True,
+        text=True,
+    )
+    if ls_proc.returncode == 0:
+        remote_shas = {
+            line.split()[0].strip()
+            for line in ls_proc.stdout.splitlines()
+            if line.strip()
+        }
+        if remote_shas & {local_tag_sha, local_commit_sha}:
+            print(f"Git tag {tag} already synced on cnb.cool/{cnb_repo} ({local_commit_sha[:12]})")
+            return
+
+    # Push the peeled commit ref so CNB always stores a consistent target without annotated-tag mismatches.
     # Never print remote_url (contains token).
     proc = subprocess.run(
-        ["git", "-C", str(repo_dir), "push", remote_url, f"refs/tags/{tag}:refs/tags/{tag}"],
+        ["git", "-C", str(repo_dir), "push", "--force", remote_url, f"{local_commit_sha}:refs/tags/{tag}"],
         capture_output=True,
         text=True,
     )
@@ -318,6 +345,15 @@ def push_channels_branch_to_cnb(channels_dir: Path, cnb_repo: str, token: str, d
     if dry_run:
         print(f"[dry-run] would push `channels` branch to cnb.cool/{cnb_repo}")
         return
+    # Git rejects pushing a shallow clone to a remote that lacks the shallow boundary.
+    if (channels_dir / ".git" / "shallow").is_file():
+        unshallow = subprocess.run(
+            ["git", "-C", str(channels_dir), "fetch", "--unshallow"],
+            capture_output=True,
+            text=True,
+        )
+        if unshallow.returncode != 0:
+            raise RuntimeError(f"failed to unshallow channels clone: {unshallow.stderr}")
     remote_url = f"https://cnb:{token}@cnb.cool/{cnb_repo}.git"
     proc = subprocess.run(
         ["git", "-C", str(channels_dir), "push", "--force", remote_url, "HEAD:refs/heads/channels"],
