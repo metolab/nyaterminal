@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "component": "relay",
+  "channel": "stable",
+  "version": "0.3.0",
+  "tag": "relay-v0.3.0",
+  "protocol_version": 3,
+  "min_protocol_version": 3,
+  "published_at": "2026-12-20T11:46:46Z",
+  "assets": {
+    "linux-aarch64": {
+      "filename": "nyaterminal-relay-0.3.0-linux-aarch64.tar.gz",
+      "sha256": "53ca91722b65befb5cde5185d284b989bbcb08e5b47cbef257e912a0817b77f3",
+      "size": 5678016
+    },
+    "linux-x86_64": {
+      "filename": "nyaterminal-relay-0.3.0-linux-x86_64.tar.gz",
+      "sha256": "23dfe896e8b00c20089abf5b6b2701c9af45a00a5c29d3ee67cc6b5be7744160",
+      "size": 5881339
+    }
+  }
+}
