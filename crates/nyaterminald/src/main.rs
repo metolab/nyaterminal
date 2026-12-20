@@ -149,6 +149,7 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let explicit_config_dir = cli.config_dir.is_some();
     let cfg_dir = cli.config_dir.unwrap_or_else(default_config_dir);
     let identity_path = cfg_dir.join("identity.json");
     let config_path = cfg_dir.join("nyaterminald.json");
@@ -382,9 +383,7 @@ async fn main() -> Result<()> {
             }
         }
         Command::Upgrade { binary, socket } => {
-            let sock = socket
-                .or_else(|| std::env::var(ENV_LOCAL_SOCK).ok().map(PathBuf::from))
-                .unwrap_or_else(|| default_socket_path(&cfg_dir));
+            let sock = resolve_ipc_socket(socket, explicit_config_dir, &cfg_dir);
             let bin_str = match binary {
                 Some(p) => Some(std::fs::canonicalize(&p)?.to_string_lossy().to_string()),
                 None => None,
@@ -455,9 +454,7 @@ async fn main() -> Result<()> {
             .await?;
 
             if let Some((new_ver, plan)) = installed {
-                let sock = socket
-                    .or_else(|| std::env::var(ENV_LOCAL_SOCK).ok().map(PathBuf::from))
-                    .unwrap_or_else(|| default_socket_path(&cfg_dir));
+                let sock = resolve_ipc_socket(socket, explicit_config_dir, &cfg_dir);
                 if let Ok(LocalIpcResponse::Status {
                     generation: before_gen,
                     ..
@@ -604,9 +601,7 @@ async fn main() -> Result<()> {
                 .ok_or_else(|| {
                     anyhow::anyhow!("missing --window-id and {ENV_WINDOW_ID} is not set")
                 })?;
-            let sock = socket
-                .or_else(|| std::env::var(ENV_LOCAL_SOCK).ok().map(PathBuf::from))
-                .unwrap_or_else(|| default_socket_path(&cfg_dir));
+            let sock = resolve_ipc_socket(socket, explicit_config_dir, &cfg_dir);
 
             let status = match state.to_lowercase().as_str() {
                 "idle" => AgentStatus::Idle,
@@ -932,6 +927,25 @@ async fn run_supervisor(
             }
         }
     }
+}
+
+fn resolve_ipc_socket(
+    explicit_socket: Option<PathBuf>,
+    explicit_config_dir: bool,
+    cfg_dir: &Path,
+) -> PathBuf {
+    if let Some(sock) = explicit_socket {
+        return sock;
+    }
+    if explicit_config_dir {
+        return default_socket_path(cfg_dir);
+    }
+    std::env::var(ENV_LOCAL_SOCK)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_socket_path(cfg_dir))
 }
 
 fn default_hostname() -> String {

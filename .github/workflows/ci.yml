@@ -29,6 +29,8 @@ jobs:
         run: sh -n crates/nyaterminal-relay/src/install.sh
 
       - name: Build binaries and run workspace tests
+        env:
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: |
           cargo build -p nyaterminald -p nyaterminal-relay
           cargo test --workspace

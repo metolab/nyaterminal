@@ -7,14 +7,28 @@ import SwiftUI
 import AppKit
 #endif
 
-/// Tracks live `GhosttyWindowSession` instances across the app so menu actions
-/// (Paste File/Image, Focus, Hot Upgrade reattach) and automated verification
-/// can interact directly with the active Metal terminal surface.
+/// Tracks live `GhosttyWindowSession` instances across the app with a bounded LRU cache
+/// (default 10 sessions) so menu actions (Paste File/Image, Focus, Hot Upgrade reattach)
+/// can interact directly with recent Metal terminal surfaces without keeping unbounded
+/// background PTY streams attached indefinitely.
 @MainActor
 public final class AppSessionRegistry {
-    public private(set) var sessions: [WindowSelection: GhosttyWindowSession] = [:]
+    public static let defaultMaxCachedSessions: Int = 10
 
-    public init() {}
+    public let maxCachedSessions: Int
+    public private(set) var sessions: [WindowSelection: GhosttyWindowSession] = [:]
+    /// Cached session keys ordered from least-recently-used (`first`) to most-recently-used (`last`).
+    public private(set) var lruOrder: [WindowSelection] = []
+
+    private var activeSelection: WindowSelection?
+    /// Preserves unsent compose-bar drafts when an inactive session is evicted by the LRU cap.
+    private var savedComposeDrafts: [WindowSelection: String] = [:]
+    /// Internal test hook fired immediately after a session is evicted and detached by the LRU cap.
+    internal var onEvictSession: ((WindowSelection, GhosttyWindowSession) -> Void)?
+
+    public init(maxCachedSessions: Int = AppSessionRegistry.defaultMaxCachedSessions) {
+        self.maxCachedSessions = max(1, maxCachedSessions)
+    }
 
     public func session(
         for selection: WindowSelection,
@@ -22,15 +36,24 @@ public final class AppSessionRegistry {
         onOpenPath: @escaping (String, Int?) -> Void
     ) -> GhosttyWindowSession {
         if let existing = sessions[selection] {
+            touch(selection)
             return existing
         }
+        // Evict before allocating the new Ghostty surface so peak live streams & Metal surfaces
+        // stay strictly <= `maxCachedSessions`.
+        evictExcess(targetCount: maxCachedSessions - 1, protecting: selection)
+
         let created = GhosttyWindowSession(
             store: store,
             nodeId: selection.nodeId,
             windowId: selection.windowId,
             onOpenPath: onOpenPath
         )
+        if let savedDraft = savedComposeDrafts.removeValue(forKey: selection) {
+            created.composeDraft = savedDraft
+        }
         sessions[selection] = created
+        touch(selection)
         return created
     }
 
@@ -40,6 +63,10 @@ public final class AppSessionRegistry {
     }
 
     public func setActiveSelection(_ activeSelection: WindowSelection?) {
+        self.activeSelection = activeSelection
+        if let activeSelection, sessions[activeSelection] != nil {
+            touch(activeSelection)
+        }
         for (sel, sess) in sessions {
             sess.setActiveInUI(sel == activeSelection)
         }
@@ -49,24 +76,85 @@ public final class AppSessionRegistry {
         if let sel = selection, let size = sessions[sel]?.currentViewportSize {
             return size
         }
-        return sessions.values.compactMap(\.currentViewportSize).first
+        for sel in lruOrder.reversed() {
+            if let size = sessions[sel]?.currentViewportSize {
+                return size
+            }
+        }
+        return nil
     }
 
     public func detachAndRemove(_ selection: WindowSelection) {
+        if activeSelection == selection {
+            activeSelection = nil
+        }
+        lruOrder.removeAll { $0 == selection }
+        savedComposeDrafts.removeValue(forKey: selection)
         sessions.removeValue(forKey: selection)?.detach()
     }
 
     public func reattachAll(onNode nodeId: String) {
-        for (sel, sess) in sessions where sel.nodeId == nodeId {
-            sess.reattach()
+        // Reattach most-recently-used windows first so the visible/active surface recovers first.
+        for sel in lruOrder.reversed() where sel.nodeId == nodeId {
+            sessions[sel]?.reattach()
         }
     }
 
     public func pruneDeadSessions(validSelections: Set<WindowSelection>) {
         let stale = sessions.keys.filter { !validSelections.contains($0) }
         for sel in stale {
+            if activeSelection == sel {
+                activeSelection = nil
+            }
+            lruOrder.removeAll { $0 == sel }
             sessions.removeValue(forKey: sel)?.detach()
         }
+        savedComposeDrafts = savedComposeDrafts.filter { validSelections.contains($0.key) }
+    }
+
+    private func touch(_ selection: WindowSelection) {
+        if lruOrder.last == selection {
+            return
+        }
+        if let idx = lruOrder.firstIndex(of: selection) {
+            lruOrder.remove(at: idx)
+        }
+        lruOrder.append(selection)
+    }
+
+    private func evictExcess(targetCount: Int, protecting protectedSelection: WindowSelection?) {
+        // Pass 1: Evict least-recently-used non-active sessions first.
+        while sessions.count > targetCount {
+            guard let victimIdx = lruOrder.firstIndex(where: { sel in
+                sel != protectedSelection && sel != activeSelection
+            }) else {
+                break
+            }
+            let victim = lruOrder.remove(at: victimIdx)
+            evictSession(for: victim)
+        }
+
+        // Pass 2: If still over budget (e.g. `maxCachedSessions == 1` while switching from a
+        // previously active session to `protectedSelection`), evict the oldest non-protected entry.
+        while sessions.count > targetCount {
+            guard let victimIdx = lruOrder.firstIndex(where: { $0 != protectedSelection }) else {
+                break
+            }
+            let victim = lruOrder.remove(at: victimIdx)
+            evictSession(for: victim)
+        }
+    }
+
+    private func evictSession(for selection: WindowSelection) {
+        if activeSelection == selection {
+            activeSelection = nil
+        }
+        guard let evicted = sessions.removeValue(forKey: selection) else { return }
+        if !evicted.composeDraft.isEmpty {
+            savedComposeDrafts[selection] = evicted.composeDraft
+        }
+        evicted.detach()
+        onEvictSession?(selection, evicted)
     }
 }
 

@@ -31,8 +31,10 @@ use tokio::sync::{broadcast, mpsc, Mutex};
 use tracing::{info, warn};
 
 pub const DEFAULT_GITHUB_REPO: &str = "metolab/nyaterminal";
-pub const MAX_UPGRADE_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
-pub const MAX_UPGRADE_BINARY_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB
+// 512 MiB cap still guards against zip-bombs / disk exhaustion while allowing unstripped
+// Linux debug builds (~150 MiB) to be pushed directly via Mode 2 (`--binary`) and E2E tests.
+pub const MAX_UPGRADE_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+pub const MAX_UPGRADE_BINARY_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 
 /// Optional compile-time trusted Ed25519 release signing public keys (64-char hex each).
 /// Additional keys can be configured in `nyaterminald.json` (`trusted_release_pubkeys`) or via
