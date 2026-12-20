@@ -1300,14 +1300,19 @@ public final class FleetStore {
         return win
     }
 
-    public func closeWindow(nodeId: String, windowId: String) async throws {
+    public func closeWindow(
+        nodeId: String,
+        windowId: String,
+        claimFallback: Bool = true
+    ) async throws {
         guard let client else { return }
+        let closedWasSelected = (selection == WindowSelection(nodeId: nodeId, windowId: windowId))
         let box = UncheckedSendableBox(value: client)
         try await runFFIThrowing {
             try box.value.closeWindow(nodeId: nodeId, windowId: windowId)
         }
         await refreshSnapshotNow()
-        if selection != nil {
+        if claimFallback && closedWasSelected && selection != nil {
             markUserSelectionInteraction()
         }
     }
@@ -1478,9 +1483,24 @@ public final class FleetStore {
         }
     }
 
+    /// Returns `true` when the given window currently has an unread agent alert or unacknowledged `done` badge.
+    public func windowNeedsAgentAck(nodeId: String, windowId: String) -> Bool {
+        guard let node = nodes.first(where: { $0.nodeId == nodeId }),
+              let win = node.windows.first(where: { $0.windowId == windowId })
+        else { return false }
+        return win.agent.unread || win.agent.status == "done"
+    }
+
+    /// Acknowledges an agent alert only when the window currently has an unread/done state
+    /// (O(1) no-op on already-read windows, safe to invoke from direct user interactions).
+    public func acknowledgeAgentIfNeeded(nodeId: String, windowId: String) {
+        guard windowNeedsAgentAck(nodeId: nodeId, windowId: windowId) else { return }
+        acknowledgeAgent(nodeId: nodeId, windowId: windowId)
+    }
+
     public func acknowledgeAgent(nodeId: String, windowId: String) {
         // Optimistically clear `unread` and transition `done` -> `idle` immediately on MainActor
-        // so switching to a finished window makes the green done indicator disappear with zero lag.
+        // so switching to or interacting with a finished window clears the indicator with zero lag.
         if let nIdx = nodes.firstIndex(where: { $0.nodeId == nodeId }),
            let wIdx = nodes[nIdx].windows.firstIndex(where: { $0.windowId == windowId }) {
             let cur = nodes[nIdx].windows[wIdx].agent
@@ -1513,7 +1533,9 @@ public final class FleetStore {
         windowId: String,
         cols: UInt16,
         rows: UInt16,
-        takeControl: Bool
+        takeControl: Bool,
+        resumeEpoch: UInt64? = nil,
+        lastSeq: UInt64? = nil
     ) async throws -> UInt64 {
         guard let client else { throw NSError(domain: "NyaCore", code: 1) }
         let box = UncheckedSendableBox(value: client)
@@ -1523,7 +1545,9 @@ public final class FleetStore {
                 windowId: windowId,
                 cols: cols,
                 rows: rows,
-                takeControl: takeControl
+                takeControl: takeControl,
+                resumeEpoch: resumeEpoch,
+                lastSeq: lastSeq
             )
         }
     }

@@ -47,6 +47,9 @@ pub struct AgentDetector {
     saw_output_since_working: bool,
     /// Foreground known-agent detected via L2 OS process inspection (never overwritten by OSC 7501 `app`).
     l2_known_agent: Option<String>,
+    /// Set after acknowledging a legacy (non-OSC-7501) `Done` state so passive redraws (e.g.
+    /// `SIGWINCH` on device switch) do not falsely flip `Idle` back to `Working` before user input.
+    awaiting_user_input_for_l2_resume: bool,
     /// Tracks whether a non-shell foreground process was observed while OSC 7501 records were active.
     saw_non_shell_with_records: bool,
     records: BTreeMap<String, ProgramStatusEntry>,
@@ -62,6 +65,7 @@ impl AgentDetector {
             last_output_unix: Utc::now().timestamp(),
             saw_output_since_working: false,
             l2_known_agent: None,
+            awaiting_user_input_for_l2_resume: false,
             saw_non_shell_with_records: false,
             records: BTreeMap::new(),
             next_record_seq: 1,
@@ -290,6 +294,9 @@ impl AgentDetector {
     ) -> bool {
         let now = Utc::now().timestamp();
         self.explicit_hook_until = now + 30;
+        if status == AgentStatus::Working {
+            self.awaiting_user_input_for_l2_resume = false;
+        }
         let unread = matches!(
             status,
             AgentStatus::Waiting | AgentStatus::Done | AgentStatus::Error
@@ -363,6 +370,7 @@ impl AgentDetector {
         match marker {
             ShellMarker::CommandStart => {
                 self.saw_output_since_working = false;
+                self.awaiting_user_input_for_l2_resume = false;
                 if self.l2_known_agent.is_some() && self.state.status != AgentStatus::Working {
                     self.state.status = AgentStatus::Working;
                     self.state.unread = false;
@@ -394,7 +402,13 @@ impl AgentDetector {
         if !self.records.is_empty() || now < self.explicit_hook_until {
             return false;
         }
-        if self.l2_known_agent.is_some() && self.state.status != AgentStatus::Working {
+        // Only resume `Idle -> Working` after genuine user activity; never let passive TUI
+        // redraws, status-bar ticks, or `SIGWINCH` clobber `Done`/`Waiting`/`Error` or a freshly
+        // acknowledged `Idle` prompt back into `Working`.
+        if self.l2_known_agent.is_some()
+            && self.state.status == AgentStatus::Idle
+            && !self.awaiting_user_input_for_l2_resume
+        {
             self.state.status = AgentStatus::Working;
             self.state.unread = false;
             self.state.summary = None;
@@ -411,8 +425,11 @@ impl AgentDetector {
         let now = Utc::now().timestamp();
         self.explicit_hook_until = 0;
         if self.state.status == AgentStatus::Done {
-            return self.acknowledge();
+            let changed = self.acknowledge();
+            self.awaiting_user_input_for_l2_resume = false;
+            return changed;
         }
+        self.awaiting_user_input_for_l2_resume = false;
         let mut changed = false;
         if self.state.unread {
             self.state.unread = false;
@@ -459,6 +476,7 @@ impl AgentDetector {
                 self.title = None;
                 self.state.agent_name = self.l2_known_agent.clone();
                 self.state.updated_at = now;
+                self.awaiting_user_input_for_l2_resume = true;
             }
         } else {
             self.state.updated_at = now;
@@ -495,6 +513,7 @@ impl AgentDetector {
             self.l2_known_agent = detected.clone();
             if let Some(name) = detected {
                 self.state.agent_name = Some(name);
+                self.awaiting_user_input_for_l2_resume = false;
                 if now >= self.explicit_hook_until {
                     self.state.status = AgentStatus::Working;
                     self.state.unread = false;
@@ -503,6 +522,7 @@ impl AgentDetector {
                     changed = true;
                 }
             } else if prev.is_some() {
+                self.awaiting_user_input_for_l2_resume = false;
                 if now >= self.explicit_hook_until
                     && matches!(self.state.status, AgentStatus::Working | AgentStatus::Waiting)
                 {
@@ -1164,5 +1184,45 @@ mod tests {
         assert!(!is_interactive_shell("sh -c 'sleep 5'"));
         assert!(!is_interactive_shell("agy"));
         assert!(!is_interactive_shell("terraform apply"));
+    }
+
+    #[test]
+    fn legacy_agent_done_survives_passive_pty_output_and_post_ack_sigwinch() {
+        let mut det = AgentDetector::new();
+
+        // Legacy agent (Claude Code without OSC 7501) starts running
+        assert!(det.on_poll_tick(Some("node /usr/local/bin/claude"), ""));
+        assert_eq!(det.info().status, AgentStatus::Working);
+
+        // Agent finishes and emits OSC 9 notification
+        assert!(det.on_explicit_report(
+            AgentStatus::Done,
+            Some("Claude Code".into()),
+            Some("Task complete".into()),
+        ));
+        assert_eq!(det.info().status, AgentStatus::Done);
+        assert!(det.info().unread);
+
+        // Even after the 30s explicit_hook_until grace window expires, passive PTY output
+        // (TUI cursor blink, clock update, resize redraw) must NOT clobber Done back to Working!
+        det.explicit_hook_until = 0;
+        assert!(!det.on_pty_output());
+        assert_eq!(det.info().status, AgentStatus::Done);
+        assert!(det.info().unread);
+
+        // User views/clicks the window (acknowledge without typing yet) -> Idle, unread=false
+        assert!(det.acknowledge());
+        assert_eq!(det.info().status, AgentStatus::Idle);
+        assert!(!det.info().unread);
+
+        // Clicking on another device triggers SIGWINCH redraw bytes -> must stay Idle (not Working!)
+        assert!(!det.on_pty_output());
+        assert_eq!(det.info().status, AgentStatus::Idle);
+
+        // Once user actually sends input and the agent emits output, resumes Working cleanly
+        assert!(!det.on_user_input());
+        assert!(det.on_pty_output());
+        assert_eq!(det.info().status, AgentStatus::Working);
+        assert!(!det.info().unread);
     }
 }

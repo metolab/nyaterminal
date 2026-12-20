@@ -139,12 +139,6 @@ public struct QuickSwitcherView: View {
         #else
         let actions: [(String, String, String, String)] = [
             ("toggle_files", "Browse Files", "Open remote file browser & previewer", "folder"),
-            (
-                "toggle_compose_bar",
-                store.preferences.showIOSComposeBar ? "Hide Compose Bar" : "Show Compose Bar",
-                "Toggle bottom command drafting bar",
-                "text.bubble"
-            ),
             ("open_settings", "Open Settings", "Configure Relay, Passkey, Terminal font, and Workspace", "gearshape"),
         ]
         #endif
@@ -395,8 +389,6 @@ public struct QuickSwitcherView: View {
                 #endif
             case "toggle_sidebar":
                 store.sidebarShown.toggle()
-            case "toggle_compose_bar":
-                store.preferences.showIOSComposeBar.toggle()
             case "open_settings":
                 #if os(macOS)
                 onOpenSettings()

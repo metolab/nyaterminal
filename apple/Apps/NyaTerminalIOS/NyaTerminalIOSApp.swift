@@ -98,13 +98,6 @@ struct NyaTerminalIOSApp: App {
                     store.preferences.resetFontSize()
                 }
                 .keyboardShortcut("0", modifiers: .command)
-
-                Divider()
-
-                Button(store.preferences.showIOSComposeBar ? "Hide Compose Bar" : "Show Compose Bar") {
-                    store.preferences.showIOSComposeBar.toggle()
-                }
-                .keyboardShortcut("b", modifiers: [.shift, .command])
             }
         }
     }

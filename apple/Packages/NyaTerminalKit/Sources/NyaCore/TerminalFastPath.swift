@@ -12,12 +12,12 @@ public final class TerminalFastPathBridge: @unchecked Sendable {
     public let streamToken: UInt64
 
     private final class SinkBox {
-        let onBytes: (Data, Bool, Bool) -> Void
+        let onBytes: (Data, Bool, Bool, UInt64, UInt64) -> Void
         let onResize: (UInt16, UInt16, String?) -> Void
         let onClosed: (Int32) -> Void
 
         init(
-            onBytes: @escaping (Data, Bool, Bool) -> Void,
+            onBytes: @escaping (Data, Bool, Bool, UInt64, UInt64) -> Void,
             onResize: @escaping (UInt16, UInt16, String?) -> Void,
             onClosed: @escaping (Int32) -> Void
         ) {
@@ -32,7 +32,7 @@ public final class TerminalFastPathBridge: @unchecked Sendable {
 
     public init(
         streamToken: UInt64,
-        onBytes: @escaping (Data, Bool, Bool) -> Void,
+        onBytes: @escaping (Data, Bool, Bool, UInt64, UInt64) -> Void,
         onResize: @escaping (UInt16, UInt16, String?) -> Void,
         onClosed: @escaping (Int32) -> Void
     ) {
@@ -43,11 +43,17 @@ public final class TerminalFastPathBridge: @unchecked Sendable {
         nyaterminal_register_stream_sink(
             streamToken,
             unmanaged.toOpaque(),
-            { ctx, ptr, len, isSnapshot, resync in
-                guard let ctx, let ptr, len > 0 else { return }
+            { ctx, ptr, len, isSnapshot, resync, epoch, seq in
+                guard let ctx else { return }
+                let data: Data
+                if let ptr, len > 0 {
+                    data = Data(bytes: ptr, count: len)
+                } else {
+                    guard isSnapshot else { return }
+                    data = Data()
+                }
                 let sink = Unmanaged<SinkBox>.fromOpaque(ctx).takeUnretainedValue()
-                let data = Data(bytes: ptr, count: len)
-                sink.onBytes(data, isSnapshot, resync)
+                sink.onBytes(data, isSnapshot, resync, epoch, seq)
             },
             { ctx, cols, rows, controllerPtr in
                 guard let ctx else { return }

@@ -584,7 +584,7 @@ public protocol NyaTerminalClientProtocol : AnyObject {
     
     func appVersion()  -> String
     
-    func attachTerminal(nodeId: String, windowId: String, cols: UInt16, rows: UInt16, takeControl: Bool) throws  -> UInt64
+    func attachTerminal(nodeId: String, windowId: String, cols: UInt16, rows: UInt16, takeControl: Bool, resumeEpoch: UInt64?, lastSeq: UInt64?) throws  -> UInt64
     
     func cancelRemoteUpgrade(nodeId: String) throws 
     
@@ -729,14 +729,16 @@ open func appVersion() -> String {
 })
 }
     
-open func attachTerminal(nodeId: String, windowId: String, cols: UInt16, rows: UInt16, takeControl: Bool)throws  -> UInt64 {
+open func attachTerminal(nodeId: String, windowId: String, cols: UInt16, rows: UInt16, takeControl: Bool, resumeEpoch: UInt64?, lastSeq: UInt64?)throws  -> UInt64 {
     return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
     uniffi_nyaterminal_core_fn_method_nyaterminalclient_attach_terminal(self.uniffiClonePointer(),
         FfiConverterString.lower(nodeId),
         FfiConverterString.lower(windowId),
         FfiConverterUInt16.lower(cols),
         FfiConverterUInt16.lower(rows),
-        FfiConverterBool.lower(takeControl),$0
+        FfiConverterBool.lower(takeControl),
+        FfiConverterOptionUInt64.lower(resumeEpoch),
+        FfiConverterOptionUInt64.lower(lastSeq),$0
     )
 })
 }
@@ -3002,7 +3004,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_app_version() != 39679) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_attach_terminal() != 10052) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_attach_terminal() != 10366) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_cancel_remote_upgrade() != 32912) {

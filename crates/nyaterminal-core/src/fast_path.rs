@@ -28,6 +28,8 @@ pub type OnBytesCallback = extern "C" fn(
     len: usize,
     is_snapshot: bool,
     resync: bool,
+    epoch: u64,
+    seq: u64,
 );
 
 pub type OnResizeCallback =
@@ -102,6 +104,8 @@ enum PendingEvent {
         data: Vec<u8>,
         is_snapshot: bool,
         resync: bool,
+        epoch: u64,
+        seq: u64,
     },
     Resize {
         cols: u16,
@@ -176,7 +180,14 @@ pub(crate) fn is_stream_paused(token: u64) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn dispatch_bytes(token: u64, bytes: &[u8], is_snapshot: bool, resync: bool) {
+pub(crate) fn dispatch_bytes(
+    token: u64,
+    bytes: &[u8],
+    is_snapshot: bool,
+    resync: bool,
+    epoch: u64,
+    seq: u64,
+) {
     let sink = {
         let mut st = lock_registry();
         if let Some(s) = st.sinks.get(&token).cloned() {
@@ -188,6 +199,8 @@ pub(crate) fn dispatch_bytes(token: u64, bytes: &[u8], is_snapshot: bool, resync
                     data: bytes.to_vec(),
                     is_snapshot,
                     resync,
+                    epoch,
+                    seq,
                 });
             }
             None
@@ -205,6 +218,8 @@ pub(crate) fn dispatch_bytes(token: u64, bytes: &[u8], is_snapshot: bool, resync
             bytes.len(),
             is_snapshot,
             resync,
+            epoch,
+            seq,
         );
     }
 }
@@ -308,12 +323,16 @@ pub extern "C" fn nyaterminal_register_stream_sink(
                     data,
                     is_snapshot,
                     resync,
+                    epoch,
+                    seq,
                 } => (sink.on_bytes)(
                     sink.ctx_addr as *mut c_void,
                     data.as_ptr(),
                     data.len(),
                     is_snapshot,
                     resync,
+                    epoch,
+                    seq,
                 ),
                 PendingEvent::Resize {
                     cols,

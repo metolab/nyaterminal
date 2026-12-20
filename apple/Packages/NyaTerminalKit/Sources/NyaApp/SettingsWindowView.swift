@@ -792,17 +792,6 @@ public struct SettingsWindowView: View {
                         #endif
                     }
 
-                    #if os(iOS)
-                    Divider()
-
-                    Toggle("Show Command Compose Bar", isOn: Binding(
-                        get: { prefs.showIOSComposeBar },
-                        set: { prefs.showIOSComposeBar = $0 }
-                    ))
-
-                    Divider()
-                    #endif
-
                     #if os(macOS)
                     LabeledContent("Appearance") {
                         Picker("", selection: Binding(
@@ -847,15 +836,6 @@ public struct SettingsWindowView: View {
                     get: { prefs.showHiddenFiles },
                     set: { prefs.showHiddenFiles = $0 }
                 ))
-
-                #if os(iOS)
-                Divider()
-
-                Toggle("Show Command Compose Bar in Terminal", isOn: Binding(
-                    get: { prefs.showIOSComposeBar },
-                    set: { prefs.showIOSComposeBar = $0 }
-                ))
-                #endif
 
                 Text("Multi-device terminals automatically follow your latest interaction: clicking, switching windows, or typing on a device immediately takes over and fits the terminal to that screen, while idle or reconnecting devices never steal control.")
                     .font(.caption)

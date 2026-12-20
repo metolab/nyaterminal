@@ -426,6 +426,7 @@ impl NyaTerminalClient {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn attach_terminal(
         &self,
         node_id: String,
@@ -433,6 +434,8 @@ impl NyaTerminalClient {
         cols: u16,
         rows: u16,
         take_control: bool,
+        resume_epoch: Option<u64>,
+        last_seq: Option<u64>,
     ) -> Result<u64, CoreError> {
         let token = self.rt.block_on(self.engine.attach_terminal_fast_path(
             &NodeId(node_id),
@@ -440,6 +443,8 @@ impl NyaTerminalClient {
             cols,
             rows,
             take_control,
+            resume_epoch,
+            last_seq,
         ))?;
         Ok(token)
     }

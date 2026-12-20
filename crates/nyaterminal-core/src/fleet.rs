@@ -421,7 +421,13 @@ impl FleetEngine {
             self.peer_closed_tx.clone(),
         )
         .await?;
-        let wins = peer.list_windows().await.unwrap_or_default();
+        let wins = match peer.list_windows().await {
+            Ok(w) => w,
+            Err(e) => {
+                peer.close();
+                return Err(e);
+            }
+        };
         self.agent_tracker.lock().await.seed(&local_id, &wins);
 
         let existing_labels = self
@@ -830,7 +836,13 @@ impl FleetEngine {
             }
         };
 
-        let initial_windows = peer.list_windows().await.unwrap_or_default();
+        let initial_windows = match peer.list_windows().await {
+            Ok(w) => w,
+            Err(e) => {
+                peer.close();
+                return Err(e);
+            }
+        };
         self.agent_tracker
             .lock()
             .await
@@ -1118,6 +1130,10 @@ impl FleetEngine {
     }
 
     /// Attaches a terminal stream and pumps events into the C-ABI fast-path registry (`fast_path.rs`).
+    /// When `resume_epoch` and `last_seq` match the daemon's active ring buffer, `nyaterminald`
+    /// streams only the missing delta bytes (no `\x1bc` RIS reset), preserving local scrollback
+    /// and viewport scroll position across mobile backgrounding and transient reconnects.
+    #[allow(clippy::too_many_arguments)]
     pub async fn attach_terminal_fast_path(
         &self,
         node_id: &NodeId,
@@ -1125,10 +1141,19 @@ impl FleetEngine {
         cols: u16,
         rows: u16,
         take_control: bool,
+        resume_epoch: Option<u64>,
+        last_seq: Option<u64>,
     ) -> Result<u64> {
         let peer = self.peer_for(node_id).await?;
         let (attach_id, mut rx) = peer
-            .attach_terminal_tracked(window_id.clone(), cols, rows, None, None, take_control)
+            .attach_terminal_tracked(
+                window_id.clone(),
+                cols,
+                rows,
+                last_seq,
+                resume_epoch,
+                take_control,
+            )
             .await?;
         let token = self.next_stream_token.fetch_add(1, Ordering::Relaxed);
         let sink_ready = Arc::new(Notify::new());
@@ -1169,6 +1194,8 @@ impl FleetEngine {
                         };
                         match ev {
                             TerminalStreamEvent::Snapshot {
+                                epoch,
+                                seq,
                                 init_vt_bytes,
                                 cols,
                                 rows,
@@ -1182,14 +1209,28 @@ impl FleetEngine {
                                     rows,
                                     active_controller.as_ref().map(|n| n.as_str()),
                                 );
-                                crate::fast_path::dispatch_bytes(token, &init_vt_bytes, true, resync);
+                                crate::fast_path::dispatch_bytes(
+                                    token,
+                                    &init_vt_bytes,
+                                    true,
+                                    resync,
+                                    epoch,
+                                    seq,
+                                );
                                 if resync {
                                     // Resync snapshots consume 1 server credit; replenish accurately.
                                     owed_credits = owed_credits.saturating_add(1);
                                 }
                             }
-                            TerminalStreamEvent::Data { bytes, .. } => {
-                                crate::fast_path::dispatch_bytes(token, &bytes, false, false);
+                            TerminalStreamEvent::Data {
+                                epoch,
+                                seq_end,
+                                bytes,
+                                ..
+                            } => {
+                                crate::fast_path::dispatch_bytes(
+                                    token, &bytes, false, false, epoch, seq_end,
+                                );
                                 owed_credits = owed_credits.saturating_add(1);
                             }
                             TerminalStreamEvent::Resize {

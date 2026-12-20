@@ -245,6 +245,13 @@ struct NyaTerminalMacApp: App {
         return true
     }
 
+    private static func isScreenLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+            return false
+        }
+        return (dict["CGSSessionScreenIsLocked"] as? Bool) == true
+    }
+
     private func wireNotifications() {
         store.onAgentNotification = { alert in
             let prefs = store.preferences
@@ -253,12 +260,13 @@ struct NyaTerminalMacApp: App {
             if alert.status == "waiting" && !prefs.notifyOnWaiting { return }
             if alert.status == "error" && !prefs.notifyOnError { return }
 
-            // Suppress only when this exact window is actively visible & key in the foreground.
+            // Suppress the macOS banner only when this exact window is actively visible, key,
+            // and unlocked in the foreground — NEVER auto-acknowledge here so unattended Macs
+            // never clear unread completion badges on companion devices (e.g. iPhone).
             let mainVisibleAndKey = NSApp.keyWindow?.identifier == NyaTheme.mainWindowIdentifier
                 && (NSApp.keyWindow?.isVisible ?? false)
             let target = WindowSelection(nodeId: alert.nodeId, windowId: alert.windowId)
-            if NSApp.isActive && mainVisibleAndKey && store.selection == target {
-                store.acknowledgeAgent(nodeId: alert.nodeId, windowId: alert.windowId)
+            if NSApp.isActive && mainVisibleAndKey && store.selection == target && !Self.isScreenLocked() {
                 return
             }
             notifier.post(alert: alert, withSound: prefs.notificationSound)

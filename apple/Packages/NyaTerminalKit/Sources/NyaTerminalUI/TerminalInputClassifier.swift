@@ -492,3 +492,88 @@ public struct TerminalControlClaimState: Sendable {
         lastClaimSentDims = nil
     }
 }
+
+/// Pure state machine that preserves a user's scrolled-up scrollback offset across fallback
+/// full-snapshot resyncs (`\x1bc` RIS + scrollback replay) when delta fast-resume is unavailable
+/// (for example after >4 MiB ring buffer overflow or daemon restart).
+///
+/// Invariants:
+/// 1. The very first cold snapshot on a brand-new session stays at the bottom (returns `nil`).
+/// 2. Live delta chunks (`isSnapshot == false`) never trigger scroll restoration (Ghostty already
+///    keeps the user's scrolled-up viewport pinned).
+/// 3. When a subsequent snapshot (`isSnapshot == true`) arrives while the user is scrolled up
+///    (`distanceFromBottom > 0`), `distanceFromBottom` is latched before RIS wipes the screen and
+///    intermediate RIS scrollbar updates do not erase it.
+/// 4. Once Ghostty finishes draining the snapshot, `consumeRestoreTargetRow` maps the preserved
+///    distance from bottom onto the new scrollback total (`max(0, newMaxOffset - dist)`).
+/// 5. Explicit user scrolling, touching, or typing cancels any pending automatic restore so we
+///    never fight user input.
+public struct TerminalScrollPreservationState: Sendable {
+    public private(set) var hasCompletedInitialSnapshot: Bool = false
+    public private(set) var lastTotal: UInt64 = 0
+    public private(set) var lastOffset: UInt64 = 0
+    public private(set) var lastLen: UInt64 = 0
+    public private(set) var distanceFromBottom: UInt64 = 0
+    public private(set) var pendingRestoreDistanceFromBottom: UInt64?
+    public private(set) var snapshotGeneration: UInt64 = 0
+    public private(set) var isAwaitingSnapshotDrain: Bool = false
+
+    public init() {}
+
+    public mutating func recordScrollbar(total: UInt64, offset: UInt64, len: UInt64) {
+        lastTotal = total
+        lastOffset = offset
+        lastLen = len
+        guard !isAwaitingSnapshotDrain else { return }
+        let maxOffset = total > len ? total - len : 0
+        distanceFromBottom = maxOffset > offset ? maxOffset - offset : 0
+    }
+
+    public mutating func beginIncomingBytes(isSnapshot: Bool) -> UInt64? {
+        guard isSnapshot else { return nil }
+        if !hasCompletedInitialSnapshot {
+            hasCompletedInitialSnapshot = true
+            return nil
+        }
+        snapshotGeneration &+= 1
+        let dist = pendingRestoreDistanceFromBottom ?? distanceFromBottom
+        guard dist > 0 else {
+            pendingRestoreDistanceFromBottom = nil
+            isAwaitingSnapshotDrain = false
+            return nil
+        }
+        pendingRestoreDistanceFromBottom = dist
+        isAwaitingSnapshotDrain = true
+        return snapshotGeneration
+    }
+
+    public mutating func consumeRestoreTargetRow(forGeneration generation: UInt64) -> UInt64? {
+        guard generation == snapshotGeneration else { return nil }
+        isAwaitingSnapshotDrain = false
+        guard let restoreDist = pendingRestoreDistanceFromBottom else { return nil }
+        pendingRestoreDistanceFromBottom = nil
+        let maxOffset = lastTotal > lastLen ? lastTotal - lastLen : 0
+        guard maxOffset > 0 else {
+            distanceFromBottom = 0
+            return nil
+        }
+        let targetRow = maxOffset > restoreDist ? maxOffset - restoreDist : 0
+        distanceFromBottom = maxOffset - targetRow
+        return targetRow
+    }
+
+    public mutating func cancelPendingRestore() {
+        pendingRestoreDistanceFromBottom = nil
+        isAwaitingSnapshotDrain = false
+    }
+
+    public mutating func reset() {
+        hasCompletedInitialSnapshot = false
+        lastTotal = 0
+        lastOffset = 0
+        lastLen = 0
+        distanceFromBottom = 0
+        pendingRestoreDistanceFromBottom = nil
+        isAwaitingSnapshotDrain = false
+    }
+}

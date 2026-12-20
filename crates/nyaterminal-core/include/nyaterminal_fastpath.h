@@ -14,7 +14,9 @@ typedef void (*nyaterminal_on_bytes_fn)(
     const uint8_t *ptr,
     size_t len,
     bool is_snapshot,
-    bool resync
+    bool resync,
+    uint64_t epoch,
+    uint64_t seq
 );
 
 typedef void (*nyaterminal_on_resize_fn)(

@@ -64,6 +64,9 @@ public final class SharedGhosttyController {
     public static let shared = SharedGhosttyController()
 
     public let controller: TerminalController
+    #if canImport(UIKit)
+    public let heightHold = TerminalHeightHold()
+    #endif
     private var activeSessions: [WeakSessionBox] = []
     private var hasAppliedInitialPrefs = false
 
@@ -85,7 +88,10 @@ public final class SharedGhosttyController {
             builder.withWindowPaddingX(4)
             builder.withWindowPaddingY(2)
             // Native 120fps local GPU scrollback hydrated from nyaterminald on cold attach.
-            builder.withCustom("scrollback-limit", "10000")
+            // Ghostty's `scrollback-limit` is in bytes (default 10 MB); configure both byte and
+            // line bounds explicitly so deep scrollback is preserved across fast resumes.
+            builder.withCustom("scrollback-limit-bytes", "10000000")
+            builder.withCustom("scrollback-limit-lines", "10000")
             builder.withCustom("link-previews", "true")
             builder.withCustom("keybind", "clear")
             builder.withCustom("keybind", "super+c=copy_to_clipboard")
@@ -161,6 +167,8 @@ public final class NyaMacTerminalView: TerminalView {
     var onSmartPaste: (() -> Bool)?
     /// Fires on direct mouse clicks inside this terminal surface.
     var onUserInteraction: (() -> Void)?
+    /// Fires when the user scrolls the terminal viewport via mouse wheel or trackpad.
+    var onUserScroll: (() -> Void)?
 
     private var pendingFocus = false
 
@@ -210,6 +218,11 @@ public final class NyaMacTerminalView: TerminalView {
     public override func otherMouseDown(with event: NSEvent) {
         onUserInteraction?()
         super.otherMouseDown(with: event)
+    }
+
+    public override func scrollWheel(with event: NSEvent) {
+        onUserScroll?()
+        super.scrollWheel(with: event)
     }
 
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -275,7 +288,8 @@ public final class GhosttyWindowSession:
     TerminalSurfaceOpenURLDelegate,
     TerminalSurfaceHoverLinkDelegate,
     TerminalSurfaceClipboardConfirmationDelegate,
-    TerminalSurfaceProgressReportDelegate
+    TerminalSurfaceProgressReportDelegate,
+    TerminalSurfaceScrollbarDelegate
 {
     public let nodeId: String
     public let windowId: String
@@ -301,10 +315,20 @@ public final class GhosttyWindowSession:
     @Published public private(set) var progressState: TerminalProgressState?
     @Published public private(set) var progressPercent: Int?
     @Published public private(set) var isDirectKeyboardActive: Bool = false
+    @Published public var composeDraft: String = ""
+    @Published public private(set) var composeRequestCount: Int = 0
+
+    public var sessionIdentifier: String { "\(nodeId):\(windowId)" }
+    public var draftCanBeSent: Bool { TerminalCompose.hasText(composeDraft) }
 
     private struct OwnershipGateState {
         var isConfirmedController: Bool = false
         var isActiveInUI: Bool = true
+    }
+
+    private struct StreamResumeCursor {
+        var epoch: UInt64
+        var seq: UInt64
     }
 
     private weak var store: FleetStore?
@@ -312,8 +336,13 @@ public final class GhosttyWindowSession:
     private let fastPathBox = OSAllocatedUnfairLock<TerminalFastPathBridge?>(initialState: nil)
     private let streamTokenBox = OSAllocatedUnfairLock<UInt64?>(initialState: nil)
     private let ownershipBox = OSAllocatedUnfairLock<OwnershipGateState>(initialState: OwnershipGateState())
+    private let resumeCursorBox = OSAllocatedUnfairLock<StreamResumeCursor?>(initialState: nil)
+    private let scrollPreservationBox = OSAllocatedUnfairLock<TerminalScrollPreservationState>(
+        initialState: TerminalScrollPreservationState()
+    )
     private var attachTask: Task<Void, Never>?
     private var initialAttachFallbackTask: Task<Void, Never>?
+    private var snapshotScrollRestoreTask: Task<Void, Never>?
     private var attachGeneration: UInt64 = 0
     private var errorDismissTask: Task<Void, Never>?
     private var waitingForInitialViewport: Bool = false
@@ -336,7 +365,9 @@ public final class GhosttyWindowSession:
 
         let fpBox = self.fastPathBox
         let ownBox = self.ownershipBox
+        let scrollBox = self.scrollPreservationBox
         let resizeRef = OSAllocatedUnfairLock<((UInt16, UInt16) -> Void)?>(initialState: nil)
+        let genuineInputRef = OSAllocatedUnfairLock<(() -> Void)?>(initialState: nil)
 
         let memSession = InMemoryTerminalSession(
             write: { data in
@@ -345,9 +376,13 @@ public final class GhosttyWindowSession:
                 // Kitty query replies/focus reports/passive mouse hover) is forwarded ONLY
                 // when this surface is both visible and the confirmed active controller —
                 // eliminating multi-device resize ping-pong and duplicate escape replies.
-                if !TerminalInputClassifier.isGenuineUserInput(data) {
+                let isGenuine = TerminalInputClassifier.isGenuineUserInput(data)
+                if !isGenuine {
                     let allowed = ownBox.withLock { $0.isConfirmedController && $0.isActiveInUI }
                     guard allowed else { return }
+                } else {
+                    scrollBox.withLock { $0.cancelPendingRestore() }
+                    genuineInputRef.withLock { $0 }?()
                 }
                 fpBox.withLock { $0 }?.writeInput(data)
             },
@@ -364,12 +399,14 @@ public final class GhosttyWindowSession:
         let view = NyaMacTerminalView(frame: .zero)
         #elseif canImport(UIKit)
         let view = NyaIOSTerminalView(frame: .zero)
+        // Legacy iOS accessory items (paste + compose buttons are added outside the capsule by
+        // `TerminalPasteBar` so Paste routes through our smart image-upload/bracketed-paste seam).
         view.inputAccessoryItems = [
             .esc, .ctrl, .alt, .tab, .divider,
             .arrowLeft, .arrowUp, .arrowDown, .arrowRight, .divider,
-            .symbol("|"), .symbol("/"), .symbol("~"), .symbol("-"), .divider,
-            .paste,
+            .symbol("|"), .symbol("/"), .symbol("~"), .symbol("-"), .symbol("_"), .symbol("`"),
         ]
+        view.heightHold = SharedGhosttyController.shared.heightHold
         #else
         let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 760, height: 500))
         #endif
@@ -396,14 +433,17 @@ public final class GhosttyWindowSession:
             self?.tryHandleClipboardFileOrImage() ?? false
         }
         view.onUserInteraction = { [weak self] in
-            self?.claimControl()
+            self?.handleDirectUserInteraction(claimsControl: true)
+        }
+        view.onUserScroll = { [weak self] in
+            self?.handleDirectUserInteraction(claimsControl: false)
         }
         #elseif canImport(UIKit)
         view.onSmartPaste = { [weak self] in
             self?.tryHandleIOSClipboardImage() ?? false
         }
         view.onUserInteraction = { [weak self] in
-            self?.claimControl()
+            self?.handleDirectUserInteraction(claimsControl: true)
         }
         view.onReadViewportLines = { [weak self] in
             self?.session.readViewportText()?.components(separatedBy: "\n") ?? []
@@ -420,12 +460,24 @@ public final class GhosttyWindowSession:
         view.onDirectFocusChanged = { [weak self] active in
             self?.isDirectKeyboardActive = active
         }
+        view.onRequestCompose = { [weak self] in
+            self?.requestCompose()
+        }
         #endif
 
         resizeRef.withLock {
             $0 = { [weak self] cols, rows in
                 Task { @MainActor [weak self] in
                     self?.handleLocalViewportResize(cols: cols, rows: rows)
+                }
+            }
+        }
+        genuineInputRef.withLock {
+            $0 = { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.snapshotScrollRestoreTask?.cancel()
+                    self?.snapshotScrollRestoreTask = nil
+                    self?.acknowledgeAgentIfNeeded()
                 }
             }
         }
@@ -467,6 +519,25 @@ public final class GhosttyWindowSession:
         return false
     }
 
+    /// Marks this window's agent alert/done state as read only when it currently needs ack.
+    public func acknowledgeAgentIfNeeded() {
+        store?.acknowledgeAgentIfNeeded(nodeId: nodeId, windowId: windowId)
+    }
+
+    private func cancelPendingSnapshotScrollRestore() {
+        snapshotScrollRestoreTask?.cancel()
+        snapshotScrollRestoreTask = nil
+        scrollPreservationBox.withLock { $0.cancelPendingRestore() }
+    }
+
+    private func handleDirectUserInteraction(claimsControl: Bool) {
+        cancelPendingSnapshotScrollRestore()
+        acknowledgeAgentIfNeeded()
+        if claimsControl {
+            claimControl()
+        }
+    }
+
     /// Claims multi-device terminal ownership and fits the remote PTY to this view's
     /// measured viewport on direct user interaction (click, tap, window switch, or return).
     public func claimControl() {
@@ -485,7 +556,7 @@ public final class GhosttyWindowSession:
 
     public func reattach(claimControl: Bool = false) {
         claimState.prepareReattach(explicitClaim: claimControl)
-        detachInternal(resetClaimState: false)
+        detachInternal(resetClaimState: false, resetResumeState: false)
         isClosed = false
         lastExitCode = nil
         attachErrorMessage = nil
@@ -502,10 +573,17 @@ public final class GhosttyWindowSession:
         applyClaimAction(action)
     }
 
-    public func sendRawText(_ text: String) {
-        guard let data = text.data(using: .utf8), !data.isEmpty else { return }
+    public func sendRawData(_ data: Data) {
+        guard !data.isEmpty else { return }
+        cancelPendingSnapshotScrollRestore()
+        acknowledgeAgentIfNeeded()
         syncViewportBeforeUserInputIfNeeded()
         fastPathBox.withLock { $0 }?.writeInput(data)
+    }
+
+    public func sendRawText(_ text: String) {
+        guard let data = text.data(using: .utf8), !data.isEmpty else { return }
+        sendRawData(data)
     }
 
     /// Pastes text through Ghostty's text/paste path (`ghostty_surface_text`), preserving
@@ -514,15 +592,74 @@ public final class GhosttyWindowSession:
     /// Falls back to `sendRawText` only if the Ghostty surface is not yet realized.
     public func pasteText(_ text: String) {
         guard !text.isEmpty else { return }
+        cancelPendingSnapshotScrollRestore()
+        acknowledgeAgentIfNeeded()
         syncViewportBeforeUserInputIfNeeded()
         if !surfaceView.paste(text: text) {
             sendRawText(text)
         }
     }
 
+    /// Requests focus for the bottom iOS compose bar (invoked from accessory bar ✎ or ⇧⌘E).
+    public func requestCompose() {
+        composeRequestCount &+= 1
+    }
+
+    /// Explicitly grants direct keyboard focus to the terminal surface (invoked on iOS ONLY from
+    /// the compose bar's `⌨` keyboard button or `⇧⌘E`).
+    @discardableResult
+    public func focusForTyping() -> Bool {
+        #if canImport(AppKit)
+        surfaceView.requestFocusWhenReady()
+        return true
+        #elseif canImport(UIKit)
+        return surfaceView.focusForTyping()
+        #else
+        return surfaceView.acquireProgrammaticFocus()
+        #endif
+    }
+
+    /// Sends the current `composeDraft` according to `TerminalCompose` rules and clears it once
+    /// sent. Keeps the draft intact if the stream is not currently attached or the process exited.
+    @discardableResult
+    public func sendComposedDraft(pressingReturn: Bool) -> Bool {
+        guard !isClosed, isAttached else {
+            showDropError("Terminal is not connected")
+            return false
+        }
+        guard let action = TerminalCompose.action(for: composeDraft) else { return false }
+        switch action {
+        case .keys(let text):
+            sendRawText(text)
+        case .paste(let text):
+            pasteText(text)
+        }
+        composeDraft = ""
+        if pressingReturn {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: TerminalCompose.returnDelay)
+                guard let self, self.isAttached, !self.isClosed else { return }
+                self.sendRawData(TerminalCompose.returnKey)
+            }
+        }
+        return true
+    }
+
+    /// Sends one quick key from the compose bar's bottom key row straight to the terminal.
+    public func sendComposeKey(_ key: TerminalComposeKey) {
+        cancelPendingSnapshotScrollRestore()
+        acknowledgeAgentIfNeeded()
+        syncViewportBeforeUserInputIfNeeded()
+        if !surfaceView.sendKey(key.keyPress) {
+            sendRawData(key.bytes)
+        }
+    }
+
     public func focusTerminal() {
         #if canImport(AppKit)
         surfaceView.requestFocusWhenReady()
+        #elseif canImport(UIKit)
+        _ = surfaceView.focusForTyping()
         #else
         _ = surfaceView.acquireProgrammaticFocus()
         #endif
@@ -674,6 +811,7 @@ public final class GhosttyWindowSession:
         let nid = nodeId
         let wid = windowId
         let (attachCols, attachRows, shouldTakeControl) = claimState.beginAttach()
+        let resumeCursor = resumeCursorBox.withLock { $0 }
 
         attachTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -683,7 +821,9 @@ public final class GhosttyWindowSession:
                     windowId: wid,
                     cols: attachCols,
                     rows: attachRows,
-                    takeControl: shouldTakeControl
+                    takeControl: shouldTakeControl,
+                    resumeEpoch: resumeCursor?.epoch,
+                    lastSeq: resumeCursor?.seq
                 )
                 // Guard against detach/reattach racing while `attachTerminal` was in flight!
                 guard !Task.isCancelled, self.attachGeneration == gen else {
@@ -695,10 +835,25 @@ public final class GhosttyWindowSession:
 
                 let ghosttySession = self.session
                 let ownBox = self.ownershipBox
+                let cursorBox = self.resumeCursorBox
+                let scrollBox = self.scrollPreservationBox
                 let bridge = TerminalFastPathBridge(
                     streamToken: token,
-                    onBytes: { data, _, _ in
-                        ghosttySession.receive(data)
+                    onBytes: { [weak self] data, isSnapshot, _, epoch, seq in
+                        let restoreGen = scrollBox.withLock {
+                            $0.beginIncomingBytes(isSnapshot: isSnapshot)
+                        }
+                        if !data.isEmpty {
+                            ghosttySession.receive(data)
+                        }
+                        if epoch > 0 {
+                            cursorBox.withLock { $0 = StreamResumeCursor(epoch: epoch, seq: seq) }
+                        }
+                        if let restoreGen {
+                            Task { @MainActor [weak self] in
+                                self?.scheduleSnapshotScrollRestore(generation: restoreGen)
+                            }
+                        }
                     },
                     onResize: { [weak self, weak store] c, r, ctrl in
                         // Update ownership synchronously on the pump thread BEFORE subsequent
@@ -737,11 +892,26 @@ public final class GhosttyWindowSession:
                     attachRows: attachRows
                 )
                 self.applyClaimAction(postAttachAction)
-
-                store.acknowledgeAgent(nodeId: nid, windowId: wid)
             } catch {
                 guard !Task.isCancelled, self.attachGeneration == gen else { return }
                 self.attachErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func scheduleSnapshotScrollRestore(generation: UInt64) {
+        snapshotScrollRestoreTask?.cancel()
+        snapshotScrollRestoreTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = self.session.waitForPendingOutput()
+            // Allow one tick/render cycle so Ghostty publishes the post-snapshot scrollbar geometry.
+            try? await Task.sleep(for: .milliseconds(25))
+            guard !Task.isCancelled else { return }
+            let targetRow = self.scrollPreservationBox.withLock {
+                $0.consumeRestoreTargetRow(forGeneration: generation)
+            }
+            if let targetRow {
+                _ = self.surfaceView.scrollToRow(UInt(targetRow))
             }
         }
     }
@@ -776,13 +946,15 @@ public final class GhosttyWindowSession:
     }
 
     public func detach() {
-        detachInternal(resetClaimState: true)
+        detachInternal(resetClaimState: true, resetResumeState: true)
     }
 
-    private func detachInternal(resetClaimState: Bool) {
+    private func detachInternal(resetClaimState: Bool, resetResumeState: Bool) {
         waitingForInitialViewport = false
         initialAttachFallbackTask?.cancel()
         initialAttachFallbackTask = nil
+        snapshotScrollRestoreTask?.cancel()
+        snapshotScrollRestoreTask = nil
         attachGeneration &+= 1
         attachTask?.cancel()
         attachTask = nil
@@ -794,6 +966,10 @@ public final class GhosttyWindowSession:
         ownershipBox.withLock { $0.isConfirmedController = false }
         if resetClaimState {
             claimState.resetOnDetach()
+        }
+        if resetResumeState {
+            resumeCursorBox.withLock { $0 = nil }
+            scrollPreservationBox.withLock { $0.reset() }
         }
         denyAllClipboardRequests()
 
@@ -815,6 +991,7 @@ public final class GhosttyWindowSession:
 
     deinit {
         initialAttachFallbackTask?.cancel()
+        snapshotScrollRestoreTask?.cancel()
         attachTask?.cancel()
         resizeDebounceTask?.cancel()
         errorDismissTask?.cancel()
@@ -833,6 +1010,18 @@ public final class GhosttyWindowSession:
             Task { @MainActor in
                 storeRef.detachTerminal(streamToken: token)
             }
+        }
+    }
+
+    // MARK: - TerminalSurfaceScrollbarDelegate
+
+    public func terminalDidUpdateScrollbar(_ scrollbar: TerminalScrollbar) {
+        scrollPreservationBox.withLock {
+            $0.recordScrollbar(
+                total: scrollbar.total,
+                offset: scrollbar.offset,
+                len: scrollbar.len
+            )
         }
     }
 
@@ -1000,51 +1189,63 @@ private struct GhosttyPlatformRepresentable: NSViewRepresentable {
 
     func updateNSView(_ nsView: NyaMacTerminalView, context: Context) {}
 }
-#elseif canImport(UIKit)
-private struct GhosttyPlatformRepresentable: UIViewRepresentable {
-    let view: NyaIOSTerminalView
-
-    func makeUIView(context: Context) -> NyaIOSTerminalView {
-        view
-    }
-
-    func updateUIView(_ uiView: NyaIOSTerminalView, context: Context) {}
-}
 #endif
 
 /// Full-bleed terminal container combining the Metal `libghostty` view, bottom floating overlays
-/// (multi-screen Active-Writer-Wins takeover, upload status/errors, exited/retry actions — never
-/// colliding with traffic lights or top-right toolbar buttons), and iOS Compose Bar.
+/// (upload status/errors, exited/retry actions, OSC 52 confirmation), and on iOS the legacy-style
+/// `IOSComposeBar` paired with `TerminalHeightHold` so opening the keyboard or wrapping lines in
+/// the compose box translates the terminal upward without ever resizing it.
 public struct NyaTerminalSurface: View {
     @ObservedObject private var session: GhosttyWindowSession
     private let onCloseWindow: (() -> Void)?
     private let onNewWindow: (() -> Void)?
-    #if os(iOS)
-    private let showComposeBar: Bool
-    private let onToggleComposeBar: (() -> Void)?
+    #if canImport(UIKit)
+    private let heightHold: TerminalHeightHold
     #endif
 
+    #if canImport(UIKit)
     public init(
         session: GhosttyWindowSession,
-        showComposeBar: Bool = true,
-        onToggleComposeBar: (() -> Void)? = nil,
+        heightHold: TerminalHeightHold = SharedGhosttyController.shared.heightHold,
         onCloseWindow: (() -> Void)? = nil,
         onNewWindow: (() -> Void)? = nil
     ) {
         self.session = session
-        #if os(iOS)
-        self.showComposeBar = showComposeBar
-        self.onToggleComposeBar = onToggleComposeBar
-        #endif
+        self.heightHold = heightHold
         self.onCloseWindow = onCloseWindow
         self.onNewWindow = onNewWindow
+    }
+    #else
+    public init(
+        session: GhosttyWindowSession,
+        onCloseWindow: (() -> Void)? = nil,
+        onNewWindow: (() -> Void)? = nil
+    ) {
+        self.session = session
+        self.onCloseWindow = onCloseWindow
+        self.onNewWindow = onNewWindow
+    }
+    #endif
+
+    private var hasBottomOverlay: Bool {
+        session.pendingClipboardRequest != nil
+            || session.dropErrorMessage != nil
+            || session.dropStatusMessage != nil
+            || session.attachErrorMessage != nil
+            || session.isClosed
     }
 
     public var body: some View {
         VStack(spacing: 0) {
             ZStack(alignment: .bottom) {
+                #if canImport(UIKit)
+                IOSTerminalHostView(view: session.surfaceView, hold: heightHold)
+                    .frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+                    .accessibilityIdentifier("terminal.surface.\(session.windowId)")
+                #else
                 GhosttyPlatformRepresentable(view: session.surfaceView)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                #endif
 
                 if let pState = session.progressState {
                     VStack(spacing: 0) {
@@ -1081,99 +1282,90 @@ public struct NyaTerminalSurface: View {
                     .allowsHitTesting(false)
                 }
 
-                VStack(spacing: 8) {
-                    if let clipReq = session.pendingClipboardRequest {
-                        ClipboardConfirmationCard(request: clipReq) { allowed in
-                            session.resolveClipboardConfirmation(allow: allowed)
+                if hasBottomOverlay {
+                    VStack(spacing: 8) {
+                        if let clipReq = session.pendingClipboardRequest {
+                            ClipboardConfirmationCard(request: clipReq) { allowed in
+                                session.resolveClipboardConfirmation(allow: allowed)
+                            }
                         }
-                    }
 
-                    if let dropErr = session.dropErrorMessage {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                            Text(dropErr)
-                                .font(.caption)
-                                .lineLimit(2)
+                        if let dropErr = session.dropErrorMessage {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                Text(dropErr)
+                                    .font(.caption)
+                                    .lineLimit(2)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(.separator.opacity(0.35), lineWidth: 0.5))
+                        } else if let dropMsg = session.dropStatusMessage {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.mini)
+                                Text(dropMsg).font(.caption)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(.separator.opacity(0.35), lineWidth: 0.5))
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(.separator.opacity(0.35), lineWidth: 0.5))
-                    } else if let dropMsg = session.dropStatusMessage {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.mini)
-                            Text(dropMsg).font(.caption)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(.separator.opacity(0.35), lineWidth: 0.5))
-                    }
 
-                    if let attachErr = session.attachErrorMessage {
-                        HStack(spacing: 8) {
-                            Image(systemName: "wifi.exclamationmark")
-                                .foregroundStyle(.orange)
-                            Text("Attach failed: \(attachErr)")
-                                .font(.caption)
-                                .lineLimit(1)
-                            Button("Retry") {
-                                session.reattach(claimControl: true)
+                        if let attachErr = session.attachErrorMessage {
+                            HStack(spacing: 8) {
+                                Image(systemName: "wifi.exclamationmark")
+                                    .foregroundStyle(.orange)
+                                Text("Attach failed: \(attachErr)")
+                                    .font(.caption)
+                                    .lineLimit(1)
+                                Button("Retry") {
+                                    session.reattach(claimControl: true)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(.separator.opacity(0.35), lineWidth: 0.5))
+                        } else if session.isClosed {
+                            HStack(spacing: 8) {
+                                Text("Process exited (\(session.lastExitCode ?? 0))")
+                                    .font(.caption.monospaced())
+                                if let onCloseWindow {
+                                    Button("Close", action: onCloseWindow)
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                }
+                                if let onNewWindow {
+                                    Button("New Window", action: onNewWindow)
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.mini)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(.separator.opacity(0.35), lineWidth: 0.5))
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(.separator.opacity(0.35), lineWidth: 0.5))
-                    } else if session.isClosed {
-                        HStack(spacing: 8) {
-                            Text("Process exited (\(session.lastExitCode ?? 0))")
-                                .font(.caption.monospaced())
-                            if let onCloseWindow {
-                                Button("Close", action: onCloseWindow)
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-                            }
-                            if let onNewWindow {
-                                Button("New Window", action: onNewWindow)
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.mini)
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(.separator.opacity(0.35), lineWidth: 0.5))
                     }
+                    .padding(.bottom, 12)
+                    .padding(.horizontal, 12)
                 }
-                .padding(.bottom, 12)
-                .padding(.horizontal, 12)
             }
+            .frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+            #if canImport(UIKit)
+            .clipped()
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("pane.surface.\(session.windowId)")
+            #endif
 
-            #if os(iOS)
-            if showComposeBar && !session.isDirectKeyboardActive {
-                IOSComposeBar(
-                    onSend: { text, withReturn in
-                        session.sendRawText(withReturn ? text + "\r" : text)
-                    },
-                    onDirectKeyboard: {
-                        session.focusTerminal()
-                    },
-                    onUserInteraction: {
-                        session.claimControl()
-                    },
-                    onHideBar: onToggleComposeBar
-                )
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
+            #if canImport(UIKit)
+            IOSComposeBar(session: session, heightHold: heightHold)
             #endif
         }
-        #if os(iOS)
-        .animation(.easeOut(duration: 0.16), value: session.isDirectKeyboardActive)
-        #endif
         .onAppear {
             #if os(macOS)
             session.focusTerminal()

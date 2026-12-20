@@ -24,13 +24,23 @@ public final class NyaIOSTerminalView: TerminalView {
     var onOpenDetectedLink: ((TerminalDetectedLink) -> Void)?
     /// Fires whenever this terminal surface becomes or resigns first responder (direct keyboard active).
     var onDirectFocusChanged: ((Bool) -> Void)?
+    /// Fires when the user asks to switch back to the bottom compose box (via accessory ✎ or ⇧⌘E).
+    var onRequestCompose: (() -> Void)?
     /// Fires on direct user touch/focus interaction inside this terminal surface.
     var onUserInteraction: (() -> Void)?
     /// Returns `true` if clipboard contained an image handled natively via remote upload;
     /// `false` delegates to Ghostty's native paste.
     var onSmartPaste: (() -> Bool)?
+    /// Keeps the terminal's height steady while the software keyboard is active.
+    var heightHold: TerminalHeightHold?
 
     private static let linkMenuIdentifier = "nya.terminal.link" as NSString
+    private var surfaceWriter: AnyHashable { ObjectIdentifier(self) }
+    private lazy var pasteBar = TerminalPasteBar(
+        paste: { [weak self] in self?.paste(nil) },
+        compose: { [weak self] in self?.onRequestCompose?() }
+    )
+    private lazy var keyboardReturn = KeyboardReturnWatch(view: self)
 
     private struct CachedGrid {
         let bounds: CGRect
@@ -56,6 +66,7 @@ public final class NyaIOSTerminalView: TerminalView {
 
     public override init(frame: CGRect) {
         super.init(frame: frame)
+        _ = keyboardReturn
         // Terminal font size strictly follows Settings; remove UITerminalView's pinch-to-zoom gesture.
         for recognizer in gestureRecognizers ?? [] where recognizer is UIPinchGestureRecognizer {
             removeGestureRecognizer(recognizer)
@@ -85,6 +96,7 @@ public final class NyaIOSTerminalView: TerminalView {
         super.didMoveToWindow()
         if window == nil {
             clearActiveLinkContext()
+            heightHold?.endedSurface(surfaceWriter)
             onDirectFocusChanged?(false)
         }
     }
@@ -94,12 +106,35 @@ public final class NyaIOSTerminalView: TerminalView {
         super.touchesBegan(touches, with: event)
     }
 
+    /// A tap on the terminal sends a mouse click first (inside `UITerminalView`), then invokes this
+    /// hook. Per user requirements and legacy iOS behavior, tapping the terminal NEVER pops up the
+    /// software keyboard; if any keyboard (compose box or direct terminal) is currently open, it
+    /// puts it away cleanly unless within the foreground-return grace window.
+    public override func toggleSoftwareKeyboard() {
+        if !keyboardReturn.holdsTap {
+            window?.endEditing(true)
+        }
+        onUserInteraction?()
+    }
+
+    /// Explicitly grants direct keyboard focus to the terminal surface (invoked only by the
+    /// bottom compose bar's `⌨` keyboard button or `⇧⌘E`).
+    @discardableResult
+    public func focusForTyping() -> Bool {
+        window != nil && acquireProgrammaticFocus()
+    }
+
     @discardableResult
     public override func becomeFirstResponder() -> Bool {
+        // Tell heightHold BEFORE `super.becomeFirstResponder()` so a handoff from the compose box
+        // never drops the hold between resign and become.
+        heightHold?.beganSurface(surfaceWriter)
         let ok = super.becomeFirstResponder()
         if ok {
             onDirectFocusChanged?(true)
             onUserInteraction?()
+        } else if !isFirstResponder {
+            heightHold?.endedSurface(surfaceWriter)
         }
         return ok
     }
@@ -108,9 +143,30 @@ public final class NyaIOSTerminalView: TerminalView {
     public override func resignFirstResponder() -> Bool {
         let ok = super.resignFirstResponder()
         if ok {
+            heightHold?.endedSurface(surfaceWriter)
             onDirectFocusChanged?(false)
         }
         return ok
+    }
+
+    public override var inputAccessoryView: UIView? {
+        guard let bar = super.inputAccessoryView else { return nil }
+        return pasteBar.wrapping(bar)
+    }
+
+    public override var keyCommands: [UIKeyCommand]? {
+        let compose = UIKeyCommand(
+            title: "Write in Input Box",
+            action: #selector(composeKeyCommand),
+            input: "e",
+            modifierFlags: [.command, .shift]
+        )
+        compose.wantsPriorityOverSystemBehavior = true
+        return (super.keyCommands ?? []) + [compose]
+    }
+
+    @objc private func composeKeyCommand() {
+        onRequestCompose?()
     }
 
     @IBAction public override func paste(_ sender: Any?) {
@@ -118,6 +174,29 @@ public final class NyaIOSTerminalView: TerminalView {
             return
         }
         super.paste(sender)
+    }
+
+    public override func touchMenuItems(for context: TerminalTouchMenuContext) -> [UIMenuElement] {
+        reroutePasteAction(in: super.touchMenuItems(for: context))
+    }
+
+    public override func touchSelectionMenuItems(
+        for context: TerminalTouchSelectionMenuContext
+    ) -> [UIMenuElement] {
+        reroutePasteAction(in: super.touchSelectionMenuItems(for: context))
+    }
+
+    private func reroutePasteAction(in items: [UIMenuElement]) -> [UIMenuElement] {
+        items.map { element in
+            guard let action = element as? UIAction,
+                  action.identifier.rawValue == "terminal.paste"
+            else {
+                return element
+            }
+            return UIAction(title: action.title, image: action.image, identifier: action.identifier) { [weak self] _ in
+                self?.paste(nil)
+            }
+        }
     }
 
     public override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -568,6 +647,162 @@ private final class NyaLinkHighlightPreviewView: UIView {
             UIBezierPath(roundedRect: underline, cornerRadius: 0.625).fill()
         }
         ctx.restoreGState()
+    }
+}
+
+// MARK: - Legacy iOS Direct-Keyboard Accessory Wrapper (TerminalPasteBar)
+
+/// Wraps `libghostty`'s input accessory bar with compact keys and two trailing glass/material
+/// circular buttons: smart Paste (supporting remote image upload + bracketed paste) and Switch to
+/// Compose Box (`✎`), matching legacy NyaTerminal's `TerminalTouch.swift`.
+@MainActor
+final class TerminalPasteBar: NSObject {
+    private let paste: () -> Void
+    private let compose: () -> Void
+    private var wrapper: UIView?
+    private weak var wrapped: UIView?
+
+    init(paste: @escaping () -> Void, compose: @escaping () -> Void) {
+        self.paste = paste
+        self.compose = compose
+    }
+
+    func wrapping(_ bar: UIView) -> UIView {
+        if let wrapper, wrapped === bar {
+            return wrapper
+        }
+        TerminalBarKeys.compact(bar)
+        let pasteButton = Self.button(
+            symbol: "doc.on.clipboard",
+            label: "Paste",
+            identifier: "terminal.bar.paste"
+        ) { [weak self] in
+            self?.paste()
+        }
+        let composeButton = Self.button(
+            symbol: "square.and.pencil",
+            label: "Write in Input Box",
+            identifier: "terminal.bar.compose"
+        ) { [weak self] in
+            self?.compose()
+        }
+        let container = TerminalBarContainer(bar: bar, buttons: [pasteButton, composeButton])
+        wrapper = container
+        wrapped = bar
+        return container
+    }
+
+    private static func button(
+        symbol: String,
+        label: String,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> UIButton {
+        let button = UIButton(type: .system)
+        button.setImage(UIImage(systemName: symbol), for: .normal)
+        button.setPreferredSymbolConfiguration(
+            UIImage.SymbolConfiguration(pointSize: 17),
+            forImageIn: .normal
+        )
+        button.accessibilityLabel = label
+        button.accessibilityIdentifier = identifier
+        button.addAction(UIAction { _ in action() }, for: .primaryActionTriggered)
+        return button
+    }
+}
+
+@MainActor
+private enum TerminalBarKeys {
+    static let drawnSize: CGFloat = 36
+    static let size: CGFloat = 31
+    static let spacing: CGFloat = 6
+
+    static func compact(_ bar: UIView) {
+        for stack in descendants(of: bar).compactMap({ $0 as? UIStackView }) where stack.axis == .horizontal {
+            stack.spacing = spacing
+            for button in stack.arrangedSubviews.compactMap({ $0 as? UIButton }) {
+                for constraint in button.constraints where constraint.firstItem === button && constraint.constant == drawnSize {
+                    constraint.constant = size
+                }
+                button.layer.cornerRadius = size / 2
+                button.setPreferredSymbolConfiguration(
+                    UIImage.SymbolConfiguration(pointSize: 13, weight: .medium),
+                    forImageIn: .normal
+                )
+            }
+        }
+    }
+
+    private static func descendants(of view: UIView) -> [UIView] {
+        view.subviews + view.subviews.flatMap(descendants(of:))
+    }
+}
+
+private final class TerminalBarContainer: UIView {
+    private let bar: UIView
+    static let capsuleHeight: CGFloat = 52
+    static let margin: CGFloat = 8
+    static let gap: CGFloat = 6
+
+    init(bar: UIView, buttons: [UIButton]) {
+        self.bar = bar
+        super.init(frame: CGRect(x: 0, y: 0, width: 320, height: bar.intrinsicContentSize.height))
+        autoresizingMask = .flexibleHeight
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(bar)
+
+        var constraints: [NSLayoutConstraint] = [
+            bar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            bar.topAnchor.constraint(equalTo: topAnchor),
+            bar.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ]
+        let side = Self.capsuleHeight
+        var previous = bar.trailingAnchor
+        for (index, button) in buttons.enumerated() {
+            let circle = Self.circle()
+            for view in [circle, button] as [UIView] {
+                view.translatesAutoresizingMaskIntoConstraints = false
+                addSubview(view)
+            }
+            constraints += [
+                circle.leadingAnchor.constraint(equalTo: previous, constant: index == 0 ? 0 : Self.gap),
+                circle.widthAnchor.constraint(equalToConstant: side),
+                circle.heightAnchor.constraint(equalToConstant: side),
+                circle.centerYAnchor.constraint(equalTo: topAnchor, constant: side / 2),
+                button.leadingAnchor.constraint(equalTo: circle.leadingAnchor),
+                button.trailingAnchor.constraint(equalTo: circle.trailingAnchor),
+                button.topAnchor.constraint(equalTo: circle.topAnchor),
+                button.bottomAnchor.constraint(equalTo: circle.bottomAnchor),
+            ]
+            previous = circle.trailingAnchor
+        }
+        constraints.append(previous.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -Self.margin))
+        NSLayoutConstraint.activate(constraints)
+    }
+
+    private static func circle() -> UIVisualEffectView {
+        let effect: UIVisualEffect
+        if #available(iOS 26.0, *) {
+            let glass = UIGlassEffect(style: .regular)
+            glass.isInteractive = true
+            effect = glass
+        } else {
+            effect = UIBlurEffect(style: .systemUltraThinMaterial)
+        }
+        let view = UIVisualEffectView(effect: effect)
+        view.clipsToBounds = true
+        view.layer.cornerCurve = .continuous
+        view.layer.cornerRadius = capsuleHeight / 2
+        return view
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    override var intrinsicContentSize: CGSize {
+        CGSize(width: UIView.noIntrinsicMetric, height: bar.intrinsicContentSize.height)
     }
 }
 #endif

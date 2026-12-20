@@ -288,11 +288,18 @@ public struct NyaRootView: View {
             .preferredColorScheme(store.preferences.appearance.swiftUIScheme)
         }
         .onChange(of: showIOSFilesSheet) { _, open in
-            if !open {
+            if open {
+                SoftwareKeyboard.dismiss()
+            } else {
                 if store.filesShown {
                     store.filesShown = false
                 }
                 fileWorkspace.persistActiveState()
+            }
+        }
+        .onChange(of: showSettingsSheet) { _, open in
+            if open {
+                SoftwareKeyboard.dismiss()
             }
         }
         #endif
@@ -330,6 +337,7 @@ public struct NyaRootView: View {
                 lastHandledUserSelectionRevision = store.userSelectionRevision
             }
             #if !os(macOS)
+            SoftwareKeyboard.dismiss()
             if next == nil {
                 iosCompactColumn = .sidebar
             } else if shouldClaim {
@@ -338,7 +346,9 @@ public struct NyaRootView: View {
             #endif
             syncActiveSession(for: next, claimControl: shouldClaim)
             if let sel = next {
-                store.acknowledgeAgent(nodeId: sel.nodeId, windowId: sel.windowId)
+                if shouldClaim {
+                    store.acknowledgeAgent(nodeId: sel.nodeId, windowId: sel.windowId)
+                }
                 if store.filesShown {
                     syncFileWorkspace()
                 }
@@ -365,12 +375,16 @@ public struct NyaRootView: View {
             }
         }
         #else
-        .onChange(of: iosCompactColumn) { _, _ in
+        .onChange(of: iosCompactColumn) { _, column in
+            if column == .sidebar {
+                SoftwareKeyboard.dismiss()
+            }
             if let sel = store.selection {
                 let visible = isIOSTerminalDetailVisible
                 registry.setActiveSelection(visible ? sel : nil)
                 if visible {
                     syncActiveSession(for: sel, claimControl: true)
+                    store.acknowledgeAgentIfNeeded(nodeId: sel.nodeId, windowId: sel.windowId)
                 }
             }
         }
@@ -417,6 +431,11 @@ public struct NyaRootView: View {
             }
         }
         .onChange(of: store.showQuickSwitcher) { _, open in
+            #if !os(macOS)
+            if open {
+                SoftwareKeyboard.dismiss()
+            }
+            #endif
             if !open { focusActiveTerminal() }
         }
         .onChange(of: labelEditorTarget?.id) { _, id in
@@ -666,8 +685,15 @@ public struct NyaRootView: View {
                     store.selectWindow(sel)
                 },
                 onCloseWindow: { sel in
+                    let detailVisible = isIOSTerminalDetailVisible
                     registry.detachAndRemove(sel)
-                    Task { try? await store.closeWindow(nodeId: sel.nodeId, windowId: sel.windowId) }
+                    Task {
+                        try? await store.closeWindow(
+                            nodeId: sel.nodeId,
+                            windowId: sel.windowId,
+                            claimFallback: detailVisible
+                        )
+                    }
                 },
                 onCreateWindow: { nodeId, cwd in
                     createWindowUsingActiveViewport(on: nodeId, cwd: cwd)
@@ -714,8 +740,16 @@ public struct NyaRootView: View {
         let node = store.nodes.first(where: { $0.nodeId == sel.nodeId })
         let win = store.selectedWindow()
         let title = win.map(displayTitle(for:)) ?? "Terminal"
-        let branch = win.flatMap(sidebarBranch(for:))
-        let dotState = win.map(sidebarDotState(for:)) ?? .idle
+        let subtitle: String? = {
+            guard let node else { return nil }
+            if !node.connected {
+                return "\(node.displayName) · \(node.online ? "Reconnecting…" : "Offline")"
+            }
+            if let branch = win.flatMap(sidebarBranch(for:)) {
+                return "\(node.displayName) · \(branch)"
+            }
+            return node.displayName
+        }()
         let isPinned = win?.labels[LabelKey.pinned] == "true"
         let session = (activeSession?.nodeId == sel.nodeId && activeSession?.windowId == sel.windowId)
             ? activeSession
@@ -745,12 +779,6 @@ public struct NyaRootView: View {
             if let session {
                 NyaTerminalSurface(
                     session: session,
-                    showComposeBar: store.preferences.showIOSComposeBar,
-                    onToggleComposeBar: {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            store.preferences.showIOSComposeBar.toggle()
-                        }
-                    },
                     onCloseWindow: {
                         registry.detachAndRemove(sel)
                         Task { try? await store.closeWindow(nodeId: sel.nodeId, windowId: sel.windowId) }
@@ -772,186 +800,98 @@ public struct NyaRootView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .background(NyaTheme.terminalBackground.ignoresSafeArea(.container, edges: .bottom))
+        .background(NyaTheme.terminalBackground.ignoresSafeArea())
         .navigationTitle(title)
+        .nyaIOSSubtitle(subtitle)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(.visible, for: .navigationBar)
         .task(id: sel) {
             if activeSession?.nodeId != sel.nodeId || activeSession?.windowId != sel.windowId {
                 syncActiveSession(for: sel)
             }
         }
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                Menu {
-                    Section {
-                        if let path = compactDisplayPath(win?.cwd) {
-                            Text(path)
-                        }
-                        if let node {
-                            let carrier = node.activeCarrier.map(humanCarrier) ?? (node.online ? "Connecting…" : "Offline")
-                            if let session, session.remoteCols > 0, session.remoteRows > 0 {
-                                Text("\(node.displayName) · \(carrier) · \(session.remoteCols)×\(session.remoteRows)")
-                            } else {
-                                Text("\(node.displayName) · \(carrier)")
-                            }
-                        }
-                    }
-
-                    if let win {
-                        Button {
-                            labelEditorTarget = .window(win)
-                        } label: {
-                            Label("Rename / Edit Labels…", systemImage: "tag")
-                        }
-                        Button {
-                            store.toggleWindowPinned(nodeId: win.nodeId, windowId: win.windowId)
-                        } label: {
-                            Label(isPinned ? "Unpin Window" : "Pin Window", systemImage: isPinned ? "pin.slash" : "pin")
-                        }
-                    }
-
-                    if node?.connected == true {
-                        Button {
-                            createWindowUsingActiveViewport(
-                                on: sel.nodeId,
-                                cwd: win.flatMap(normalizedDirectoryKey(for:))
-                            )
-                        } label: {
-                            Label("New Window in Directory", systemImage: "plus.square.on.square")
-                        }
-                        Button {
-                            openDirectoryInFiles(nodeId: sel.nodeId, path: win?.cwd ?? "~")
-                        } label: {
-                            Label("Show Files", systemImage: "folder")
-                        }
-                    }
-
-                    Divider()
-
-                    Button(role: .destructive) {
-                        registry.detachAndRemove(sel)
-                        Task { try? await store.closeWindow(nodeId: sel.nodeId, windowId: sel.windowId) }
-                    } label: {
-                        Label("Close Window", systemImage: "xmark.circle")
-                    }
-                } label: {
-                    VStack(spacing: 1) {
-                        HStack(spacing: 5) {
-                            if dotState != .idle {
-                                Circle()
-                                    .fill(sidebarDotColor(for: dotState))
-                                    .frame(width: 7, height: 7)
-                            }
-                            Text(title)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                        if let node {
-                            if !node.connected {
-                                Text("\(node.displayName) · \(node.online ? "Reconnecting…" : "Offline")")
-                                    .font(.caption2)
-                                    .foregroundStyle(.orange)
-                                    .lineLimit(1)
-                            } else if let branch {
-                                Text("\(node.displayName) · \(branch)")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            } else {
-                                Text(node.displayName)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    openDirectoryInFiles(
-                        nodeId: sel.nodeId,
-                        path: win?.cwd ?? "~"
-                    )
-                } label: {
-                    Image(systemName: "folder")
-                }
-                .accessibilityLabel("Files")
-
-                Menu {
-                    Button {
-                        store.showQuickSwitcher = true
-                    } label: {
-                        Label("Go Anywhere…", systemImage: "magnifyingglass")
-                    }
-
-                    if node?.connected == true {
-                        Button {
-                            createWindowUsingActiveViewport(on: sel.nodeId)
-                        } label: {
-                            Label("New Window", systemImage: "plus")
-                        }
-                    }
-
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            store.preferences.showIOSComposeBar.toggle()
-                        }
-                    } label: {
-                        Label(
-                            store.preferences.showIOSComposeBar ? "Hide Compose Bar" : "Show Compose Bar",
-                            systemImage: store.preferences.showIOSComposeBar ? "rectangle.bottomthird.inset.filled" : "text.bubble"
+        .toolbarTitleMenu {
+            if let node {
+                IOSTerminalTitleMenu(
+                    choices: IOSTerminalTitleChoices(
+                        node: node,
+                        windows: store.orderedWindows(for: node),
+                        selectedWindowId: sel.windowId
+                    ),
+                    onSelectWindow: { wid in
+                        store.selectWindow(WindowSelection(nodeId: node.nodeId, windowId: wid))
+                    },
+                    onCreateWindow: {
+                        createWindowUsingActiveViewport(
+                            on: node.nodeId,
+                            cwd: win.flatMap(normalizedDirectoryKey(for:))
                         )
                     }
-
-                    Divider()
-
-                    Menu {
-                        Button {
-                            store.preferences.changeFontSize(by: 1)
-                        } label: {
-                            Label("Larger Text", systemImage: "textformat.size.larger")
-                        }
-                        Button {
-                            store.preferences.changeFontSize(by: -1)
-                        } label: {
-                            Label("Smaller Text", systemImage: "textformat.size.smaller")
-                        }
-                        Button {
-                            store.preferences.resetFontSize()
-                        } label: {
-                            Label("Reset to Default", systemImage: "arrow.counterclockwise")
-                        }
-                    } label: {
-                        Label("Text Size (\(Int(store.preferences.fontSize)) pt)", systemImage: "textformat.size")
-                    }
-
-                    if let node {
-                        Button {
-                            store.reloadNode(node.nodeId)
-                        } label: {
-                            Label("Reload \(node.displayName)", systemImage: "arrow.clockwise")
-                        }
-                    }
-
-                    Divider()
-
+                )
+                .equatable()
+            }
+        }
+        .toolbar {
+            if horizontalSizeClass != .compact {
+                ToolbarItem(placement: .primaryAction) {
                     Button {
-                        triggerSettings()
+                        SoftwareKeyboard.dismiss()
+                        openDirectoryInFiles(nodeId: sel.nodeId, path: win?.cwd ?? "~")
                     } label: {
-                        Label("Settings…", systemImage: "gearshape")
+                        Label("Files", systemImage: showIOSFilesSheet ? "folder.fill" : "folder")
                     }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
+                    .accessibilityIdentifier("files.toggle")
                 }
-                .accessibilityLabel("More Actions")
+            }
+            ToolbarItem(placement: .primaryAction) {
+                IOSTerminalMoreMenu(
+                    spec: IOSTerminalMoreMenuSpec(
+                        nodeId: sel.nodeId,
+                        nodeName: node?.displayName ?? sel.nodeId,
+                        nodeConnected: node?.connected ?? false,
+                        windowId: sel.windowId,
+                        windowLabel: win?.labels[LabelKey.name],
+                        isPinned: isPinned,
+                        hasDirectory: win.flatMap(normalizedDirectoryKey(for:)) != nil,
+                        includeFilesInMenu: horizontalSizeClass == .compact
+                    ),
+                    onShowFiles: {
+                        SoftwareKeyboard.dismiss()
+                        openDirectoryInFiles(nodeId: sel.nodeId, path: win?.cwd ?? "~")
+                    },
+                    onNewWindowInDirectory: {
+                        createWindowUsingActiveViewport(
+                            on: sel.nodeId,
+                            cwd: win.flatMap(normalizedDirectoryKey(for:))
+                        )
+                    },
+                    onNewWindow: {
+                        createWindowUsingActiveViewport(on: sel.nodeId)
+                    },
+                    onGoAnywhere: {
+                        SoftwareKeyboard.dismiss()
+                        store.showQuickSwitcher = true
+                    },
+                    onRename: {
+                        if let win {
+                            labelEditorTarget = .window(win)
+                        }
+                    },
+                    onTogglePin: {
+                        store.toggleWindowPinned(nodeId: sel.nodeId, windowId: sel.windowId)
+                    },
+                    onReloadNode: {
+                        store.reloadNode(sel.nodeId)
+                    },
+                    onOpenSettings: {
+                        SoftwareKeyboard.dismiss()
+                        triggerSettings()
+                    },
+                    onCloseWindow: {
+                        registry.detachAndRemove(sel)
+                        Task { try? await store.closeWindow(nodeId: sel.nodeId, windowId: sel.windowId) }
+                    }
+                )
+                .equatable()
             }
         }
     }
@@ -1111,6 +1051,193 @@ private struct ChromelessMacToolbar<MoreMenu: View>: ViewModifier {
                     }
                 }
         }
+    }
+}
+#else
+// MARK: - Legacy iOS Terminal Navigation Bar Menus & Subtitle (PhonePaneScreen Structure)
+
+private extension View {
+    @ViewBuilder
+    func nyaIOSSubtitle(_ text: String?) -> some View {
+        if #available(iOS 26.0, *), let text, !text.isEmpty {
+            self.navigationSubtitle(text)
+        } else {
+            self
+        }
+    }
+}
+
+private struct IOSTerminalTitleChoices: Equatable {
+    struct Item: Equatable {
+        let id: String
+        let title: String
+        let detail: String?
+        let isShown: Bool
+    }
+
+    let nodeName: String
+    let items: [Item]
+    let canCreate: Bool
+
+    init(node: CoreNodeInfo, windows: [CoreWindowInfo], selectedWindowId: String) {
+        self.nodeName = node.displayName
+        self.canCreate = node.connected
+        self.items = windows.map { win in
+            Item(
+                id: win.windowId,
+                title: displayTitle(for: win),
+                detail: Self.detail(for: win),
+                isShown: win.windowId == selectedWindowId
+            )
+        }
+    }
+
+    private static func detail(for win: CoreWindowInfo) -> String? {
+        var parts: [String] = []
+        let dot = sidebarDotState(for: win)
+        if let agent = win.agent.agentName?.trimmingCharacters(in: .whitespacesAndNewlines), !agent.isEmpty {
+            parts.append(agent)
+        }
+        switch dot {
+        case .working: parts.append("Working")
+        case .waiting: parts.append("Waiting")
+        case .done: parts.append("Done")
+        case .error: parts.append("Error")
+        case .idle: break
+        }
+        if let cwd = win.cwd, !cwd.isEmpty {
+            let short = Self.shortPath(cwd)
+            if parts.isEmpty {
+                parts.append(short)
+            }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private static func shortPath(_ path: String) -> String {
+        let compact = compactDisplayPath(path) ?? path
+        let parts = compact.split(separator: "/")
+        return parts.count > 2 ? "…/" + parts.suffix(2).joined(separator: "/") : compact
+    }
+}
+
+/// Equatable title dropdown menu (matching legacy `PaneTitleMenu`): switches between windows on
+/// the current host or creates a new window without tearing down open menus on terminal updates.
+private struct IOSTerminalTitleMenu: View, Equatable {
+    let choices: IOSTerminalTitleChoices
+    let onSelectWindow: (String) -> Void
+    let onCreateWindow: () -> Void
+
+    nonisolated static func == (lhs: IOSTerminalTitleMenu, rhs: IOSTerminalTitleMenu) -> Bool {
+        lhs.choices == rhs.choices
+    }
+
+    var body: some View {
+        Section(choices.nodeName) {
+            ForEach(choices.items, id: \.id) { item in
+                Toggle(isOn: chosen(item.isShown) { onSelectWindow(item.id) }) {
+                    Text(verbatim: item.title)
+                    if let detail = item.detail {
+                        Text(verbatim: detail)
+                    }
+                }
+            }
+        }
+        Section {
+            Button(action: onCreateWindow) {
+                Label("New Window", systemImage: "plus")
+            }
+            .disabled(!choices.canCreate)
+        }
+    }
+
+    private func chosen(_ isShown: Bool, show: @escaping () -> Void) -> Binding<Bool> {
+        Binding(get: { isShown }, set: { if $0, !isShown { show() } })
+    }
+}
+
+private struct IOSTerminalMoreMenuSpec: Equatable {
+    let nodeId: String
+    let nodeName: String
+    let nodeConnected: Bool
+    let windowId: String
+    let windowLabel: String?
+    let isPinned: Bool
+    let hasDirectory: Bool
+    let includeFilesInMenu: Bool
+}
+
+/// Single "…" navigation bar menu matching legacy `PhonePaneMenu`, Equatable on stable action
+/// state so live terminal titles never dismiss an open menu.
+private struct IOSTerminalMoreMenu: View, Equatable {
+    let spec: IOSTerminalMoreMenuSpec
+    let onShowFiles: () -> Void
+    let onNewWindowInDirectory: () -> Void
+    let onNewWindow: () -> Void
+    let onGoAnywhere: () -> Void
+    let onRename: () -> Void
+    let onTogglePin: () -> Void
+    let onReloadNode: () -> Void
+    let onOpenSettings: () -> Void
+    let onCloseWindow: () -> Void
+
+    nonisolated static func == (lhs: IOSTerminalMoreMenu, rhs: IOSTerminalMoreMenu) -> Bool {
+        lhs.spec == rhs.spec
+    }
+
+    var body: some View {
+        Menu {
+            if spec.includeFilesInMenu {
+                Section {
+                    Button(action: onShowFiles) {
+                        Label("Files", systemImage: "folder")
+                    }
+                    .disabled(!spec.nodeConnected)
+                    .accessibilityIdentifier("files.toggle")
+                }
+            }
+
+            Section {
+                if spec.hasDirectory {
+                    Button(action: onNewWindowInDirectory) {
+                        Label("New Window in Directory", systemImage: "plus.square.on.square")
+                    }
+                    .disabled(!spec.nodeConnected)
+                }
+                Button(action: onNewWindow) {
+                    Label("New Window", systemImage: "plus")
+                }
+                .disabled(!spec.nodeConnected)
+                Button(action: onGoAnywhere) {
+                    Label("Go Anywhere…", systemImage: "magnifyingglass")
+                }
+            }
+
+            Section {
+                Button(action: onRename) {
+                    Label("Rename / Edit Labels…", systemImage: "tag")
+                }
+                Button(action: onTogglePin) {
+                    Label(spec.isPinned ? "Unpin Window" : "Pin Window", systemImage: spec.isPinned ? "pin.slash" : "pin")
+                }
+                Button(action: onReloadNode) {
+                    Label("Reload \(spec.nodeName)", systemImage: "arrow.clockwise")
+                }
+                Button(action: onOpenSettings) {
+                    Label("Settings…", systemImage: "gearshape")
+                }
+            }
+
+            Section {
+                Button(role: .destructive, action: onCloseWindow) {
+                    Label("Close Window", systemImage: "xmark")
+                }
+                .accessibilityIdentifier("pane.menu.close")
+            }
+        } label: {
+            Label("More", systemImage: "ellipsis")
+        }
+        .accessibilityIdentifier("workspace.more")
     }
 }
 #endif

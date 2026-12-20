@@ -1,168 +1,568 @@
-#if os(iOS)
+#if canImport(UIKit)
+import GameController
 import SwiftUI
 import UIKit
 
-/// Commercial-grade iOS bottom compose bar for drafting, editing, or dictating commands before
-/// sending to the terminal, with quick toggles for direct Ghostty typing, special keys, and
-/// collapsible full-screen mode.
+/// The input box under a terminal on iOS, matching legacy NyaTerminal's `TerminalComposeBar`:
+///
+/// - At rest, strictly one line tall (showing the draft's first line + `+N more` if multiline)
+///   so leaving a draft never resizes the terminal above it.
+/// - Tapping the field holds the terminal's height steady via `TerminalHeightHold` BEFORE the
+///   keyboard, expander handle, multiline text growth, or bottom key row lay out, pushing the
+///   terminal upward without changing its size.
+/// - Tapping `⌨` hands the keyboard directly to the terminal itself; while the terminal owns a
+///   software keyboard, this bar stands aside unless a hardware keyboard is attached.
+/// - While focused, a row of quick terminal keys (`esc`, `⇧⇥`, `⌃C`, arrows, `↵`) sits under the
+///   box and sends straight to the terminal.
 public struct IOSComposeBar: View {
-    @State private var draft: String = ""
-    @FocusState private var isFieldFocused: Bool
+    @ObservedObject private var session: GhosttyWindowSession
+    private let heightHold: TerminalHeightHold
+    private let target: String?
 
-    let onSend: (String, Bool) -> Void
-    let onDirectKeyboard: () -> Void
-    let onUserInteraction: (() -> Void)?
-    let onHideBar: (() -> Void)?
+    @State private var isFocused = false
+    @State private var isExpanded = false
+    /// An IME composition (`markedTextRange != nil`) is active: placeholder must stay hidden.
+    @State private var isComposing = false
+    /// Tracked via `GCKeyboard` notifications so disconnecting/connecting updates live.
+    @State private var hasHardwareKeyboard = HardwareKeyboard.isAttached
 
     public init(
-        onSend: @escaping (String, Bool) -> Void,
-        onDirectKeyboard: @escaping () -> Void,
-        onUserInteraction: (() -> Void)? = nil,
-        onHideBar: (() -> Void)? = nil
+        session: GhosttyWindowSession,
+        heightHold: TerminalHeightHold = SharedGhosttyController.shared.heightHold,
+        target: String? = nil
     ) {
-        self.onSend = onSend
-        self.onDirectKeyboard = onDirectKeyboard
-        self.onUserInteraction = onUserInteraction
-        self.onHideBar = onHideBar
-    }
-
-    private var hasDraft: Bool {
-        !draft.isEmpty
+        self.session = session
+        self.heightHold = heightHold
+        self.target = target
     }
 
     public var body: some View {
+        // Keep an outer stack mounted even when standing aside so `composeRequestCount` changes
+        // from the terminal accessory bar (✎) or ⇧⌘E are always observed.
         VStack(spacing: 0) {
-            Divider()
-
-            HStack(alignment: .bottom, spacing: 8) {
-                Button {
-                    isFieldFocused = false
-                    haptic(.light)
-                    onUserInteraction?()
-                    onDirectKeyboard()
-                } label: {
-                    Image(systemName: "keyboard")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 36, height: 36)
-                        .background(Color(.secondarySystemFill), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Direct Terminal Keyboard")
-
-                TextField("Command or dictate…", text: $draft, axis: .vertical)
-                    .focused($isFieldFocused)
-                    .font(.system(.callout, design: .monospaced))
-                    .lineLimit(1...5)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.send)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .fill(Color(.secondarySystemFill))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .strokeBorder(
-                                isFieldFocused ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08),
-                                lineWidth: 0.75
-                            )
-                    )
-                    .onSubmit {
-                        send(withReturn: true)
-                    }
-                    .onChange(of: isFieldFocused) { _, focused in
-                        if focused {
-                            onUserInteraction?()
-                        }
-                    }
-
-                Menu {
-                    Button {
-                        send(withReturn: true)
-                    } label: {
-                        Label(hasDraft ? "Send with Return" : "Send Return", systemImage: "return")
-                    }
-                    if hasDraft {
-                        Button {
-                            send(withReturn: false)
-                        } label: {
-                            Label("Send without Return", systemImage: "arrow.right")
-                        }
-                    }
-                    Divider()
-                    Button {
-                        haptic(.medium)
-                        onSend("\u{0003}", false)
-                    } label: {
-                        Label("Ctrl+C (Interrupt)", systemImage: "stop.circle")
-                    }
-                    Button {
-                        haptic(.light)
-                        onSend("\u{001B}", false)
-                    } label: {
-                        Label("Escape", systemImage: "escape")
-                    }
-                    Button {
-                        haptic(.light)
-                        onSend("\t", false)
-                    } label: {
-                        Label("Tab", systemImage: "arrow.right.to.line")
-                    }
-                    Button {
-                        haptic(.light)
-                        onSend("\u{0004}", false)
-                    } label: {
-                        Label("Ctrl+D (EOF)", systemImage: "eject")
-                    }
-                    if let paste = UIPasteboard.general.string, !paste.isEmpty {
-                        Divider()
-                        Button {
-                            draft += paste
-                        } label: {
-                            Label("Paste into Draft", systemImage: "doc.on.clipboard")
-                        }
-                    }
-                    if let onHideBar {
-                        Divider()
-                        Button {
-                            isFieldFocused = false
-                            onHideBar()
-                        } label: {
-                            Label("Hide Compose Bar", systemImage: "chevron.down")
-                        }
-                    }
-                } label: {
-                    Image(systemName: hasDraft ? "arrow.up.circle.fill" : "return")
-                        .font(hasDraft ? .system(size: 32) : .system(size: 16, weight: .semibold))
-                        .foregroundStyle(hasDraft ? Color.accentColor : Color.secondary)
-                        .frame(width: 36, height: 36)
-                        .background(
-                            hasDraft ? Color.clear : Color(.secondarySystemFill),
-                            in: Circle()
-                        )
-                } primaryAction: {
-                    send(withReturn: true)
-                }
-                .accessibilityLabel(hasDraft ? "Send Command" : "Send Return")
+            if isFocused || !standsAside {
+                bar
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
         }
-        .background(.bar)
+        .onChange(of: session.composeRequestCount) { _, _ in
+            isFocused = true
+        }
+        .onChange(of: isFocused) { _, focused in
+            if focused {
+                session.acknowledgeAgentIfNeeded()
+            } else {
+                isExpanded = false
+            }
+        }
+        .onReceive(Self.keyboardConnects) { _ in
+            hasHardwareKeyboard = !HardwareKeyboard.isHiddenForTesting
+        }
+        .onReceive(Self.keyboardDisconnects) { _ in
+            hasHardwareKeyboard = false
+        }
+        .layoutPriority(isExpanded ? 1 : 0)
+        .id(session.sessionIdentifier)
     }
 
-    private func send(withReturn: Bool) {
-        haptic(.light)
-        let text = draft
-        draft = ""
-        onSend(text, withReturn)
+    /// When the terminal has direct software-keyboard focus, stand aside so only the terminal's
+    /// accessory bar sits above the keyboard.
+    private var standsAside: Bool {
+        session.isDirectKeyboardActive && !hasHardwareKeyboard
     }
 
-    private func haptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
-        UIImpactFeedbackGenerator(style: style).impactOccurred()
+    private var bar: some View {
+        VStack(spacing: Self.spacingMedium) {
+            if isFocused {
+                expander
+            }
+            HStack(alignment: .bottom, spacing: Self.spacingMedium) {
+                keyboardButton
+                field
+                sendButton
+            }
+            .frame(maxHeight: isExpanded ? .infinity : nil)
+            if isFocused {
+                keyRow
+            }
+        }
+        .padding(.horizontal, Self.spacingMedium)
+        .padding(.top, isFocused ? Self.spacingSmall : Self.spacingMedium)
+        .padding(.bottom, Self.spacingMedium)
+        .frame(maxHeight: isExpanded ? .infinity : nil, alignment: .top)
+        .background(.bar, ignoresSafeAreaEdges: .bottom)
+        .overlay(alignment: .top) { Divider() }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("compose.bar")
     }
+
+    // MARK: - Subviews
+
+    private var field: some View {
+        ComposeTextView(
+            text: $session.composeDraft,
+            isFocused: $isFocused,
+            isComposing: $isComposing,
+            maxLines: isExpanded ? nil : (isFocused ? Self.collapsedLines : 1),
+            accessibilityLabel: placeholder,
+            heightHold: heightHold,
+            onSend: { send(pressingReturn: true) },
+            onLeave: { switchToTerminalKeyboard() }
+        )
+        .frame(maxHeight: isExpanded ? .infinity : nil)
+        .overlay(alignment: .topLeading) {
+            if session.composeDraft.isEmpty, !isComposing {
+                Text(verbatim: placeholder)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, ComposeTextView.insets.left)
+                    .padding(.vertical, ComposeTextView.insets.top)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .overlay {
+            if !isFocused {
+                collapsedDraft(session.composeDraft)
+            }
+        }
+        .background(Color(uiColor: .systemBackground), in: Self.fieldShape)
+        .overlay {
+            Self.fieldShape.strokeBorder(Color(uiColor: .separator), lineWidth: 1)
+        }
+    }
+
+    /// Resting single-line draft preview overlaid on the text view (`allowsHitTesting(false)` so a
+    /// tap lands straight on `ComposeUITextView`, triggering `heightHold.beganCompose` before growth).
+    @ViewBuilder
+    private func collapsedDraft(_ draft: String) -> some View {
+        let shown = TerminalCompose.collapsed(draft)
+        if !shown.first.isEmpty {
+            HStack(spacing: Self.spacingSmall) {
+                Text(verbatim: shown.first)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if shown.more > 0 {
+                    Text(verbatim: "\(shown.more) more")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                }
+            }
+            .padding(.horizontal, ComposeTextView.insets.left)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(uiColor: .systemBackground))
+            .clipShape(Self.fieldShape)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
+    private var placeholder: String {
+        target.map { "To \($0)" } ?? "Type or dictate"
+    }
+
+    private var keyboardButton: some View {
+        Button {
+            switchToTerminalKeyboard()
+        } label: {
+            Image(systemName: "keyboard")
+                .font(.body)
+                .frame(width: Self.control, height: Self.control)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(.secondary)
+        .accessibilityLabel(Text("Type in Terminal"))
+        .accessibilityIdentifier("compose.keyboard")
+    }
+
+    /// Tap sends with Return; long press offers Send and Press Return or Insert Without Return.
+    private var sendButton: some View {
+        let canSend = session.draftCanBeSent
+        return Menu {
+            Button {
+                send(pressingReturn: true)
+            } label: {
+                Label("Send and Press Return", systemImage: "return")
+            }
+            .accessibilityIdentifier("compose.send.return")
+
+            Button {
+                send(pressingReturn: false)
+            } label: {
+                Label("Insert Without Return", systemImage: "text.insert")
+            }
+            .accessibilityIdentifier("compose.send.insert")
+        } label: {
+            Image(systemName: "arrow.up")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(width: Self.sendSide, height: Self.sendSide)
+                .background(
+                    Circle().fill(
+                        canSend ? AnyShapeStyle(.tint) : AnyShapeStyle(Color.secondary.opacity(0.4))
+                    )
+                )
+                .frame(width: Self.control, height: Self.control)
+                .contentShape(Rectangle())
+        } primaryAction: {
+            send(pressingReturn: true)
+        }
+        .disabled(!canSend)
+        .accessibilityLabel(Text("Send"))
+        .accessibilityIdentifier("compose.send")
+    }
+
+    /// Pulled up or tapped, expands the box to fill available space above the keyboard for long text.
+    private var expander: some View {
+        Button {
+            isExpanded.toggle()
+        } label: {
+            Capsule()
+                .fill(.secondary.opacity(0.5))
+                .frame(width: 36, height: 5)
+                .frame(maxWidth: .infinity, minHeight: 14)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 8).onEnded { drag in
+                if drag.translation.height < -Self.pull { isExpanded = true }
+                if drag.translation.height > Self.pull { isExpanded = false }
+            }
+        )
+        .accessibilityLabel(Text(isExpanded ? "Collapse Input Box" : "Expand Input Box"))
+        .accessibilityIdentifier("compose.expand")
+    }
+
+    private var keyRow: some View {
+        HStack(spacing: Self.spacingSmall) {
+            ForEach(TerminalComposeKey.allCases, id: \.self) { key in
+                Button {
+                    session.claimControl()
+                    session.sendComposeKey(key)
+                } label: {
+                    ComposeKeyLabel(key: key)
+                }
+                .buttonStyle(ComposeKeyStyle())
+                .accessibilityLabel(Text(ComposeKeyLabel.name(of: key)))
+                .accessibilityIdentifier("compose.key.\(key.rawValue)")
+            }
+        }
+    }
+
+    // MARK: - Actions
+
+    private func switchToTerminalKeyboard() {
+        session.acknowledgeAgentIfNeeded()
+        session.claimControl()
+        _ = session.focusForTyping()
+    }
+
+    private func send(pressingReturn: Bool) {
+        session.claimControl()
+        guard session.sendComposedDraft(pressingReturn: pressingReturn) else { return }
+        isExpanded = false
+        // Dismiss software keyboard after send so the terminal gets its full screen back.
+        // With a hardware keyboard attached, nothing is covering the terminal.
+        if !hasHardwareKeyboard {
+            isFocused = false
+        }
+    }
+
+    private static let keyboardConnects = NotificationCenter.default.publisher(for: .GCKeyboardDidConnect)
+    private static let keyboardDisconnects = NotificationCenter.default.publisher(for: .GCKeyboardDidDisconnect)
+    private static let spacingSmall: CGFloat = 4
+    private static let spacingMedium: CGFloat = 8
+    static let collapsedLines = 6
+    static let control: CGFloat = 44
+    static let sendSide: CGFloat = 32
+    static let fieldShape = RoundedRectangle(cornerRadius: ComposeTextView.cornerRadius, style: .continuous)
+    static let pull: CGFloat = 24
+}
+
+// MARK: - Key Row Styling
+
+private struct ComposeKeyLabel: View {
+    let key: TerminalComposeKey
+
+    var body: some View {
+        Group {
+            switch key {
+            case .escape: Text(verbatim: "esc")
+            case .backTab: Text(verbatim: "⇧⇥")
+            case .interrupt: Text(verbatim: "⌃C")
+            case .up: Image(systemName: "arrow.up")
+            case .down: Image(systemName: "arrow.down")
+            case .left: Image(systemName: "arrow.left")
+            case .right: Image(systemName: "arrow.right")
+            case .enter: Image(systemName: "return")
+            }
+        }
+        .font(.callout)
+        .lineLimit(1)
+        .minimumScaleFactor(0.6)
+    }
+
+    static func name(of key: TerminalComposeKey) -> String {
+        switch key {
+        case .escape: return "Escape"
+        case .backTab: return "Shift-Tab"
+        case .interrupt: return "Control-C"
+        case .up: return "Up Arrow"
+        case .down: return "Down Arrow"
+        case .left: return "Left Arrow"
+        case .right: return "Right Arrow"
+        case .enter: return "Return"
+        }
+    }
+}
+
+private struct ComposeKeyStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .frame(maxWidth: .infinity, minHeight: 36)
+            .foregroundStyle(.primary)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.primary.opacity(configuration.isPressed ? 0.18 : 0.08))
+            )
+            .contentShape(Rectangle())
+    }
+}
+
+// MARK: - UIKit Text View (ComposeTextView / ComposeUITextView)
+
+/// UIKit `UITextView` wrapper matching legacy `TerminalComposeText.swift`:
+/// - Smart quotes, smart dashes, autocorrection, spell checking, and autocapitalization disabled
+///   so commands, paths, and identifiers are never mangled.
+/// - Exact TextKit line-height measurement (`sizer`) so 1..6 whole lines fit without clipping.
+/// - Tells `TerminalHeightHold` BEFORE becoming first responder so the terminal above never shrinks.
+/// - `⌘↩` sends with Return; `⇧⌘E` switches focus directly to the terminal.
+struct ComposeTextView: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var isFocused: Bool
+    @Binding var isComposing: Bool
+    let maxLines: Int?
+    let accessibilityLabel: String
+    let heightHold: TerminalHeightHold
+    let onSend: () -> Void
+    let onLeave: () -> Void
+
+    static let insets = UIEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
+    static let cornerRadius: CGFloat = 19
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> ComposeUITextView {
+        let view = ComposeUITextView()
+        view.delegate = context.coordinator
+        view.font = .preferredFont(forTextStyle: .body)
+        view.adjustsFontForContentSizeCategory = true
+        view.backgroundColor = .clear
+        view.textContainerInset = Self.insets
+        view.textContainer.lineFragmentPadding = 0
+        view.layer.cornerRadius = Self.cornerRadius
+        view.layer.cornerCurve = .continuous
+        view.clipsToBounds = true
+        view.showsHorizontalScrollIndicator = false
+        view.verticalScrollIndicatorInsets = UIEdgeInsets(
+            top: Self.cornerRadius / 2,
+            left: 0,
+            bottom: Self.cornerRadius / 2,
+            right: 2
+        )
+        view.autocapitalizationType = .none
+        view.autocorrectionType = .no
+        view.spellCheckingType = .no
+        view.smartQuotesType = .no
+        view.smartDashesType = .no
+        view.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.accessibilityIdentifier = "compose.field"
+        view.text = text
+        view.heightHold = heightHold
+        return view
+    }
+
+    func updateUIView(_ view: ComposeUITextView, context: Context) {
+        context.coordinator.parent = self
+        view.accessibilityLabel = accessibilityLabel
+        view.heightHold = heightHold
+        view.onSend = { context.coordinator.parent.onSend() }
+        view.onLeave = { context.coordinator.parent.onLeave() }
+
+        // Never clobber an open IME composition that only UIKit holds.
+        if view.text != text, view.markedTextRange == nil {
+            view.text = text
+        }
+        view.wantsFocus = isFocused
+        if isFocused, !view.isFirstResponder {
+            view.takeFocusSoon()
+        } else if !isFocused, view.isFirstResponder {
+            _ = view.resignFirstResponder()
+        }
+        if !isFocused, !view.isFirstResponder, view.contentOffset != .zero {
+            view.setContentOffset(.zero, animated: false)
+        }
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        uiView: ComposeUITextView,
+        context: Context
+    ) -> CGSize? {
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 280
+        let content = ceil(uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
+        let one = uiView.height(ofLines: 1, width: width)
+        guard let maxLines else {
+            let offered = proposal.height.flatMap { $0.isFinite ? $0 : nil }
+            return CGSize(width: width, height: max(offered ?? content, one))
+        }
+        let most = uiView.height(ofLines: maxLines, width: width)
+        return CGSize(width: width, height: min(max(content, one), most))
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: ComposeTextView
+
+        init(_ parent: ComposeTextView) {
+            self.parent = parent
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            let composing = textView.markedTextRange != nil
+            if parent.isComposing != composing {
+                parent.isComposing = composing
+            }
+            (textView as? ComposeUITextView)?.textDidChange()
+            guard !composing else { return }
+            parent.text = textView.text
+        }
+
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            if !parent.isFocused {
+                parent.isFocused = true
+            }
+        }
+
+        func textViewDidEndEditing(_ textView: UITextView) {
+            parent.text = textView.text
+            if parent.isComposing {
+                parent.isComposing = false
+            }
+            if parent.isFocused {
+                parent.isFocused = false
+            }
+        }
+    }
+}
+
+final class ComposeUITextView: UITextView {
+    var onSend: () -> Void = {}
+    var onLeave: () -> Void = {}
+    var wantsFocus = false
+    var heightHold: TerminalHeightHold?
+
+    private var writer: AnyHashable { ObjectIdentifier(self) }
+    private let sizer = UITextView()
+    private var laidOutHeight: CGFloat = 0
+    private var caretWanted = false
+
+    func height(ofLines lines: Int, width: CGFloat) -> CGFloat {
+        sizer.font = font
+        sizer.textContainerInset = textContainerInset
+        sizer.textContainer.lineFragmentPadding = textContainer.lineFragmentPadding
+        sizer.text = String(repeating: "\n", count: max(lines, 1) - 1)
+        return ceil(sizer.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
+    }
+
+    func textDidChange() {
+        invalidateIntrinsicContentSize()
+        caretWanted = true
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if bounds.height != laidOutHeight {
+            laidOutHeight = bounds.height
+            if isFirstResponder {
+                caretWanted = true
+            }
+        }
+        guard caretWanted else { return }
+        caretWanted = false
+        keepCaretInSight()
+    }
+
+    private func keepCaretInSight() {
+        guard let end = selectedTextRange?.end else { return }
+        let caret = caretRect(for: end)
+        guard !caret.isNull, !caret.isInfinite else { return }
+        scrollRectToVisible(caret.insetBy(dx: 0, dy: -textContainerInset.bottom), animated: false)
+    }
+
+    func takeFocusSoon() {
+        guard window != nil else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.wantsFocus, !self.isFirstResponder, self.window != nil else { return }
+            _ = self.becomeFirstResponder()
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            heightHold?.endedCompose(writer)
+        }
+        if wantsFocus {
+            takeFocusSoon()
+        }
+    }
+
+    /// Tell `heightHold` FIRST so the key row and multiline growth arriving with focus never
+    /// shrink the terminal before its resting height is locked.
+    override func becomeFirstResponder() -> Bool {
+        heightHold?.beganCompose(writer)
+        let became = super.becomeFirstResponder()
+        if !became, !isFirstResponder {
+            heightHold?.endedCompose(writer)
+        }
+        return became
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned {
+            heightHold?.endedCompose(writer)
+        }
+        return resigned
+    }
+
+    override var keyCommands: [UIKeyCommand]? {
+        let send = UIKeyCommand(
+            title: "Send and Press Return",
+            action: #selector(sendCommand),
+            input: "\r",
+            modifierFlags: .command
+        )
+        send.wantsPriorityOverSystemBehavior = true
+        let leave = UIKeyCommand(
+            title: "Type in Terminal",
+            action: #selector(leaveCommand),
+            input: "e",
+            modifierFlags: [.command, .shift]
+        )
+        leave.wantsPriorityOverSystemBehavior = true
+        return (super.keyCommands ?? []) + [send, leave]
+    }
+
+    @objc private func sendCommand() { onSend() }
+    @objc private func leaveCommand() { onLeave() }
 }
 #endif

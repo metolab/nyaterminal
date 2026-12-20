@@ -3977,3 +3977,245 @@ async fn test_17_multi_client_sort_order_sync_e2e() {
     daemon_a.shutdown();
     relay.shutdown();
 }
+
+/// 18. Fast-path C-ABI stream reattach resumes strictly via delta bytes using `(epoch, seq)`
+/// without sending a `\x1bc` RIS snapshot, so scrolled-up mobile/desktop sessions keep their
+/// local scrollback and viewport offset across backgrounding and reconnects.
+#[tokio::test]
+async fn test_18_fast_path_reattach_resumes_delta_without_ris_snapshot() {
+    use nyaterminal_core::fast_path::{
+        nyaterminal_register_stream_sink, nyaterminal_unregister_stream_sink,
+    };
+    use std::ffi::{c_char, c_void};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct SinkRecorder {
+        snapshots: usize,
+        resyncs: usize,
+        bytes: Vec<u8>,
+        last_epoch: u64,
+        last_seq: u64,
+        resizes: usize,
+    }
+
+    extern "C" fn on_bytes(
+        ctx: *mut c_void,
+        ptr: *const u8,
+        len: usize,
+        is_snapshot: bool,
+        resync: bool,
+        epoch: u64,
+        seq: u64,
+    ) {
+        let rec = unsafe { &*(ctx as *const Mutex<SinkRecorder>) };
+        let mut st = rec.lock().unwrap();
+        if is_snapshot {
+            st.snapshots += 1;
+        }
+        if resync {
+            st.resyncs += 1;
+        }
+        if !ptr.is_null() && len > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+            st.bytes.extend_from_slice(slice);
+        }
+        if epoch > 0 {
+            st.last_epoch = epoch;
+            st.last_seq = seq;
+        }
+    }
+
+    extern "C" fn on_resize(ctx: *mut c_void, _cols: u16, _rows: u16, _ctrl: *const c_char) {
+        let rec = unsafe { &*(ctx as *const Mutex<SinkRecorder>) };
+        rec.lock().unwrap().resizes += 1;
+    }
+
+    extern "C" fn on_closed(_ctx: *mut c_void, _code: i32) {}
+
+    extern "C" fn on_drop(ctx: *mut c_void) {
+        unsafe {
+            drop(Arc::from_raw(ctx as *const Mutex<SinkRecorder>));
+        }
+    }
+
+    let tmp = TempDirGuard::new("fastpath-resume");
+    let sock = tmp.path().join("nyaterminald.sock");
+    let daemon = start_daemon(DaemonOptions {
+        identity: NodeIdentity::generate(),
+        config_dir: tmp.path().join("daemon"),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        socket_path: sock.clone(),
+        relay_url: None,
+        insecure_skip_tls_verify: true,
+        generation: 1,
+        restore_state: None,
+        extra_trusted_peers: vec![],
+    })
+    .await
+    .unwrap();
+
+    let fleet = FleetEngine::new(NodeIdentity::generate());
+    let local_id = fleet.connect_local_unix(&sock, "Local").await.unwrap();
+    let win = fleet
+        .create_window(
+            &local_id,
+            80,
+            24,
+            None,
+            Some(vec!["/bin/sh".into()]),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+
+    // 1. Cold attach receives initial snapshot with (epoch, seq)
+    let token1 = fleet
+        .attach_terminal_fast_path(&local_id, &win.window_id, 80, 24, true, None, None)
+        .await
+        .unwrap();
+    let rec1 = Arc::new(Mutex::new(SinkRecorder::default()));
+    nyaterminal_register_stream_sink(
+        token1,
+        Arc::into_raw(rec1.clone()) as *mut c_void,
+        on_bytes,
+        on_resize,
+        on_closed,
+        Some(on_drop),
+    );
+
+    let peer = fleet.peer_for(&local_id).await.unwrap();
+    peer.send_input(win.window_id.clone(), b"echo BEFORE_BG_12345\n".to_vec())
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        let st = rec1.lock().unwrap();
+        if st.snapshots >= 1
+            && String::from_utf8_lossy(&st.bytes).contains("BEFORE_BG_12345")
+            && st.last_epoch > 0
+            && st.last_seq > 0
+        {
+            break;
+        }
+        drop(st);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let (epoch, seq_before_bg) = {
+        let st = rec1.lock().unwrap();
+        assert_eq!(st.snapshots, 1, "cold attach must emit exactly one initial snapshot");
+        assert!(
+            String::from_utf8_lossy(&st.bytes).contains("BEFORE_BG_12345"),
+            "must receive initial output"
+        );
+        (st.last_epoch, st.last_seq)
+    };
+
+    // 2. Simulate app background disconnect (detach stream) and output arriving while detached
+    nyaterminal_unregister_stream_sink(token1);
+    fleet.detach_terminal_fast_path(token1).await;
+
+    peer.send_input(win.window_id.clone(), b"echo WHILE_BG_67890\n".to_vec())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // 3. Reattach with (Some(epoch), Some(seq_before_bg)): must fast-resume delta ONLY (no RIS!)
+    let token2 = fleet
+        .attach_terminal_fast_path(
+            &local_id,
+            &win.window_id,
+            80,
+            24,
+            false,
+            Some(epoch),
+            Some(seq_before_bg),
+        )
+        .await
+        .unwrap();
+    let rec2 = Arc::new(Mutex::new(SinkRecorder::default()));
+    nyaterminal_register_stream_sink(
+        token2,
+        Arc::into_raw(rec2.clone()) as *mut c_void,
+        on_bytes,
+        on_resize,
+        on_closed,
+        Some(on_drop),
+    );
+
+    let deadline2 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline2 {
+        let st = rec2.lock().unwrap();
+        if String::from_utf8_lossy(&st.bytes).contains("WHILE_BG_67890") {
+            break;
+        }
+        drop(st);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let seq_after_delta = {
+        let st = rec2.lock().unwrap();
+        assert_eq!(
+            st.snapshots, 0,
+            "fast-resume reattach must NOT emit a full RIS snapshot"
+        );
+        assert!(
+            !st.bytes.windows(2).any(|w| w == b"\x1bc"),
+            "fast-resume delta must not contain RIS hard reset"
+        );
+        assert!(
+            String::from_utf8_lossy(&st.bytes).contains("WHILE_BG_67890"),
+            "fast-resume must deliver output emitted while detached"
+        );
+        assert!(st.last_seq > seq_before_bg);
+        st.last_seq
+    };
+
+    // 4. Reattach when idle (zero new bytes): zero snapshots and zero bytes, resize marker received
+    nyaterminal_unregister_stream_sink(token2);
+    fleet.detach_terminal_fast_path(token2).await;
+
+    let token3 = fleet
+        .attach_terminal_fast_path(
+            &local_id,
+            &win.window_id,
+            80,
+            24,
+            false,
+            Some(epoch),
+            Some(seq_after_delta),
+        )
+        .await
+        .unwrap();
+    let rec3 = Arc::new(Mutex::new(SinkRecorder::default()));
+    nyaterminal_register_stream_sink(
+        token3,
+        Arc::into_raw(rec3.clone()) as *mut c_void,
+        on_bytes,
+        on_resize,
+        on_closed,
+        Some(on_drop),
+    );
+
+    let deadline3 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline3 {
+        if rec3.lock().unwrap().resizes >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    {
+        let st = rec3.lock().unwrap();
+        assert!(st.resizes >= 1, "idle fast-resume must deliver TerminalResizeMarker");
+        assert_eq!(st.snapshots, 0, "idle fast-resume must NOT emit snapshot");
+        assert!(st.bytes.is_empty(), "idle fast-resume must emit zero bytes");
+    }
+
+    nyaterminal_unregister_stream_sink(token3);
+    fleet.detach_terminal_fast_path(token3).await;
+    daemon.shutdown();
+}
