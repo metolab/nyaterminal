@@ -17,12 +17,14 @@ Zero external dependencies (Python 3 stdlib only).
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -41,21 +43,44 @@ def http_json(
     headers: dict[str, str],
     body: dict[str, Any] | None = None,
     timeout: int = 30,
+    retries: int = 4,
 ) -> tuple[int, Any]:
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-            parsed = json.loads(raw.decode("utf-8")) if raw else None
-            return resp.status, parsed
-    except urllib.error.HTTPError as e:
-        raw = e.read()
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            parsed = json.loads(raw.decode("utf-8")) if raw else None
-        except Exception:
-            parsed = raw.decode("utf-8", errors="replace")
-        return e.code, parsed
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+                parsed = json.loads(raw.decode("utf-8")) if raw else None
+                return resp.status, parsed
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            if e.code in (429, 500, 502, 503, 504) and attempt < retries:
+                time.sleep(attempt * 2)
+                continue
+            try:
+                parsed = json.loads(raw.decode("utf-8")) if raw else None
+            except Exception:
+                parsed = raw.decode("utf-8", errors="replace")
+            return e.code, parsed
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+        ) as e:
+            last_err = e
+            if attempt < retries:
+                print(
+                    f"  [retry {attempt}/{retries}] transient HTTP error on {method} {url}: {e}",
+                    file=sys.stderr,
+                )
+                time.sleep(attempt * 2)
+                continue
+            raise
+    assert last_err is not None
+    raise last_err
 
 
 def cnb_headers(token: str) -> dict[str, str]:
@@ -241,21 +266,35 @@ def upload_asset_to_cnb(
 
     # Step 2: PUT file bytes to pre-signed COS URL (never log upload_url!).
     raw_bytes = file_path.read_bytes()
-    put_req = urllib.request.Request(
-        upload_url,
-        data=raw_bytes,
-        headers={
-            "Content-Type": "application/octet-stream",
-            "Content-Length": str(len(raw_bytes)),
-        },
-        method="PUT",
-    )
-    try:
-        with urllib.request.urlopen(put_req, timeout=300) as resp:
-            if resp.status not in (200, 201, 204):
-                raise RuntimeError(f"PUT asset {asset_name} returned HTTP {resp.status}")
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(f"PUT asset {asset_name} failed: HTTP {e.code}") from None
+    for attempt in range(1, 4):
+        put_req = urllib.request.Request(
+            upload_url,
+            data=raw_bytes,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(len(raw_bytes)),
+            },
+            method="PUT",
+        )
+        try:
+            with urllib.request.urlopen(put_req, timeout=300) as resp:
+                if resp.status not in (200, 201, 204):
+                    raise RuntimeError(f"PUT asset {asset_name} returned HTTP {resp.status}")
+            break
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 500, 502, 503, 504) and attempt < 3:
+                time.sleep(attempt * 2)
+                continue
+            raise RuntimeError(f"PUT asset {asset_name} failed: HTTP {e.code}") from None
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
+            if attempt < 3:
+                print(
+                    f"  [retry {attempt}/3] transient PUT error for {asset_name}: {e}",
+                    file=sys.stderr,
+                )
+                time.sleep(attempt * 2)
+                continue
+            raise RuntimeError(f"PUT asset {asset_name} failed: {e}") from None
 
     # Step 3: Call verify_url to commit the asset on CNB.
     if verify_url:
@@ -275,13 +314,22 @@ def download_github_asset(url: str, dest: Path, gh_token: str | None) -> None:
     headers = {"User-Agent": "nyaterminal-cnb-sync/1.0"}
     if gh_token:
         headers["Authorization"] = f"Bearer {gh_token}"
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=300) as resp, dest.open("wb") as out:
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            out.write(chunk)
+    for attempt in range(1, 4):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp, dest.open("wb") as out:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+            return
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
+            if attempt < 3:
+                print(f"  [retry {attempt}/3] download error: {e}", file=sys.stderr)
+                time.sleep(attempt * 2)
+                continue
+            raise
 
 
 def reconcile_tag(
