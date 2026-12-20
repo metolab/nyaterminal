@@ -49,6 +49,26 @@ public final class NyaIOSTerminalView: TerminalView {
     private var cachedGrid: CachedGrid?
     private var activeLinkContext: ActiveLinkContext?
 
+    public override init(frame: CGRect) {
+        super.init(frame: frame)
+        // Terminal font size strictly follows Settings; remove UITerminalView's pinch-to-zoom gesture.
+        for recognizer in gestureRecognizers ?? [] where recognizer is UIPinchGestureRecognizer {
+            removeGestureRecognizer(recognizer)
+        }
+    }
+
+    @available(*, unavailable)
+    public required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public override func addGestureRecognizer(_ gestureRecognizer: UIGestureRecognizer) {
+        if gestureRecognizer is UIPinchGestureRecognizer {
+            return
+        }
+        super.addGestureRecognizer(gestureRecognizer)
+    }
+
     public override func layoutSubviews() {
         super.layoutSubviews()
         if let cached = cachedGrid, cached.bounds != bounds {
@@ -83,6 +103,9 @@ public final class NyaIOSTerminalView: TerminalView {
     }
 
     public override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer is UIPinchGestureRecognizer {
+            return false
+        }
         // Prevent UITerminalView's 0.7s edit-menu long press from colliding once our
         // Safari-style link context menu has claimed this press.
         if gestureRecognizer is UILongPressGestureRecognizer, activeLinkContext != nil {

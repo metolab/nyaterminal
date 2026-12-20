@@ -86,7 +86,6 @@ public struct NyaRootView: View {
     @AppStorage("nyaterminal.v2.filesWidth") private var savedFilesWidth: Double = 360
     @State private var liveSidebarWidth: CGFloat = 200
     @State private var liveFilesWidth: CGFloat = 360
-    @State private var iOSSearchQuery: String = ""
 
     @MainActor
     public init(
@@ -826,55 +825,41 @@ public struct NyaRootView: View {
     }
     #endif
 
-    // MARK: - iOS Layout (NavigationSplitView)
+    // MARK: - iOS Layout (Legacy NyaTerminal Dense Tree + Top Logo)
 
     #if !os(macOS)
-    private var iOSFilteredNodeMatches: Bool {
-        let q = iOSSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return true }
-        return store.orderedHostNodes().contains { node in
-            if node.displayName.lowercased().contains(q) { return true }
-            return store.orderedWindows(for: node).contains { w in
-                displayTitle(for: w).lowercased().contains(q)
-                    || directoryDisplayName(for: w).lowercased().contains(q)
-                    || sidebarConversationOrTerminalTitle(for: w).lowercased().contains(q)
-                    || (sidebarBranch(for: w) ?? "").lowercased().contains(q)
-                    || (w.cwd ?? "").lowercased().contains(q)
-            }
-        }
-    }
-
     private var iOSBody: some View {
         let nodes = store.orderedHostNodes()
-        let firstConnectedNode = nodes.first(where: { $0.connected })
 
         return NavigationSplitView {
             List(selection: $store.selection) {
                 if !store.relayURL.isEmpty, !store.relayConnected {
-                    Section {
-                        HStack(spacing: 10) {
-                            Circle()
-                                .fill(Color.orange)
-                                .frame(width: 8, height: 8)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(store.relayError == nil ? "Reconnecting to Relay…" : "Relay Offline")
-                                    .font(.subheadline.weight(.medium))
-                                if let err = store.relayError, !err.isEmpty {
-                                    Text(err)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(2)
-                                }
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 7, height: 7)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(store.relayError == nil ? "Reconnecting to Relay…" : "Relay Offline")
+                                .font(.footnote.weight(.medium))
+                            if let err = store.relayError, !err.isEmpty {
+                                Text(err)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
                             }
-                            Spacer()
-                            Button("Retry") {
-                                store.pokeConnectivity()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
                         }
-                        .padding(.vertical, 2)
+                        Spacer(minLength: 4)
+                        Button("Retry") {
+                            store.pokeConnectivity()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
                     }
+                    .padding(.vertical, 4)
+                    .padding(.horizontal, 10)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 4, trailing: 16))
                 }
 
                 if nodes.isEmpty {
@@ -890,19 +875,17 @@ public struct NyaRootView: View {
                     }
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
-                } else if !iOSFilteredNodeMatches {
-                    ContentUnavailableView.search(text: iOSSearchQuery)
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
                 } else {
-                    ForEach(nodes, id: \.nodeId) { node in
-                        iOSNodeBlock(node)
+                    ForEach(Array(nodes.enumerated()), id: \.element.nodeId) { index, node in
+                        iOSNodeRows(node, gapAbove: index > 0)
                     }
                 }
             }
-            .listStyle(.insetGrouped)
-            .navigationTitle("NyaTerminal")
-            .searchable(text: $iOSSearchQuery, prompt: "Filter machines & windows")
+            .listStyle(.plain)
+            .environment(\.defaultMinListRowHeight, 36)
+            .navigationTitle(Brand.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 340)
             .refreshable {
                 store.pokeConnectivity()
                 await store.refreshSnapshotNow()
@@ -914,21 +897,13 @@ public struct NyaRootView: View {
                     }
                     .accessibilityLabel("Settings")
                 }
-                ToolbarItemGroup(placement: .primaryAction) {
-                    if !store.flatOrderedWindows().isEmpty {
-                        Button { store.showQuickSwitcher = true } label: {
-                            Image(systemName: "command")
-                        }
-                        .accessibilityLabel("Go Anywhere")
+                ToolbarItem(placement: .principal) {
+                    ViewThatFits(in: .horizontal) {
+                        BrandLockup(height: 34, showsMark: false).padding(.horizontal, 8)
+                        BrandLockup(height: 28, showsMark: false).padding(.horizontal, 8)
+                        BrandLockup(height: 22, showsMark: false, showsProduct: false)
                     }
-                    if let targetNode = firstConnectedNode {
-                        Button {
-                            createWindowUsingActiveViewport(on: targetNode.nodeId)
-                        } label: {
-                            Image(systemName: "plus")
-                        }
-                        .accessibilityLabel("New Window")
-                    }
+                    .accessibilityIdentifier("sidebar.logo")
                 }
             }
         } detail: {
@@ -936,7 +911,7 @@ public struct NyaRootView: View {
                 iOSTerminalDetail(sel: sel)
             } else {
                 emptyDetailView
-                    .navigationTitle("NyaTerminal")
+                    .navigationTitle(Brand.name)
                     .navigationBarTitleDisplayMode(.inline)
             }
         }
@@ -1213,213 +1188,274 @@ public struct NyaRootView: View {
     }
 
     @ViewBuilder
-    private func iOSNodeBlock(_ node: CoreNodeInfo) -> some View {
-        let q = iOSSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let wins = store.orderedWindows(for: node).filter { w in
-            q.isEmpty
-                || node.displayName.lowercased().contains(q)
-                || displayTitle(for: w).lowercased().contains(q)
-                || directoryDisplayName(for: w).lowercased().contains(q)
-                || sidebarConversationOrTerminalTitle(for: w).lowercased().contains(q)
-                || (sidebarBranch(for: w) ?? "").lowercased().contains(q)
-                || (w.cwd ?? "").lowercased().contains(q)
-        }
+    private func iOSNodeRows(_ node: CoreNodeInfo, gapAbove: Bool) -> some View {
+        let wins = store.orderedWindows(for: node)
+        let expanded = store.isExpanded(node.nodeId)
+        let isRemoteHost = node.isHost
+        let upgrading = store.isNodeUpgrading(node)
+        let outdated = store.isNodeOutdated(node)
+        let upgradeMsg = store.nodeUpgradeMessages[node.nodeId]
 
-        if q.isEmpty || node.displayName.lowercased().contains(q) || !wins.isEmpty {
-            let isRemoteHost = node.isHost
-            let upgrading = store.isNodeUpgrading(node)
-            let outdated = store.isNodeOutdated(node)
-            let upgradeMsg = store.nodeUpgradeMessages[node.nodeId]
+        HStack(spacing: 4) {
+            Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 20, height: 28)
 
-            Section {
-                if let upgradeMsg, !upgradeMsg.isEmpty {
-                    HStack(spacing: 8) {
-                        if upgrading {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: upgradeMsg.hasPrefix("Failed") ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                                .foregroundStyle(upgradeMsg.hasPrefix("Failed") ? Color.red : Color.green)
-                        }
-                        Text(upgradeMsg)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                        Spacer()
-                        if !upgrading {
-                            Button {
-                                store.clearNodeUpgradeMessage(node.nodeId)
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .buttonStyle(.borderless)
-                        }
-                    }
+            Text(node.displayName)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(node.online ? Color.primary : Color.secondary)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            if upgrading {
+                ProgressView()
+                    .controlSize(.mini)
+            } else if outdated {
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.orange)
+            } else if !expanded, let rolledDot = highestPriorityDotState(in: wins) {
+                Circle()
+                    .fill(sidebarDotColor(for: rolledDot))
+                    .frame(width: 6.5, height: 6.5)
+            }
+
+            if node.connected {
+                Button {
+                    createWindowUsingActiveViewport(on: node.nodeId)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("New Window on \(node.displayName)")
+            }
 
-                if wins.isEmpty && q.isEmpty {
-                    if node.connected {
-                        Button {
-                            createWindowUsingActiveViewport(on: node.nodeId)
-                        } label: {
-                            Label("New Window", systemImage: "plus.circle")
-                                .font(.callout)
-                        }
-                    } else {
-                        HStack {
-                            Text(node.online ? "Connecting…" : "Offline")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Reload") {
-                                store.reloadNode(node.nodeId)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                        }
+            iOSMachineStatusDot(node: node)
+        }
+        .padding(.vertical, 1)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            withAnimation(.snappy) {
+                store.toggleExpanded(node.nodeId)
+            }
+        }
+        .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: gapAbove ? 12 : 4, leading: 12, bottom: 3, trailing: 16))
+        .contextMenu {
+            if node.connected {
+                Button {
+                    createWindowUsingActiveViewport(on: node.nodeId)
+                } label: {
+                    Label("New Window", systemImage: "plus")
+                }
+                Button {
+                    openDirectoryInFiles(nodeId: node.nodeId, path: "~")
+                } label: {
+                    Label("Show Files", systemImage: "folder")
+                }
+            }
+            if isRemoteHost && node.connected {
+                if upgrading {
+                    Button(role: .destructive) {
+                        Task { await store.cancelRemoteNodeUpgrade(node.nodeId) }
+                    } label: {
+                        Label("Cancel Upgrade", systemImage: "xmark.circle")
                     }
                 } else {
-                    let entries = store.sidebarDirectoryEntries(for: node, filteredWindows: wins)
-                    ForEach(entries) { entry in
-                        switch entry {
-                        case .single(let win):
-                            iOSWindowRow(node: node, win: win, groupedUnderDirectory: false)
-                        case .directoryGroup(let groupId, let dirPath, let displayName, let groupWins):
-                            DisclosureGroup(isExpanded: Binding(
-                                get: { store.isDirectoryExpanded(groupId) },
-                                set: { want in
-                                    if store.isDirectoryExpanded(groupId) != want {
-                                        store.toggleDirectoryExpanded(groupId)
-                                    }
-                                }
-                            )) {
-                                ForEach(groupWins, id: \.windowId) { win in
-                                    iOSWindowRow(node: node, win: win, groupedUnderDirectory: true)
-                                }
-                            } label: {
-                                HStack(spacing: 7) {
-                                    Image(systemName: "folder")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    Text(displayName)
-                                        .font(.callout.weight(.medium))
-                                        .lineLimit(1)
-                                    Text("\(groupWins.count)")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.tertiary)
-                                    Spacer()
-                                    if !store.isDirectoryExpanded(groupId),
-                                       let dot = highestPriorityDotState(in: groupWins) {
-                                        Circle()
-                                            .fill(sidebarDotColor(for: dot))
-                                            .frame(width: 7, height: 7)
-                                    }
-                                }
-                                .contextMenu {
-                                    if node.connected {
-                                        Button {
-                                            createWindowUsingActiveViewport(on: node.nodeId, cwd: dirPath)
-                                        } label: {
-                                            Label("New Window in \(displayName)", systemImage: "plus")
-                                        }
-                                        Button {
-                                            openDirectoryInFiles(nodeId: node.nodeId, path: dirPath)
-                                        } label: {
-                                            Label("Show Files", systemImage: "folder")
-                                        }
-                                    }
-                                }
-                            }
+                    Menu("Upgrade Daemon") {
+                        Button("Pull from GitHub Releases") {
+                            Task { await store.upgradeRemoteNodePull(node.nodeId) }
                         }
-                    }
-                }
-            } header: {
-                HStack(spacing: 8) {
-                    Image(systemName: "server.rack")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(node.displayName)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(node.online ? .primary : .secondary)
-                        .lineLimit(1)
-                    if let ver = node.version, !ver.isEmpty, isRemoteHost {
-                        Text("v\(FleetStore.normalizeVersion(ver))")
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(outdated ? .orange : .secondary)
-                    }
-                    Spacer()
-                    if upgrading {
-                        ProgressView().controlSize(.mini)
-                    } else if outdated {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                    Circle()
-                        .fill(node.connected ? Color.green : (node.online ? Color.orange : Color.gray.opacity(0.4)))
-                        .frame(width: 7, height: 7)
-                    if node.connected {
-                        Button {
-                            createWindowUsingActiveViewport(on: node.nodeId)
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 13, weight: .semibold))
-                                .frame(width: 28, height: 28)
-                                .contentShape(Rectangle())
+                        Button("Push from This Device (E2EE)") {
+                            Task { await store.upgradeRemoteNodePush(node.nodeId) }
                         }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("New Window on \(node.displayName)")
-                    }
-                }
-                .textCase(nil)
-                .contextMenu {
-                    if node.connected {
-                        Button {
-                            createWindowUsingActiveViewport(on: node.nodeId)
-                        } label: {
-                            Label("New Window", systemImage: "plus")
+                        Divider()
+                        Button("Force Reinstall (Pull)") {
+                            Task { await store.upgradeRemoteNodePull(node.nodeId, force: true) }
                         }
-                        Button {
-                            openDirectoryInFiles(nodeId: node.nodeId, path: "~")
-                        } label: {
-                            Label("Show Files", systemImage: "folder")
-                        }
-                    }
-                    if isRemoteHost && node.connected {
-                        if upgrading {
-                            Button(role: .destructive) {
-                                Task { await store.cancelRemoteNodeUpgrade(node.nodeId) }
-                            } label: {
-                                Label("Cancel Upgrade", systemImage: "xmark.circle")
-                            }
-                        } else {
-                            Menu("Upgrade Daemon") {
-                                Button("Pull from GitHub Releases") {
-                                    Task { await store.upgradeRemoteNodePull(node.nodeId) }
-                                }
-                                Button("Push from This Device (E2EE)") {
-                                    Task { await store.upgradeRemoteNodePush(node.nodeId) }
-                                }
-                                Divider()
-                                Button("Force Reinstall (Pull)") {
-                                    Task { await store.upgradeRemoteNodePull(node.nodeId, force: true) }
-                                }
-                            }
-                        }
-                    }
-                    Button {
-                        store.reloadNode(node.nodeId)
-                    } label: {
-                        Label("Reload", systemImage: "arrow.clockwise")
-                    }
-                    Divider()
-                    Button {
-                        labelEditorTarget = .node(node)
-                    } label: {
-                        Label("Edit Labels…", systemImage: "tag")
                     }
                 }
             }
+            Button {
+                store.reloadNode(node.nodeId)
+            } label: {
+                Label("Reload", systemImage: "arrow.clockwise")
+            }
+            Divider()
+            Button {
+                labelEditorTarget = .node(node)
+            } label: {
+                Label("Edit Labels…", systemImage: "tag")
+            }
+        }
+
+        if let upgradeMsg, !upgradeMsg.isEmpty {
+            HStack(spacing: 6) {
+                if upgrading {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: upgradeMsg.hasPrefix("Failed") ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(upgradeMsg.hasPrefix("Failed") ? Color.red : Color.green)
+                }
+                Text(upgradeMsg)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                if !upgrading {
+                    Button {
+                        store.clearNodeUpgradeMessage(node.nodeId)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            .padding(.leading, 24)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 16))
+        }
+
+        if expanded {
+            if wins.isEmpty {
+                if node.connected {
+                    Button {
+                        createWindowUsingActiveViewport(on: node.nodeId)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 11, weight: .medium))
+                            Text("New Window")
+                                .font(.callout)
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 24)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 16))
+                } else {
+                    HStack(spacing: 8) {
+                        Text(node.online ? "Connecting…" : "Offline")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Reload") {
+                            store.reloadNode(node.nodeId)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    .padding(.leading, 24)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 16))
+                }
+            } else {
+                let entries = store.sidebarDirectoryEntries(for: node, filteredWindows: wins)
+                ForEach(entries) { entry in
+                    switch entry {
+                    case .single(let win):
+                        iOSWindowRow(node: node, win: win, groupedUnderDirectory: false)
+                    case .directoryGroup(let groupId, let dirPath, let displayName, let groupWins):
+                        let dirExpanded = store.isDirectoryExpanded(groupId)
+                        HStack(spacing: 5) {
+                            Image(systemName: dirExpanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                                .frame(width: 14, height: 22)
+                            Image(systemName: "folder")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Text(displayName)
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(Color.primary.opacity(0.88))
+                                .lineLimit(1)
+                            Text("\(groupWins.count)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                            Spacer(minLength: 4)
+                            if !dirExpanded, let dot = highestPriorityDotState(in: groupWins) {
+                                Circle()
+                                    .fill(sidebarDotColor(for: dot))
+                                    .frame(width: 6.5, height: 6.5)
+                            }
+                            if node.connected {
+                                Button {
+                                    createWindowUsingActiveViewport(on: node.nodeId, cwd: dirPath)
+                                } label: {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 24, height: 24)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("New Window in \(displayName)")
+                            }
+                        }
+                        .padding(.leading, 24)
+                        .padding(.vertical, 1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.snappy) {
+                                store.toggleDirectoryExpanded(groupId)
+                            }
+                        }
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 16))
+                        .contextMenu {
+                            if node.connected {
+                                Button {
+                                    createWindowUsingActiveViewport(on: node.nodeId, cwd: dirPath)
+                                } label: {
+                                    Label("New Window in \(displayName)", systemImage: "plus")
+                                }
+                                Button {
+                                    openDirectoryInFiles(nodeId: node.nodeId, path: dirPath)
+                                } label: {
+                                    Label("Show Files", systemImage: "folder")
+                                }
+                            }
+                        }
+
+                        if dirExpanded {
+                            ForEach(groupWins, id: \.windowId) { win in
+                                iOSWindowRow(node: node, win: win, groupedUnderDirectory: true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func iOSMachineStatusDot(node: CoreNodeInfo) -> some View {
+        if node.connected {
+            Circle()
+                .fill(Color.green.opacity(0.9))
+                .frame(width: 6.5, height: 6.5)
+        } else if node.online {
+            Circle()
+                .fill(Color.orange)
+                .frame(width: 6.5, height: 6.5)
+        } else {
+            Image(systemName: "minus.circle")
+                .font(.system(size: 10))
+                .foregroundStyle(.tertiary)
         }
     }
 
@@ -1432,91 +1468,110 @@ public struct NyaRootView: View {
         let sel = WindowSelection(nodeId: node.nodeId, windowId: win.windowId)
         let lines = sidebarWindowLines(for: win, groupedUnderDirectory: groupedUnderDirectory)
         let isPinned = win.labels[LabelKey.pinned] == "true"
+        let isSelected = store.selection == sel
 
-        NavigationLink(value: sel) {
-            VStack(alignment: .leading, spacing: 2.5) {
-                if let dirLine = lines.directoryLine {
-                    HStack(spacing: 7) {
-                        Circle()
-                            .fill(sidebarDotColor(for: lines.dotState))
-                            .frame(width: 7.5, height: 7.5)
-                        Text(dirLine)
-                            .font(.callout.weight(.medium))
-                            .lineLimit(1)
-                        if isPinned {
-                            Spacer(minLength: 4)
-                            Image(systemName: "pin.fill")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
-                    if let branch = lines.branchLine {
-                        HStack(spacing: 3) {
-                            Image(systemName: "arrow.triangle.branch")
-                                .font(.system(size: 9))
-                            Text(branch)
-                                .font(.caption.monospaced())
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, 14)
-                    }
-                    if let title = lines.titleLine {
-                        Text(title)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .padding(.leading, 14)
-                    }
-                } else if let branch = lines.branchLine {
-                    HStack(spacing: 7) {
-                        Circle()
-                            .fill(sidebarDotColor(for: lines.dotState))
-                            .frame(width: 7.5, height: 7.5)
-                        Image(systemName: "arrow.triangle.branch")
+        VStack(alignment: .leading, spacing: 1.5) {
+            if let dirLine = lines.directoryLine {
+                HStack(spacing: 0) {
+                    Circle()
+                        .fill(sidebarDotColor(for: lines.dotState))
+                        .frame(width: 7, height: 7)
+                        .frame(width: 15, alignment: .leading)
+                    Text(dirLine)
+                        .font(.callout.weight(isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.86))
+                        .lineLimit(1)
+                    if isPinned {
+                        Spacer(minLength: 4)
+                        Image(systemName: "pin.fill")
                             .font(.system(size: 9))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                if let branch = lines.branchLine {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 9, weight: .medium))
                         Text(branch)
                             .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
                             .lineLimit(1)
-                        if isPinned {
-                            Spacer(minLength: 4)
-                            Image(systemName: "pin.fill")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.tertiary)
-                        }
+                            .truncationMode(.middle)
                     }
-                    if let title = lines.titleLine {
-                        Text(title)
-                            .font(.callout)
+                    .foregroundStyle(.secondary.opacity(0.85))
+                    .padding(.leading, 15)
+                }
+                if let title = lines.titleLine {
+                    Text(title)
+                        .font(.footnote)
+                        .foregroundStyle(isSelected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .padding(.leading, 15)
+                }
+            } else if let branch = lines.branchLine {
+                HStack(spacing: 0) {
+                    Circle()
+                        .fill(sidebarDotColor(for: lines.dotState))
+                        .frame(width: 7, height: 7)
+                        .frame(width: 15, alignment: .leading)
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 9, weight: .medium))
+                        Text(branch)
+                            .font(.caption.monospaced())
                             .lineLimit(1)
-                            .padding(.leading, 14)
+                            .truncationMode(.middle)
                     }
-                } else if let title = lines.titleLine {
-                    HStack(spacing: 7) {
-                        Circle()
-                            .fill(sidebarDotColor(for: lines.dotState))
-                            .frame(width: 7.5, height: 7.5)
-                        Text(title)
-                            .font(.callout)
-                            .lineLimit(1)
-                        if isPinned {
-                            Spacer(minLength: 4)
-                            Image(systemName: "pin.fill")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.tertiary)
-                        }
+                    .foregroundStyle(.secondary.opacity(0.85))
+                    if isPinned {
+                        Spacer(minLength: 4)
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.tertiary)
                     }
                 }
-                if let bar = sidebarProgressSpec(for: win) {
-                    SidebarMicroProgressBar(spec: bar)
-                        .padding(.leading, 14)
+                if let title = lines.titleLine {
+                    Text(title)
+                        .font(.footnote)
+                        .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.80))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .padding(.leading, 15)
+                }
+            } else if let title = lines.titleLine {
+                HStack(spacing: 0) {
+                    Circle()
+                        .fill(sidebarDotColor(for: lines.dotState))
+                        .frame(width: 7, height: 7)
+                        .frame(width: 15, alignment: .leading)
+                    Text(title)
+                        .font(.footnote.weight(isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.82))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if isPinned {
+                        Spacer(minLength: 4)
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.tertiary)
+                    }
                 }
             }
-            .padding(.vertical, 2)
-            .opacity(win.exited ? 0.55 : (node.connected ? 1.0 : 0.6))
+            if let bar = sidebarProgressSpec(for: win) {
+                SidebarMicroProgressBar(spec: bar)
+                    .padding(.leading, 15)
+                    .padding(.top, 1)
+            }
         }
+        .padding(.leading, groupedUnderDirectory ? 40 : 24)
+        .padding(.vertical, 1)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .opacity(win.exited ? 0.55 : (node.connected ? 1.0 : 0.6))
+        .hoverEffect(.highlight)
+        .tag(sel)
+        .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 16))
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
                 registry.detachAndRemove(sel)

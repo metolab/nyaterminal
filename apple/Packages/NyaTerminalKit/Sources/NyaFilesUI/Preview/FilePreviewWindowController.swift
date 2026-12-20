@@ -404,10 +404,6 @@ private final class PreviewFloatingPanel: NSPanel {
                     session.imageTransform.zoom(by: 1.25)
                     return true
                 }
-                if case .text = session.contentState {
-                    session.adjustCodeFontSize(delta: 1)
-                    return true
-                }
                 if case .pdf = session.contentState, let pdf = findFirstDescendant(ofType: PDFView.self) {
                     pdf.zoomIn(nil)
                     return true
@@ -417,10 +413,6 @@ private final class PreviewFloatingPanel: NSPanel {
                     session.imageTransform.zoom(by: 1.0 / 1.25)
                     return true
                 }
-                if case .text = session.contentState {
-                    session.adjustCodeFontSize(delta: -1)
-                    return true
-                }
                 if case .pdf = session.contentState, let pdf = findFirstDescendant(ofType: PDFView.self) {
                     pdf.zoomOut(nil)
                     return true
@@ -428,10 +420,6 @@ private final class PreviewFloatingPanel: NSPanel {
             case "0":
                 if case .image = session.contentState {
                     session.imageTransform.fitToWindow()
-                    return true
-                }
-                if case .text = session.contentState {
-                    session.resetCodeFontSize()
                     return true
                 }
                 if case .pdf = session.contentState, let pdf = findFirstDescendant(ofType: PDFView.self) {

@@ -8,16 +8,14 @@ import AppKit
 import UIKit
 #endif
 
-/// Registers bundled open-source programming & CJK fonts (`Resources/Fonts`) for this process
-/// via CoreText so both `libghostty` and SwiftUI previews resolve them identically to installed fonts,
-/// and validates custom / system font family names with memoized CoreText lookups so Ghostty never
-/// falls back to a proportional CJK font for ASCII text and Settings stays instant.
+/// Registers bundled `JetBrains Mono` (`Resources/Fonts`) for this process via CoreText so both
+/// `libghostty` and SwiftUI previews resolve the default font pair (`JetBrains Mono` + `PingFang SC`)
+/// identically to installed fonts.
 public enum BundledFonts {
     private static let log = Logger(subsystem: "moe.lyn.nyaterminal.v2", category: "fonts")
 
     @MainActor private static var didRegister = false
     @MainActor private static var familyExistsCache: [String: Bool] = [:]
-    @MainActor private static var cachedSystemMonoFamilies: [String]?
 
     /// Bundled font files packaged by SwiftPM into `Bundle.module`.
     public static var files: [URL] {
@@ -91,35 +89,5 @@ public enum BundledFonts {
             return trimmed
         }
         return fontFamilyExists("PingFang SC") ? "PingFang SC" : nil
-    }
-
-    /// Asynchronously scans installed system monospace font families off the main thread and caches
-    /// the result so opening Settings never stutters.
-    @MainActor
-    public static func loadSystemMonospaceFamilies(excluding excluded: Set<String> = []) async -> [String] {
-        register()
-        if let cached = cachedSystemMonoFamilies {
-            return cached.filter { !excluded.contains($0) }
-        }
-        let scanned: [String] = await Task.detached(priority: .userInitiated) {
-            let names = (CTFontManagerCopyAvailableFontFamilyNames() as? [String]) ?? []
-            var out: [String] = []
-            for family in names {
-                if family.hasPrefix(".") { continue }
-                let attrs = [kCTFontFamilyNameAttribute: family] as CFDictionary
-                let desc = CTFontDescriptorCreateWithAttributes(attrs)
-                let font = CTFontCreateWithFontDescriptor(desc, 13, nil)
-                let traits = CTFontGetSymbolicTraits(font)
-                if traits.contains(.traitMonoSpace), Self.coreTextFamilyExists(family) {
-                    out.append(family)
-                }
-            }
-            return out.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-        }.value
-        cachedSystemMonoFamilies = scanned
-        for fam in scanned {
-            familyExistsCache[fam] = true
-        }
-        return scanned.filter { !excluded.contains($0) }
     }
 }

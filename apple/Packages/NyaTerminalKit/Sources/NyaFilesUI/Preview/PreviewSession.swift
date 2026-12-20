@@ -32,7 +32,10 @@ public final class PreviewSession {
     #else
     public var wordWrap: Bool = false
     #endif
-    public var codeFontSize: CGFloat = 13
+    /// Code preview font size strictly follows Settings (`AppPreferences.fontSize`).
+    public var codeFontSize: CGFloat {
+        CGFloat(preferences.fontSize)
+    }
     public var imageTransform = ImageTransformState()
     public private(set) var findTriggerToken: UInt64 = 0
     public var isPreparingShare: Bool = false
@@ -77,7 +80,6 @@ public final class PreviewSession {
         self.transferService = transferService
         self.clipboardService = clipboardService
         self.preferences = preferences
-        self.codeFontSize = max(11, min(CGFloat(preferences.fontSize), 20))
     }
 
     deinit {
@@ -145,14 +147,6 @@ public final class PreviewSession {
 
     public func toggleMarkdownMode() {
         markdownMode = (markdownMode == .rendered) ? .source : .rendered
-    }
-
-    public func adjustCodeFontSize(delta: CGFloat) {
-        codeFontSize = min(max(codeFontSize + delta, 9), 28)
-    }
-
-    public func resetCodeFontSize() {
-        codeFontSize = 13
     }
 
     public func triggerFind() {

@@ -17,6 +17,7 @@ struct MarkdownPreviewPane: View {
     let documentDirectory: String
     let materializer: FileMaterializer
     let clipboardService: FileClipboardService
+    let codeFontSize: CGFloat
     let onOpenRelativeLink: (String) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -29,6 +30,7 @@ struct MarkdownPreviewPane: View {
         documentDirectory: String,
         materializer: FileMaterializer,
         clipboardService: FileClipboardService,
+        codeFontSize: CGFloat = 13,
         onOpenRelativeLink: @escaping (String) -> Void
     ) {
         self.markdown = markdown
@@ -36,6 +38,7 @@ struct MarkdownPreviewPane: View {
         self.documentDirectory = documentDirectory
         self.materializer = materializer
         self.clipboardService = clipboardService
+        self.codeFontSize = codeFontSize
         self.onOpenRelativeLink = onOpenRelativeLink
         // Parse normal-sized Markdown (< 128 KB) synchronously in <1ms for zero initial blank flash.
         if markdown.utf8.count < 128_000 {
@@ -115,6 +118,7 @@ struct MarkdownPreviewPane: View {
             MarkdownCodeCard(
                 language: language,
                 code: code,
+                fontSize: codeFontSize,
                 isDark: colorScheme == .dark,
                 onCopy: { clipboardService.copyText(code) }
             )
@@ -188,7 +192,7 @@ struct MarkdownPreviewPane: View {
         if var attr = try? AttributedString(markdown: raw, options: options) {
             for run in attr.runs {
                 if run.inlinePresentationIntent?.contains(.code) == true {
-                    attr[run.range].font = .system(size: 12.5, design: .monospaced)
+                    attr[run.range].font = .system(size: codeFontSize, design: .monospaced)
                     attr[run.range].backgroundColor = Color.primary.opacity(0.08)
                 }
             }
@@ -258,6 +262,7 @@ struct MarkdownPreviewPane: View {
 private struct MarkdownCodeCard: View {
     let language: String
     let code: String
+    let fontSize: CGFloat
     let isDark: Bool
     let onCopy: () -> Void
 
@@ -298,8 +303,8 @@ private struct MarkdownCodeCard: View {
             Divider()
 
             ScrollView(.horizontal, showsIndicators: true) {
-                Text(SyntaxHighlighter.highlightBlock(code, language: language, isDark: isDark, fontSize: 12.5))
-                    .font(.system(size: 12.5, design: .monospaced))
+                Text(SyntaxHighlighter.highlightBlock(code, language: language, isDark: isDark, fontSize: fontSize))
+                    .font(.system(size: fontSize, design: .monospaced))
                     .lineSpacing(3)
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)

@@ -45,35 +45,6 @@ public enum ClipboardPolicy: String, CaseIterable, Identifiable {
     public var ghosttyValue: String { rawValue }
 }
 
-/// Bundled open-source programming fonts matching legacy NyaTerminal.
-public enum TerminalFontPreset: String, CaseIterable, Identifiable {
-    case jetBrainsMono = "JetBrains Mono"
-    case firaCode = "Fira Code"
-    case cascadiaCode = "Cascadia Code"
-    case sourceCodePro = "Source Code Pro"
-    case ibmPlexMono = "IBM Plex Mono"
-    case hack = "Hack"
-
-    public var id: String { rawValue }
-    public var family: String { rawValue }
-}
-
-/// Bundled & system CJK fallback fonts matching legacy NyaTerminal.
-public enum TerminalCJKFontPreset: String, CaseIterable, Identifiable {
-    case pingFang = "PingFang SC"
-    case notoSansMonoCJK = "Noto Sans Mono CJK SC"
-
-    public var id: String { rawValue }
-    public var family: String { rawValue }
-
-    public var displayName: String {
-        switch self {
-        case .pingFang: return "PingFang SC (System)"
-        case .notoSansMonoCJK: return "Noto Sans Mono CJK SC"
-        }
-    }
-}
-
 public enum SidebarDetailMode: String, CaseIterable, Identifiable {
     case agent
     case cwd
@@ -125,17 +96,13 @@ public final class AppPreferences {
     public static let defaultFontSize: Float = 14
     #endif
     public static let fontSizeRange: ClosedRange<Float> = 7...36
-    public static let defaultFontFamily: String = TerminalFontPreset.jetBrainsMono.family
-    public static let defaultCJKFontFamily: String = TerminalCJKFontPreset.pingFang.family
+    public static let defaultFontFamily: String = "JetBrains Mono"
+    public static let defaultCJKFontFamily: String = "PingFang SC"
 
-    /// Primary monospace font family (supports bundled presets, any installed system font, or custom family name).
-    public var fontFamily: String {
-        didSet { save(fontFamily, key: "fontFamily") }
-    }
-    /// Secondary CJK fallback font family (supports PingFang SC, bundled Noto Sans Mono CJK SC, or custom family name).
-    public var cjkFontFamily: String {
-        didSet { save(cjkFontFamily, key: "cjkFontFamily") }
-    }
+    /// Fixed primary monospace font family (`JetBrains Mono`).
+    public var fontFamily: String { Self.defaultFontFamily }
+    /// Fixed CJK fallback font family (`PingFang SC`).
+    public var cjkFontFamily: String { Self.defaultCJKFontFamily }
     public var fontSize: Float {
         didSet { save(fontSize, key: "fontSize") }
     }
@@ -194,21 +161,6 @@ public final class AppPreferences {
         let d = UserDefaults.standard
         let p = "nyaterminal.v2.pref."
 
-        // Migrate any earlier invalid "SF Mono" value cleanly to "JetBrains Mono"
-        let savedFont = d.string(forKey: p + "fontFamily") ?? d.string(forKey: p + "font")
-        if let savedFont, !savedFont.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, savedFont != "SF Mono" {
-            self.fontFamily = savedFont
-        } else {
-            self.fontFamily = Self.defaultFontFamily
-        }
-
-        let savedCJK = d.string(forKey: p + "cjkFontFamily") ?? d.string(forKey: p + "cjkFont")
-        if let savedCJK, !savedCJK.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            self.cjkFontFamily = savedCJK
-        } else {
-            self.cjkFontFamily = Self.defaultCJKFontFamily
-        }
-
         let sz = d.float(forKey: p + "fontSize")
         self.fontSize = sz > 0 ? min(max(sz, Self.fontSizeRange.lowerBound), Self.fontSizeRange.upperBound) : Self.defaultFontSize
         self.optionKey = d.string(forKey: p + "optionKey").flatMap(OptionKeyPolicy.init(rawValue:)) ?? .left
@@ -240,7 +192,7 @@ public final class AppPreferences {
 
     private func save(_ value: Any, key: String) {
         defaults.set(value, forKey: prefix + key)
-        if ["fontFamily", "cjkFontFamily", "fontSize", "optionKey", "copyOnSelect", "clipboardRead", "clipboardWrite", "appearance"].contains(key) {
+        if ["fontSize", "optionKey", "copyOnSelect", "clipboardRead", "clipboardWrite", "appearance"].contains(key) {
             revision += 1
         }
     }

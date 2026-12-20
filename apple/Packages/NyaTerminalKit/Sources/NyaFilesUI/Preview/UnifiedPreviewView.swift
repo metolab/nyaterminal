@@ -223,26 +223,6 @@ public struct UnifiedPreviewView: View {
                     Label("Word Wrap", systemImage: "text.word.spacing")
                 }
 
-                Menu {
-                    Button {
-                        session.adjustCodeFontSize(delta: 1)
-                    } label: {
-                        Label("Larger Text", systemImage: "textformat.size.larger")
-                    }
-                    Button {
-                        session.adjustCodeFontSize(delta: -1)
-                    } label: {
-                        Label("Smaller Text", systemImage: "textformat.size.smaller")
-                    }
-                    Button {
-                        session.resetCodeFontSize()
-                    } label: {
-                        Label("Reset Text Size", systemImage: "arrow.counterclockwise")
-                    }
-                } label: {
-                    Label("Text Size (\(Int(session.codeFontSize)) pt)", systemImage: "textformat.size")
-                }
-
                 Divider()
             }
 
@@ -391,12 +371,6 @@ public struct UnifiedPreviewView: View {
                     }
                     iOSToolbarButton("text.word.spacing", active: session.wordWrap, label: "Word Wrap") {
                         session.wordWrap.toggle()
-                    }
-                    iOSToolbarButton("textformat.size.smaller", label: "Smaller Text") {
-                        session.adjustCodeFontSize(delta: -1)
-                    }
-                    iOSToolbarButton("textformat.size.larger", label: "Larger Text") {
-                        session.adjustCodeFontSize(delta: 1)
                     }
                 }
             }
@@ -799,13 +773,6 @@ public struct UnifiedPreviewView: View {
                     ) {
                         session.wordWrap.toggle()
                     }
-
-                    headerIconButton("textformat.size.smaller", help: "Smaller Text (⌘-)") {
-                        session.adjustCodeFontSize(delta: -1)
-                    }
-                    headerIconButton("textformat.size.larger", help: "Larger Text (⌘+)") {
-                        session.adjustCodeFontSize(delta: 1)
-                    }
                 }
 
                 headerIconButton("doc.on.clipboard", help: "Copy Text Content") {
@@ -883,6 +850,7 @@ public struct UnifiedPreviewView: View {
                     documentDirectory: session.currentItem?.parentDirectory ?? "/",
                     materializer: session.materializer,
                     clipboardService: session.clipboardService,
+                    codeFontSize: session.codeFontSize,
                     onOpenRelativeLink: { resolvedPath in
                         if let nid = session.currentItem?.nodeId {
                             session.openPath(nodeId: nid, path: resolvedPath)

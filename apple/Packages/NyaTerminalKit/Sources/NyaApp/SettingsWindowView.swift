@@ -72,9 +72,6 @@ public struct SettingsWindowView: View {
     @State private var enrollError: String?
     @State private var testNotificationSent: Bool = false
     @State private var copiedAddCommand: Bool = false
-    @State private var systemMonoFonts: [String] = []
-    @State private var useCustomFontField: Bool = false
-    @State private var useCustomCJKField: Bool = false
     @Environment(\.colorScheme) private var colorScheme
 
     public init(store: FleetStore, initialSection: SettingsSection? = nil) {
@@ -90,13 +87,6 @@ public struct SettingsWindowView: View {
         settingsContainer
             .task {
                 BundledFonts.register()
-                let bundledSet = Set(TerminalFontPreset.allCases.map(\.family))
-                let scanned = await BundledFonts.loadSystemMonospaceFamilies(excluding: bundledSet)
-                systemMonoFonts = scanned
-                let knownPrimary = bundledSet.union(scanned)
-                useCustomFontField = !knownPrimary.contains(store.preferences.fontFamily)
-                let knownCJK = Set(TerminalCJKFontPreset.allCases.map(\.family))
-                useCustomCJKField = !knownCJK.contains(store.preferences.cjkFontFamily)
                 store.refreshRelayVersionInfo()
             }
     }
@@ -637,16 +627,7 @@ public struct SettingsWindowView: View {
 
     private var terminalPane: some View {
         let prefs = store.preferences
-        let bundledFamilies = TerminalFontPreset.allCases.map(\.family)
-        let knownPrimary = Set(bundledFamilies + systemMonoFonts)
-        let primaryPickerTag = useCustomFontField || !knownPrimary.contains(prefs.fontFamily) ? "__custom__" : prefs.fontFamily
-        let primaryValid = BundledFonts.fontFamilyExists(prefs.fontFamily)
         let resolvedPrimary = BundledFonts.resolvedPrimaryFamily(prefs.fontFamily)
-
-        let knownCJK = Set(TerminalCJKFontPreset.allCases.map(\.family))
-        let cjkPickerTag = useCustomCJKField || !knownCJK.contains(prefs.cjkFontFamily) ? "__custom__" : prefs.cjkFontFamily
-        let cjkValid = prefs.cjkFontFamily.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || BundledFonts.fontFamilyExists(prefs.cjkFontFamily)
         let resolvedCJK = BundledFonts.resolvedCJKFamily(prefs.cjkFontFamily) ?? "PingFang SC"
 
         let previewDark = (prefs.appearance == .dark) || (prefs.appearance == .system && colorScheme == .dark)
@@ -659,130 +640,9 @@ public struct SettingsWindowView: View {
         let previewSize = CGFloat(prefs.fontSize.rounded())
 
         return VStack(alignment: .leading, spacing: 16) {
-            settingsCard("Font & Live Preview") {
+            settingsCard("Font Size & Preview") {
                 VStack(alignment: .leading, spacing: 12) {
-                    LabeledContent("Font") {
-                        Picker("", selection: Binding(
-                            get: { primaryPickerTag },
-                            set: { picked in
-                                if picked == "__custom__" {
-                                    useCustomFontField = true
-                                } else {
-                                    useCustomFontField = false
-                                    prefs.fontFamily = picked
-                                }
-                            }
-                        )) {
-                            Section("Bundled Code Fonts") {
-                                ForEach(TerminalFontPreset.allCases) { f in
-                                    Text(f.family).tag(f.family)
-                                }
-                            }
-                            if !systemMonoFonts.isEmpty {
-                                Section("System Monospace Fonts") {
-                                    ForEach(systemMonoFonts, id: \.self) { fam in
-                                        Text(fam).tag(fam)
-                                    }
-                                }
-                            }
-                            Divider()
-                            Text("Custom Font Family…").tag("__custom__")
-                        }
-                        .labelsHidden()
-                        #if os(macOS)
-                        .frame(width: 240)
-                        #else
-                        .multilineTextAlignment(.trailing)
-                        #endif
-                    }
-
-                    if useCustomFontField || !knownPrimary.contains(prefs.fontFamily) {
-                        adaptiveField("Custom Font Name") {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 8) {
-                                    TextField("e.g. Maple Mono NF, MesloLGS NF, Iosevka", text: Binding(
-                                        get: { prefs.fontFamily },
-                                        set: { prefs.fontFamily = $0 }
-                                    ))
-                                    .textFieldStyle(.roundedBorder)
-                                    .autocorrectionDisabled()
-                                    #if os(macOS)
-                                    .frame(width: 240)
-                                    #else
-                                    .textInputAutocapitalization(.never)
-                                    #endif
-                                    Image(systemName: primaryValid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                        .foregroundStyle(primaryValid ? .green : .orange)
-                                        .help(primaryValid ? "Font found in CoreText" : "Not found — falling back to \(resolvedPrimary)")
-                                }
-                                #if os(iOS)
-                                if !primaryValid {
-                                    Text("Not found — falling back to \(resolvedPrimary)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.orange)
-                                }
-                                #endif
-                            }
-                        }
-                    }
-
-                    LabeledContent("CJK Fallback Font") {
-                        Picker("", selection: Binding(
-                            get: { cjkPickerTag },
-                            set: { picked in
-                                if picked == "__custom__" {
-                                    useCustomCJKField = true
-                                } else {
-                                    useCustomCJKField = false
-                                    prefs.cjkFontFamily = picked
-                                }
-                            }
-                        )) {
-                            ForEach(TerminalCJKFontPreset.allCases) { f in
-                                Text(f.displayName).tag(f.family)
-                            }
-                            Divider()
-                            Text("Custom CJK Font…").tag("__custom__")
-                        }
-                        .labelsHidden()
-                        #if os(macOS)
-                        .frame(width: 240)
-                        #else
-                        .multilineTextAlignment(.trailing)
-                        #endif
-                    }
-
-                    if useCustomCJKField || !knownCJK.contains(prefs.cjkFontFamily) {
-                        adaptiveField("Custom CJK Name") {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 8) {
-                                    TextField("e.g. Sarasa Mono SC, LXGW WenKai Mono", text: Binding(
-                                        get: { prefs.cjkFontFamily },
-                                        set: { prefs.cjkFontFamily = $0 }
-                                    ))
-                                    .textFieldStyle(.roundedBorder)
-                                    .autocorrectionDisabled()
-                                    #if os(macOS)
-                                    .frame(width: 240)
-                                    #else
-                                    .textInputAutocapitalization(.never)
-                                    #endif
-                                    Image(systemName: cjkValid ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                        .foregroundStyle(cjkValid ? .green : .orange)
-                                        .help(cjkValid ? "Font found in CoreText" : "Not found — falling back to \(resolvedCJK)")
-                                }
-                                #if os(iOS)
-                                if !cjkValid {
-                                    Text("Not found — falling back to \(resolvedCJK)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.orange)
-                                }
-                                #endif
-                            }
-                        }
-                    }
-
-                    // Live ASCII + CJK preview matching legacy NyaTerminal
+                    // Live ASCII + CJK preview using the fixed default fonts (JetBrains Mono + PingFang SC)
                     ScrollView(.horizontal, showsIndicators: false) {
                         VStack(alignment: .leading, spacing: previewSize * 0.3) {
                             Text("~/code ❯ git log --oneline  0O 1lI {}")
@@ -934,15 +794,13 @@ public struct SettingsWindowView: View {
 
                     #if os(iOS)
                     Divider()
-                    #endif
-
-                    #if os(iOS)
-                    Divider()
 
                     Toggle("Show Command Compose Bar", isOn: Binding(
                         get: { prefs.showIOSComposeBar },
                         set: { prefs.showIOSComposeBar = $0 }
                     ))
+
+                    Divider()
                     #endif
 
                     #if os(macOS)

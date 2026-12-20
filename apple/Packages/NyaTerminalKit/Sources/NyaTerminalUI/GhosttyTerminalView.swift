@@ -135,6 +135,7 @@ public final class SharedGhosttyController {
             builder.withCustom("copy-on-select", preferences.copyOnSelect ? "clipboard" : "false")
             builder.withCustom("clipboard-read", preferences.clipboardRead.ghosttyValue)
             builder.withCustom("clipboard-write", preferences.clipboardWrite.ghosttyValue)
+            builder.withFontSize(preferences.fontSize)
             builder.withFontFamily(primary)
             if let cjk, cjk != primary {
                 builder.withFontFamily(cjk)
@@ -143,7 +144,7 @@ public final class SharedGhosttyController {
         controller.setTerminalConfiguration(overrides)
         activeSessions.removeAll { $0.value == nil }
         for box in activeSessions {
-            box.value?.applyFontSize(preferences.fontSize)
+            box.value?.resetFontSizeToConfig()
         }
     }
 }
@@ -188,6 +189,10 @@ public final class NyaMacTerminalView: TerminalView {
                 _ = self?.acquireProgrammaticFocus()
             }
         }
+    }
+
+    public override func magnify(with event: NSEvent) {
+        // Terminal font size strictly follows Settings; ignore trackpad pinch-to-zoom gestures.
     }
 
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -357,9 +362,10 @@ public final class GhosttyWindowSession:
         #endif
         SharedGhosttyController.shared.ensureApplied(store.preferences)
         view.controller = SharedGhosttyController.shared.controller
+        // Leave `fontSize: nil` so every surface inherits `controller.configuredFontSize`
+        // directly from Settings and updates automatically on every config reload.
         view.configuration = TerminalSurfaceOptions(
-            backend: .inMemory(memSession),
-            fontSize: store.preferences.fontSize
+            backend: .inMemory(memSession)
         )
         self.surfaceView = view
 
@@ -474,8 +480,8 @@ public final class GhosttyWindowSession:
         attach()
     }
 
-    public func applyFontSize(_ points: Float) {
-        surfaceView.performBindingAction("set_font_size:\(points)")
+    public func resetFontSizeToConfig() {
+        surfaceView.performBindingAction("reset_font_size")
     }
 
     public func sendRawText(_ text: String) {
