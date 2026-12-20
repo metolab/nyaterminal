@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel>
+    <title>NyaTerminal Next Updates</title>
+    <language>en</language>
+    <item>
+      <title>NyaTerminal Next 0.3.0</title>
+      <pubDate>Sun, 20 Dec 2026 11:45:27 +0000</pubDate>
+      <sparkle:version>13</sparkle:version>
+      <sparkle:shortVersionString>0.3.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[<ul><li>NyaTerminal Next 0.3.0 (build 13)</li></ul>]]></description>
+      <enclosure url="https://github.com/metolab/nyaterminal/releases/download/mac-v0.3.0/NyaTerminalNext-0.3.0-arm64.zip" length="12795515" type="application/octet-stream" sparkle:edSignature="V7evvUXJFvOcZuoHn5q+fC11aVAwcEXvKtRoZ0RbjruXbW+7U4UDVek8QvNxo/t4oDPg6dC0STipObtHzEywBA==" />
+    </item>
+  </channel>
+</rss>
