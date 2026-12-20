@@ -434,50 +434,73 @@ final class SidebarPresentationTests: XCTestCase {
     }
 
     @MainActor
-    func testAgentStatusColorsWorkingIsOrangeYellowAndDoneIsBlue() {
+    func testAgentStatusColorsMatchLegacyNyaTerminalPalette() {
         for isDark in [false, true] {
             let working = resolveSRGB(sidebarDotColor(for: .working), dark: isDark)
-            // Warm orange-yellow: high red, medium-high green, low blue
+            // Legacy working: system orange (high red, mid green, low blue)
             XCTAssertGreaterThan(working.r, 0.85, "working red should be bright (dark=\(isDark))")
-            XCTAssertGreaterThan(working.g, 0.55, "working green should create orange-yellow hue (dark=\(isDark))")
-            XCTAssertLessThan(working.g, 0.78, "working green should stay orange-yellow, not pure yellow (dark=\(isDark))")
+            XCTAssertGreaterThan(working.g, 0.45, "working green should create orange hue (dark=\(isDark))")
+            XCTAssertLessThan(working.g, 0.75, "working green should stay orange, not yellow (dark=\(isDark))")
             XCTAssertLessThan(working.b, 0.25, "working blue should stay low (dark=\(isDark))")
 
+            let waiting = resolveSRGB(sidebarDotColor(for: .waiting), dark: isDark)
+            // Legacy blocked/waiting: system red (high red, low green & blue)
+            XCTAssertGreaterThan(waiting.r, 0.85, "waiting dot must be red (dark=\(isDark))")
+            XCTAssertLessThan(waiting.g, 0.40, "waiting dot green must be low (dark=\(isDark))")
+            XCTAssertLessThan(waiting.b, 0.40, "waiting dot blue must be low (dark=\(isDark))")
+
             let done = resolveSRGB(sidebarDotColor(for: .done), dark: isDark)
-            // Crisp blue: high blue, low red
-            XCTAssertGreaterThan(done.b, 0.85, "done dot must be blue (dark=\(isDark))")
-            XCTAssertLessThan(done.r, 0.20, "done dot red must be low (dark=\(isDark))")
+            // Legacy done: system teal (lighter cyan-blue: high blue & green, low red)
+            XCTAssertGreaterThan(done.b, 0.70, "done dot must be teal/light-blue (dark=\(isDark))")
+            XCTAssertGreaterThan(done.g, 0.55, "done dot must have teal cyan-green component (dark=\(isDark))")
+            XCTAssertLessThan(done.r, 0.45, "done dot red must stay low (dark=\(isDark))")
         }
 
-        // Progress bar for working agent uses orange-yellow (not blue)
+        // Progress bar for working agent uses orange; paused uses red (waiting)
         let workingWin = makeWindow(id: "p1", status: "working", progress: 42)
         let spec = sidebarProgressSpec(for: workingWin)
         XCTAssertEqual(spec?.percent, 42)
         if let barColor = spec?.color {
             let rgb = resolveSRGB(barColor, dark: true)
             XCTAssertGreaterThan(rgb.r, 0.85)
-            XCTAssertGreaterThan(rgb.g, 0.55)
+            XCTAssertGreaterThan(rgb.g, 0.45)
             XCTAssertLessThan(rgb.b, 0.25)
         } else {
             XCTFail("expected sidebarProgressSpec for working window with progress")
         }
 
-        // QuickSwitcherView tints match: working -> orange-yellow, unread done -> blue
+        let pausedWin = makeWindow(id: "p2", status: "waiting", progressState: "paused")
+        if let pausedColor = sidebarProgressSpec(for: pausedWin)?.color {
+            let rgb = resolveSRGB(pausedColor, dark: true)
+            XCTAssertGreaterThan(rgb.r, 0.85)
+            XCTAssertLessThan(rgb.g, 0.40)
+            XCTAssertLessThan(rgb.b, 0.40)
+        } else {
+            XCTFail("expected sidebarProgressSpec for paused window")
+        }
+
+        // QuickSwitcherView tints match: working -> orange, waiting -> red, unread done -> teal
         let store = FleetStore()
         let doneWin = makeWindow(id: "d1", status: "done", unread: true)
-        store.setNodesForTesting([makeNode(id: "aya1", name: "aya-1_main", windows: [workingWin, doneWin])])
+        store.setNodesForTesting([makeNode(id: "aya1", name: "aya-1_main", windows: [workingWin, pausedWin, doneWin])])
         let items = QuickSwitcherView.buildItems(store: store, query: "")
         guard let workItem = items.first(where: { $0.id == "win:aya1:p1" }),
+              let waitItem = items.first(where: { $0.id == "win:aya1:p2" }),
               let doneItem = items.first(where: { $0.id == "win:aya1:d1" }) else {
-            return XCTFail("expected both working and done items in QuickSwitcher")
+            return XCTFail("expected working, waiting, and done items in QuickSwitcher")
         }
         let qsWork = resolveSRGB(workItem.tint, dark: true)
         XCTAssertGreaterThan(qsWork.r, 0.85)
         XCTAssertLessThan(qsWork.b, 0.25)
 
+        let qsWait = resolveSRGB(waitItem.tint, dark: true)
+        XCTAssertGreaterThan(qsWait.r, 0.85)
+        XCTAssertLessThan(qsWait.g, 0.40)
+
         let qsDone = resolveSRGB(doneItem.tint, dark: true)
-        XCTAssertGreaterThan(qsDone.b, 0.85)
-        XCTAssertLessThan(qsDone.r, 0.20)
+        XCTAssertGreaterThan(qsDone.b, 0.70)
+        XCTAssertGreaterThan(qsDone.g, 0.55)
+        XCTAssertLessThan(qsDone.r, 0.45)
     }
     #endif
 }

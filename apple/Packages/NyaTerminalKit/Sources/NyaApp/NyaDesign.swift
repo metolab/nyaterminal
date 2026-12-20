@@ -29,15 +29,13 @@ public enum NyaTheme {
     public static let rowSelected: Color = Color.primary.opacity(0.10)
     public static let rowHover: Color = Color.primary.opacity(0.05)
 
-    /// Agent working indicator: warm orange-yellow (amber) tuned for both Light and Dark surfaces.
-    public static let agentWorking: Color = adaptiveColor(
-        light: (0xE5 / 255.0, 0x9A / 255.0, 0x0A / 255.0),
-        dark: (0xF5 / 255.0, 0xB4 / 255.0, 0x1E / 255.0)
-    )
-    /// Agent completed (unread) indicator: system blue.
-    public static let agentDone: Color = .blue
-    /// Agent waiting/blocked indicator: system orange.
-    public static let agentWaiting: Color = .orange
+    /// Legacy NyaTerminal (v0.1.0-25) agent state colors: orange working, red waiting/blocked,
+    /// teal done, red error.
+    public static let agentWorking: Color = .orange
+    /// Agent completed (unread) indicator: system teal (lighter cyan-blue, matching legacy NyaTerminal).
+    public static let agentDone: Color = .teal
+    /// Agent waiting/blocked indicator: system red (matching legacy NyaTerminal).
+    public static let agentWaiting: Color = .red
     /// Agent error indicator: system red.
     public static let agentError: Color = .red
 

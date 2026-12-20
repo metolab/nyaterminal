@@ -104,6 +104,33 @@ mod serde_agent_handoff {
     }
 }
 
+/// Decoupled DTO for a single OSC 7501 `ProgramStatusEntry` inside `HandoffAgentState`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HandoffProgramStatusRecord {
+    pub id: String,
+    /// `"idle" | "working" | "blocked" | "done" | "error"`
+    pub state: String,
+    pub kind: Option<BlockedKind>,
+    pub progress: Option<u8>,
+    pub app: Option<String>,
+    pub title: Option<String>,
+    pub msg: Option<String>,
+    pub seq: u64,
+}
+
+/// Full internal `AgentDetector` state persisted across zero-downtime hot upgrades so
+/// OSC 7501 records (including untitled sessions like Codex) and L2 resume guards survive
+/// `execve` without ever falling back to heuristic false positives.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HandoffAgentState {
+    pub title: Option<String>,
+    pub records: Vec<HandoffProgramStatusRecord>,
+    pub saw_non_shell_with_records: bool,
+    pub awaiting_user_input_for_l2_resume: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HandoffWindow {
@@ -121,6 +148,7 @@ pub struct HandoffWindow {
     pub active_controller: Option<NodeId>,
     #[serde(with = "serde_agent_handoff")]
     pub agent: AgentInfo,
+    pub agent_handoff: Option<HandoffAgentState>,
     pub created_at: i64,
     pub last_activity_at: i64,
     pub labels: BTreeMap<String, String>,
@@ -149,6 +177,7 @@ impl Default for HandoffWindow {
             foreground_process: None,
             active_controller: None,
             agent: AgentInfo::default(),
+            agent_handoff: None,
             created_at: 0,
             last_activity_at: 0,
             labels: BTreeMap::new(),
@@ -934,6 +963,21 @@ mod tests {
                     blocked_kind: Some(BlockedKind::Permission),
                     progress: Some(75),
                 },
+                agent_handoff: Some(HandoffAgentState {
+                    title: None,
+                    records: vec![HandoffProgramStatusRecord {
+                        id: String::new(),
+                        state: "blocked".into(),
+                        kind: Some(BlockedKind::Permission),
+                        progress: Some(75),
+                        app: Some("Claude Code".into()),
+                        title: None,
+                        msg: Some("Approve tool".into()),
+                        seq: 7,
+                    }],
+                    saw_non_shell_with_records: true,
+                    awaiting_user_input_for_l2_resume: false,
+                }),
                 created_at: 1700000000,
                 last_activity_at: 1700000123,
                 labels,
@@ -953,6 +997,10 @@ mod tests {
         assert_eq!(decoded.windows[0].ring_bytes, vec![0, 1, 2, 3, 255]);
         assert_eq!(decoded.windows[0].agent.blocked_kind, Some(BlockedKind::Permission));
         assert_eq!(decoded.windows[0].agent.progress, Some(75));
+        let ah = decoded.windows[0].agent_handoff.as_ref().unwrap();
+        assert_eq!(ah.records.len(), 1);
+        assert_eq!(ah.records[0].state, "blocked");
+        assert!(ah.saw_non_shell_with_records);
 
         // Forward compatibility: simulate a future version adding unknown fields to CBOR map.
         let future_val = ciborium::Value::Map(vec![

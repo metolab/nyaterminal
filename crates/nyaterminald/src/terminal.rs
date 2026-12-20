@@ -539,6 +539,10 @@ impl DualTrackTerminal {
         self.scanner.progress
     }
 
+    pub fn clear_progress(&mut self) {
+        self.scanner.progress = None;
+    }
+
     fn primary_top_abs(&self) -> u64 {
         self.parser.callbacks().primary_evicted + self.parser.screen().scrollback_len() as u64
     }

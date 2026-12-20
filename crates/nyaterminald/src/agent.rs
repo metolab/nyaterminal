@@ -1,4 +1,7 @@
-use crate::osc::{OscNotification, ProgramStatusReport, ProgramStatusState, ShellMarker};
+use crate::osc::{
+    OscEvent, OscNotification, ProgramStatusReport, ProgramStatusState, ShellMarker, StreamScanner,
+};
+use crate::upgrade::{HandoffAgentState, HandoffProgramStatusRecord};
 use chrono::Utc;
 use nyaterminal_proto::{AgentInfo, AgentStatus, BlockedKind};
 use std::collections::BTreeMap;
@@ -567,6 +570,162 @@ impl AgentDetector {
         changed
     }
 
+    /// Exports full internal detector state for lossless zero-downtime hot upgrade handoff.
+    pub fn export_handoff_state(&self) -> HandoffAgentState {
+        let records = self
+            .records
+            .iter()
+            .filter_map(|(id, e)| {
+                let state = match e.state {
+                    ProgramStatusState::Idle => "idle",
+                    ProgramStatusState::Working => "working",
+                    ProgramStatusState::Blocked => "blocked",
+                    ProgramStatusState::Done => "done",
+                    ProgramStatusState::Error => "error",
+                    ProgramStatusState::Clear => return None,
+                };
+                Some(HandoffProgramStatusRecord {
+                    id: id.clone(),
+                    state: state.to_string(),
+                    kind: e.kind,
+                    progress: e.progress,
+                    app: e.app.clone(),
+                    title: e.title.clone(),
+                    msg: e.msg.clone(),
+                    seq: e.seq,
+                })
+            })
+            .collect();
+        HandoffAgentState {
+            title: self.title.clone(),
+            records,
+            saw_non_shell_with_records: self.saw_non_shell_with_records,
+            awaiting_user_input_for_l2_resume: self.awaiting_user_input_for_l2_resume,
+        }
+    }
+
+    /// Restores full agent detector state across a zero-downtime hot upgrade.
+    ///
+    /// - When `handoff` is `Some` (daemon >= v0.3.2), restores the exact OSC 7501 records table
+    ///   (including untitled sessions like Codex) and L2 resume guards losslessly.
+    /// - When `handoff` is `None` (upgrading from an older daemon <= v0.3.1), replays any recent
+    ///   OSC 7501 sequences from `ring_bytes` to recover missing records (and self-heal idle
+    ///   untitled OSC 7501 sessions that were falsely flipped to `Working`), falling back to
+    ///   `restore_state` with safe L2 idle resume protection.
+    pub fn restore_from_handoff(
+        &mut self,
+        info: AgentInfo,
+        saved_title: Option<String>,
+        fg_process: Option<&str>,
+        handoff: Option<HandoffAgentState>,
+        ring_bytes: &[u8],
+    ) {
+        let fg_is_shell = fg_process.map(is_interactive_shell).unwrap_or(true);
+        self.l2_known_agent = fg_process.and_then(match_known_agent);
+
+        if let Some(h) = handoff {
+            self.records.clear();
+            let mut max_seq = 0u64;
+            for rec in h.records {
+                let pstate = match rec.state.as_str() {
+                    "idle" => ProgramStatusState::Idle,
+                    "working" => ProgramStatusState::Working,
+                    "blocked" => ProgramStatusState::Blocked,
+                    "done" => ProgramStatusState::Done,
+                    "error" => ProgramStatusState::Error,
+                    _ => continue,
+                };
+                max_seq = max_seq.max(rec.seq);
+                self.records.insert(
+                    rec.id,
+                    ProgramStatusEntry {
+                        state: pstate,
+                        kind: rec.kind,
+                        progress: rec.progress,
+                        app: rec.app,
+                        title: rec.title,
+                        msg: rec.msg,
+                        seq: rec.seq,
+                    },
+                );
+            }
+            self.next_record_seq = max_seq.saturating_add(1).max(1);
+            self.saw_non_shell_with_records =
+                h.saw_non_shell_with_records || (!self.records.is_empty() && !fg_is_shell);
+            self.awaiting_user_input_for_l2_resume = h.awaiting_user_input_for_l2_resume
+                || (self.records.is_empty() && info.status == AgentStatus::Idle);
+            self.title = h.title.or(saved_title);
+            self.state = info;
+            return;
+        }
+
+        // Legacy handoff path (upgrading from daemon <= v0.3.1 without `agent_handoff`):
+        // Replay OSC 7501 / OSC 133 from the preserved raw PTY ring buffer when a program
+        // (or persistent Done/Error status) is active so untitled OSC 7501 sessions like Codex
+        // recover their authoritative `records` and never degrade into L2 redraw false positives.
+        let plain_idle_shell =
+            fg_is_shell && info.status == AgentStatus::Idle && info.agent_name.is_none();
+        if !ring_bytes.is_empty() && !plain_idle_shell {
+            let mut scanner = StreamScanner::new();
+            let events = scanner.feed(ring_bytes);
+            let mut replayed = AgentDetector::new();
+            replayed.l2_known_agent = self.l2_known_agent.clone();
+            let mut saw_any_7501 = false;
+            for ev in events {
+                match ev {
+                    OscEvent::ProgramStatus(report) => {
+                        saw_any_7501 = true;
+                        replayed.on_program_status(report);
+                    }
+                    OscEvent::ShellIntegration(marker) => {
+                        replayed.on_osc_133(marker);
+                    }
+                    _ => {}
+                }
+            }
+            if saw_any_7501 && !replayed.records.is_empty() {
+                if replayed.state.status == AgentStatus::Done && info.status == AgentStatus::Idle {
+                    replayed.acknowledge();
+                }
+                if fg_is_shell
+                    && !matches!(info.status, AgentStatus::Working | AgentStatus::Waiting)
+                {
+                    replayed.drop_exited_program_statuses(info.updated_at);
+                }
+                if !replayed.records.is_empty() {
+                    if replayed.title.is_none() {
+                        if let Some(ref t) = saved_title {
+                            if let Some(root) = replayed.records.get_mut("") {
+                                if root.title.is_none() {
+                                    root.title = Some(t.clone());
+                                }
+                            }
+                            replayed.reconcile_program_status(info.updated_at, false);
+                            if replayed.title.is_none() {
+                                replayed.title = Some(t.clone());
+                            }
+                        }
+                    }
+                    if replayed.state.status == info.status {
+                        replayed.state.unread = info.unread;
+                        replayed.state.updated_at = info.updated_at;
+                    } else if !info.unread {
+                        replayed.state.unread = false;
+                    }
+                    self.records = replayed.records;
+                    self.next_record_seq = replayed.next_record_seq;
+                    self.title = replayed.title;
+                    self.state = replayed.state;
+                    self.saw_non_shell_with_records = !fg_is_shell;
+                    self.awaiting_user_input_for_l2_resume = false;
+                    return;
+                }
+            }
+        }
+
+        self.restore_state(info, saved_title, fg_process);
+    }
+
     /// Restores exact agent metadata across a zero-downtime hot upgrade without resetting `unread`.
     pub fn restore_state(
         &mut self,
@@ -583,7 +742,11 @@ impl AgentDetector {
         });
         self.l2_known_agent = fg_process.and_then(match_known_agent);
         self.title = inferred_title.clone();
-        if let Some(ref t) = inferred_title {
+        let likely_osc7501 = inferred_title.is_some()
+            || info.blocked_kind.is_some()
+            || info.progress.is_some()
+            || (info.agent_name.is_some() && self.l2_known_agent.is_none());
+        if likely_osc7501 {
             let pstate = match info.status {
                 AgentStatus::Idle => ProgramStatusState::Idle,
                 AgentStatus::Working => ProgramStatusState::Working,
@@ -598,7 +761,7 @@ impl AgentDetector {
                     kind: info.blocked_kind,
                     progress: info.progress,
                     app: info.agent_name.clone(),
-                    title: Some(t.clone()),
+                    title: inferred_title,
                     msg: None,
                     seq: self.next_record_seq,
                 },
@@ -607,6 +770,10 @@ impl AgentDetector {
             self.saw_non_shell_with_records =
                 fg_process.map(|p| !is_interactive_shell(p)).unwrap_or(false);
         }
+        // Prevent passive post-upgrade TUI redraws or SIGWINCH bytes from falsely flipping a
+        // restored `Idle` window back to `Working` before genuine user input arrives.
+        self.awaiting_user_input_for_l2_resume =
+            self.records.is_empty() && info.status == AgentStatus::Idle;
         self.state = info;
     }
 }
@@ -1229,5 +1396,166 @@ mod tests {
         assert!(det.on_pty_output());
         assert_eq!(det.info().status, AgentStatus::Working);
         assert!(!det.info().unread);
+    }
+
+    #[test]
+    fn hot_upgrade_preserves_untitled_osc7501_idle_codex_across_passive_redraws() {
+        let mut before = AgentDetector::new();
+        assert!(before.on_program_status(ProgramStatusReport {
+            id: String::new(),
+            state: ProgramStatusState::Idle,
+            kind: None,
+            progress: None,
+            app: Some("codex".into()),
+            title: None,
+            msg: None,
+        }));
+        assert!(!before.on_poll_tick(Some("codex --yolo"), ""));
+        assert_eq!(before.info().status, AgentStatus::Idle);
+        assert_eq!(before.info().agent_name.as_deref(), Some("Codex"));
+
+        // Export & restore across v0.3.2+ hot upgrade
+        let handoff = before.export_handoff_state();
+        let mut after = AgentDetector::new();
+        after.restore_from_handoff(
+            before.info().clone(),
+            None,
+            Some("codex --yolo"),
+            Some(handoff),
+            &[],
+        );
+
+        // Passive Codex welcome-screen cursor redraws must NOT flip Idle -> Working!
+        assert!(!after.on_pty_output());
+        assert!(!after.on_poll_tick(Some("codex --yolo"), ""));
+        assert_eq!(after.info().status, AgentStatus::Idle);
+        assert_eq!(after.info().agent_name.as_deref(), Some("Codex"));
+
+        // Exiting Codex back to bash clears the restored OSC 7501 record cleanly
+        assert!(after.on_poll_tick(Some("/bin/bash -l"), ""));
+        assert_eq!(after.info().status, AgentStatus::Idle);
+        assert_eq!(after.info().agent_name, None);
+    }
+
+    #[test]
+    fn legacy_v031_handoff_self_heals_idle_codex_and_preserves_working_and_waiting_from_ring() {
+        // 1. Idle Codex whose v0.3.1 state was corrupted to Working after an earlier hot upgrade
+        let corrupted_info = AgentInfo {
+            status: AgentStatus::Working,
+            agent_name: Some("Codex".into()),
+            summary: None,
+            updated_at: 1797770299,
+            unread: false,
+            blocked_kind: None,
+            progress: None,
+        };
+        let idle_codex_ring = b"\x1b]7501;state=clear\x1b\\\x1b]7501;state=idle:app=codex\x1b\\\x1b[?2026h\x1b[55;3H\x1b[?2026l";
+        let mut det_idle = AgentDetector::new();
+        det_idle.restore_from_handoff(
+            corrupted_info,
+            None,
+            Some("codex --yolo"),
+            None,
+            idle_codex_ring,
+        );
+        assert_eq!(det_idle.info().status, AgentStatus::Idle);
+        assert_eq!(det_idle.info().agent_name.as_deref(), Some("Codex"));
+        assert!(!det_idle.on_pty_output());
+        assert_eq!(det_idle.info().status, AgentStatus::Idle);
+
+        // 2. Genuinely working Codex stays Working and recovers its OSC 7501 record
+        let working_info = AgentInfo {
+            status: AgentStatus::Working,
+            agent_name: Some("Codex".into()),
+            summary: None,
+            updated_at: 1797771622,
+            unread: false,
+            blocked_kind: None,
+            progress: None,
+        };
+        let working_codex_ring = b"\x1b]7501;state=idle:app=codex\x1b\\\x1b]7501;state=working:app=codex\x1b\\";
+        let mut det_working = AgentDetector::new();
+        det_working.restore_from_handoff(
+            working_info,
+            None,
+            Some("codex --yolo"),
+            None,
+            working_codex_ring,
+        );
+        assert_eq!(det_working.info().status, AgentStatus::Working);
+        assert_eq!(det_working.info().agent_name.as_deref(), Some("Codex"));
+
+        // 3. Acknowledged Done Antigravity stays Idle with conversation title intact
+        let acked_info = AgentInfo {
+            status: AgentStatus::Idle,
+            agent_name: Some("Antigravity".into()),
+            summary: Some("RK3399".into()),
+            updated_at: 1797765557,
+            unread: false,
+            blocked_kind: None,
+            progress: None,
+        };
+        let done_agy_ring =
+            b"\x1b]7501;state=done:app=antigravity:title=UkszMzk5:msg=RG9uZQ==\x1b\\";
+        let mut det_acked = AgentDetector::new();
+        det_acked.restore_from_handoff(
+            acked_info,
+            Some("RK3399".into()),
+            Some("agy"),
+            None,
+            done_agy_ring,
+        );
+        assert_eq!(det_acked.info().status, AgentStatus::Idle);
+        assert!(!det_acked.info().unread);
+        assert_eq!(det_acked.title(), Some("RK3399"));
+        assert!(!det_acked.on_pty_output());
+
+        // 4. Already-viewed Waiting Antigravity stays Waiting with unread=false (no re-alert)
+        let waiting_info = AgentInfo {
+            status: AgentStatus::Waiting,
+            agent_name: Some("Antigravity".into()),
+            summary: Some("Plan: Approve plan".into()),
+            updated_at: 1797770497,
+            unread: false,
+            blocked_kind: Some(BlockedKind::Permission),
+            progress: None,
+        };
+        let waiting_agy_ring =
+            b"\x1b]7501;state=blocked:kind=permission:app=antigravity:title=UGxhbg==:msg=QXBwcm92ZSBwbGFu\x1b\\";
+        let mut det_waiting = AgentDetector::new();
+        det_waiting.restore_from_handoff(
+            waiting_info,
+            Some("Plan".into()),
+            Some("agy"),
+            None,
+            waiting_agy_ring,
+        );
+        assert_eq!(det_waiting.info().status, AgentStatus::Waiting);
+        assert_eq!(det_waiting.info().blocked_kind, Some(BlockedKind::Permission));
+        assert!(!det_waiting.info().unread);
+        assert_eq!(det_waiting.info().updated_at, 1797770497);
+    }
+
+    #[test]
+    fn legacy_non_osc7501_idle_agent_survives_hot_upgrade_and_passive_redraws() {
+        let idle_info = AgentInfo {
+            status: AgentStatus::Idle,
+            agent_name: Some("Claude Code".into()),
+            summary: None,
+            updated_at: 1797770000,
+            unread: false,
+            blocked_kind: None,
+            progress: None,
+        };
+        let mut det = AgentDetector::new();
+        det.restore_from_handoff(idle_info, None, Some("node /usr/local/bin/claude"), None, &[]);
+        // Passive redraws after hot upgrade must stay Idle until user input arrives
+        assert!(!det.on_pty_output());
+        assert!(!det.on_poll_tick(Some("node /usr/local/bin/claude"), ""));
+        assert_eq!(det.info().status, AgentStatus::Idle);
+        // Real user input + output resumes Working cleanly
+        assert!(!det.on_user_input());
+        assert!(det.on_pty_output());
+        assert_eq!(det.info().status, AgentStatus::Working);
     }
 }

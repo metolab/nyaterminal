@@ -1,4 +1,6 @@
-use crate::agent::{detect_git_branch, inspect_foreground_process, AgentDetector};
+use crate::agent::{
+    detect_git_branch, inspect_foreground_process, is_interactive_shell, AgentDetector,
+};
 use crate::files::{list_dir, read_file_range, UploadStore};
 use crate::osc::{
     format_osc7501_probe_reply, is_genuine_user_input, strip_client_osc7501_replies,
@@ -205,6 +207,24 @@ impl HostManager {
                     continue;
                 }
             };
+            let mut labels = hw.labels;
+            let saved_title = labels.get(LABEL_AGENT_TITLE).cloned();
+            let mut agent = AgentDetector::new();
+            agent.restore_from_handoff(
+                hw.agent.clone(),
+                saved_title,
+                hw.foreground_process.as_deref(),
+                hw.agent_handoff,
+                &hw.ring_bytes,
+            );
+            sync_opt_label(&mut labels, LABEL_AGENT_TITLE, agent.title());
+            if let Some(ref cwd) = hw.cwd {
+                sync_opt_label(
+                    &mut labels,
+                    LABEL_GIT_BRANCH,
+                    detect_git_branch(cwd).as_deref(),
+                );
+            }
             let term = DualTrackTerminal::from_handoff(
                 hw.cols,
                 hw.rows,
@@ -216,23 +236,6 @@ impl HostManager {
                 hw.ring_bytes,
                 DEFAULT_RING_CAPACITY,
             );
-            let mut labels = hw.labels;
-            let saved_title = labels.get(LABEL_AGENT_TITLE).cloned();
-            let mut agent = AgentDetector::new();
-            if hw.agent.status != AgentStatus::Idle
-                || hw.agent.agent_name.is_some()
-                || saved_title.is_some()
-            {
-                agent.restore_state(hw.agent.clone(), saved_title, hw.foreground_process.as_deref());
-            }
-            sync_opt_label(&mut labels, LABEL_AGENT_TITLE, agent.title());
-            if let Some(ref cwd) = hw.cwd {
-                sync_opt_label(
-                    &mut labels,
-                    LABEL_GIT_BRANCH,
-                    detect_git_branch(cwd).as_deref(),
-                );
-            }
 
             let info = WindowInfo {
                 window_id: hw.window_id.clone(),
@@ -1066,6 +1069,7 @@ async fn run_window_actor(
                                 foreground_process: info.foreground_process,
                                 active_controller: info.active_controller,
                                 agent: agent.info().clone(),
+                                agent_handoff: Some(agent.export_handoff_state()),
                                 created_at: info.created_at,
                                 last_activity_at: info.last_activity_at,
                                 labels: info.labels,
@@ -1626,6 +1630,19 @@ async fn run_window_actor(
                     let mut changed = false;
                     {
                         let mut info = info_shared.write().await;
+                        let prev_was_non_shell = info
+                            .foreground_process
+                            .as_deref()
+                            .map(|p| !is_interactive_shell(p))
+                            .unwrap_or(false);
+                        let now_is_shell = fg.as_deref().map(is_interactive_shell).unwrap_or(true);
+                        if prev_was_non_shell && now_is_shell {
+                            if term.progress().is_some() || info.progress.is_some() {
+                                term.clear_progress();
+                                info.progress = None;
+                                changed = true;
+                            }
+                        }
                         if info.foreground_process != fg {
                             info.foreground_process = fg;
                             changed = true;

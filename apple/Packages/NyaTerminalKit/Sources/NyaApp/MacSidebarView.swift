@@ -406,45 +406,6 @@ struct MacSidebarView: View {
                 wireDragController()
             }
 
-            if let (upgNodeId, upgMsg) = activeSidebarUpgradeStatus {
-                let upgNodeName = store.nodes.first(where: { $0.nodeId == upgNodeId })?.displayName ?? upgNodeId
-                let stillBusy = store.nodes.first(where: { $0.nodeId == upgNodeId }).map { store.isNodeUpgrading($0) } ?? false
-                Rectangle().fill(NyaTheme.hairline).frame(height: 1)
-                HStack(spacing: 6) {
-                    if stillBusy {
-                        ProgressView()
-                            .controlSize(.mini)
-                    } else {
-                        Image(systemName: upgMsg.hasPrefix("Failed") ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                            .font(.caption2)
-                            .foregroundStyle(upgMsg.hasPrefix("Failed") ? Color.red : Color.green)
-                    }
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(upgNodeName)
-                            .font(.caption2.weight(.semibold))
-                            .lineLimit(1)
-                        Text(upgMsg)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                    Spacer(minLength: 4)
-                    if !stillBusy {
-                        Button {
-                            store.clearNodeUpgradeMessage(upgNodeId)
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                        .buttonStyle(.plain)
-                        .focusEffectDisabled()
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-            }
-
             if !store.relayURL.isEmpty, !store.relayConnected {
                 Rectangle().fill(NyaTheme.hairline).frame(height: 1)
                 Button(action: onTriggerSettings) {
@@ -819,15 +780,6 @@ struct MacSidebarView: View {
             .allowsHitTesting(false)
             .animation(.easeOut(duration: 0.08), value: drag.target?.insertBefore)
         }
-    }
-
-    private var activeSidebarUpgradeStatus: (String, String)? {
-        for node in store.orderedHostNodes() {
-            if let msg = store.nodeUpgradeMessages[node.nodeId], !msg.isEmpty {
-                return (node.nodeId, msg)
-            }
-        }
-        return nil
     }
 
     private func highestPriorityDotColor(in wins: [CoreWindowInfo]) -> Color? {
