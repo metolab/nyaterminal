@@ -285,6 +285,15 @@ impl HostManager {
             })
             .map_err(|e| ProtoError::Internal(format!("openpty failed: {e}")))?;
 
+        let raw_master_fd = pair
+            .master
+            .as_raw_fd()
+            .ok_or_else(|| ProtoError::Internal("pty master missing raw fd".into()))?;
+        enable_pty_utf8(raw_master_fd);
+
+        let passwd = lookup_current_passwd();
+        let default_shell = resolve_default_shell(&passwd);
+
         let mut cmd = if let Some(args) = command.filter(|a| !a.is_empty()) {
             let mut c = CommandBuilder::new(&args[0]);
             for arg in &args[1..] {
@@ -292,26 +301,28 @@ impl HostManager {
             }
             c
         } else {
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-            let mut c = CommandBuilder::new(shell);
-            c.arg("-l");
+            let mut c = CommandBuilder::new(&default_shell);
+            apply_login_shell_arg(&mut c, &default_shell);
             c
         };
 
+        let fallback_home = resolve_home_dir(&passwd);
         let resolved_cwd = cwd
             .as_deref()
             .map(crate::files::expand_path)
             .filter(|p| p.is_dir())
-            .or_else(dirs::home_dir);
+            .or_else(|| fallback_home.clone().filter(|p| p.is_dir()))
+            .or_else(|| Some(PathBuf::from("/")));
         if let Some(dir) = &resolved_cwd {
             cmd.cwd(dir);
         }
 
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        cmd.env(ENV_WINDOW_ID, window_id.as_str());
-        cmd.env(
-            ENV_LOCAL_SOCK,
+        configure_pty_env(
+            &mut cmd,
+            &default_shell,
+            &passwd,
+            resolved_cwd.as_deref(),
+            window_id.as_str(),
             self.local_sock_path.to_string_lossy().as_ref(),
         );
 
@@ -324,11 +335,7 @@ impl HostManager {
 
         // Take our own clean OwnedFd (CLOEXEC + NONBLOCK) without calling take_writer()
         // so dropping portable-pty's master never injects accidental Ctrl-D EOF.
-        let raw_fd = pair
-            .master
-            .as_raw_fd()
-            .ok_or_else(|| ProtoError::Internal("pty master missing raw fd".into()))?;
-        let owned_fd = dup_cloexec_nonblock(raw_fd)
+        let owned_fd = dup_cloexec_nonblock(raw_master_fd)
             .map_err(|e| ProtoError::Internal(format!("dup pty master failed: {e}")))?;
         drop(pair.master);
         // Intentionally drop `child` handle without killing; we reap via waitpid(WNOHANG) cleanly.
@@ -1956,9 +1963,334 @@ fn normalize_osc_title(raw: &str) -> String {
     stripped.trim().to_string()
 }
 
+/// Internal daemon, systemd service, and parent multiplexer variables that must never leak
+/// into newly spawned interactive PTY sessions.
+const STRIP_PTY_ENV_VARS: &[&str] = &[
+    // Daemon bootstrap / hot-upgrade internal variables
+    "NYATERMINAL_JOIN_TOKEN",
+    "NYATERMINAL_ROLLBACK_BINARY",
+    "NYATERMINAL_ROLLBACK_RESTORE_DEST",
+    "NYATERMINAL_NO_TRAMPOLINE",
+    // systemd service-internal variables
+    "INVOCATION_ID",
+    "JOURNAL_STREAM",
+    "SYSTEMD_EXEC_PID",
+    "NOTIFY_SOCKET",
+    "WATCHDOG_PID",
+    "WATCHDOG_USEC",
+    "LISTEN_PID",
+    "LISTEN_FDS",
+    "LISTEN_FDNAMES",
+    "MEMORY_PRESSURE_WATCH",
+    "MEMORY_PRESSURE_WRITE",
+    // Stale parent shell / multiplexer session variables
+    "SHLVL",
+    "OLDPWD",
+    "TMUX",
+    "TMUX_PANE",
+    "STY",
+];
+
+const DEFAULT_FALLBACK_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct UserPasswdInfo {
+    username: Option<String>,
+    home_dir: Option<String>,
+    shell: Option<String>,
+}
+
+/// Thread-safe effective-UID passwd lookup (`getpwuid_r` with `ERANGE` retry).
+/// Works identically on macOS, Linux glibc, and static Linux musl binaries.
+#[cfg(unix)]
+fn lookup_current_passwd() -> UserPasswdInfo {
+    use std::ffi::CStr;
+
+    let uid = unsafe { libc::geteuid() };
+    let mut buf_len = match unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) } {
+        n if n > 0 => (n as usize).clamp(1024, 65_536),
+        _ => 4096,
+    };
+
+    for _ in 0..5 {
+        let mut buf = vec![0u8; buf_len];
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut pwd,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            buf_len = buf_len.saturating_mul(2).min(1024 * 1024);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return UserPasswdInfo::default();
+        }
+        let cstr_opt = |ptr: *const libc::c_char| -> Option<String> {
+            if ptr.is_null() {
+                return None;
+            }
+            unsafe { CStr::from_ptr(ptr) }
+                .to_str()
+                .ok()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        return UserPasswdInfo {
+            username: cstr_opt(pwd.pw_name),
+            home_dir: cstr_opt(pwd.pw_dir),
+            shell: cstr_opt(pwd.pw_shell),
+        };
+    }
+
+    UserPasswdInfo::default()
+}
+
+#[cfg(not(unix))]
+fn lookup_current_passwd() -> UserPasswdInfo {
+    UserPasswdInfo::default()
+}
+
+fn nonempty_env_var(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn nonempty_cmd_env(cmd: &CommandBuilder, key: &str) -> Option<String> {
+    cmd.get_env(key)
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+fn resolve_home_dir(passwd: &UserPasswdInfo) -> Option<PathBuf> {
+    nonempty_env_var("HOME")
+        .map(PathBuf::from)
+        .or_else(|| passwd.home_dir.as_deref().map(PathBuf::from))
+        .or_else(dirs::home_dir)
+}
+
+fn is_nologin_shell(path: &str) -> bool {
+    let Some(bin) = std::path::Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+    else {
+        return true;
+    };
+    matches!(bin.to_ascii_lowercase().as_str(), "nologin" | "false" | "true")
+}
+
+fn is_minimal_posix_sh(path: &str) -> bool {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s == "sh")
+        .unwrap_or(false)
+}
+
+fn is_executable_file(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    if !p.is_absolute() {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(p) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn is_usable_shell_with<F>(path: &str, is_exec: &F) -> bool
+where
+    F: Fn(&str) -> bool,
+{
+    let trimmed = path.trim();
+    !trimmed.is_empty() && !is_nologin_shell(trimmed) && is_exec(trimmed)
+}
+
+fn resolve_default_shell_with<F>(
+    env_shell: Option<&str>,
+    pw_shell: Option<&str>,
+    fallbacks: &[&str],
+    is_exec: F,
+) -> String
+where
+    F: Fn(&str) -> bool,
+{
+    let env_clean = env_shell.map(str::trim).filter(|s| !s.is_empty());
+    let pw_clean = pw_shell.map(str::trim).filter(|s| !s.is_empty());
+
+    // 1. Respect an explicit, usable, non-minimal `$SHELL` override (e.g. zsh/bash/fish).
+    if let Some(sh) = env_clean {
+        if !is_minimal_posix_sh(sh) && is_usable_shell_with(sh, &is_exec) {
+            return sh.to_string();
+        }
+    }
+
+    // 2. Otherwise consult the user's configured login shell in `/etc/passwd` (`pw_shell`).
+    //    This handles systemd/launchd/container services where `$SHELL` is unset or empty,
+    //    as well as cron/`#!/bin/sh` wrappers where `$SHELL=/bin/sh`.
+    if let Some(sh) = pw_clean {
+        if is_usable_shell_with(sh, &is_exec) {
+            return sh.to_string();
+        }
+    }
+
+    // 3. Accept minimal `/bin/sh` from `$SHELL` if `pw_shell` was missing or unusable.
+    if let Some(sh) = env_clean {
+        if is_usable_shell_with(sh, &is_exec) {
+            return sh.to_string();
+        }
+    }
+
+    // 4. Probe common interactive shells before falling back to `/bin/sh`.
+    for &cand in fallbacks {
+        if is_usable_shell_with(cand, &is_exec) {
+            return cand.to_string();
+        }
+    }
+
+    "/bin/sh".to_string()
+}
+
+fn resolve_default_shell(passwd: &UserPasswdInfo) -> String {
+    let env_shell = nonempty_env_var("SHELL");
+    #[cfg(target_os = "macos")]
+    let fallbacks = &["/bin/zsh", "/bin/bash", "/bin/sh"];
+    #[cfg(not(target_os = "macos"))]
+    let fallbacks = &["/bin/bash", "/usr/bin/bash", "/bin/zsh", "/usr/bin/zsh", "/bin/sh"];
+
+    resolve_default_shell_with(
+        env_shell.as_deref(),
+        passwd.shell.as_deref(),
+        fallbacks,
+        is_executable_file,
+    )
+}
+
+fn apply_login_shell_arg(cmd: &mut CommandBuilder, shell: &str) {
+    let bin = std::path::Path::new(shell)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(shell)
+        .to_ascii_lowercase();
+    match bin.as_str() {
+        "elvish" => {}
+        "pwsh" => cmd.arg("-Login"),
+        _ => cmd.arg("-l"),
+    }
+}
+
+fn configure_pty_env(
+    cmd: &mut CommandBuilder,
+    resolved_shell: &str,
+    passwd: &UserPasswdInfo,
+    resolved_cwd: Option<&std::path::Path>,
+    window_id: &str,
+    local_sock_path: &str,
+) {
+    for &var in STRIP_PTY_ENV_VARS {
+        cmd.env_remove(var);
+    }
+
+    // Always set SHELL explicitly because `portable-pty`'s base env blindly overwrites SHELL
+    // with `getpwuid(getuid())->pw_shell` (ignoring `$SHELL` overrides and `nologin` filters).
+    cmd.env("SHELL", resolved_shell);
+
+    if nonempty_cmd_env(cmd, "HOME").is_none() {
+        if let Some(home) = passwd
+            .home_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+        {
+            cmd.env("HOME", home);
+        }
+    }
+
+    let eff_user = nonempty_cmd_env(cmd, "USER").or_else(|| passwd.username.clone());
+    if nonempty_cmd_env(cmd, "USER").is_none() {
+        if let Some(ref user) = eff_user {
+            cmd.env("USER", user);
+        }
+    }
+    if nonempty_cmd_env(cmd, "LOGNAME").is_none() {
+        if let Some(ref user) = eff_user {
+            cmd.env("LOGNAME", user);
+        }
+    }
+
+    if nonempty_cmd_env(cmd, "PATH").is_none() {
+        cmd.env("PATH", DEFAULT_FALLBACK_PATH);
+    }
+
+    let has_locale = nonempty_cmd_env(cmd, "LANG").is_some()
+        || nonempty_cmd_env(cmd, "LC_ALL").is_some()
+        || nonempty_cmd_env(cmd, "LC_CTYPE").is_some();
+    if !has_locale {
+        #[cfg(target_os = "macos")]
+        {
+            cmd.env("LC_CTYPE", "UTF-8");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if std::path::Path::new("/usr/lib/locale/C.utf8").exists()
+                || std::path::Path::new("/usr/lib/locale/C.UTF-8").exists()
+                || std::path::Path::new("/etc/alpine-release").exists()
+            {
+                cmd.env("LANG", "C.UTF-8");
+            }
+        }
+    }
+
+    if let Some(dir) = resolved_cwd {
+        cmd.env("PWD", dir);
+    } else {
+        cmd.env_remove("PWD");
+    }
+
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd.env(ENV_WINDOW_ID, window_id);
+    cmd.env(ENV_LOCAL_SOCK, local_sock_path);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn enable_pty_utf8(fd: std::os::fd::RawFd) {
+    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut termios) } == 0 {
+        termios.c_iflag |= libc::IUTF8;
+        let _ = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &termios) };
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn enable_pty_utf8(_fd: std::os::fd::RawFd) {}
+
 #[cfg(test)]
 mod title_tests {
-    use super::normalize_osc_title;
+    use super::*;
+    use std::path::Path;
 
     #[test]
     fn strips_braille_and_agent_spinner_prefixes() {
@@ -1966,5 +2298,149 @@ mod title_tests {
         assert_eq!(normalize_osc_title("✳ Working on auth "), "Working on auth");
         assert_eq!(normalize_osc_title("  nyaterminal  "), "nyaterminal");
         assert_eq!(normalize_osc_title("⠋⠙⠹"), "");
+    }
+
+    #[test]
+    fn default_shell_prefers_passwd_when_env_missing_empty_or_minimal_sh() {
+        let exec_all = |p: &str| {
+            matches!(
+                p,
+                "/bin/bash" | "/bin/zsh" | "/bin/sh" | "/usr/bin/fish" | "/usr/sbin/nologin"
+            )
+        };
+        let fallbacks = &["/bin/bash", "/bin/sh"];
+
+        // Systemd system service (nbdev case): SHELL unset, /etc/passwd has /bin/bash
+        assert_eq!(
+            resolve_default_shell_with(None, Some("/bin/bash"), fallbacks, exec_all),
+            "/bin/bash"
+        );
+        // Empty SHELL env falls through to /etc/passwd
+        assert_eq!(
+            resolve_default_shell_with(Some("   "), Some("/bin/zsh"), fallbacks, exec_all),
+            "/bin/zsh"
+        );
+        // cron / init.sh wrapper sets SHELL=/bin/sh while /etc/passwd has /bin/bash
+        assert_eq!(
+            resolve_default_shell_with(Some("/bin/sh"), Some("/bin/bash"), fallbacks, exec_all),
+            "/bin/bash"
+        );
+        // Explicit interactive SHELL override wins over /etc/passwd
+        assert_eq!(
+            resolve_default_shell_with(
+                Some("/usr/bin/fish"),
+                Some("/bin/bash"),
+                fallbacks,
+                exec_all
+            ),
+            "/usr/bin/fish"
+        );
+        // Broken/missing SHELL env falls back to /etc/passwd
+        assert_eq!(
+            resolve_default_shell_with(
+                Some("/opt/missing/zsh"),
+                Some("/bin/bash"),
+                fallbacks,
+                exec_all
+            ),
+            "/bin/bash"
+        );
+        // Service account with nologin shell skips nologin and uses interactive fallback
+        assert_eq!(
+            resolve_default_shell_with(None, Some("/usr/sbin/nologin"), fallbacks, exec_all),
+            "/bin/bash"
+        );
+        // Minimal Alpine-like environment where only /bin/sh exists
+        let only_sh = |p: &str| p == "/bin/sh";
+        assert_eq!(
+            resolve_default_shell_with(None, Some("/bin/sh"), fallbacks, only_sh),
+            "/bin/sh"
+        );
+    }
+
+    #[test]
+    fn configure_pty_env_populates_missing_login_vars_and_strips_leaks() {
+        let mut cmd = CommandBuilder::new("/bin/bash");
+        // Simulate a systemd service environment missing HOME/LOGNAME/PATH and carrying leaks
+        cmd.env_clear();
+        cmd.env("USER", "root");
+        cmd.env("INVOCATION_ID", "abc123");
+        cmd.env("JOURNAL_STREAM", "9:12345");
+        cmd.env("SYSTEMD_EXEC_PID", "42");
+        cmd.env("MEMORY_PRESSURE_WATCH", "/sys/fs/cgroup/...");
+        cmd.env("NYATERMINAL_JOIN_TOKEN", "secret");
+        cmd.env("NYATERMINAL_ROLLBACK_BINARY", "/tmp/old");
+        cmd.env("TMUX", "/tmp/tmux-0/default,1,0");
+        cmd.env("SHLVL", "3");
+        cmd.env("OLDPWD", "/stale");
+
+        let passwd = UserPasswdInfo {
+            username: Some("root".into()),
+            home_dir: Some("/root".into()),
+            shell: Some("/bin/bash".into()),
+        };
+
+        configure_pty_env(
+            &mut cmd,
+            "/bin/bash",
+            &passwd,
+            Some(Path::new("/root")),
+            "01WIN",
+            "/root/.config/nyaterminal/nyaterminald.sock",
+        );
+
+        assert_eq!(cmd.get_env("SHELL").and_then(|s| s.to_str()), Some("/bin/bash"));
+        assert_eq!(cmd.get_env("HOME").and_then(|s| s.to_str()), Some("/root"));
+        assert_eq!(cmd.get_env("USER").and_then(|s| s.to_str()), Some("root"));
+        assert_eq!(cmd.get_env("LOGNAME").and_then(|s| s.to_str()), Some("root"));
+        assert_eq!(cmd.get_env("PWD").and_then(|s| s.to_str()), Some("/root"));
+        assert_eq!(
+            cmd.get_env("PATH").and_then(|s| s.to_str()),
+            Some(DEFAULT_FALLBACK_PATH)
+        );
+        assert_eq!(cmd.get_env("TERM").and_then(|s| s.to_str()), Some("xterm-256color"));
+        assert_eq!(cmd.get_env("COLORTERM").and_then(|s| s.to_str()), Some("truecolor"));
+        assert_eq!(cmd.get_env(ENV_WINDOW_ID).and_then(|s| s.to_str()), Some("01WIN"));
+
+        for leaked in [
+            "INVOCATION_ID",
+            "JOURNAL_STREAM",
+            "SYSTEMD_EXEC_PID",
+            "MEMORY_PRESSURE_WATCH",
+            "NYATERMINAL_JOIN_TOKEN",
+            "NYATERMINAL_ROLLBACK_BINARY",
+            "TMUX",
+            "SHLVL",
+            "OLDPWD",
+        ] {
+            assert!(
+                cmd.get_env(leaked).is_none(),
+                "expected leaked env var {leaked} to be stripped"
+            );
+        }
+    }
+
+    #[test]
+    fn login_flag_adapts_to_shell_variants() {
+        let mut bash = CommandBuilder::new("/bin/bash");
+        apply_login_shell_arg(&mut bash, "/bin/bash");
+        assert_eq!(bash.get_argv().len(), 2);
+        assert_eq!(bash.get_argv()[1], "-l");
+
+        let mut pwsh = CommandBuilder::new("/usr/local/bin/pwsh");
+        apply_login_shell_arg(&mut pwsh, "/usr/local/bin/pwsh");
+        assert_eq!(pwsh.get_argv()[1], "-Login");
+
+        let mut elvish = CommandBuilder::new("/usr/bin/elvish");
+        apply_login_shell_arg(&mut elvish, "/usr/bin/elvish");
+        assert_eq!(elvish.get_argv().len(), 1);
+    }
+
+    #[test]
+    fn lookup_current_passwd_returns_valid_user_info() {
+        let pw = lookup_current_passwd();
+        assert!(pw.username.is_some(), "expected current user username");
+        assert!(pw.home_dir.is_some(), "expected current user home_dir");
+        assert!(pw.shell.is_some(), "expected current user shell");
     }
 }

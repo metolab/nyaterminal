@@ -166,7 +166,11 @@ fn resolve_relay_settings(cli: &Cli, data_dir: &PathBuf) -> (Option<String>, boo
     (relay_url, insecure)
 }
 
-async fn setup_engine(cli: &Cli, data_dir: &PathBuf) -> Result<FleetEngine> {
+async fn setup_engine(
+    cli: &Cli,
+    data_dir: &PathBuf,
+    target_node: Option<&str>,
+) -> Result<FleetEngine> {
     let id = load_or_create_client_identity(data_dir)?;
     let engine = FleetEngine::new(id);
 
@@ -177,14 +181,35 @@ async fn setup_engine(cli: &Cli, data_dir: &PathBuf) -> Result<FleetEngine> {
     let (relay_url, insecure) = resolve_relay_settings(cli, data_dir);
     if let Some(url) = relay_url {
         engine.connect_relay_loop(url, insecure).await;
-        // Wait briefly for relay auth + directory + peer connection
-        for _ in 0..40 {
+        // Wait for relay auth + directory + requested host peer connection(s).
+        let mut dir_seen_at: Option<tokio::time::Instant> = None;
+        for _ in 0..45 {
             let snap = engine.snapshot().await;
             if snap.relay_connected {
-                let any_host_online = snap.nodes.iter().any(|n| n.info.online && n.info.capabilities.host);
-                let any_host_connected = snap.nodes.iter().any(|n| n.connected);
-                if !any_host_online || any_host_connected {
-                    break;
+                if let Some(target) = target_node {
+                    if target == "local" {
+                        break;
+                    }
+                    if let Some(node) = snap.nodes.iter().find(|n| n.info.node_id.0 == target) {
+                        if node.connected || !node.info.online {
+                            break;
+                        }
+                    } else if !snap.nodes.is_empty() {
+                        let seen = *dir_seen_at.get_or_insert_with(tokio::time::Instant::now);
+                        if seen.elapsed() >= Duration::from_secs(2) {
+                            break;
+                        }
+                    }
+                } else if !snap.nodes.is_empty() {
+                    let seen = *dir_seen_at.get_or_insert_with(tokio::time::Instant::now);
+                    let online_hosts_connected = snap
+                        .nodes
+                        .iter()
+                        .filter(|n| n.info.online && n.info.capabilities.host)
+                        .all(|n| n.connected);
+                    if online_hosts_connected || seen.elapsed() >= Duration::from_secs(3) {
+                        break;
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -259,7 +284,7 @@ async fn main() -> Result<()> {
             }
         }
         Command::Nodes => {
-            let engine = setup_engine(&cli, &data_dir).await?;
+            let engine = setup_engine(&cli, &data_dir, None).await?;
             let snap = engine.snapshot().await;
             println!(
                 "Local Node: {} | Relay: {} ({:?})",
@@ -284,7 +309,7 @@ async fn main() -> Result<()> {
             }
         }
         Command::HostInfo { node_id } => {
-            let engine = setup_engine(&cli, &data_dir).await?;
+            let engine = setup_engine(&cli, &data_dir, Some(node_id)).await?;
             let info = engine.get_host_info(&NodeId(node_id.clone())).await?;
             println!("Node ID:              {node_id}");
             println!("Version:              v{} (proto v{})", info.version, info.protocol_version);
@@ -321,7 +346,8 @@ async fn main() -> Result<()> {
                 anyhow::bail!("specify a <node_id> or pass --all");
             }
             let (relay_url, insecure) = resolve_relay_settings(&cli, &data_dir);
-            let engine = setup_engine(&cli, &data_dir).await?;
+            let wait_target = if *all { None } else { node_id.as_deref() };
+            let engine = setup_engine(&cli, &data_dir, wait_target).await?;
 
             // Resolve default repo/base/version from relay `/api/version` when available.
             let relay_ver_info = match relay_url.as_deref() {
@@ -667,7 +693,7 @@ async fn main() -> Result<()> {
             println!("Wrote Ed25519 release signature -> {}", out_path.display());
         }
         Command::Windows { node_id } => {
-            let engine = setup_engine(&cli, &data_dir).await?;
+            let engine = setup_engine(&cli, &data_dir, Some(node_id)).await?;
             let peer = engine.peer_for(&NodeId(node_id.clone())).await?;
             let wins = peer.list_windows().await?;
             for w in wins {
@@ -689,7 +715,7 @@ async fn main() -> Result<()> {
             group,
             cwd,
         } => {
-            let engine = setup_engine(&cli, &data_dir).await?;
+            let engine = setup_engine(&cli, &data_dir, Some(node_id)).await?;
             let mut labels = BTreeMap::new();
             if let Some(g) = group {
                 labels.insert(LABEL_GROUP.into(), g.clone());
@@ -700,7 +726,7 @@ async fn main() -> Result<()> {
             println!("Created window {} on {}", w.window_id, node_id);
         }
         Command::Attach { node_id, window_id } => {
-            let engine = setup_engine(&cli, &data_dir).await?;
+            let engine = setup_engine(&cli, &data_dir, Some(node_id)).await?;
             let peer = engine.peer_for(&NodeId(node_id.clone())).await?;
             let (cols, rows) = crossterm::terminal::size().unwrap_or((100, 30));
             let mut rx = peer
@@ -753,7 +779,7 @@ async fn main() -> Result<()> {
             println!("\r\nDetached from {window_id}");
         }
         Command::Ls { node_id, path } => {
-            let engine = setup_engine(&cli, &data_dir).await?;
+            let engine = setup_engine(&cli, &data_dir, Some(node_id)).await?;
             let res = engine.list_dir(&NodeId(node_id.clone()), path.clone()).await?;
             println!(
                 "Requested: {} | Resolved: {} | Exists: {}",
@@ -768,7 +794,7 @@ async fn main() -> Result<()> {
             local_path,
             remote_path,
         } => {
-            let engine = setup_engine(&cli, &data_dir).await?;
+            let engine = setup_engine(&cli, &data_dir, Some(node_id)).await?;
             let res = engine
                 .upload_file(
                     &NodeId(node_id.clone()),
@@ -787,7 +813,7 @@ async fn main() -> Result<()> {
             remote_path,
             local_path,
         } => {
-            let engine = setup_engine(&cli, &data_dir).await?;
+            let engine = setup_engine(&cli, &data_dir, Some(node_id)).await?;
             let n = engine
                 .download_file(&NodeId(node_id.clone()), remote_path.clone(), local_path)
                 .await?;
@@ -801,7 +827,7 @@ async fn main() -> Result<()> {
             let (k, v) = kv
                 .split_once('=')
                 .ok_or_else(|| anyhow!("expected key=value"))?;
-            let engine = setup_engine(&cli, &data_dir).await?;
+            let engine = setup_engine(&cli, &data_dir, Some(node_id)).await?;
             let mut patch = LabelPatch::default();
             patch.set.insert(k.to_string(), v.to_string());
             let w = engine
@@ -813,7 +839,7 @@ async fn main() -> Result<()> {
             node_id,
             remote_daemon_bin,
         } => {
-            let engine = setup_engine(&cli, &data_dir).await?;
+            let engine = setup_engine(&cli, &data_dir, Some(node_id)).await?;
             let nid = NodeId(node_id.clone());
             let peer = engine.peer_for(&nid).await?;
             println!(

@@ -151,6 +151,17 @@ detect_platform() {
 
 detect_platform
 
+# Ensure HOME is populated even in minimal container / cloud-init environments (`set -u` safe)
+if [ -z "${HOME:-}" ]; then
+    if [ "$(id -u)" -eq 0 ]; then
+        HOME="/root"
+    elif command -v getent >/dev/null 2>&1; then
+        HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+    fi
+    [ -n "${HOME:-}" ] || HOME="/tmp"
+    export HOME
+fi
+
 # Resolve installation directory
 if [ -z "$INSTALL_DIR" ]; then
     if existing_bin="$(command -v nyaterminald 2>/dev/null)" && [ -w "$(dirname "$existing_bin")" ]; then
@@ -399,6 +410,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=root
 ExecStart=${exec_cmd} serve
 Restart=always
 RestartSec=3
@@ -500,6 +512,7 @@ if [ "$MODE" = "install" ]; then
     fi
     run_daemon "$@"
     JOIN_TOKEN=""
+    unset NYATERMINAL_JOIN_TOKEN 2>/dev/null || true
 
     if [ "$DAEMON_RUNNING" -eq 1 ]; then
         log "Existing daemon detected; performing zero-downtime hot upgrade..."

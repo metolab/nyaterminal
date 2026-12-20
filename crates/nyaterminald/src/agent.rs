@@ -18,8 +18,8 @@ const KNOWN_AGENTS: &[(&str, &str)] = &[
 ];
 
 const INTERACTIVE_SHELLS: &[&str] = &[
-    "sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "tcsh", "csh", "nu", "elvish", "pwsh",
-    "xonsh",
+    "sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "mksh", "tcsh", "csh", "nu", "elvish",
+    "pwsh", "xonsh",
 ];
 
 #[derive(Debug, Clone)]
@@ -839,8 +839,13 @@ fn inspect_linux_fg(root_pid: u32) -> (Option<String>, Option<String>) {
 
 #[cfg(target_os = "macos")]
 fn inspect_macos_fg(root_pid: u32) -> (Option<String>, Option<String>) {
-    // Find direct/descendant child of shell using fast non-blocking `pgrep`/`ps` fallback
-    let out = std::process::Command::new("ps")
+    // Use absolute `/bin/ps` when present so LaunchAgent stripped PATHs never break process inspection.
+    let ps_bin = if std::path::Path::new("/bin/ps").is_file() {
+        "/bin/ps"
+    } else {
+        "ps"
+    };
+    let out = std::process::Command::new(ps_bin)
         .args(["-axo", "pid=,ppid=,command="])
         .output();
     let Ok(out) = out else {

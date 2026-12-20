@@ -4219,3 +4219,203 @@ async fn test_18_fast_path_reattach_resumes_delta_without_ris_snapshot() {
     fleet.detach_terminal_fast_path(token3).await;
     daemon.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_19_systemd_minimal_env_resolves_passwd_shell_and_sanitizes_pty_env() {
+    let tmp = TempDirGuard::new("systemd_env");
+    let cfg_dir = tmp.path().join("cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+
+    let built_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("target/debug/nyaterminald");
+    assert!(
+        built_bin.exists(),
+        "build nyaterminald binary first (`cargo build -p nyaterminald`)"
+    );
+
+    // Simulate a systemd system service environment (like Debian/Ubuntu `Type=simple` without `User=`):
+    // no SHELL, no HOME, no USER/LOGNAME, no locale, plus systemd/daemon/tmux leak vars.
+    let daemon_child = Command::new(&built_bin)
+        .args([
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("INVOCATION_ID", "3af59ab79f174aaca15c9a9490d0071a")
+        .env("JOURNAL_STREAM", "9:114451932")
+        .env("SYSTEMD_EXEC_PID", "99999")
+        .env(
+            "MEMORY_PRESSURE_WATCH",
+            "/sys/fs/cgroup/system.slice/nyaterminald.service/memory.pressure",
+        )
+        .env("NYATERMINAL_JOIN_TOKEN", "should-never-leak")
+        .env("NYATERMINAL_ROLLBACK_BINARY", "/tmp/rollback-bin")
+        .env("TMUX", "/tmp/tmux-0/default,1,0")
+        .env("SHLVL", "4")
+        .spawn()
+        .unwrap();
+
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _daemon_guard = KillOnDrop(daemon_child);
+
+    let sock = cfg_dir.join("nyaterminald.sock");
+    for _ in 0..80 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(sock.exists(), "nyaterminald unix socket did not appear");
+
+    let (ev_tx, _) = tokio::sync::mpsc::channel(32);
+    let client = PeerClient::connect_local_unix(&sock, NodeId("local".into()), ev_tx)
+        .await
+        .unwrap();
+
+    // Open a default shell window (`command = None`, `cwd = None`).
+    let win = client
+        .create_window(120, 32, None, None, BTreeMap::new())
+        .await
+        .unwrap();
+    let mut rx = client
+        .attach_terminal(win.window_id.clone(), 120, 32, None, None, true)
+        .await
+        .unwrap();
+
+    // Wait for the login shell to finish initializing and draw its prompt (handles oh-my-zsh/etc.).
+    let probe_file = tmp.path().join("pty_env.txt");
+    let done_file = tmp.path().join("pty_done.txt");
+    let mut saw_prompt = false;
+    let prompt_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < prompt_deadline {
+        match tokio::time::timeout(Duration::from_millis(350), rx.recv()).await {
+            Ok(Some(TerminalStreamEvent::Snapshot { init_vt_bytes, .. }))
+            | Ok(Some(TerminalStreamEvent::Data {
+                bytes: init_vt_bytes,
+                ..
+            })) if !init_vt_bytes.is_empty() => {
+                saw_prompt = true;
+            }
+            Err(_) if saw_prompt => break, // output settled after prompt appeared
+            _ => {}
+        }
+    }
+
+    let shell_file = tmp.path().join("pty_shell.txt");
+    let probe_cmd = format!(
+        "env > '{}' && ps -p $$ -o comm= > '{}' && touch '{}'\r",
+        probe_file.display(),
+        shell_file.display(),
+        done_file.display()
+    );
+    client
+        .send_input(win.window_id.clone(), probe_cmd.into_bytes())
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && !done_file.exists() {
+        let _ = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
+    }
+    assert!(
+        done_file.exists(),
+        "default login shell did not execute probe command within timeout"
+    );
+
+    let env_dump = std::fs::read_to_string(&probe_file).unwrap();
+    let mut env_map = BTreeMap::new();
+    for line in env_dump.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            env_map.insert(k.to_string(), v.to_string());
+        }
+    }
+
+    let got_shell = env_map.get("SHELL").cloned().unwrap_or_default();
+    let got_home = env_map.get("HOME").cloned().unwrap_or_default();
+    let got_user = env_map.get("USER").cloned().unwrap_or_default();
+    let got_logname = env_map.get("LOGNAME").cloned().unwrap_or_default();
+
+    assert!(
+        !got_shell.is_empty() && Path::new(&got_shell).is_absolute(),
+        "SHELL must be populated with an absolute path, got {got_shell:?}"
+    );
+    assert!(
+        !got_home.is_empty() && Path::new(&got_home).is_dir(),
+        "HOME must be populated with an existing directory, got {got_home:?}"
+    );
+    assert!(!got_user.is_empty(), "USER must be populated, got {got_user:?}");
+    assert!(
+        !got_logname.is_empty(),
+        "LOGNAME must be populated, got {got_logname:?}"
+    );
+    for leaked in [
+        "INVOCATION_ID",
+        "JOURNAL_STREAM",
+        "SYSTEMD_EXEC_PID",
+        "MEMORY_PRESSURE_WATCH",
+        "NYATERMINAL_JOIN_TOKEN",
+        "NYATERMINAL_ROLLBACK_BINARY",
+        "TMUX",
+    ] {
+        assert!(
+            !env_map.contains_key(leaked),
+            "systemd/daemon/tmux env var {leaked} must not leak into PTY"
+        );
+    }
+
+    // Verify expected passwd login shell was actually selected (not blindly `/bin/sh`).
+    let expected_pw_shell = unsafe {
+        let pwd = libc::getpwuid(libc::geteuid());
+        if pwd.is_null() || (*pwd).pw_shell.is_null() {
+            None
+        } else {
+            std::ffi::CStr::from_ptr((*pwd).pw_shell)
+                .to_str()
+                .ok()
+                .map(str::to_string)
+        }
+    };
+    if let Some(pw_sh) = expected_pw_shell {
+        if Path::new(&pw_sh).is_file()
+            && !pw_sh.ends_with("/nologin")
+            && !pw_sh.ends_with("/false")
+        {
+            assert_eq!(
+                got_shell, pw_sh,
+                "default shell under systemd-like minimal env must match passwd pw_shell"
+            );
+            let actual_comm = std::fs::read_to_string(&shell_file).unwrap_or_default();
+            let actual_bin = Path::new(actual_comm.trim().trim_start_matches('-'))
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let expected_bin = Path::new(&pw_sh)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            assert_eq!(
+                actual_bin, expected_bin,
+                "actual spawned shell process must match passwd pw_shell (not /bin/sh); got comm={actual_comm:?}"
+            );
+        }
+    }
+}
