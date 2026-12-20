@@ -381,6 +381,182 @@ pub struct InstalledBinaryPlan {
     pub used_managed_dir: bool,
 }
 
+/// Returns the enclosing `*.app` bundle path when `exe` is `<App>.app/Contents/MacOS/<bin>`.
+pub fn enclosing_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let app_dir = contents_dir.parent()?;
+    if app_dir.extension()?.to_str()? != "app" {
+        return None;
+    }
+    Some(app_dir.to_path_buf())
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MacOsCodesignIdentity {
+    authority: String,
+    identifier: Option<String>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_macos_codesign_output(stderr: &str) -> Option<MacOsCodesignIdentity> {
+    let mut authority: Option<String> = None;
+    let mut identifier: Option<String> = None;
+    for raw_line in stderr.lines() {
+        let line = raw_line.trim();
+        if line == "Signature=adhoc" {
+            return None;
+        }
+        if authority.is_none() {
+            if let Some(val) = line.strip_prefix("Authority=") {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    authority = Some(trimmed.to_string());
+                }
+            }
+        }
+        if identifier.is_none() {
+            if let Some(val) = line.strip_prefix("Identifier=") {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    identifier = Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    authority.map(|authority| MacOsCodesignIdentity {
+        authority,
+        identifier,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_codesign_identity(exe: &Path) -> Option<MacOsCodesignIdentity> {
+    let out = std::process::Command::new("/usr/bin/codesign")
+        .args(["-dvvv"])
+        .arg(exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    parse_macos_codesign_output(&stderr)
+}
+
+#[cfg(target_os = "macos")]
+fn preserve_macos_codesign(
+    exe: &Path,
+    app_bundle: Option<&Path>,
+    identity: Option<&MacOsCodesignIdentity>,
+    version_label: &str,
+) {
+    let _ = std::process::Command::new("/usr/bin/xattr")
+        .args(["-d", "com.apple.quarantine"])
+        .arg(exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let Some(id) = identity else {
+        return;
+    };
+
+    if let Some(bundle) = app_bundle {
+        let ver = normalize_version_str(version_label);
+        if parse_semver(&ver).is_some() {
+            let info_plist = bundle.join("Contents").join("Info.plist");
+            if info_plist.is_file() {
+                let _ = std::process::Command::new("/usr/libexec/PlistBuddy")
+                    .args(["-c", &format!("Set :CFBundleShortVersionString {ver}")])
+                    .arg(&info_plist)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+        let status = std::process::Command::new("/usr/bin/codesign")
+            .args([
+                "--force",
+                "--deep",
+                "--options",
+                "runtime",
+                "--timestamp=none",
+                "--sign",
+                &id.authority,
+            ])
+            .arg(bundle)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output();
+        match status {
+            Ok(out) if out.status.success() => {
+                tracing::info!(
+                    "re-signed macOS daemon bundle '{}' with '{}'",
+                    bundle.display(),
+                    id.authority
+                );
+            }
+            Ok(out) => {
+                tracing::warn!(
+                    "failed to re-sign macOS daemon bundle '{}' with '{}': {}",
+                    bundle.display(),
+                    id.authority,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Err(e) => {
+                tracing::warn!("failed to invoke codesign for '{}': {e}", bundle.display());
+            }
+        }
+    } else {
+        let mut cmd = std::process::Command::new("/usr/bin/codesign");
+        cmd.args(["--force", "--options", "runtime", "--timestamp=none"]);
+        if let Some(bundle_id) = &id.identifier {
+            cmd.args(["--identifier", bundle_id]);
+        }
+        cmd.args(["--sign", &id.authority]).arg(exe);
+        match cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                tracing::info!(
+                    "re-signed macOS binary '{}' with '{}'",
+                    exe.display(),
+                    id.authority
+                );
+            }
+            Ok(out) => {
+                tracing::warn!(
+                    "failed to re-sign macOS binary '{}' with '{}': {}",
+                    exe.display(),
+                    id.authority,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Err(e) => {
+                tracing::warn!("failed to invoke codesign for '{}': {e}", exe.display());
+            }
+        }
+    }
+}
+
 /// Atomically installs a pre-flight-verified binary either in-place (with `.prev` backup) when
 /// `current_exe`'s parent directory is writable, or into `<config_dir>/versions/<ver>/nyaterminald`
 /// + `versions/current` symlink (for trampoline cold-start) when `current_exe` is read-only.
@@ -392,9 +568,22 @@ pub fn install_verified_binary(
 ) -> Result<InstalledBinaryPlan> {
     let exe_parent = current_exe.parent().unwrap_or_else(|| Path::new("."));
     if is_dir_writable(exe_parent) {
-        let prev_path = exe_parent.join(".nyaterminald.prev");
+        let app_bundle = enclosing_macos_app_bundle(current_exe);
+        #[cfg(target_os = "macos")]
+        let prev_codesign = probe_macos_codesign_identity(current_exe);
+
+        // Never drop unsealed `.prev` files inside `<App>.app/Contents/MacOS/`; keep backup in
+        // `<config_dir>/versions/` when running inside a macOS app bundle.
+        let prev_dir = if app_bundle.is_some() {
+            let vdir = managed_versions_dir(config_dir);
+            let _ = std::fs::create_dir_all(&vdir);
+            vdir
+        } else {
+            exe_parent.to_path_buf()
+        };
+        let prev_path = prev_dir.join(".nyaterminald.prev");
         let rollback_bin = if current_exe.is_file() {
-            let tmp_prev = exe_parent.join(format!(".nyaterminald.prev.tmp.{}", std::process::id()));
+            let tmp_prev = prev_dir.join(format!(".nyaterminald.prev.tmp.{}", std::process::id()));
             if copy_executable_sync(current_exe, &tmp_prev).is_ok()
                 && std::fs::rename(&tmp_prev, &prev_path).is_ok()
             {
@@ -416,6 +605,14 @@ pub fn install_verified_binary(
                 current_exe.display()
             )
         })?;
+
+        #[cfg(target_os = "macos")]
+        preserve_macos_codesign(
+            current_exe,
+            app_bundle.as_deref(),
+            prev_codesign.as_ref(),
+            version_label,
+        );
 
         return Ok(InstalledBinaryPlan {
             target_bin: current_exe.to_path_buf(),
@@ -1009,6 +1206,38 @@ mod tests {
         assert_eq!(
             strip_deleted_suffix(Path::new("/usr/local/bin/nyaterminald")),
             PathBuf::from("/usr/local/bin/nyaterminald")
+        );
+    }
+
+    #[test]
+    fn detects_macos_app_bundle_and_codesign_identity() {
+        assert_eq!(
+            enclosing_macos_app_bundle(Path::new(
+                "/Applications/NyaTerminalDaemon.app/Contents/MacOS/nyaterminald"
+            )),
+            Some(PathBuf::from("/Applications/NyaTerminalDaemon.app"))
+        );
+        assert_eq!(
+            enclosing_macos_app_bundle(Path::new("/Users/lyn/.local/bin/nyaterminald")),
+            None
+        );
+
+        let adhoc = "Executable=/Users/lyn/.local/bin/nyaterminald\nIdentifier=nyaterminald\nSignature=adhoc\n";
+        assert_eq!(parse_macos_codesign_output(adhoc), None);
+
+        let signed = "\
+Executable=/Applications/NyaTerminalDaemon.app/Contents/MacOS/nyaterminald
+Identifier=moe.lyn.nyaterminald
+Authority=Apple Development: Guanlin Chen (D9389M5JFT)
+Authority=Apple Worldwide Developer Relations Certification Authority
+TeamIdentifier=69SRA4N9BH
+";
+        assert_eq!(
+            parse_macos_codesign_output(signed),
+            Some(MacOsCodesignIdentity {
+                authority: "Apple Development: Guanlin Chen (D9389M5JFT)".to_string(),
+                identifier: Some("moe.lyn.nyaterminald".to_string()),
+            })
         );
     }
 }
