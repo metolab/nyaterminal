@@ -61,6 +61,17 @@ private final class IOSDragItemBox: NSObject {
     }
 }
 
+private final class IOSSidebarTableView: UITableView {
+    var onDidMoveToWindow: (() -> Void)?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            onDidMoveToWindow?()
+        }
+    }
+}
+
 private struct IOSSidebarTableRepresentable: UIViewRepresentable {
     let store: FleetStore
     let nodes: [CoreNodeInfo]
@@ -81,12 +92,14 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> UITableView {
-        let tableView = UITableView(frame: .zero, style: .plain)
+        let tableView = IOSSidebarTableView(frame: .zero, style: .plain)
         tableView.backgroundColor = .clear
         tableView.separatorStyle = .none
         tableView.sectionHeaderTopPadding = 0
         tableView.sectionHeaderHeight = 0
+        tableView.estimatedSectionHeaderHeight = 0
         tableView.sectionFooterHeight = 0
+        tableView.estimatedSectionFooterHeight = 0
         tableView.estimatedRowHeight = 36
         tableView.rowHeight = UITableView.automaticDimension
         tableView.contentInset = UIEdgeInsets(top: 2, left: 0, bottom: 20, right: 0)
@@ -105,6 +118,9 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
         tableView.refreshControl = refreshControl
 
         context.coordinator.attach(tableView: tableView)
+        tableView.onDidMoveToWindow = { [weak coordinator = context.coordinator] in
+            coordinator?.flushPendingInitialSyncIfNeeded()
+        }
         context.coordinator.syncFromParent(self, animated: false)
         return tableView
     }
@@ -132,6 +148,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
 
         private var isDraggingOrDropping: Bool = false
         private var deferredParentSync: IOSSidebarTableRepresentable?
+        private var hasAppliedInitialSnapshot: Bool = false
 
         init(parent: IOSSidebarTableRepresentable) {
             self.parent = parent
@@ -166,7 +183,20 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                 deferredParentSync = nextParent
                 return
             }
-            rebuildAndApply(animated: animated)
+            // Avoid calling `dataSource.apply` before the table view is in a window (width 0),
+            // which triggers UIKit's out-of-hierarchy layout warning and stale initial cell heights.
+            if tableView?.window == nil, !hasAppliedInitialSnapshot {
+                return
+            }
+            let shouldAnimate = animated && hasAppliedInitialSnapshot
+            hasAppliedInitialSnapshot = true
+            rebuildAndApply(animated: shouldAnimate)
+        }
+
+        func flushPendingInitialSyncIfNeeded() {
+            guard !hasAppliedInitialSnapshot, tableView?.window != nil else { return }
+            hasAppliedInitialSnapshot = true
+            rebuildAndApply(animated: false)
         }
 
         private func rebuildAndApply(animated: Bool) {
@@ -336,7 +366,8 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                     .padding(.horizontal, 10)
                     .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
-                .margins(.all, EdgeInsets(top: 6, leading: 12, bottom: 4, trailing: 16))
+                .margins(.all, EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 16))
+                .minSize(height: 0)
 
             case .hostHeader(let nid):
                 guard let node = nodeById[nid] else { return }
@@ -351,7 +382,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                         Image(systemName: expanded ? "chevron.down" : "chevron.right")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                            .frame(width: 20, height: 28)
+                            .frame(width: 18, height: 24)
 
                         Text(node.displayName)
                             .font(.body.weight(.semibold))
@@ -380,19 +411,19 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                                 Image(systemName: "plus")
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 26, height: 26)
+                                    .frame(width: 24, height: 24)
                                     .contentShape(Rectangle())
                             }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(.plain)
                             .accessibilityLabel("New Window on \(node.displayName)")
                         }
 
                         iosMachineStatusDot(node: node)
                     }
-                    .padding(.vertical, 1)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .margins(.all, EdgeInsets(top: hostGapAbove ? 12 : 4, leading: 12, bottom: 3, trailing: 16))
+                .minSize(height: 0)
 
             case .hostUpgradeStatus(let nid):
                 guard let msg = parent.upgradeMessages[nid], !msg.isEmpty else { return }
@@ -419,12 +450,13 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                                     .font(.system(size: 10, weight: .semibold))
                                     .foregroundStyle(.tertiary)
                             }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(.plain)
                         }
                     }
                     .padding(.leading, 24)
                 }
                 .margins(.all, EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 16))
+                .minSize(height: 0)
 
             case .hostEmptyPlaceholder(let nid):
                 guard let node = nodeById[nid] else { return }
@@ -455,6 +487,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                     }
                 }
                 .margins(.all, EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 16))
+                .minSize(height: 0)
 
             case .folderHeader(let nid, let gid, let dirPath):
                 guard let node = nodeById[nid],
@@ -467,7 +500,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                         Image(systemName: dirExpanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.tertiary)
-                            .frame(width: 14, height: 22)
+                            .frame(width: 14, height: 20)
                         Image(systemName: "folder")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.secondary)
@@ -494,15 +527,15 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                                     .frame(width: 24, height: 24)
                                     .contentShape(Rectangle())
                             }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(.plain)
                             .accessibilityLabel("New Window in \(info.displayName)")
                         }
                     }
-                    .padding(.leading, 24)
-                    .padding(.vertical, 1)
+                    .padding(.leading, 22)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .margins(.all, EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 16))
+                .minSize(height: 0)
 
             case .singleWindow(let nid, _, let wid):
                 configureWindowCell(cell, nodeId: nid, windowId: wid, groupedUnderDirectory: false)
@@ -618,8 +651,8 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                             .padding(.top, 1)
                     }
                 }
-                .padding(.leading, groupedUnderDirectory ? 40 : 24)
-                .padding(.vertical, 3)
+                .padding(.leading, groupedUnderDirectory ? 38 : 22)
+                .padding(.vertical, 4)
                 .padding(.trailing, 4)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
@@ -629,6 +662,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                 .opacity(win.exited ? 0.55 : (node.connected ? 1.0 : 0.6))
             }
             .margins(.all, EdgeInsets(top: 1, leading: 12, bottom: 1, trailing: 16))
+            .minSize(height: 0)
         }
 
         @ViewBuilder

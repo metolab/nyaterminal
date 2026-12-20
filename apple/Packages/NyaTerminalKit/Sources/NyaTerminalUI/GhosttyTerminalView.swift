@@ -383,6 +383,9 @@ public final class GhosttyWindowSession:
             self?.tryHandleClipboardFileOrImage() ?? false
         }
         #elseif canImport(UIKit)
+        view.onSmartPaste = { [weak self] in
+            self?.tryHandleIOSClipboardImage() ?? false
+        }
         view.onReadViewportLines = { [weak self] in
             self?.session.readViewportText()?.components(separatedBy: "\n") ?? []
         }
@@ -484,8 +487,7 @@ public final class GhosttyWindowSession:
         surfaceView.performBindingAction("reset_font_size")
     }
 
-    public func sendRawText(_ text: String) {
-        guard let data = text.data(using: .utf8), !data.isEmpty else { return }
+    private func syncViewportBeforeUserInputIfNeeded() {
         // Ensure the daemon knows our exact latest viewport before taking Last-Input-Wins control.
         if hasMeasuredViewport,
            let token = streamTokenBox.withLock({ $0 }),
@@ -495,7 +497,24 @@ public final class GhosttyWindowSession:
             lastSentRows = localRows
             store?.resizeTerminal(streamToken: token, cols: localCols, rows: localRows, takeControl: false)
         }
+    }
+
+    public func sendRawText(_ text: String) {
+        guard let data = text.data(using: .utf8), !data.isEmpty else { return }
+        syncViewportBeforeUserInputIfNeeded()
         fastPathBox.withLock { $0 }?.writeInput(data)
+    }
+
+    /// Pastes text through Ghostty's text/paste path (`ghostty_surface_text`), preserving
+    /// bracketed-paste framing (`ESC[200~ ... ESC[201~`) whenever the active terminal program
+    /// (e.g. Claude Code, Codex, zsh, vim) has enabled DECSET `?2004`.
+    /// Falls back to `sendRawText` only if the Ghostty surface is not yet realized.
+    public func pasteText(_ text: String) {
+        guard !text.isEmpty else { return }
+        syncViewportBeforeUserInputIfNeeded()
+        if !surfaceView.paste(text: text) {
+            sendRawText(text)
+        }
     }
 
     public func takeSizeControl() {
@@ -578,6 +597,20 @@ public final class GhosttyWindowSession:
         }
         surfaceView.performBindingAction("paste_from_clipboard")
     }
+    #elseif canImport(UIKit)
+    /// Checks whether the iOS pasteboard holds an image (without plain text) using non-prompting
+    /// `hasStrings`/`hasImages` flags first, uploading it to the target host and pasting the
+    /// remote path via bracketed paste so remote TUI agents recognize it as an image attachment.
+    private func tryHandleIOSClipboardImage() -> Bool {
+        let pb = UIPasteboard.general
+        guard !pb.hasStrings, pb.hasImages,
+              let store,
+              let payload = store.fileClipboard.readPayload(allowImageWhenPlainTextPresent: false)
+        else { return false }
+        ingestTerminalPayload(payload)
+        return true
+    }
+    #endif
 
     private func ingestTerminalPayload(_ payload: ClipboardFilePayload) {
         guard let store else { return }
@@ -586,7 +619,7 @@ public final class GhosttyWindowSession:
         // Instant zero-async fast path when all refs are already on this exact host (no transfer needed!).
         if case .nyaFiles(let refs) = payload, refs.allSatisfy({ $0.nodeId == targetNode }) {
             let escaped = refs.map { shellQuotePath($0.path) }.joined(separator: " ")
-            sendRawText(escaped)
+            pasteText(escaped)
             return
         }
 
@@ -608,7 +641,7 @@ public final class GhosttyWindowSession:
                 )
                 if !paths.isEmpty {
                     let escaped = paths.map(shellQuotePath).joined(separator: " ")
-                    self?.sendRawText(escaped)
+                    self?.pasteText(escaped)
                 }
             } catch {
                 self?.showDropError("Transfer failed — \(error.localizedDescription)")
@@ -616,7 +649,6 @@ public final class GhosttyWindowSession:
             self?.dropStatusMessage = nil
         }
     }
-    #endif
 
     private func scheduleInitialAttach() {
         if hasMeasuredViewport {

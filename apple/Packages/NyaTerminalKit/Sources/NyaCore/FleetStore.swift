@@ -829,6 +829,10 @@ public final class FleetStore {
         applySnapshot(snapBox.value)
     }
 
+    internal func setNodesForTesting(_ nodes: [CoreNodeInfo]) {
+        self.nodes = nodes
+    }
+
     private func applySnapshot(_ snap: CoreFleetSnapshot) {
         let previousNodes = self.nodes
         if self.localNodeId != snap.localNodeId {

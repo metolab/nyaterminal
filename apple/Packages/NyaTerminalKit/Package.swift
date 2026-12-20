@@ -50,6 +50,7 @@ let package = Package(
                 "NyaCore",
                 "NyaFilesUI",
                 "NyaTerminalUI",
+                "NyaApp",
                 .product(name: "GhosttyTerminal", package: "libghostty-spm"),
             ],
             swiftSettings: [.swiftLanguageMode(.v5)]

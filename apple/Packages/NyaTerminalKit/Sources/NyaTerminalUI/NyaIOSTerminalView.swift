@@ -24,6 +24,9 @@ public final class NyaIOSTerminalView: TerminalView {
     var onOpenDetectedLink: ((TerminalDetectedLink) -> Void)?
     /// Fires whenever this terminal surface becomes or resigns first responder (direct keyboard active).
     var onDirectFocusChanged: ((Bool) -> Void)?
+    /// Returns `true` if clipboard contained an image handled natively via remote upload;
+    /// `false` delegates to Ghostty's native paste.
+    var onSmartPaste: (() -> Bool)?
 
     private static let linkMenuIdentifier = "nya.terminal.link" as NSString
 
@@ -100,6 +103,13 @@ public final class NyaIOSTerminalView: TerminalView {
             onDirectFocusChanged?(false)
         }
         return ok
+    }
+
+    @IBAction public override func paste(_ sender: Any?) {
+        if onSmartPaste?() == true {
+            return
+        }
+        super.paste(sender)
     }
 
     public override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {

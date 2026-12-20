@@ -144,7 +144,7 @@ public struct NyaRootView: View {
                 return
             }
             let escaped = paths.map(shellQuotePath).joined(separator: " ")
-            sess.sendRawText(escaped)
+            sess.pasteText(escaped)
             #if os(macOS)
             sess.focusTerminal()
             #else
