@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "component": "host",
+  "channel": "stable",
+  "version": "0.3.0",
+  "tag": "host-v0.3.0",
+  "protocol_version": 3,
+  "min_protocol_version": 3,
+  "published_at": "2026-12-20T11:50:31Z",
+  "assets": {
+    "darwin-aarch64": {
+      "filename": "nyaterminald-0.3.0-darwin-aarch64.tar.gz",
+      "sha256": "e45f91ea0b345c94f1ff79fdc42f7aca0dbc4e7c981b00d0b39a5692a0000971",
+      "size": 4367045
+    },
+    "darwin-x86_64": {
+      "filename": "nyaterminald-0.3.0-darwin-x86_64.tar.gz",
+      "sha256": "bda20a1b81b29aa105625048999fd02003a0df5d874358730a138c9e5952e69c",
+      "size": 4567123
+    },
+    "linux-aarch64": {
+      "filename": "nyaterminald-0.3.0-linux-aarch64.tar.gz",
+      "sha256": "5237134d3be723470eb4492fcf1875c39f3ab8da91f7cdf43f090b6e931bf2cd",
+      "size": 4881890
+    },
+    "linux-x86_64": {
+      "filename": "nyaterminald-0.3.0-linux-x86_64.tar.gz",
+      "sha256": "993f04552c6f78131ae28e8d9743078d5d8dce66ee1a26b50c96b073c287740d",
+      "size": 5025836
+    }
+  }
+}
