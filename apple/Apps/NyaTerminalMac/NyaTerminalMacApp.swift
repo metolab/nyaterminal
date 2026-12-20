@@ -211,13 +211,6 @@ struct NyaTerminalMacApp: App {
                 }
                 .keyboardShortcut("v", modifiers: [.shift, .command])
                 .disabled(!menuState.hasSelection)
-
-                Button("Fit This Screen") {
-                    guard isMainWindowContext() else { return }
-                    registry.currentSession(for: store.selection)?.takeSizeControl()
-                }
-                .keyboardShortcut("f", modifiers: [.shift, .command])
-                .disabled(!menuState.hasSelection)
             }
         }
 
@@ -274,7 +267,7 @@ struct NyaTerminalMacApp: App {
         notifier.onSelectWindow = { nodeId, windowId in
             Task { @MainActor in
                 openWindow(id: "main")
-                store.selection = WindowSelection(nodeId: nodeId, windowId: windowId)
+                store.selectWindow(WindowSelection(nodeId: nodeId, windowId: windowId))
                 NSApp.activate(ignoringOtherApps: true)
             }
         }
@@ -516,7 +509,7 @@ enum MacSmokeTestRunner {
                     set: [LabelKey.name: "Remote Smoke Shell", LabelKey.pinned: "true"]
                 )
                 let rSel = WindowSelection(nodeId: rId, windowId: rWin.windowId)
-                store.selection = rSel
+                store.selectWindow(rSel)
 
                 let rAttached = await waitUntil(timeoutSec: 10) {
                     registry.currentSession(for: rSel)?.isAttached == true
@@ -593,7 +586,7 @@ enum MacSmokeTestRunner {
                 // 4. Adjacent Window Cycling (⌘[ / ⌘])
                 let rWin2 = try await store.createWindow(on: rId, group: "remote-smoke")
                 remoteWinId2 = rWin2.windowId
-                store.selection = rSel
+                store.selectWindow(rSel)
                 store.selectAdjacentWindow(delta: 1)
                 let cycled = store.selection != rSel
                 record("window_cycling_no_tabs", cycled, "afterCycle=\(store.selection?.windowId ?? "nil")")

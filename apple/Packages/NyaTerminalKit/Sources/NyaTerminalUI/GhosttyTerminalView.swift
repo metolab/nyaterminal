@@ -159,6 +159,8 @@ public final class NyaMacTerminalView: TerminalView {
     var onDroppedPasteboard: ((NSPasteboard) -> Bool)?
     /// Returns `true` if clipboard contained files or image handled natively; `false` falls back to Ghostty text paste.
     var onSmartPaste: (() -> Bool)?
+    /// Fires on direct mouse clicks inside this terminal surface.
+    var onUserInteraction: (() -> Void)?
 
     private var pendingFocus = false
 
@@ -193,6 +195,21 @@ public final class NyaMacTerminalView: TerminalView {
 
     public override func magnify(with event: NSEvent) {
         // Terminal font size strictly follows Settings; ignore trackpad pinch-to-zoom gestures.
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        onUserInteraction?()
+        super.mouseDown(with: event)
+    }
+
+    public override func rightMouseDown(with event: NSEvent) {
+        onUserInteraction?()
+        super.rightMouseDown(with: event)
+    }
+
+    public override func otherMouseDown(with event: NSEvent) {
+        onUserInteraction?()
+        super.otherMouseDown(with: event)
     }
 
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -300,11 +317,7 @@ public final class GhosttyWindowSession:
     private var attachGeneration: UInt64 = 0
     private var errorDismissTask: Task<Void, Never>?
     private var waitingForInitialViewport: Bool = false
-    private var hasMeasuredViewport: Bool = false
-    private var localCols: UInt16 = 0
-    private var localRows: UInt16 = 0
-    private var lastSentCols: UInt16 = 0
-    private var lastSentRows: UInt16 = 0
+    private var claimState = TerminalControlClaimState()
     private var resizeDebounceTask: Task<Void, Never>?
     private var onOpenPath: ((String, Int?) -> Void)?
     private var isProbingLinkHover: Bool = false
@@ -382,9 +395,15 @@ public final class GhosttyWindowSession:
         view.onSmartPaste = { [weak self] in
             self?.tryHandleClipboardFileOrImage() ?? false
         }
+        view.onUserInteraction = { [weak self] in
+            self?.claimControl()
+        }
         #elseif canImport(UIKit)
         view.onSmartPaste = { [weak self] in
             self?.tryHandleIOSClipboardImage() ?? false
+        }
+        view.onUserInteraction = { [weak self] in
+            self?.claimControl()
         }
         view.onReadViewportLines = { [weak self] in
             self?.session.readViewportText()?.components(separatedBy: "\n") ?? []
@@ -425,12 +444,15 @@ public final class GhosttyWindowSession:
     }
 
     public var currentViewportSize: (cols: UInt16, rows: UInt16)? {
-        guard hasMeasuredViewport, localCols >= 10, localRows >= 4 else { return nil }
-        return (localCols, localRows)
+        guard claimState.hasMeasuredViewport,
+              claimState.localDims.cols >= 10,
+              claimState.localDims.rows >= 4 else { return nil }
+        return (claimState.localDims.cols, claimState.localDims.rows)
     }
 
     public func setActiveInUI(_ active: Bool) {
         ownershipBox.withLock { $0.isActiveInUI = active }
+        claimState.setActiveInUI(active)
     }
 
     public nonisolated static func controllerMatchesSelf(
@@ -445,38 +467,25 @@ public final class GhosttyWindowSession:
         return false
     }
 
-    public var isOwnedByOther: Bool {
-        guard let ctrl = activeController, !ctrl.isEmpty else { return false }
-        return !Self.controllerMatchesSelf(
-            controller: ctrl,
-            nodeId: nodeId,
-            localNodeId: store?.localNodeId
-        )
+    /// Claims multi-device terminal ownership and fits the remote PTY to this view's
+    /// measured viewport on direct user interaction (click, tap, window switch, or return).
+    public func claimControl() {
+        let confirmed = ownershipBox.withLock { $0.isConfirmedController }
+        let action = claimState.requestClaim(confirmedControllerOverride: confirmed)
+        applyClaimAction(action)
     }
 
-    public var isControlledByOther: Bool {
-        guard isOwnedByOther, hasMeasuredViewport, remoteCols > 0, remoteRows > 0 else {
-            return false
-        }
-        return remoteCols != localCols || remoteRows != localRows
+    private func applyClaimAction(_ action: TerminalControlClaimState.ClaimAction) {
+        guard case .sendResize(let cols, let rows, let takeControl) = action,
+              let token = streamTokenBox.withLock({ $0 })
+        else { return }
+        resizeDebounceTask?.cancel()
+        store?.resizeTerminal(streamToken: token, cols: cols, rows: rows, takeControl: takeControl)
     }
 
-    public var controllerDisplayName: String {
-        guard let ctrl = activeController, !ctrl.isEmpty else { return "Another device" }
-        if let exact = store?.nodes.first(where: { $0.nodeId == ctrl }) {
-            return exact.displayName
-        }
-        if let localRange = ctrl.range(of: "-local-") {
-            let hostPrefix = String(ctrl[..<localRange.lowerBound])
-            if let host = store?.nodes.first(where: { $0.nodeId == hostPrefix }) {
-                return host.displayName
-            }
-        }
-        return "Another device"
-    }
-
-    public func reattach() {
-        detach()
+    public func reattach(claimControl: Bool = false) {
+        claimState.prepareReattach(explicitClaim: claimControl)
+        detachInternal(resetClaimState: false)
         isClosed = false
         lastExitCode = nil
         attachErrorMessage = nil
@@ -488,15 +497,9 @@ public final class GhosttyWindowSession:
     }
 
     private func syncViewportBeforeUserInputIfNeeded() {
-        // Ensure the daemon knows our exact latest viewport before taking Last-Input-Wins control.
-        if hasMeasuredViewport,
-           let token = streamTokenBox.withLock({ $0 }),
-           (localCols != lastSentCols || localRows != lastSentRows) {
-            resizeDebounceTask?.cancel()
-            lastSentCols = localCols
-            lastSentRows = localRows
-            store?.resizeTerminal(streamToken: token, cols: localCols, rows: localRows, takeControl: false)
-        }
+        // Ensure the daemon knows our exact latest viewport before taking control on input.
+        let action = claimState.syncBeforeUserInput()
+        applyClaimAction(action)
     }
 
     public func sendRawText(_ text: String) {
@@ -515,16 +518,6 @@ public final class GhosttyWindowSession:
         if !surfaceView.paste(text: text) {
             sendRawText(text)
         }
-    }
-
-    public func takeSizeControl() {
-        guard let token = streamTokenBox.withLock({ $0 }) else { return }
-        let targetCols = hasMeasuredViewport ? localCols : 100
-        let targetRows = hasMeasuredViewport ? localRows : 30
-        resizeDebounceTask?.cancel()
-        lastSentCols = targetCols
-        lastSentRows = targetRows
-        store?.resizeTerminal(streamToken: token, cols: targetCols, rows: targetRows, takeControl: true)
     }
 
     public func focusTerminal() {
@@ -651,7 +644,7 @@ public final class GhosttyWindowSession:
     }
 
     private func scheduleInitialAttach() {
-        if hasMeasuredViewport {
+        if claimState.hasMeasuredViewport {
             attach()
             return
         }
@@ -680,21 +673,17 @@ public final class GhosttyWindowSession:
 
         let nid = nodeId
         let wid = windowId
-        let attachCols = hasMeasuredViewport ? localCols : 100
-        let attachRows = hasMeasuredViewport ? localRows : 30
+        let (attachCols, attachRows, shouldTakeControl) = claimState.beginAttach()
 
         attachTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                // Always attach passively (`takeControl: false`): under Last-Input-Wins,
-                // merely opening or reconnecting a terminal never steals ownership or size
-                // from another active device.
                 let token = try await store.attachTerminal(
                     nodeId: nid,
                     windowId: wid,
                     cols: attachCols,
                     rows: attachRows,
-                    takeControl: false
+                    takeControl: shouldTakeControl
                 )
                 // Guard against detach/reattach racing while `attachTerminal` was in flight!
                 guard !Task.isCancelled, self.attachGeneration == gen else {
@@ -703,8 +692,6 @@ public final class GhosttyWindowSession:
                 }
 
                 self.streamTokenBox.withLock { $0 = token }
-                self.lastSentCols = attachCols
-                self.lastSentRows = attachRows
 
                 let ghosttySession = self.session
                 let ownBox = self.ownershipBox
@@ -727,6 +714,11 @@ public final class GhosttyWindowSession:
                             self.remoteCols = c
                             self.remoteRows = r
                             self.activeController = ctrl
+                            self.claimState.recordRemoteResize(
+                                cols: c,
+                                rows: r,
+                                isSelfController: isSelf
+                            )
                         }
                     },
                     onClosed: { [weak self] code in
@@ -738,19 +730,13 @@ public final class GhosttyWindowSession:
                 )
                 self.fastPathBox.withLock { $0 = bridge }
 
-                // If the real viewport layout settled while `attachTerminal` was in flight,
-                // immediately report passive dimensions so the daemon has our exact size ready.
-                if self.hasMeasuredViewport,
-                   (self.localCols != attachCols || self.localRows != attachRows) {
-                    self.lastSentCols = self.localCols
-                    self.lastSentRows = self.localRows
-                    store.resizeTerminal(
-                        streamToken: token,
-                        cols: self.localCols,
-                        rows: self.localRows,
-                        takeControl: false
-                    )
-                }
+                // If a user claim became pending or the real viewport settled while
+                // `attachTerminal` was in flight, immediately apply the follow-up resize.
+                let postAttachAction = self.claimState.completeAttach(
+                    attachCols: attachCols,
+                    attachRows: attachRows
+                )
+                self.applyClaimAction(postAttachAction)
 
                 store.acknowledgeAgent(nodeId: nid, windowId: wid)
             } catch {
@@ -762,9 +748,7 @@ public final class GhosttyWindowSession:
 
     private func handleLocalViewportResize(cols: UInt16, rows: UInt16) {
         guard cols >= 10, rows >= 4 else { return }
-        localCols = cols
-        localRows = rows
-        hasMeasuredViewport = true
+        let immediateAction = claimState.recordLocalViewport(cols: cols, rows: rows)
 
         if waitingForInitialViewport {
             waitingForInitialViewport = false
@@ -774,21 +758,28 @@ public final class GhosttyWindowSession:
             return
         }
 
+        if immediateAction != .none {
+            applyClaimAction(immediateAction)
+            return
+        }
+
         resizeDebounceTask?.cancel()
         resizeDebounceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 40_000_000)
-            guard let self, !Task.isCancelled, let token = self.streamTokenBox.withLock({ $0 }) else { return }
-            guard cols != self.lastSentCols || rows != self.lastSentRows else { return }
-            self.lastSentCols = cols
-            self.lastSentRows = rows
-            // Always report passive dimensions (`takeControl: false`). The daemon updates our
+            guard let self, !Task.isCancelled else { return }
+            // Report passive dimensions (`takeControl: false`). The daemon updates our
             // subscriber dimensions without disturbing another controller, and resizes the PTY
             // immediately if THIS device already holds ownership.
-            self.store?.resizeTerminal(streamToken: token, cols: cols, rows: rows, takeControl: false)
+            let action = self.claimState.consumeDebouncedPassiveResize(cols: cols, rows: rows)
+            self.applyClaimAction(action)
         }
     }
 
     public func detach() {
+        detachInternal(resetClaimState: true)
+    }
+
+    private func detachInternal(resetClaimState: Bool) {
         waitingForInitialViewport = false
         initialAttachFallbackTask?.cancel()
         initialAttachFallbackTask = nil
@@ -801,6 +792,9 @@ public final class GhosttyWindowSession:
         errorDismissTask = nil
         hoveredURL = nil
         ownershipBox.withLock { $0.isConfirmedController = false }
+        if resetClaimState {
+            claimState.resetOnDetach()
+        }
         denyAllClipboardRequests()
 
         let bridge = fastPathBox.withLock { val -> TerminalFastPathBridge? in
@@ -1083,7 +1077,7 @@ public struct NyaTerminalSurface: View {
                         }
                     }
                     .padding(.leading, 10)
-                    .padding(.bottom, session.isControlledByOther ? 46 : 8)
+                    .padding(.bottom, 8)
                     .allowsHitTesting(false)
                 }
 
@@ -1125,7 +1119,7 @@ public struct NyaTerminalSurface: View {
                                 .font(.caption)
                                 .lineLimit(1)
                             Button("Retry") {
-                                session.reattach()
+                                session.reattach(claimControl: true)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
@@ -1153,38 +1147,10 @@ public struct NyaTerminalSurface: View {
                         .padding(.vertical, 6)
                         .background(.ultraThinMaterial, in: Capsule())
                         .overlay(Capsule().strokeBorder(.separator.opacity(0.35), lineWidth: 0.5))
-                    } else if session.isControlledByOther {
-                        HStack(spacing: 8) {
-                            Image(systemName: "rectangle.on.rectangle")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Text("\(session.controllerDisplayName) · \(session.remoteCols)×\(session.remoteRows)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            Button {
-                                session.takeSizeControl()
-                            } label: {
-                                #if os(iOS)
-                                Text("Fit")
-                                #else
-                                Text("Fit This Screen")
-                                #endif
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(.separator.opacity(0.35), lineWidth: 0.5))
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
                 .padding(.bottom, 12)
                 .padding(.horizontal, 12)
-                .animation(.easeOut(duration: 0.18), value: session.isControlledByOther)
             }
 
             #if os(iOS)
@@ -1195,6 +1161,9 @@ public struct NyaTerminalSurface: View {
                     },
                     onDirectKeyboard: {
                         session.focusTerminal()
+                    },
+                    onUserInteraction: {
+                        session.claimControl()
                     },
                     onHideBar: onToggleComposeBar
                 )
@@ -1217,9 +1186,28 @@ private struct TerminalSurfaceProgressBar: View {
     let state: TerminalProgressState
     let percent: Int?
 
+    private static let workingTint: Color = {
+        #if canImport(AppKit)
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            return isDark
+                ? NSColor(srgbRed: 0xF5 / 255.0, green: 0xB4 / 255.0, blue: 0x1E / 255.0, alpha: 1)
+                : NSColor(srgbRed: 0xE5 / 255.0, green: 0x9A / 255.0, blue: 0x0A / 255.0, alpha: 1)
+        })
+        #elseif canImport(UIKit)
+        Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 0xF5 / 255.0, green: 0xB4 / 255.0, blue: 0x1E / 255.0, alpha: 1)
+                : UIColor(red: 0xE5 / 255.0, green: 0x9A / 255.0, blue: 0x0A / 255.0, alpha: 1)
+        })
+        #else
+        Color(red: 0xF5 / 255.0, green: 0xB4 / 255.0, blue: 0x1E / 255.0)
+        #endif
+    }()
+
     private var tint: Color {
         switch state {
-        case .set, .indeterminate: return .accentColor
+        case .set, .indeterminate: return Self.workingTint
         case .error: return .red
         case .pause: return .orange
         case .remove: return .clear

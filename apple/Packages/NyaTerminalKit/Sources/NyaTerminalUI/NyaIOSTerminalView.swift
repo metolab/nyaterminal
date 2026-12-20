@@ -24,6 +24,8 @@ public final class NyaIOSTerminalView: TerminalView {
     var onOpenDetectedLink: ((TerminalDetectedLink) -> Void)?
     /// Fires whenever this terminal surface becomes or resigns first responder (direct keyboard active).
     var onDirectFocusChanged: ((Bool) -> Void)?
+    /// Fires on direct user touch/focus interaction inside this terminal surface.
+    var onUserInteraction: (() -> Void)?
     /// Returns `true` if clipboard contained an image handled natively via remote upload;
     /// `false` delegates to Ghostty's native paste.
     var onSmartPaste: (() -> Bool)?
@@ -87,11 +89,17 @@ public final class NyaIOSTerminalView: TerminalView {
         }
     }
 
+    public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        onUserInteraction?()
+        super.touchesBegan(touches, with: event)
+    }
+
     @discardableResult
     public override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
         if ok {
             onDirectFocusChanged?(true)
+            onUserInteraction?()
         }
         return ok
     }

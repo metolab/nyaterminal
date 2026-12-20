@@ -94,13 +94,8 @@ public struct QuickSwitcherView: View {
                 default:
                     win.progressPercent.map { "\($0)%" }
                 }
-                let tint: Color = switch win.agent.status {
-                case "error": .red
-                case "waiting": .orange
-                case "done" where win.agent.unread: .green
-                case "working": .blue
-                default: win.progressState != nil ? .blue : .secondary
-                }
+                let dotState = sidebarDotState(for: win)
+                let tint: Color = dotState == .idle ? .secondary : sidebarDotColor(for: dotState)
                 results.append(
                     QuickSwitcherItem(
                         id: "win:\(node.nodeId):\(win.windowId)",
@@ -380,7 +375,7 @@ public struct QuickSwitcherView: View {
         onDismiss()
         switch item.kind {
         case .window(let node, let win):
-            store.selection = WindowSelection(nodeId: node.nodeId, windowId: win.windowId)
+            store.selectWindow(WindowSelection(nodeId: node.nodeId, windowId: win.windowId))
         case .newWindowOnNode(let node):
             if let onCreateWindow {
                 onCreateWindow(node.nodeId)

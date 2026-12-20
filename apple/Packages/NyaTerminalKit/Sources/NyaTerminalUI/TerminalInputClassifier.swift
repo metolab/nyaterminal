@@ -266,3 +266,229 @@ public enum TerminalInputClassifier {
         return sliceStartsWith(bytes, start: bodyStart, end: end, prefix: [0x47 /* 'G' */]) ? next : nil
     }
 }
+
+/// Pure state machine governing interaction-driven multi-device terminal ownership claims.
+///
+/// Invariants:
+/// 1. Passive opens, background reconnects, and remote window-close fallbacks never steal control.
+/// 2. Explicit user interactions (clicking/tapping a terminal, clicking/switching windows, or
+///    returning to an active terminal window/app) immediately claim control (`takeControl: true`)
+///    using the view's real measured viewport.
+/// 3. If a claim arrives before the first real viewport measurement or stream attach finishes, it
+///    is deferred until BOTH real dimensions and the stream token are ready so dummy fallback
+///    dimensions never flash onto the remote PTY.
+/// 4. Claims on a session that is already the confirmed controller with matching dimensions are
+///    no-ops, and rapid duplicate events (e.g. `didBecomeKey` + `mouseDown`) coalesce into one RPC.
+/// 5. If an interaction claim happens right before a transient reconnect (e.g. waking iOS from
+///    background while viewing a terminal), the reconnect within `reconnectCarryWindow` preserves
+///    `takeControl: true`, while idle background reconnects remain strictly passive.
+public struct TerminalControlClaimState: Sendable {
+    public struct Dimensions: Equatable, Sendable {
+        public let cols: UInt16
+        public let rows: UInt16
+
+        public init(cols: UInt16, rows: UInt16) {
+            self.cols = cols
+            self.rows = rows
+        }
+    }
+
+    public enum ClaimAction: Equatable, Sendable {
+        case none
+        case sendResize(cols: UInt16, rows: UInt16, takeControl: Bool)
+    }
+
+    public static let dedupeInterval: TimeInterval = 0.2
+    public static let reconnectCarryWindow: TimeInterval = 5.0
+
+    public private(set) var isConfirmedController: Bool = false
+    public private(set) var isActiveInUI: Bool = true
+    public private(set) var hasMeasuredViewport: Bool = false
+    public private(set) var localDims: Dimensions = Dimensions(cols: 100, rows: 30)
+    public private(set) var remoteDims: Dimensions = Dimensions(cols: 0, rows: 0)
+    public private(set) var lastSentDims: Dimensions = Dimensions(cols: 0, rows: 0)
+    public private(set) var isAttached: Bool = false
+    public private(set) var pendingTakeControl: Bool = false
+
+    private var unconfirmedClaimDeadline: Date?
+    private var lastClaimSentAt: Date?
+    private var lastClaimSentDims: Dimensions?
+
+    public init() {}
+
+    /// Records an explicit user interaction (click, tap, window switch, foreground return).
+    /// Pass `confirmedControllerOverride` when reading a thread-safe controller flag updated
+    /// synchronously on the fast-path pump thread.
+    public mutating func requestClaim(
+        confirmedControllerOverride: Bool? = nil,
+        now: Date = Date()
+    ) -> ClaimAction {
+        let confirmed = confirmedControllerOverride ?? isConfirmedController
+        if !confirmed && isConfirmedController {
+            isConfirmedController = false
+            lastClaimSentAt = nil
+            lastClaimSentDims = nil
+        }
+
+        if confirmed,
+           hasMeasuredViewport,
+           remoteDims == localDims,
+           !pendingTakeControl {
+            return .none
+        }
+
+        guard hasMeasuredViewport, isAttached else {
+            pendingTakeControl = true
+            unconfirmedClaimDeadline = now.addingTimeInterval(Self.reconnectCarryWindow)
+            return .none
+        }
+
+        if let lastAt = lastClaimSentAt,
+           now.timeIntervalSince(lastAt) < Self.dedupeInterval,
+           lastClaimSentDims == localDims {
+            return .none
+        }
+
+        pendingTakeControl = false
+        unconfirmedClaimDeadline = now.addingTimeInterval(Self.reconnectCarryWindow)
+        lastClaimSentAt = now
+        lastClaimSentDims = localDims
+        lastSentDims = localDims
+        return .sendResize(cols: localDims.cols, rows: localDims.rows, takeControl: true)
+    }
+
+    /// Computes `(cols, rows, takeControl)` when starting `attachTerminal`.
+    /// Only takes control on attach when real measured dimensions are already available.
+    public mutating func beginAttach(
+        now: Date = Date()
+    ) -> (cols: UInt16, rows: UInt16, takeControl: Bool) {
+        isConfirmedController = false
+        isAttached = false
+        let dims = hasMeasuredViewport ? localDims : Dimensions(cols: 100, rows: 30)
+        let shouldTake = hasMeasuredViewport && pendingTakeControl
+        if shouldTake {
+            pendingTakeControl = false
+            unconfirmedClaimDeadline = now.addingTimeInterval(Self.reconnectCarryWindow)
+            lastClaimSentAt = now
+            lastClaimSentDims = dims
+        }
+        return (dims.cols, dims.rows, shouldTake)
+    }
+
+    /// Called once `attachTerminal` succeeds. Returns an immediate follow-up resize if a claim
+    /// became pending or the real viewport settled while `attachTerminal` was in flight.
+    public mutating func completeAttach(
+        attachCols: UInt16,
+        attachRows: UInt16,
+        now: Date = Date()
+    ) -> ClaimAction {
+        isAttached = true
+        lastSentDims = Dimensions(cols: attachCols, rows: attachRows)
+
+        guard hasMeasuredViewport else {
+            return .none
+        }
+
+        if pendingTakeControl {
+            pendingTakeControl = false
+            unconfirmedClaimDeadline = now.addingTimeInterval(Self.reconnectCarryWindow)
+            lastClaimSentAt = now
+            lastClaimSentDims = localDims
+            lastSentDims = localDims
+            return .sendResize(cols: localDims.cols, rows: localDims.rows, takeControl: true)
+        }
+
+        if localDims.cols != attachCols || localDims.rows != attachRows {
+            lastSentDims = localDims
+            return .sendResize(cols: localDims.cols, rows: localDims.rows, takeControl: false)
+        }
+
+        return .none
+    }
+
+    /// Updates local measured viewport dimensions. If a deferred claim was waiting for real
+    /// dimensions on an already-attached stream, emits an immediate `takeControl: true` resize.
+    public mutating func recordLocalViewport(
+        cols: UInt16,
+        rows: UInt16,
+        now: Date = Date()
+    ) -> ClaimAction {
+        localDims = Dimensions(cols: cols, rows: rows)
+        hasMeasuredViewport = true
+
+        guard isAttached, pendingTakeControl else {
+            return .none
+        }
+
+        pendingTakeControl = false
+        unconfirmedClaimDeadline = now.addingTimeInterval(Self.reconnectCarryWindow)
+        lastClaimSentAt = now
+        lastClaimSentDims = localDims
+        lastSentDims = localDims
+        return .sendResize(cols: cols, rows: rows, takeControl: true)
+    }
+
+    /// Evaluates whether a debounced passive resize should be sent.
+    public mutating func consumeDebouncedPassiveResize(cols: UInt16, rows: UInt16) -> ClaimAction {
+        guard isAttached else { return .none }
+        let target = Dimensions(cols: cols, rows: rows)
+        guard target != lastSentDims else { return .none }
+        lastSentDims = target
+        return .sendResize(cols: cols, rows: rows, takeControl: false)
+    }
+
+    /// Ensures the daemon has our latest passive viewport before sending genuine user input.
+    public mutating func syncBeforeUserInput() -> ClaimAction {
+        guard isAttached, hasMeasuredViewport, localDims != lastSentDims else { return .none }
+        lastSentDims = localDims
+        return .sendResize(cols: localDims.cols, rows: localDims.rows, takeControl: false)
+    }
+
+    /// Updates authoritative remote PTY state from `TerminalSnapshot` / `TerminalResizeMarker`.
+    public mutating func recordRemoteResize(
+        cols: UInt16,
+        rows: UInt16,
+        isSelfController: Bool
+    ) {
+        remoteDims = Dimensions(cols: cols, rows: rows)
+        isConfirmedController = isSelfController
+        if isSelfController {
+            unconfirmedClaimDeadline = nil
+        } else {
+            lastClaimSentAt = nil
+            lastClaimSentDims = nil
+        }
+    }
+
+    /// Updates whether this session is currently active/visible in the UI.
+    public mutating func setActiveInUI(_ active: Bool) {
+        isActiveInUI = active
+        if !active {
+            pendingTakeControl = false
+            unconfirmedClaimDeadline = nil
+        }
+    }
+
+    /// Prepares state for a reattach (background reconnect or explicit Retry).
+    /// Idle background reconnects remain strictly passive; a fresh unconfirmed claim on an
+    /// active session (e.g. foregrounding iOS while its previous socket was dead) is preserved.
+    public mutating func prepareReattach(explicitClaim: Bool, now: Date = Date()) {
+        let hasFreshClaim = unconfirmedClaimDeadline.map { $0 > now } ?? false
+        let preserve = explicitClaim || (isActiveInUI && (pendingTakeControl || hasFreshClaim))
+        resetOnDetach()
+        if preserve {
+            pendingTakeControl = true
+            unconfirmedClaimDeadline = now.addingTimeInterval(Self.reconnectCarryWindow)
+        }
+    }
+
+    /// Resets transient connection and claim state on detach.
+    public mutating func resetOnDetach() {
+        isAttached = false
+        isConfirmedController = false
+        pendingTakeControl = false
+        unconfirmedClaimDeadline = nil
+        lastClaimSentAt = nil
+        lastClaimSentDims = nil
+    }
+}

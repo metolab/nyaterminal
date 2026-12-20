@@ -101,12 +101,6 @@ struct NyaTerminalIOSApp: App {
 
                 Divider()
 
-                Button("Fit This Screen") {
-                    registry.currentSession(for: store.selection)?.takeSizeControl()
-                }
-                .keyboardShortcut("f", modifiers: [.shift, .command])
-                .disabled(store.selection == nil)
-
                 Button(store.preferences.showIOSComposeBar ? "Hide Compose Bar" : "Show Compose Bar") {
                     store.preferences.showIOSComposeBar.toggle()
                 }

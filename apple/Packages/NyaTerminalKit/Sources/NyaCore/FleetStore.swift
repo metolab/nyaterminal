@@ -614,6 +614,11 @@ public final class FleetStore {
     }
 
     public var selection: WindowSelection?
+    /// Monotonically increments on every explicit user-driven window selection / switch
+    /// (sidebar click/tap, Quick Switcher, `⌘[`/`⌘]`, notification click, new/close window on
+    /// this device). Passive `applySnapshot` updates do NOT increment this counter so idle
+    /// devices never steal multi-device terminal ownership.
+    public private(set) var userSelectionRevision: UInt64 = 0
     public var autoSelectFirstWindow: Bool = {
         #if os(iOS)
         return UIDevice.current.userInterfaceIdiom != .phone
@@ -1073,15 +1078,33 @@ public final class FleetStore {
         }
     }
 
+    /// Explicitly selects a terminal window due to a direct user interaction on this device.
+    /// Always bumps `userSelectionRevision` (even if `target == selection`) so re-clicking or
+    /// re-entering the currently selected window also claims multi-device control.
+    public func selectWindow(_ target: WindowSelection) {
+        if selection != target {
+            selection = target
+        }
+        userSelectionRevision &+= 1
+    }
+
+    /// Marks an explicit user-initiated selection transition (e.g., closing the active window
+    /// locally and falling back to the adjacent window on this device).
+    public func markUserSelectionInteraction() {
+        userSelectionRevision &+= 1
+    }
+
     public func selectAdjacentWindow(delta: Int) {
         let all = flatOrderedWindows()
         guard !all.isEmpty else { return }
         guard let current = selection, let idx = all.firstIndex(of: current) else {
-            selection = all.first
+            if let first = all.first {
+                selectWindow(first)
+            }
             return
         }
         let nextIdx = (idx + delta + all.count) % all.count
-        selection = all[nextIdx]
+        selectWindow(all[nextIdx])
     }
 
     // MARK: - Label-based Grouping (retained for API compatibility)
@@ -1273,7 +1296,7 @@ public final class FleetStore {
         }
         let win = winBox.value
         await refreshSnapshotNow()
-        selection = WindowSelection(nodeId: nodeId, windowId: win.windowId)
+        selectWindow(WindowSelection(nodeId: nodeId, windowId: win.windowId))
         return win
     }
 
@@ -1284,6 +1307,9 @@ public final class FleetStore {
             try box.value.closeWindow(nodeId: nodeId, windowId: windowId)
         }
         await refreshSnapshotNow()
+        if selection != nil {
+            markUserSelectionInteraction()
+        }
     }
 
     public func patchWindowLabels(

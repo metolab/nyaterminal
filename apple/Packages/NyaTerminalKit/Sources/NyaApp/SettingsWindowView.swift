@@ -857,7 +857,7 @@ public struct SettingsWindowView: View {
                 ))
                 #endif
 
-                Text("Multi-device terminals follow Last-Input-Wins: viewing or reconnecting from another screen never steals ownership or resizes the active shell until you type or tap Fit.")
+                Text("Multi-device terminals automatically follow your latest interaction: clicking, switching windows, or typing on a device immediately takes over and fits the terminal to that screen, while idle or reconnecting devices never steal control.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

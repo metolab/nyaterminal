@@ -11,15 +11,18 @@ public struct IOSComposeBar: View {
 
     let onSend: (String, Bool) -> Void
     let onDirectKeyboard: () -> Void
+    let onUserInteraction: (() -> Void)?
     let onHideBar: (() -> Void)?
 
     public init(
         onSend: @escaping (String, Bool) -> Void,
         onDirectKeyboard: @escaping () -> Void,
+        onUserInteraction: (() -> Void)? = nil,
         onHideBar: (() -> Void)? = nil
     ) {
         self.onSend = onSend
         self.onDirectKeyboard = onDirectKeyboard
+        self.onUserInteraction = onUserInteraction
         self.onHideBar = onHideBar
     }
 
@@ -35,6 +38,7 @@ public struct IOSComposeBar: View {
                 Button {
                     isFieldFocused = false
                     haptic(.light)
+                    onUserInteraction?()
                     onDirectKeyboard()
                 } label: {
                     Image(systemName: "keyboard")
@@ -68,6 +72,11 @@ public struct IOSComposeBar: View {
                     )
                     .onSubmit {
                         send(withReturn: true)
+                    }
+                    .onChange(of: isFieldFocused) { _, focused in
+                        if focused {
+                            onUserInteraction?()
+                        }
                     }
 
                 Menu {

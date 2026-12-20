@@ -76,11 +76,14 @@ public struct NyaRootView: View {
     private let onOpenSettings: (() -> Void)?
 
     @State private var activeSession: GhosttyWindowSession?
+    @State private var lastHandledUserSelectionRevision: UInt64 = 0
     @State private var fileWorkspace = FileWorkspaceStore()
     @State private var previewCoordinator: FilePreviewCoordinator
     @State private var showSettingsSheet: Bool = false
     @State private var showIOSFilesSheet: Bool = false
     #if !os(macOS)
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var iosCompactColumn: NavigationSplitViewColumn = .sidebar
     #endif
     @State private var labelEditorTarget: LabelEditTarget?
@@ -110,7 +113,13 @@ public struct NyaRootView: View {
         }
     }
 
-    private func syncActiveSession(for selection: WindowSelection?) {
+    #if !os(macOS)
+    private var isIOSTerminalDetailVisible: Bool {
+        (horizontalSizeClass != .compact) || (iosCompactColumn == .detail)
+    }
+    #endif
+
+    private func syncActiveSession(for selection: WindowSelection?, claimControl: Bool = false) {
         guard let sel = selection else {
             activeSession = nil
             registry.setActiveSelection(nil)
@@ -120,7 +129,14 @@ public struct NyaRootView: View {
             store.fileJump = FileJumpRequest(nodeId: sel.nodeId, path: path, line: line)
         }
         activeSession = sess
+        #if os(macOS)
         registry.setActiveSelection(sel)
+        #else
+        registry.setActiveSelection(isIOSTerminalDetailVisible ? sel : nil)
+        #endif
+        if claimControl {
+            sess.claimControl()
+        }
     }
 
     private func createWindowUsingActiveViewport(on nodeId: String, cwd: String? = nil) {
@@ -309,7 +325,18 @@ public struct NyaRootView: View {
             }
         }
         .onChange(of: store.selection) { _, next in
-            syncActiveSession(for: next)
+            let shouldClaim = store.userSelectionRevision != lastHandledUserSelectionRevision
+            if shouldClaim {
+                lastHandledUserSelectionRevision = store.userSelectionRevision
+            }
+            #if !os(macOS)
+            if next == nil {
+                iosCompactColumn = .sidebar
+            } else if shouldClaim {
+                iosCompactColumn = .detail
+            }
+            #endif
+            syncActiveSession(for: next, claimControl: shouldClaim)
             if let sel = next {
                 store.acknowledgeAgent(nodeId: sel.nodeId, windowId: sel.windowId)
                 if store.filesShown {
@@ -318,6 +345,52 @@ public struct NyaRootView: View {
                 focusActiveTerminal()
             }
         }
+        .onChange(of: store.userSelectionRevision) { _, rev in
+            guard rev != lastHandledUserSelectionRevision else { return }
+            lastHandledUserSelectionRevision = rev
+            guard let sel = store.selection else { return }
+            #if !os(macOS)
+            iosCompactColumn = .detail
+            #endif
+            store.acknowledgeAgent(nodeId: sel.nodeId, windowId: sel.windowId)
+            syncActiveSession(for: sel, claimControl: true)
+            focusActiveTerminal()
+        }
+        #if os(macOS)
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            guard let win = note.object as? NSWindow,
+                  win.identifier == NyaTheme.mainWindowIdentifier else { return }
+            if !showSettingsSheet && !store.showQuickSwitcher && labelEditorTarget == nil {
+                activeSession?.claimControl()
+            }
+        }
+        #else
+        .onChange(of: iosCompactColumn) { _, _ in
+            if let sel = store.selection {
+                let visible = isIOSTerminalDetailVisible
+                registry.setActiveSelection(visible ? sel : nil)
+                if visible {
+                    syncActiveSession(for: sel, claimControl: true)
+                }
+            }
+        }
+        .onChange(of: horizontalSizeClass) { _, _ in
+            if let sel = store.selection {
+                registry.setActiveSelection(isIOSTerminalDetailVisible ? sel : nil)
+            }
+        }
+        .onChange(of: scenePhase) { oldPhase, newPhase in
+            if newPhase == .active && oldPhase != .active {
+                if isIOSTerminalDetailVisible,
+                   store.selection != nil,
+                   !showIOSFilesSheet,
+                   !showSettingsSheet,
+                   !store.showQuickSwitcher {
+                    activeSession?.claimControl()
+                }
+            }
+        }
+        #endif
         .onChange(of: store.filesShown) { _, shown in
             if shown {
                 syncFileWorkspace()
@@ -487,12 +560,7 @@ public struct NyaRootView: View {
                 createWindowUsingActiveViewport(on: nodeId, cwd: cwd)
             },
             onSelectWindow: { sel in
-                if store.selection == sel {
-                    store.acknowledgeAgent(nodeId: sel.nodeId, windowId: sel.windowId)
-                    focusActiveTerminal()
-                } else {
-                    store.selection = sel
-                }
+                store.selectWindow(sel)
             },
             onCloseWindow: { sel in
                 Task {
@@ -594,12 +662,8 @@ public struct NyaRootView: View {
                 store: store,
                 onTriggerSettings: { triggerSettings() },
                 onSelectWindow: { sel in
-                    if store.selection == sel {
-                        store.acknowledgeAgent(nodeId: sel.nodeId, windowId: sel.windowId)
-                    } else {
-                        store.selection = sel
-                    }
                     iosCompactColumn = .detail
+                    store.selectWindow(sel)
                 },
                 onCloseWindow: { sel in
                     registry.detachAndRemove(sel)
@@ -642,9 +706,6 @@ public struct NyaRootView: View {
                     .navigationTitle(Brand.name)
                     .navigationBarTitleDisplayMode(.inline)
             }
-        }
-        .onChange(of: store.selection) { _, next in
-            iosCompactColumn = (next != nil) ? .detail : .sidebar
         }
     }
 
@@ -747,14 +808,6 @@ public struct NyaRootView: View {
                             store.toggleWindowPinned(nodeId: win.nodeId, windowId: win.windowId)
                         } label: {
                             Label(isPinned ? "Unpin Window" : "Pin Window", systemImage: isPinned ? "pin.slash" : "pin")
-                        }
-                    }
-
-                    if let session {
-                        Button {
-                            session.takeSizeControl()
-                        } label: {
-                            Label("Fit This Screen", systemImage: "arrow.up.left.and.arrow.down.right")
                         }
                     }
 
@@ -878,14 +931,6 @@ public struct NyaRootView: View {
                         }
                     } label: {
                         Label("Text Size (\(Int(store.preferences.fontSize)) pt)", systemImage: "textformat.size")
-                    }
-
-                    if let session {
-                        Button {
-                            session.takeSizeControl()
-                        } label: {
-                            Label("Fit This Screen", systemImage: "arrow.up.left.and.arrow.down.right")
-                        }
                     }
 
                     if let node {
@@ -1074,10 +1119,10 @@ private struct ChromelessMacToolbar<MoreMenu: View>: ViewModifier {
 
 func sidebarDotColor(for state: SidebarAgentDotState) -> Color {
     switch state {
-    case .error: return .red
-    case .waiting: return .orange
-    case .done: return .green
-    case .working: return .blue
+    case .error: return NyaTheme.agentError
+    case .waiting: return NyaTheme.agentWaiting
+    case .done: return NyaTheme.agentDone
+    case .working: return NyaTheme.agentWorking
     case .idle: return .secondary.opacity(0.38)
     }
 }
@@ -1092,9 +1137,9 @@ func sidebarProgressSpec(for win: CoreWindowInfo) -> SidebarProgressSpec? {
     // Prefer explicit OSC 9;4 terminal progress when present; otherwise reflect OSC 7501 progress.
     if let state = win.progressState {
         let color: Color = switch state {
-        case "error": .red
-        case "paused": .orange
-        default: .blue
+        case "error": NyaTheme.agentError
+        case "paused": NyaTheme.agentWaiting
+        default: NyaTheme.agentWorking
         }
         return SidebarProgressSpec(
             percent: win.progressPercent.map(Int.init),
@@ -1103,7 +1148,7 @@ func sidebarProgressSpec(for win: CoreWindowInfo) -> SidebarProgressSpec? {
         )
     }
     if let pct = win.agent.progress {
-        let color: Color = win.agent.status == "waiting" ? .orange : .blue
+        let color: Color = win.agent.status == "waiting" ? NyaTheme.agentWaiting : NyaTheme.agentWorking
         return SidebarProgressSpec(percent: Int(pct), color: color, indeterminate: false)
     }
     return nil

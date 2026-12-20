@@ -1,5 +1,12 @@
 import XCTest
+@testable import NyaApp
 @testable import NyaCore
+import SwiftUI
+#if canImport(AppKit)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
 
 final class SidebarPresentationTests: XCTestCase {
 
@@ -403,4 +410,74 @@ final class SidebarPresentationTests: XCTestCase {
             resolveSelectionAfterWindowRemoved(closed: closeAlpha1, previousNodes: onlyOne, nextNodes: removing(closeAlpha1, from: onlyOne))
         )
     }
+
+    #if canImport(AppKit) || canImport(UIKit)
+    private func resolveSRGB(_ color: Color, dark: Bool) -> (r: CGFloat, g: CGFloat, b: CGFloat) {
+        #if canImport(AppKit)
+        let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
+        var result: (CGFloat, CGFloat, CGFloat) = (0, 0, 0)
+        appearance.performAsCurrentDrawingAppearance {
+            let ns = NSColor(color).usingColorSpace(.sRGB) ?? NSColor(color)
+            result = (ns.redComponent, ns.greenComponent, ns.blueComponent)
+        }
+        return result
+        #elseif canImport(UIKit)
+        let traits = UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
+        let ui = UIColor(color).resolvedColor(with: traits)
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        ui.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return (r, g, b)
+        #endif
+    }
+
+    @MainActor
+    func testAgentStatusColorsWorkingIsOrangeYellowAndDoneIsBlue() {
+        for isDark in [false, true] {
+            let working = resolveSRGB(sidebarDotColor(for: .working), dark: isDark)
+            // Warm orange-yellow: high red, medium-high green, low blue
+            XCTAssertGreaterThan(working.r, 0.85, "working red should be bright (dark=\(isDark))")
+            XCTAssertGreaterThan(working.g, 0.55, "working green should create orange-yellow hue (dark=\(isDark))")
+            XCTAssertLessThan(working.g, 0.78, "working green should stay orange-yellow, not pure yellow (dark=\(isDark))")
+            XCTAssertLessThan(working.b, 0.25, "working blue should stay low (dark=\(isDark))")
+
+            let done = resolveSRGB(sidebarDotColor(for: .done), dark: isDark)
+            // Crisp blue: high blue, low red
+            XCTAssertGreaterThan(done.b, 0.85, "done dot must be blue (dark=\(isDark))")
+            XCTAssertLessThan(done.r, 0.20, "done dot red must be low (dark=\(isDark))")
+        }
+
+        // Progress bar for working agent uses orange-yellow (not blue)
+        let workingWin = makeWindow(id: "p1", status: "working", progress: 42)
+        let spec = sidebarProgressSpec(for: workingWin)
+        XCTAssertEqual(spec?.percent, 42)
+        if let barColor = spec?.color {
+            let rgb = resolveSRGB(barColor, dark: true)
+            XCTAssertGreaterThan(rgb.r, 0.85)
+            XCTAssertGreaterThan(rgb.g, 0.55)
+            XCTAssertLessThan(rgb.b, 0.25)
+        } else {
+            XCTFail("expected sidebarProgressSpec for working window with progress")
+        }
+
+        // QuickSwitcherView tints match: working -> orange-yellow, unread done -> blue
+        let store = FleetStore()
+        let doneWin = makeWindow(id: "d1", status: "done", unread: true)
+        store.setNodesForTesting([makeNode(id: "aya1", name: "aya-1_main", windows: [workingWin, doneWin])])
+        let items = QuickSwitcherView.buildItems(store: store, query: "")
+        guard let workItem = items.first(where: { $0.id == "win:aya1:p1" }),
+              let doneItem = items.first(where: { $0.id == "win:aya1:d1" }) else {
+            return XCTFail("expected both working and done items in QuickSwitcher")
+        }
+        let qsWork = resolveSRGB(workItem.tint, dark: true)
+        XCTAssertGreaterThan(qsWork.r, 0.85)
+        XCTAssertLessThan(qsWork.b, 0.25)
+
+        let qsDone = resolveSRGB(doneItem.tint, dark: true)
+        XCTAssertGreaterThan(qsDone.b, 0.85)
+        XCTAssertLessThan(qsDone.r, 0.20)
+    }
+    #endif
 }
