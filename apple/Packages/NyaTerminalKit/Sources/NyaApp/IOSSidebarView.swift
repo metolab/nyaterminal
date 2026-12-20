@@ -824,18 +824,21 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                                 Task { await store.cancelRemoteNodeUpgrade(node.nodeId) }
                             })
                         } else {
-                            let upgradeMenu = UIMenu(title: "Upgrade Daemon", image: UIImage(systemName: "arrow.up.circle"), children: [
-                                UIAction(title: "Pull from GitHub Releases") { _ in
-                                    Task { await store.upgradeRemoteNodePull(node.nodeId) }
+                            items.append(UIAction(
+                                title: "Update Daemon",
+                                image: UIImage(systemName: "arrow.up.circle")
+                            ) { _ in
+                                Task { await store.upgradeRemoteNode(node.nodeId) }
+                            })
+                            let advancedMenu = UIMenu(title: "Advanced Upgrade", image: UIImage(systemName: "ellipsis.circle"), children: [
+                                UIAction(title: "Force Reinstall") { _ in
+                                    Task { await store.upgradeRemoteNode(node.nodeId, force: true) }
                                 },
-                                UIAction(title: "Push from This Device (E2EE)") { _ in
+                                UIAction(title: "Relay via This Device (E2EE)") { _ in
                                     Task { await store.upgradeRemoteNodePush(node.nodeId) }
                                 },
-                                UIAction(title: "Force Reinstall (Pull)") { _ in
-                                    Task { await store.upgradeRemoteNodePull(node.nodeId, force: true) }
-                                },
                             ])
-                            items.append(upgradeMenu)
+                            items.append(advancedMenu)
                         }
                     }
                     items.append(UIAction(title: "Reload", image: UIImage(systemName: "arrow.clockwise")) { _ in

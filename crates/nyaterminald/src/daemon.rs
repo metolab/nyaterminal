@@ -8,7 +8,8 @@ use anyhow::Result;
 use nyaterminal_crypto::NodeIdentity;
 use nyaterminal_proto::{
     decode_wire, encode_wire, AppMessage, AutoUpgradePolicy, Capabilities, E2eePacket, LaneId,
-    LocalIpcRequest, LocalIpcResponse, NodeId, NodeInfo, RelayWire, DEFAULT_DAEMON_PORT,
+    LocalIpcRequest, LocalIpcResponse, NodeId, NodeInfo, RelayWire, StartUpgradeRequest,
+    UpdateChannel, UpdateSource, UpgradeSource, DEFAULT_DAEMON_PORT,
 };
 use nyaterminal_transport::{
     connect_relay, discover_lan_endpoints, read_length_prefixed, write_length_prefixed,
@@ -35,11 +36,9 @@ pub struct DaemonStoredConfig {
     pub insecure_skip_tls_verify: bool,
     pub display_name: Option<String>,
     pub listen_port: Option<u16>,
-    pub github_repo: Option<String>,
-    pub download_base_url: Option<String>,
-    pub github_mirror: Option<String>,
+    pub update_channel: UpdateChannel,
+    pub update_source: UpdateSource,
     pub trusted_release_pubkeys: Vec<String>,
-    pub require_release_signature: Option<bool>,
     pub auto_upgrade: AutoUpgradePolicy,
     pub auto_upgrade_interval_secs: Option<u64>,
 }
@@ -317,11 +316,9 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
             generation,
             relay_url: opts.relay_url.clone(),
             insecure_skip_tls_verify: opts.insecure_skip_tls_verify,
-            github_repo: stored_cfg.github_repo,
-            download_base_url: stored_cfg.download_base_url,
-            github_mirror: stored_cfg.github_mirror,
+            update_channel: stored_cfg.update_channel,
+            update_source: stored_cfg.update_source,
             trusted_release_pubkeys: stored_cfg.trusted_release_pubkeys,
-            require_release_signature: stored_cfg.require_release_signature,
             auto_upgrade: stored_cfg.auto_upgrade,
             auto_upgrade_interval_secs: stored_cfg
                 .auto_upgrade_interval_secs
@@ -337,7 +334,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         tasks.push(auto_task);
     }
 
-    // 1. Local Unix socket acceptor (IPC reports/status/upgrade/shutdown + local direct Apple/CLI clients)
+    // 1. Local Unix socket acceptor (IPC reports/status/upgrade/self-update/shutdown + local direct Apple/CLI clients)
     {
         let mgr = manager.clone();
         let nid = node_id.clone();
@@ -345,6 +342,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         let rstat = relay_status.clone();
         let upg_tx = upgrade_tx.clone();
         let sht_tx = shutdown_tx.clone();
+        let upg_ctrl = upgrade_ctrl.clone();
         tasks.push(tokio::spawn(async move {
             loop {
                 match unix_listener.accept().await {
@@ -355,9 +353,10 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
                         let rstat = rstat.clone();
                         let upg_tx = upg_tx.clone();
                         let sht_tx = sht_tx.clone();
+                        let upg_ctrl = upg_ctrl.clone();
                         tokio::spawn(async move {
                             handle_unix_conn(
-                                stream, mgr, nid, generation, lan, rstat, upg_tx, sht_tx,
+                                stream, mgr, nid, generation, lan, rstat, upg_tx, sht_tx, upg_ctrl,
                             )
                             .await;
                         });
@@ -443,6 +442,7 @@ async fn handle_unix_conn(
     relay_status: Arc<RwLock<RelayRuntimeStatus>>,
     upgrade_tx: mpsc::Sender<UpgradeRequest>,
     shutdown_tx: mpsc::Sender<()>,
+    upgrade_ctrl: UpgradeController,
 ) {
     let mut magic = [0u8; 1];
     if stream.read_exact(&mut magic).await.is_err() {
@@ -493,6 +493,29 @@ async fn handle_unix_conn(
                         }
                         Err(e) => LocalIpcResponse::Error(e.to_string()),
                     }
+                }
+                Ok(LocalIpcRequest::StartSelfUpdate {
+                    channel,
+                    source,
+                    target_version,
+                    force,
+                }) => {
+                    let eff_channel = channel.unwrap_or(upgrade_ctrl.config().update_channel);
+                    let req = StartUpgradeRequest {
+                        target_version,
+                        source: UpgradeSource::Channel {
+                            channel: eff_channel,
+                            source,
+                        },
+                        force,
+                    };
+                    match upgrade_ctrl.start_upgrade(req).await {
+                        Ok(started) => LocalIpcResponse::UpgradeStarted(started),
+                        Err(e) => LocalIpcResponse::Error(e.to_string()),
+                    }
+                }
+                Ok(LocalIpcRequest::UpgradeStatus) => {
+                    LocalIpcResponse::UpgradeStatus(upgrade_ctrl.upgrade_status().await)
                 }
                 Ok(LocalIpcRequest::Shutdown) => {
                     trigger_shutdown = true;
@@ -694,6 +717,7 @@ async fn run_relay_uplink(
                 client: false,
             },
             lan_endpoints: lan,
+            node_version: env!("CARGO_PKG_VERSION").to_string(),
         };
 
         match connect_relay(&identity, &cfg, Duration::from_secs(8)).await {

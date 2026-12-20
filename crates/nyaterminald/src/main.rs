@@ -4,14 +4,15 @@ use nyaterminal_crypto::NodeIdentity;
 use nyaterminal_proto::{
     current_arch, current_os_name, decode_wire, encode_wire, AgentStatus, Capabilities,
     LocalIpcRequest, LocalIpcResponse, Platform, TokenEnrollRequest, TokenEnrollResponse,
-    WindowId, APP_VERSION, ENV_LOCAL_SOCK, ENV_WINDOW_ID, PROTOCOL_VERSION,
+    UpdateChannel, UpdateSource, UpgradeStage, WindowId, ENV_LOCAL_SOCK, ENV_WINDOW_ID,
+    PROTOCOL_VERSION,
 };
 use nyaterminal_transport::{read_length_prefixed, write_length_prefixed};
 use nyaterminald::daemon::{
     default_config_dir, default_listen_addr, default_port, default_socket_path, start_daemon,
     DaemonOptions, DaemonStoredConfig, UpgradeRequest, UNIX_MAGIC_IPC,
 };
-use nyaterminald::self_update::download_and_install_local_self_update;
+use nyaterminald::self_update::{download_and_install_local_self_update, DAEMON_VERSION};
 use nyaterminald::upgrade::{
     exec_replace_with_env, resolve_active_managed_binary, resolve_stable_exe_path,
     try_rollback_exec, SelfCheckReport, ENV_NO_TRAMPOLINE, ENV_ROLLBACK_BINARY,
@@ -91,21 +92,18 @@ enum Command {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
-    /// Download, verify, install, and zero-downtime hot-upgrade `nyaterminald` from GitHub Releases.
+    /// Download, verify, install, and zero-downtime hot-upgrade `nyaterminald` from signed channels.
     SelfUpdate {
-        /// Target release tag (e.g. `v0.2.3` or `latest`). Defaults to relay's recommended version or `latest`.
+        /// Release channel (`stable` or `beta`). Defaults to stored config (`stable`).
+        #[arg(long)]
+        channel: Option<String>,
+        /// Update source (`auto`, `github`, `cnb`, or custom `https://...` mirror URL).
+        #[arg(long)]
+        source: Option<String>,
+        /// Expected version guard (e.g. `0.3.1`); errors if the channel offers a different version.
         #[arg(long)]
         version: Option<String>,
-        /// Override GitHub `owner/repo` (defaults to relay config or `metolab/nyaterminal`).
-        #[arg(long)]
-        github_repo: Option<String>,
-        /// Override release download base URL.
-        #[arg(long)]
-        download_base_url: Option<String>,
-        /// Optional GitHub mirror URL prefix.
-        #[arg(long)]
-        mirror: Option<String>,
-        /// Skip TLS certificate verification (dev / self-signed relay).
+        /// Skip TLS certificate verification (dev / self-signed mirror).
         #[arg(long, default_value_t = false)]
         insecure: bool,
         /// Allow reinstalling the same version or downgrading.
@@ -207,7 +205,7 @@ async fn main() -> Result<()> {
             {
                 if let Ok(cur_exe) = resolve_stable_exe_path() {
                     if let Some(managed_bin) =
-                        resolve_active_managed_binary(&cfg_dir, &cur_exe, APP_VERSION).await
+                        resolve_active_managed_binary(&cfg_dir, &cur_exe, DAEMON_VERSION).await
                     {
                         info!(
                             "trampoline: switching cold start -> newer managed binary {}",
@@ -426,56 +424,127 @@ async fn main() -> Result<()> {
             anyhow::bail!("timed out waiting for upgraded nyaterminald to come back online");
         }
         Command::SelfUpdate {
+            channel,
+            source,
             version,
-            github_repo,
-            download_base_url,
-            mirror,
             insecure,
             force,
             dry_run,
             socket,
         } => {
             let stored = DaemonStoredConfig::load(&config_path);
-            let installed = download_and_install_local_self_update(
-                &cfg_dir,
-                stored.relay_url.as_deref(),
-                insecure || stored.insecure_skip_tls_verify,
-                version.as_deref(),
-                github_repo.as_deref().or(stored.github_repo.as_deref()),
-                download_base_url
-                    .as_deref()
-                    .or(stored.download_base_url.as_deref()),
-                mirror.as_deref().or(stored.github_mirror.as_deref()),
-                &stored.trusted_release_pubkeys,
-                stored.require_release_signature,
-                force,
-                dry_run,
-            )
-            .await?;
+            let parsed_channel = channel
+                .as_deref()
+                .map(UpdateChannel::parse_str)
+                .transpose()?;
+            let parsed_source = source
+                .as_deref()
+                .map(UpdateSource::parse_str)
+                .transpose()?;
 
-            if let Some((new_ver, plan)) = installed {
-                let sock = resolve_ipc_socket(socket, explicit_config_dir, &cfg_dir);
+            let eff_channel = parsed_channel.unwrap_or(stored.update_channel);
+            let eff_source = parsed_source
+                .clone()
+                .unwrap_or_else(|| stored.update_source.clone());
+
+            let sock = resolve_ipc_socket(socket, explicit_config_dir, &cfg_dir);
+
+            // When daemon is running (and not --dry-run), delegate to the running daemon's unified
+            // UpgradeController so pre-flight, atomic replacement, and startup rollback stay in one path.
+            if !dry_run {
                 if let Ok(LocalIpcResponse::Status {
                     generation: before_gen,
+                    version: before_ver,
                     ..
                 }) = send_ipc(&sock, &LocalIpcRequest::Status).await
                 {
-                    println!("Triggering zero-downtime hot upgrade of running daemon...");
-                    let bin_str = plan.target_bin.to_string_lossy().to_string();
-                    match send_ipc(
+                    let started = match send_ipc(
                         &sock,
-                        &LocalIpcRequest::Upgrade {
-                            binary_path: Some(bin_str),
+                        &LocalIpcRequest::StartSelfUpdate {
+                            channel: Some(eff_channel),
+                            source: parsed_source,
+                            target_version: version.clone(),
+                            force,
                         },
                     )
                     .await?
                     {
-                        LocalIpcResponse::Ok => {}
+                        LocalIpcResponse::UpgradeStarted(s) => s,
                         LocalIpcResponse::Error(e) => anyhow::bail!(e),
-                        _ => {}
+                        _ => anyhow::bail!("unexpected IPC response starting self-update"),
+                    };
+                    println!(
+                        "Self-update job {} started on running daemon (current v{before_ver}, gen {before_gen})...",
+                        started.job_id
+                    );
+
+                    let mut last_line = String::new();
+                    let mut saw_handoff = false;
+                    let deadline = Instant::now() + Duration::from_secs(240);
+                    while Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        match send_ipc(&sock, &LocalIpcRequest::UpgradeStatus).await {
+                            Ok(LocalIpcResponse::UpgradeStatus(Some(prog)))
+                                if prog.job_id == started.job_id =>
+                            {
+                                match prog.stage {
+                                    UpgradeStage::Downloading => {
+                                        let line = if let Some(tot) = prog.total_bytes.filter(|&t| t > 0) {
+                                            let pct = (prog.downloaded_bytes * 100) / tot;
+                                            format!(
+                                                "Downloading: {}/{} bytes ({pct}%)",
+                                                prog.downloaded_bytes, tot
+                                            )
+                                        } else {
+                                            format!("Downloading: {} bytes", prog.downloaded_bytes)
+                                        };
+                                        if line != last_line {
+                                            println!("{line}");
+                                            last_line = line;
+                                        }
+                                    }
+                                    UpgradeStage::Handoff => {
+                                        println!("Executing zero-downtime hot upgrade (preserving live PTYs)...");
+                                        saw_handoff = true;
+                                        break;
+                                    }
+                                    UpgradeStage::Failed => {
+                                        let msg = prog
+                                            .error
+                                            .unwrap_or_else(|| "self-update failed".into());
+                                        anyhow::bail!("{msg}");
+                                    }
+                                    UpgradeStage::Cancelled => {
+                                        anyhow::bail!("self-update cancelled");
+                                    }
+                                    stage => {
+                                        let line = format!(
+                                            "{:?}: {}",
+                                            stage,
+                                            prog.message.as_deref().unwrap_or("")
+                                        );
+                                        if line != last_line {
+                                            println!("{line}");
+                                            last_line = line;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                // Socket briefly closed during `execve` handoff!
+                                saw_handoff = true;
+                                break;
+                            }
+                            _ => {}
+                        }
                     }
-                    for _ in 0..50 {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+
+                    if !saw_handoff {
+                        anyhow::bail!("timed out waiting for daemon self-update handoff");
+                    }
+
+                    for _ in 0..80 {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
                         if let Ok(LocalIpcResponse::Status {
                             pid,
                             generation,
@@ -484,26 +553,39 @@ async fn main() -> Result<()> {
                             ..
                         }) = send_ipc(&sock, &LocalIpcRequest::Status).await
                         {
-                            if generation > before_gen {
+                            if generation > before_gen || live_ver != before_ver {
                                 println!(
-                                    "Self-update complete: v{live_ver} (pid={pid}, generation {before_gen} -> {generation}, live_windows={window_count})"
+                                    "Self-update complete: v{before_ver} -> v{live_ver} (pid={pid}, gen {before_gen} -> {generation}, live_windows={window_count})"
                                 );
                                 return Ok(());
                             }
                         }
                     }
-                    anyhow::bail!(
-                        "binary upgraded to v{new_ver}, but timed out waiting for daemon hot upgrade"
-                    );
-                } else {
-                    println!("No running daemon found; binary upgraded in place to v{new_ver}.");
+                    anyhow::bail!("handoff triggered, but timed out waiting for upgraded daemon to come online");
                 }
+            }
+
+            // Stopped daemon or --dry-run: perform offline manifest check / binary replacement.
+            let installed = download_and_install_local_self_update(
+                &cfg_dir,
+                eff_channel,
+                &eff_source,
+                version.as_deref(),
+                &stored.trusted_release_pubkeys,
+                insecure || stored.insecure_skip_tls_verify,
+                force,
+                dry_run,
+            )
+            .await?;
+
+            if let Some((new_ver, _plan)) = installed {
+                println!("No running daemon found; binary upgraded in place to v{new_ver}.");
             }
         }
         Command::SelfCheck => {
             let report = SelfCheckReport {
                 name: "nyaterminald".into(),
-                version: APP_VERSION.into(),
+                version: DAEMON_VERSION.into(),
                 protocol_version: PROTOCOL_VERSION,
                 os: current_os_name().into(),
                 arch: current_arch().into(),
@@ -545,7 +627,7 @@ async fn main() -> Result<()> {
                     host: true,
                     client: false,
                 },
-                version: Some(APP_VERSION.to_string()),
+                version: Some(DAEMON_VERSION.to_string()),
             };
 
             let http_resp = client
@@ -585,7 +667,7 @@ async fn main() -> Result<()> {
             println!(" Node ID:               {}", identity.node_id());
             println!(" Display Name:          {}", resp.node.display_name);
             println!(" Key Fingerprint:       {}", identity.fingerprint());
-            println!(" Daemon Version:        v{}", APP_VERSION);
+            println!(" Daemon Version:        v{}", DAEMON_VERSION);
             println!(" Config Saved:          {}", config_path.display());
             println!("============================================================");
         }
@@ -858,7 +940,7 @@ async fn run_supervisor(
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
     loop {
-        let active_bin = resolve_active_managed_binary(cfg_dir, &exec_path, APP_VERSION)
+        let active_bin = resolve_active_managed_binary(cfg_dir, &exec_path, DAEMON_VERSION)
             .await
             .unwrap_or_else(|| exec_path.clone());
         let started_at = Instant::now();

@@ -49,10 +49,47 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Hashable {
     }
 }
 
+/// Optional bridge supplied by the macOS host app (`NyaTerminalMac`) to drive Sparkle 2 updates
+/// without coupling cross-platform `NyaTerminalKit` directly to Sparkle.
+@MainActor
+public final class AppUpdateBridge: ObservableObject {
+    @Published public var canCheckForUpdates: Bool
+    @Published public var automaticallyChecksForUpdates: Bool {
+        didSet {
+            if automaticallyChecksForUpdates != oldValue {
+                onSetAutoCheck?(automaticallyChecksForUpdates)
+            }
+        }
+    }
+    @Published public var activeFeedSummary: String
+
+    private let onCheckNow: () -> Void
+    private let onSetAutoCheck: ((Bool) -> Void)?
+
+    public init(
+        canCheckForUpdates: Bool = false,
+        automaticallyChecksForUpdates: Bool = true,
+        activeFeedSummary: String = "Auto",
+        onCheckNow: @escaping () -> Void,
+        onSetAutoCheck: ((Bool) -> Void)? = nil
+    ) {
+        self.canCheckForUpdates = canCheckForUpdates
+        self.automaticallyChecksForUpdates = automaticallyChecksForUpdates
+        self.activeFeedSummary = activeFeedSummary
+        self.onCheckNow = onCheckNow
+        self.onSetAutoCheck = onSetAutoCheck
+    }
+
+    public func checkForUpdates() {
+        onCheckNow()
+    }
+}
+
 /// Dedicated System Settings-style window view (`760×580`) on macOS, and a
 /// native `NavigationStack` drill-down settings sheet on iOS/iPadOS.
 public struct SettingsWindowView: View {
     @Bindable var store: FleetStore
+    private let appUpdater: AppUpdateBridge?
     @Environment(\.openURL) private var openURL
     @Environment(\.dismiss) private var dismiss
 
@@ -71,11 +108,15 @@ public struct SettingsWindowView: View {
     @State private var enrollBusy: Bool = false
     @State private var enrollError: String?
     @State private var testNotificationSent: Bool = false
-    @State private var copiedAddCommand: Bool = false
     @Environment(\.colorScheme) private var colorScheme
 
-    public init(store: FleetStore, initialSection: SettingsSection? = nil) {
+    public init(
+        store: FleetStore,
+        initialSection: SettingsSection? = nil,
+        appUpdater: AppUpdateBridge? = nil
+    ) {
         self.store = store
+        self.appUpdater = appUpdater
         #if os(macOS)
         self._section = State(initialValue: initialSection ?? .relay)
         #else
@@ -201,13 +242,6 @@ public struct SettingsWindowView: View {
         let trimmed = store.relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         return URL(string: trimmed)
-    }
-
-    private var upgradeRemoteCommand: String {
-        let base = store.relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let urlArg = (base.isEmpty ? "https://your-relay:8443" : base).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let curlFlags = store.allowInsecureTLS ? "-fsSLk" : "-fsSL"
-        return "curl \(curlFlags) \(urlArg)/install.sh | sh -s -- --upgrade"
     }
 
     private var relayAndNodesPane: some View {
@@ -347,41 +381,54 @@ public struct SettingsWindowView: View {
                 }
             }
 
-            settingsCard("Add or Upgrade a Remote Server") {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Hosts are installed and pre-authorized via a one-line curl script generated in the Relay Admin UI. Already-connected hosts can be zero-downtime upgraded directly from the fleet list below (GitHub Pull or Client E2EE Push), or manually via:")
+            settingsCard("Updates & Host Onboarding") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Hosts are added via a pre-authorized install script in the Relay Admin UI. Existing hosts update with one click below (automatically falling back to Client E2EE relay if a host cannot reach the internet).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
-                    Text(upgradeRemoteCommand)
-                        .font(.caption.monospaced())
-                        .textSelection(.enabled)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(Color.primary.opacity(0.05))
-                        )
-
-                    adaptiveField("GitHub Mirror") {
-                        TextField(
-                            "",
-                            text: $store.upgradeMirrorURL,
-                            prompt: Text(verbatim: "Optional URL prefix (e.g. https://gh-proxy.com)")
-                        )
-                        .textFieldStyle(.roundedBorder)
-                        .autocorrectionDisabled()
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.URL)
-                        .textContentType(.URL)
+                    adaptiveField("Update Source") {
+                        Picker("", selection: $store.updateSourceMode) {
+                            ForEach(UpdateSourceMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .labelsHidden()
+                        #if os(macOS)
+                        .frame(maxWidth: 240)
                         #endif
                     }
-                    #if os(macOS)
-                    .font(.caption)
-                    #endif
 
-                    #if os(macOS)
+                    if store.updateSourceMode == .custom {
+                        adaptiveField("Custom Mirror URL") {
+                            TextField(
+                                "",
+                                text: $store.customUpdateMirrorURL,
+                                prompt: Text(verbatim: "https://mirror.example.com/nyaterminal")
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.URL)
+                            .textContentType(.URL)
+                            #endif
+                        }
+                    }
+
+                    adaptiveField("Host Channel") {
+                        Picker("", selection: $store.updateChannel) {
+                            ForEach(UpdateChannelMode.allCases) { ch in
+                                Text(ch.title).tag(ch)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        #if os(macOS)
+                        .frame(maxWidth: 200)
+                        #endif
+                    }
+
                     HStack(spacing: 10) {
                         if let url = relayAdminURL {
                             Button("Generate Install Script in Relay UI") {
@@ -391,87 +438,57 @@ public struct SettingsWindowView: View {
                             .controlSize(.small)
                         }
 
-                        Button(copiedAddCommand ? "Copied!" : "Copy Upgrade Command") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(upgradeRemoteCommand, forType: .string)
-                            copiedAddCommand = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                                copiedAddCommand = false
-                            }
+                        Button("Check Host Channel") {
+                            store.refreshHostChannelManifest()
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
-                    #else
-                    VStack(spacing: 8) {
-                        if let url = relayAdminURL {
-                            Button {
-                                openURL(url)
-                            } label: {
-                                Text("Generate Install Script in Relay UI")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
 
-                        Button {
-                            UIPasteboard.general.string = upgradeRemoteCommand
-                            copiedAddCommand = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                                copiedAddCommand = false
-                            }
-                        } label: {
-                            Text(copiedAddCommand ? "Copied!" : "Copy Upgrade Command")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
+                    if let err = store.hostManifestError {
+                        Text("Channel check: \(err)")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
                     }
-                    #endif
                 }
             }
 
             settingsCard("Approved Fleet Nodes (\(ordered.count))") {
                 let outdated = store.outdatedOnlineHostNodes()
-                if let recVer = store.recommendedDaemonVersion {
+                if let manifest = store.hostChannelManifest {
                     #if os(macOS)
                     HStack(spacing: 8) {
-                        Text("Target daemon: v\(recVer)")
+                        Text("Latest host (\(manifest.channel)): v\(manifest.version) via \(manifest.resolvedMirror)")
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                         Spacer()
-                        if !outdated.isEmpty {
-                            Button("Upgrade Outdated (\(outdated.count))") {
-                                Task { await store.upgradeAllOutdatedHosts(push: false) }
+                        if !manifest.protocolCompatible {
+                            Text("Update App Required (proto v\(manifest.minProtocolVersion)+)")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.orange)
+                        } else if !outdated.isEmpty {
+                            Button("Update All (\(outdated.count))") {
+                                Task { await store.upgradeAllOutdatedHosts() }
                             }
                             .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-
-                            Button("Push All (E2EE)") {
-                                Task { await store.upgradeAllOutdatedHosts(push: true) }
-                            }
-                            .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
                     }
                     #else
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Target daemon: v\(recVer)")
+                        Text("Latest host (\(manifest.channel)): v\(manifest.version) via \(manifest.resolvedMirror)")
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
-                        if !outdated.isEmpty {
-                            HStack(spacing: 8) {
-                                Button("Upgrade Outdated (\(outdated.count))") {
-                                    Task { await store.upgradeAllOutdatedHosts(push: false) }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-
-                                Button("Push All (E2EE)") {
-                                    Task { await store.upgradeAllOutdatedHosts(push: true) }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+                        if !manifest.protocolCompatible {
+                            Text("Host v\(manifest.version) requires a newer client app (proto v\(manifest.minProtocolVersion)+).")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        } else if !outdated.isEmpty {
+                            Button("Update All (\(outdated.count))") {
+                                Task { await store.upgradeAllOutdatedHosts() }
                             }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
                         }
                     }
                     #endif
@@ -567,25 +584,30 @@ public struct SettingsWindowView: View {
                                             .controlSize(.small)
                                         }
                                     } else {
-                                        Menu(outdatedNode ? "Upgrade" : "Upgrade…") {
-                                            Button("Pull from GitHub Releases") {
-                                                Task { await store.upgradeRemoteNodePull(node.nodeId) }
+                                        if outdatedNode && store.isHostUpdateProtocolCompatible {
+                                            Button(store.latestHostVersion.map { "Update to v\($0)" } ?? "Update") {
+                                                Task { await store.upgradeRemoteNode(node.nodeId) }
                                             }
-                                            Button("Push from This Device (E2EE)") {
+                                            .buttonStyle(.borderedProminent)
+                                            .controlSize(.small)
+                                        }
+                                        Menu("…") {
+                                            Button("Update Host") {
+                                                Task { await store.upgradeRemoteNode(node.nodeId) }
+                                            }
+                                            .disabled(!store.isHostUpdateProtocolCompatible)
+                                            Button("Force Reinstall") {
+                                                Task { await store.upgradeRemoteNode(node.nodeId, force: true) }
+                                            }
+                                            Button("Relay via This Device (E2EE)") {
                                                 Task { await store.upgradeRemoteNodePush(node.nodeId) }
                                             }
                                             #if os(macOS)
+                                            Divider()
                                             Button("Push Local Binary / Archive…") {
                                                 pickAndPushBinary(to: node.nodeId)
                                             }
                                             #endif
-                                            Divider()
-                                            Button("Force Reinstall (Pull)") {
-                                                Task { await store.upgradeRemoteNodePull(node.nodeId, force: true) }
-                                            }
-                                            Button("Force Push Release (E2EE)") {
-                                                Task { await store.upgradeRemoteNodePush(node.nodeId, force: true) }
-                                            }
                                         }
                                         .controlSize(.small)
                                     }
@@ -939,10 +961,23 @@ public struct SettingsWindowView: View {
 
                 Divider()
 
-                let shortVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.4"
+                let shortVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.0"
                 let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String
                 let versionDisplay = buildNumber.map { "\(shortVersion) (\($0))" } ?? shortVersion
-                LabeledContent("Version", value: versionDisplay)
+                LabeledContent("App Version", value: versionDisplay)
+                LabeledContent("Protocol Version", value: "v\(store.protocolVersion)")
+                if let relayVer = store.relayVersionInfo {
+                    LabeledContent("Relay Version", value: "v\(FleetStore.normalizeVersion(relayVer.relayVersion))")
+                }
+
+                #if os(macOS)
+                if let updater = appUpdater {
+                    Divider()
+                    MacAboutUpdaterSection(store: store, updater: updater)
+                }
+                #endif
+
+                Divider()
                 adaptiveDetailRow("Bundle Identifier") {
                     Text(Bundle.main.bundleIdentifier ?? "moe.lyn.nyaterminal.v2")
                         .font(.caption.monospaced())
@@ -1070,3 +1105,37 @@ public struct SettingsWindowView: View {
     }
     #endif
 }
+
+#if os(macOS)
+private struct MacAboutUpdaterSection: View {
+    @Bindable var store: FleetStore
+    @ObservedObject var updater: AppUpdateBridge
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            LabeledContent("Update Source") {
+                Picker("", selection: $store.updateSourceMode) {
+                    ForEach(UpdateSourceMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 200)
+            }
+            Toggle("Automatically Check for App Updates", isOn: $updater.automaticallyChecksForUpdates)
+            HStack(spacing: 10) {
+                Button("Check for Updates…") {
+                    updater.checkForUpdates()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(!updater.canCheckForUpdates)
+
+                Text("Feed: \(updater.activeFeedSummary)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+#endif

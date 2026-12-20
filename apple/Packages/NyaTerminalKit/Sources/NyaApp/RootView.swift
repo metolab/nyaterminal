@@ -1063,7 +1063,7 @@ public struct NyaRootView: View {
         var parts: [String] = [node.displayName]
         if let ver = node.version, !ver.isEmpty {
             let norm = FleetStore.normalizeVersion(ver)
-            if store.isNodeOutdated(node), let rec = store.recommendedDaemonVersion {
+            if store.isNodeOutdated(node), let rec = store.latestHostVersion {
                 parts.append("v\(norm) → v\(rec) available")
             } else {
                 parts.append("v\(norm)")

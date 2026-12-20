@@ -1,15 +1,17 @@
 use crate::peer::{PeerClient, TerminalStreamEvent};
 use anyhow::{anyhow, Result};
-use nyaterminal_crypto::NodeIdentity;
+use nyaterminal_crypto::{effective_trusted_release_pubkeys, NodeIdentity};
 use nyaterminal_proto::{
     AgentInfo, AgentStatus, BlockedKind, Capabilities, ConflictPolicy, DaemonUpgradeProgress,
     EnrollRequest, EnrollResponse, EnrollStatusResponse, HostEvent, HostRuntimeInfo, LabelPatch,
     LaneId, ListDirResult, NodeId, NodeInfo, Platform, ReadFileResult, RelayVersionInfo, RelayWire,
-    StartUpgradeRequest, StartUpgradeResponse, UpgradeArchiveFormat, UpgradeSource, UpgradeStage,
-    UploadResult, WindowId, WindowInfo,
+    StartUpgradeRequest, StartUpgradeResponse, UpdateChannel, UpdateSource, UpgradeArchiveFormat,
+    UpgradeSource, UpgradeStage, UploadResult, WindowId, WindowInfo,
 };
-use nyaterminal_transport::{connect_relay, CarrierKind, RelayConnectConfig, RelayConnection};
-use sha2::{Digest, Sha256};
+use nyaterminal_transport::{
+    connect_relay, download_verified_asset_bytes, fetch_verified_manifest, CarrierKind,
+    RelayConnectConfig, RelayConnection, VerifiedManifestBundle,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,16 +50,17 @@ pub enum FleetUpdate {
     },
 }
 
-/// Downloaded GitHub release bundle ready for Mode 2 (Client E2EE Push) to one or more hosts
-/// sharing the same `(os, arch)`.
+/// Signed host release bundle ready for Client E2EE Push (`UpgradeSource::StagedPush`) to one or
+/// more offline/intranet hosts sharing the same `(os, arch)`.
 #[derive(Debug, Clone)]
 pub struct DownloadedReleaseBundle {
+    pub version: String,
     pub tag: String,
     pub asset_name: String,
     pub archive_bytes: Vec<u8>,
     pub sha256_hex: String,
-    pub checksums_txt: Vec<u8>,
-    pub checksums_sig: Option<Vec<u8>>,
+    pub manifest_json: Vec<u8>,
+    pub manifest_sig: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +148,7 @@ impl AgentStateTracker {
 #[derive(Clone)]
 pub struct FleetEngine {
     identity: Arc<NodeIdentity>,
+    client_version: String,
     nodes: Arc<RwLock<HashMap<NodeId, NodeInfo>>>,
     peers: Arc<RwLock<HashMap<NodeId, PeerClient>>>,
     windows: Arc<RwLock<HashMap<NodeId, Vec<WindowInfo>>>>,
@@ -165,13 +169,14 @@ pub struct FleetEngine {
 }
 
 impl FleetEngine {
-    pub fn new(identity: NodeIdentity) -> Self {
+    pub fn new(identity: NodeIdentity, client_version: impl Into<String>) -> Self {
         let (host_event_tx, mut host_event_rx) = mpsc::channel::<(NodeId, HostEvent)>(512);
         let (peer_closed_tx, mut peer_closed_rx) = mpsc::unbounded_channel::<NodeId>();
         let (update_tx, _) = tokio::sync::broadcast::channel(256);
 
         let engine = Self {
             identity: Arc::new(identity),
+            client_version: client_version.into(),
             nodes: Arc::new(RwLock::new(HashMap::new())),
             peers: Arc::new(RwLock::new(HashMap::new())),
             windows: Arc::new(RwLock::new(HashMap::new())),
@@ -443,6 +448,7 @@ impl FleetEngine {
                 )])
             });
 
+        let host_version = peer.get_host_info().await.ok().map(|i| i.version);
         let info = NodeInfo {
             node_id: local_id.clone(),
             display_name: display_name.to_string(),
@@ -459,7 +465,7 @@ impl FleetEngine {
             public_endpoints: vec![],
             labels: existing_labels,
             relay_carrier: Some("local-unix".into()),
-            version: Some(nyaterminal_proto::APP_VERSION.to_string()),
+            version: host_version,
         };
         self.nodes.write().await.insert(local_id.clone(), info);
         if let Some(old) = self.peers.write().await.insert(local_id.clone(), peer) {
@@ -501,6 +507,7 @@ impl FleetEngine {
                     client: true,
                 },
                 lan_endpoints: vec![],
+                node_version: self.client_version.clone(),
             };
 
             match connect_relay(&self.identity, &cfg, Duration::from_secs(8)).await {
@@ -1328,8 +1335,8 @@ impl FleetEngine {
         peer.cancel_upgrade().await
     }
 
-    /// Mode 2 (Client E2EE Push): streams a local binary or `.tar.gz` archive from disk to the
-    /// remote daemon's secure staging dir and starts a zero-downtime hot upgrade.
+    /// Streams a local binary or `.tar.gz` archive from disk to the remote daemon's secure
+    /// staging dir and starts a zero-downtime hot upgrade.
     #[allow(clippy::too_many_arguments)]
     pub async fn push_file_and_upgrade_node(
         &self,
@@ -1337,28 +1344,30 @@ impl FleetEngine {
         local_path: &Path,
         format: UpgradeArchiveFormat,
         target_version: Option<String>,
-        checksums_txt: Option<Vec<u8>>,
-        checksums_sig: Option<Vec<u8>>,
+        manifest_json: Option<Vec<u8>>,
+        manifest_sig: Option<Vec<u8>>,
+        allow_unsigned: bool,
         force: bool,
     ) -> Result<StartUpgradeResponse> {
         let peer = self.peer_for(node_id).await?;
         let (uploaded, sha256_hex) = peer.push_upgrade_file(local_path).await?;
         peer.start_upgrade(StartUpgradeRequest {
             target_version,
-            source: UpgradeSource::StagedUpload {
+            source: UpgradeSource::StagedPush {
                 staged_path: uploaded.final_path,
                 format,
+                manifest_json,
+                manifest_sig,
                 expected_sha256: Some(sha256_hex),
-                checksums_txt,
-                checksums_sig,
+                allow_unsigned,
             },
             force,
         })
         .await
     }
 
-    /// Mode 2 (Client E2EE Push): pushes an in-memory downloaded release bundle over E2EE to the
-    /// target daemon and triggers a zero-downtime hot upgrade.
+    /// Pushes an in-memory Ed25519-verified release bundle over E2EE to the target daemon
+    /// (offline/intranet fallback) and triggers a zero-downtime hot upgrade.
     pub async fn push_release_bundle_and_upgrade_node(
         &self,
         node_id: &NodeId,
@@ -1376,13 +1385,14 @@ impl FleetEngine {
             );
         }
         peer.start_upgrade(StartUpgradeRequest {
-            target_version: Some(bundle.tag.clone()),
-            source: UpgradeSource::StagedUpload {
+            target_version: Some(bundle.version.clone()),
+            source: UpgradeSource::StagedPush {
                 staged_path: uploaded.final_path,
                 format: UpgradeArchiveFormat::TarGz,
+                manifest_json: Some(bundle.manifest_json.clone()),
+                manifest_sig: Some(bundle.manifest_sig.clone()),
                 expected_sha256: Some(sha256_hex),
-                checksums_txt: Some(bundle.checksums_txt.clone()),
-                checksums_sig: bundle.checksums_sig.clone(),
+                allow_unsigned: false,
             },
             force,
         })
@@ -1406,131 +1416,56 @@ impl FleetEngine {
         Ok(resp.json::<RelayVersionInfo>().await?)
     }
 
-    pub async fn resolve_latest_release_tag(
+    /// Fetches and verifies the signed `host` channel manifest (`v1/host/{channel}.json` + `.sig`)
+    /// using the built-in Ed25519 public keys and configured multi-source strategy (Auto/GitHub/CNB/Custom).
+    pub async fn fetch_host_channel_manifest(
         &self,
-        github_repo: &str,
-        mirror: Option<&str>,
+        channel: UpdateChannel,
+        source: &UpdateSource,
+        extra_pubkeys: &[String],
         insecure: bool,
-    ) -> Result<String> {
-        let client = reqwest::Client::builder()
-            .danger_accept_invalid_certs(insecure)
-            .timeout(Duration::from_secs(20))
-            .build()?;
-        let repo = github_repo.trim().trim_matches('/');
-        let raw_url = format!("https://github.com/{repo}/releases/latest");
-        let latest_url = match mirror.map(str::trim).filter(|m| !m.is_empty()) {
-            Some(m) => format!("{}/{raw_url}", m.trim_end_matches('/')),
-            None => raw_url,
-        };
-        let resp = client.get(&latest_url).send().await?;
-        if !resp.status().is_success() {
-            anyhow::bail!("GET {latest_url} failed: HTTP {}", resp.status());
-        }
-        let final_url = resp.url().as_str().trim_end_matches('/');
-        let tag = final_url.rsplit('/').next().unwrap_or("");
-        if !tag.starts_with('v') {
-            anyhow::bail!("failed to resolve latest release tag from '{final_url}'");
-        }
-        Ok(tag.to_string())
+    ) -> Result<VerifiedManifestBundle> {
+        let keys = effective_trusted_release_pubkeys(extra_pubkeys);
+        let ua = format!("nyaterminal-client/{}", self.client_version);
+        Ok(fetch_verified_manifest("host", channel, source, &keys, &ua, insecure).await?)
     }
 
-    /// Downloads a `nyaterminald-{tag}-{os}-{arch}.tar.gz` release bundle + `SHA256SUMS.txt`
-    /// (+ optional `SHA256SUMS.txt.sig`) on the Client machine and verifies SHA-256 locally
-    /// before pushing over E2EE (Mode 2).
+    /// Downloads & verifies a host release bundle on the Client machine ready for E2EE Push.
     #[allow(clippy::too_many_arguments)]
-    pub async fn fetch_release_bundle_for_push(
+    pub async fn fetch_host_push_bundle(
         &self,
-        tag: &str,
+        channel: UpdateChannel,
+        source: &UpdateSource,
         os: &str,
         arch: &str,
-        github_repo: &str,
-        download_base_url: Option<&str>,
-        mirror: Option<&str>,
+        extra_pubkeys: &[String],
         insecure: bool,
     ) -> Result<DownloadedReleaseBundle> {
-        let client = reqwest::Client::builder()
-            .danger_accept_invalid_certs(insecure)
-            .timeout(Duration::from_secs(120))
-            .build()?;
-
-        let norm_tag = if tag.starts_with('v') {
-            tag.to_string()
-        } else {
-            format!("v{tag}")
-        };
-        let repo = github_repo.trim().trim_matches('/');
-        let raw_base = download_base_url
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.trim_end_matches('/').to_string())
-            .unwrap_or_else(|| format!("https://github.com/{repo}/releases/download"));
-        let mirrored_base = match mirror.map(str::trim).filter(|m| !m.is_empty()) {
-            Some(m) => format!("{}/{raw_base}", m.trim_end_matches('/')),
-            None => raw_base,
-        };
-        let dir_url = format!("{}/{norm_tag}", mirrored_base.trim_end_matches('/'));
-        let asset_name = format!("nyaterminald-{norm_tag}-{os}-{arch}.tar.gz");
-
-        let sums_url = format!("{dir_url}/SHA256SUMS.txt");
-        let sums_resp = client.get(&sums_url).send().await?;
-        if !sums_resp.status().is_success() {
-            anyhow::bail!("GET {sums_url} failed: HTTP {}", sums_resp.status());
-        }
-        let checksums_txt = sums_resp.bytes().await?.to_vec();
-
-        let sig_url = format!("{dir_url}/SHA256SUMS.txt.sig");
-        let sig_resp = client.get(&sig_url).send().await?;
-        let checksums_sig = if sig_resp.status().is_success() {
-            Some(sig_resp.bytes().await?.to_vec())
-        } else if sig_resp.status() == reqwest::StatusCode::NOT_FOUND {
-            None
-        } else {
-            anyhow::bail!("GET {sig_url} failed: HTTP {}", sig_resp.status());
-        };
-
-        let expected_sha = parse_checksums_entry(&checksums_txt, &asset_name)?;
-        let archive_url = format!("{dir_url}/{asset_name}");
-        let arch_resp = client.get(&archive_url).send().await?;
-        if !arch_resp.status().is_success() {
-            anyhow::bail!("GET {archive_url} failed: HTTP {}", arch_resp.status());
-        }
-        let archive_bytes = arch_resp.bytes().await?.to_vec();
-
-        let actual_sha = hex::encode(Sha256::digest(&archive_bytes));
-        if actual_sha != expected_sha {
-            anyhow::bail!(
-                "SHA-256 verification failed for {asset_name}: expected {expected_sha}, got {actual_sha}"
-            );
-        }
-
+        let verified = self
+            .fetch_host_channel_manifest(channel, source, extra_pubkeys, insecure)
+            .await?;
+        let ua = format!("nyaterminal-client/{}", self.client_version);
+        const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+        let (asset, archive_bytes) = download_verified_asset_bytes(
+            &verified,
+            source,
+            os,
+            arch,
+            MAX_ARCHIVE_BYTES,
+            &ua,
+            insecure,
+        )
+        .await?;
         Ok(DownloadedReleaseBundle {
-            tag: norm_tag,
-            asset_name,
+            version: verified.manifest.version,
+            tag: verified.manifest.tag,
+            asset_name: asset.filename,
             archive_bytes,
-            sha256_hex: actual_sha,
-            checksums_txt,
-            checksums_sig,
+            sha256_hex: asset.sha256.to_ascii_lowercase(),
+            manifest_json: verified.manifest_bytes,
+            manifest_sig: verified.sig_bytes,
         })
     }
-}
-
-fn parse_checksums_entry(sums_bytes: &[u8], asset_name: &str) -> Result<String> {
-    let text = std::str::from_utf8(sums_bytes)?;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let (Some(hash), Some(raw_name)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        let clean = raw_name.trim_start_matches('*').trim_start_matches("./");
-        if clean == asset_name {
-            return Ok(hash.to_ascii_lowercase());
-        }
-    }
-    anyhow::bail!("entry '{asset_name}' not found in SHA256SUMS.txt")
 }
 
 pub fn load_or_create_client_identity(data_dir: &Path) -> Result<NodeIdentity> {

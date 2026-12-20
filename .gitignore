@@ -32,3 +32,5 @@ apple/Packages/NyaTerminalKit/Frameworks/NyaTerminalCoreFFI.xcframework
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+__pycache__/
+*.pyc

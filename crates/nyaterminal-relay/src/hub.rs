@@ -2,7 +2,8 @@ use crate::db::RelayDb;
 use chrono::Utc;
 use nyaterminal_crypto::{auth_hello_sign_payload, verify_ed25519};
 use nyaterminal_proto::{
-    encode_wire, Capabilities, LaneId, NodeId, NodeInfo, Platform, RelayWire, PROTOCOL_VERSION,
+    encode_wire, Capabilities, LaneId, NodeId, NodeInfo, Platform, RelayWire,
+    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use nyaterminal_transport::PriorityQueue;
 use std::collections::HashMap;
@@ -88,9 +89,9 @@ impl RelayHub {
             return Err("expected AuthHello".into());
         };
 
-        if protocol_version != PROTOCOL_VERSION {
+        if !(MIN_SUPPORTED_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&protocol_version) {
             return Err(format!(
-                "protocol version mismatch: node uses v{protocol_version}, relay requires v{PROTOCOL_VERSION} (please upgrade via nyaterminald self-update or the relay install script)"
+                "protocol version mismatch: node uses v{protocol_version}, relay supports v{MIN_SUPPORTED_PROTOCOL_VERSION}..=v{PROTOCOL_VERSION} (please upgrade via nyaterminald self-update or the relay install script)"
             ));
         }
 

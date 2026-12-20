@@ -15,8 +15,8 @@ use chrono::Utc;
 use nyaterminal_proto::{
     current_arch, current_os_name, is_runtime_label, AgentInfo, AgentStatus, AppMessage,
     AutoUpgradePolicy, ConflictPolicy, HostEvent, HostRuntimeInfo, LabelPatch, LaneId, NodeId,
-    ProtoError, RpcOp, RpcValue, TerminalSize, WindowId, WindowInfo, APP_VERSION, ENV_LOCAL_SOCK,
-    ENV_WINDOW_ID, LABEL_AGENT_TITLE, LABEL_GIT_BRANCH, PROTOCOL_VERSION,
+    ProtoError, RpcOp, RpcValue, TerminalSize, UpdateChannel, UpdateSource, WindowId, WindowInfo,
+    ENV_LOCAL_SOCK, ENV_WINDOW_ID, LABEL_AGENT_TITLE, LABEL_GIT_BRANCH, PROTOCOL_VERSION,
 };
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -916,7 +916,7 @@ impl HostManager {
                         .map(crate::upgrade::is_dir_writable)
                         .unwrap_or(false);
                     Ok(RpcValue::HostInfo(HostRuntimeInfo {
-                        version: APP_VERSION.to_string(),
+                        version: env!("CARGO_PKG_VERSION").to_string(),
                         protocol_version: PROTOCOL_VERSION,
                         os: current_os_name().to_string(),
                         arch: current_arch().to_string(),
@@ -927,6 +927,8 @@ impl HostManager {
                         managed_versions_dir: String::new(),
                         relay_url: None,
                         auto_upgrade: AutoUpgradePolicy::Off,
+                        update_channel: UpdateChannel::Stable,
+                        update_source: UpdateSource::Auto,
                         active_upgrade: None,
                     }))
                 }

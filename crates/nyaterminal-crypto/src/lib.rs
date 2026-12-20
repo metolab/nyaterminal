@@ -1,5 +1,5 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use nyaterminal_proto::NodeId;
+use nyaterminal_proto::{ChannelManifest, NodeId, MANIFEST_SCHEMA_VERSION};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use snow::StatelessTransportState;
@@ -219,6 +219,92 @@ pub fn decode_32(hex_str: &str) -> Result<[u8; 32], CryptoError> {
 }
 
 pub const RELEASE_SIG_PREFIX: &str = "nyaterminal-ed25519-v1:";
+
+/// Compile-time trusted Ed25519 release signing public keys (64-char hex each).
+/// Supports multiple entries for zero-downtime key rotation.
+pub const BUILTIN_RELEASE_PUBKEYS: &[&str] = &[
+    "feeabd33f60064e34ed161fc40c03ff690337bbaa5f60cec3df2e15a71b395fd",
+];
+
+/// Collects effective trusted release Ed25519 public keys from built-in keys, optional config keys,
+/// and the `NYATERMINAL_RELEASE_PUBKEYS` environment variable.
+pub fn effective_trusted_release_pubkeys(extra_keys: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for k in BUILTIN_RELEASE_PUBKEYS {
+        let t = k.trim();
+        if !t.is_empty() && !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    for k in extra_keys {
+        let t = k.trim();
+        if !t.is_empty() && !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    if let Ok(env_val) = std::env::var("NYATERMINAL_RELEASE_PUBKEYS") {
+        for part in env_val.split(|c: char| c == ',' || c.is_whitespace()) {
+            let t = part.trim();
+            if !t.is_empty() && !out.iter().any(|x| x == t) {
+                out.push(t.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Verifies a signed channel manifest (`v1/<component>/<channel>.json` + `.sig`) against trusted
+/// Ed25519 public keys, enforcing schema version, component, channel, and valid SHA-256 digests.
+pub fn verify_channel_manifest(
+    manifest_bytes: &[u8],
+    sig_bytes: &[u8],
+    expected_component: &str,
+    expected_channel: &str,
+    trusted_pubkeys_hex: &[String],
+) -> Result<ChannelManifest, CryptoError> {
+    verify_release_manifest(manifest_bytes, sig_bytes, trusted_pubkeys_hex)?;
+    let manifest: ChannelManifest = serde_json::from_slice(manifest_bytes)?;
+    if manifest.schema != MANIFEST_SCHEMA_VERSION {
+        return Err(CryptoError::InvalidKey(format!(
+            "unsupported manifest schema {} (expected {})",
+            manifest.schema, MANIFEST_SCHEMA_VERSION
+        )));
+    }
+    if manifest.component != expected_component {
+        return Err(CryptoError::InvalidKey(format!(
+            "manifest component mismatch: expected '{expected_component}', got '{}'",
+            manifest.component
+        )));
+    }
+    if manifest.channel != expected_channel {
+        return Err(CryptoError::InvalidKey(format!(
+            "manifest channel mismatch: expected '{expected_channel}', got '{}'",
+            manifest.channel
+        )));
+    }
+    if manifest.version.trim().is_empty() || manifest.tag.trim().is_empty() {
+        return Err(CryptoError::InvalidKey(
+            "manifest missing version or tag".into(),
+        ));
+    }
+    for (platform, asset) in &manifest.assets {
+        if asset.filename.is_empty()
+            || asset.filename.contains('/')
+            || asset.filename.contains('\\')
+            || asset.filename.contains("..")
+        {
+            return Err(CryptoError::InvalidKey(format!(
+                "invalid asset filename for '{platform}'"
+            )));
+        }
+        if asset.sha256.len() != 64 || !asset.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(CryptoError::InvalidKey(format!(
+                "invalid asset sha256 for '{platform}'"
+            )));
+        }
+    }
+    Ok(manifest)
+}
 
 /// Generates a fresh Ed25519 release signing keypair returning `(secret_seed_hex, pubkey_hex)`.
 pub fn generate_release_keypair() -> (String, String) {

@@ -33,5 +33,13 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.developer-tools</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://raw.githubusercontent.com/metolab/nyaterminal/channels/v1/mac/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>CHqWl5nQgj2ZNGGGzziJJMxswpjNmatJcNHAPXxZXys=</string>
+	<key>SUScheduledCheckInterval</key>
+	<integer>86400</integer>
 </dict>
 </plist>

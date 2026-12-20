@@ -6,10 +6,9 @@ export interface AdminState {
   relay_port: number;
   self_signed_tls: boolean;
   relay_version: string;
-  recommended_daemon_version: string;
   protocol_version: number;
-  github_repo: string;
-  download_base_url: string;
+  min_protocol_version: number;
+  default_update_source: string;
   upgrade_command: string;
   online_nodes: number;
   total_nodes: number;

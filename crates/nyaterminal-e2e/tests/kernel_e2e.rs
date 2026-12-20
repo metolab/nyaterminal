@@ -1,14 +1,16 @@
 use nyaterminal_core::{FleetEngine, FleetUpdate, PeerClient, TerminalStreamEvent};
 use nyaterminal_crypto::NodeIdentity;
 use nyaterminal_proto::{
-    AgentStatus, BlockedKind, Capabilities, ConflictPolicy, EnrollRequest, EnrollResponse,
-    EnrollStatusKind, EnrollStatusResponse, LabelPatch, NodeId, NodeInfo, Platform, ProgressState,
-    RelayVersionInfo, RpcOp, TerminalProgress, APP_VERSION, LABEL_GROUP, LABEL_ORDER, LABEL_PINNED,
-    PROTOCOL_VERSION,
+    AgentStatus, BlockedKind, Capabilities, ChannelAsset, ChannelManifest, ConflictPolicy,
+    EnrollRequest, EnrollResponse, EnrollStatusKind, EnrollStatusResponse, LabelPatch, NodeId,
+    NodeInfo, Platform, ProgressState, RelayVersionInfo, RpcOp, TerminalProgress, UpdateChannel,
+    UpdateSource, UpgradeErrorCode, LABEL_GROUP, LABEL_ORDER, LABEL_PINNED,
+    MANIFEST_SCHEMA_VERSION, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
-use nyaterminal_relay::{start_relay_server, RelayConfig, RelayDb};
+use nyaterminal_relay::{start_relay_server, RelayConfig, RelayDb, RELAY_VERSION};
 use nyaterminal_transport::{connect_relay, CarrierKind, RelayConnectConfig, TransportError};
 use nyaterminald::daemon::{start_daemon, DaemonOptions};
+use nyaterminald::self_update::DAEMON_VERSION;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::num::NonZeroU16;
@@ -114,9 +116,7 @@ async fn test_01_security_enrollment_live_revocation_and_zero_storage() {
             enable_tls: true,
             tls_cert_pem: None,
             tls_key_pem: None,
-            github_repo: None,
-            daemon_version: None,
-            download_base_url: None,
+            default_update_source: None,
         },
     )
     .await
@@ -135,6 +135,7 @@ async fn test_01_security_enrollment_live_revocation_and_zero_storage() {
                 client: true,
             },
             lan_endpoints: vec![],
+            node_version: "0.3.0".into(),
         },
         Duration::from_secs(3),
     )
@@ -227,7 +228,7 @@ async fn test_01_security_enrollment_live_revocation_and_zero_storage() {
     );
 
     // Approved client connects, creates a window, then gets LIVE REVOKED!
-    let fleet = FleetEngine::new(client_id.clone());
+    let fleet = FleetEngine::new(client_id.clone(), "0.3.0");
     fleet.connect_relay_loop(relay_url.clone(), true).await;
     let peer = wait_peer_connected(&fleet, host_id.node_id()).await;
     let win = peer
@@ -253,6 +254,7 @@ async fn test_01_security_enrollment_live_revocation_and_zero_storage() {
                 client: true,
             },
             lan_endpoints: vec![],
+            node_version: "0.3.0".into(),
         },
         Duration::from_secs(2),
     )
@@ -302,9 +304,7 @@ async fn test_02_direct_vs_wss_relay_and_public_endpoint_override() {
             enable_tls: true,
             tls_cert_pem: None,
             tls_key_pem: None,
-            github_repo: None,
-            daemon_version: None,
-            download_base_url: None,
+            default_update_source: None,
         },
     )
     .await
@@ -332,7 +332,7 @@ async fn test_02_direct_vs_wss_relay_and_public_endpoint_override() {
     .unwrap();
 
     // Case A: Host LAN endpoints don't match 127.0.0.1 -> falls back cleanly to WSS relay
-    let fleet1 = FleetEngine::new(client_id.clone());
+    let fleet1 = FleetEngine::new(client_id.clone(), "0.3.0");
     fleet1.connect_relay_loop(relay_url.clone(), true).await;
     let peer1 = wait_peer_connected(&fleet1, host_id.node_id()).await;
     assert_eq!(peer1.carrier(), CarrierKind::RelayWss);
@@ -349,7 +349,7 @@ async fn test_02_direct_vs_wss_relay_and_public_endpoint_override() {
 
     let client2_id = NodeIdentity::generate();
     approve(&db, &client2_id, "client-direct", false, true);
-    let fleet2 = FleetEngine::new(client2_id);
+    let fleet2 = FleetEngine::new(client2_id, "0.3.0");
     fleet2.connect_relay_loop(relay_url.clone(), true).await;
     let peer2 = wait_peer_connected(&fleet2, host_id.node_id()).await;
     assert_eq!(
@@ -376,9 +376,7 @@ async fn test_03_priority_preemption_p0_during_2mb_p3_upload() {
             enable_tls: true,
             tls_cert_pem: None,
             tls_key_pem: None,
-            github_repo: None,
-            daemon_version: None,
-            download_base_url: None,
+            default_update_source: None,
         },
     )
     .await
@@ -404,7 +402,7 @@ async fn test_03_priority_preemption_p0_during_2mb_p3_upload() {
     .await
     .unwrap();
 
-    let fleet = FleetEngine::new(client_id);
+    let fleet = FleetEngine::new(client_id, "0.3.0");
     fleet.connect_relay_loop(relay_url, true).await;
     let peer = wait_peer_connected(&fleet, host_id.node_id()).await;
     assert_eq!(peer.carrier(), CarrierKind::RelayWss);
@@ -1103,8 +1101,8 @@ async fn test_08_agent_detection_and_cross_client_acknowledge() {
     .await
     .unwrap();
 
-    let fleet_a = FleetEngine::new(NodeIdentity::generate());
-    let fleet_b = FleetEngine::new(NodeIdentity::generate());
+    let fleet_a = FleetEngine::new(NodeIdentity::generate(), "0.3.0");
+    let fleet_b = FleetEngine::new(NodeIdentity::generate(), "0.3.0");
     let local_id = fleet_a.connect_local_unix(&sock, "Local").await.unwrap();
     fleet_b.connect_local_unix(&sock, "Local").await.unwrap();
 
@@ -1424,13 +1422,13 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
         panic!("unsupported test arch")
     };
 
-    let tag = format!("v{APP_VERSION}");
-    let archive_name = format!("nyaterminald-{tag}-{os}-{arch}.tar.gz");
+    let tag = format!("host-v{DAEMON_VERSION}");
+    let archive_name = format!("nyaterminald-{DAEMON_VERSION}-{os}-{arch}.tar.gz");
     let pkg_dir = tmp.path().join("pkg");
     std::fs::create_dir_all(&pkg_dir).unwrap();
     let archive_path = pkg_dir.join(&archive_name);
 
-    // Package compiled `nyaterminald` binary into tar.gz just like GitHub Actions release.yml
+    // Package compiled `nyaterminald` binary into tar.gz just like GitHub Actions release-host.yml
     let tar_status = Command::new("tar")
         .args([
             "-C",
@@ -1445,29 +1443,48 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
 
     let archive_bytes = std::fs::read(&archive_path).unwrap();
     let archive_sha = hex::encode(Sha256::digest(&archive_bytes));
-    let checksums_text = format!("{archive_sha}  {archive_name}\n");
+    let (release_sec, release_pub) = nyaterminal_crypto::generate_release_keypair();
+    let platform_key = format!("{os}-{arch}");
 
-    let bad_tag = "v0.2.99-bad";
-    let bad_archive_name = format!("nyaterminald-{bad_tag}-{os}-{arch}.tar.gz");
-    let bad_checksums_text = format!(
-        "0000000000000000000000000000000000000000000000000000000000000000  {bad_archive_name}\n"
+    let mut assets = BTreeMap::new();
+    assets.insert(
+        platform_key.clone(),
+        ChannelAsset {
+            filename: archive_name.clone(),
+            sha256: archive_sha.clone(),
+            size: archive_bytes.len() as u64,
+        },
+    );
+    let manifest = ChannelManifest {
+        schema: MANIFEST_SCHEMA_VERSION,
+        component: "host".into(),
+        channel: "stable".into(),
+        version: DAEMON_VERSION.into(),
+        tag: tag.clone(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        published_at: "2026-12-20T00:00:00Z".into(),
+        assets,
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+    let manifest_sig = nyaterminal_crypto::sign_release_manifest(&release_sec, &manifest_bytes)
+        .unwrap()
+        .into_bytes();
+    let stable_txt = format!("{platform_key} {tag} {archive_name} {archive_sha}\n");
+    let bad_beta_txt = format!(
+        "{platform_key} {tag} {archive_name} 0000000000000000000000000000000000000000000000000000000000000000\n"
     );
 
-    // Minimal mock GitHub Releases HTTP server serving `/v<VERSION>/<archive>` & `SHA256SUMS.txt`
+    // Mock custom update mirror serving `/channels/v1/host/*` & `/releases/download/{tag}/*`
     let mut routes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    routes.insert(format!("/{tag}/{archive_name}"), archive_bytes.clone());
     routes.insert(
-        format!("/{tag}/SHA256SUMS.txt"),
-        checksums_text.into_bytes(),
-    );
-    routes.insert(
-        format!("/{bad_tag}/{bad_archive_name}"),
+        format!("/releases/download/{tag}/{archive_name}"),
         archive_bytes.clone(),
     );
-    routes.insert(
-        format!("/{bad_tag}/SHA256SUMS.txt"),
-        bad_checksums_text.into_bytes(),
-    );
+    routes.insert("/channels/v1/host/stable.json".into(), manifest_bytes);
+    routes.insert("/channels/v1/host/stable.json.sig".into(), manifest_sig);
+    routes.insert("/channels/v1/host/stable.txt".into(), stable_txt.into_bytes());
+    routes.insert("/channels/v1/host/beta.txt".into(), bad_beta_txt.into_bytes());
     let routes = std::sync::Arc::new(routes);
 
     let gh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1512,7 +1529,7 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
         }
     });
 
-    // Start real HTTPS/WSS Relay pointing download_base_url to our mock GitHub Releases server
+    // Start real HTTPS/WSS Relay pointing default_update_source to our mock custom update mirror
     let db = RelayDb::open(&tmp.path().join("relay.sqlite")).unwrap();
     let relay = start_relay_server(
         db.clone(),
@@ -1523,9 +1540,7 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
             enable_tls: true,
             tls_cert_pem: None,
             tls_key_pem: None,
-            github_repo: Some("acme/nyaterminal".into()),
-            daemon_version: None, // lockstep default -> v<APP_VERSION>
-            download_base_url: Some(gh_base.clone()),
+            default_update_source: Some(UpdateSource::Custom(gh_base.clone())),
         },
     )
     .await
@@ -1537,7 +1552,7 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
         .build()
         .unwrap();
 
-    // 10a. Verify `/api/version` locks recommended_daemon_version to relay's own version
+    // 10a. Verify `/api/version` reports relay's own version & protocol window (decoupled from host!)
     let ver_info: RelayVersionInfo = http
         .get(format!("{relay_url}/api/version"))
         .send()
@@ -1548,11 +1563,10 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
         .json()
         .await
         .unwrap();
-    assert_eq!(ver_info.relay_version, tag);
-    assert_eq!(ver_info.recommended_daemon_version, tag);
+    assert_eq!(ver_info.relay_version, RELAY_VERSION);
     assert_eq!(ver_info.protocol_version, PROTOCOL_VERSION);
-    assert_eq!(ver_info.github_repo, "acme/nyaterminal");
-    assert_eq!(ver_info.download_base_url, gh_base);
+    assert_eq!(ver_info.min_protocol_version, MIN_SUPPORTED_PROTOCOL_VERSION);
+    assert_eq!(ver_info.default_update_source, UpdateSource::Custom(gh_base.clone()));
 
     // 10b. Verify old unauthenticated host enrollment on `/api/enroll` is REJECTED (403)
     let rogue_host = NodeIdentity::generate();
@@ -1587,7 +1601,7 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
         .error_for_status()
         .unwrap();
     let script_body = script_resp.text().await.unwrap();
-    assert!(script_body.contains(&format!("DEFAULT_VERSION='{tag}'")));
+    assert!(script_body.contains(&format!("DEFAULT_UPDATE_SOURCE='{gh_base}'")));
     assert!(script_body.contains(&format!("RELAY_URL='{relay_url}'")));
     let script_file = tmp.path().join("install.sh");
     std::fs::write(&script_file, &script_body).unwrap();
@@ -1647,8 +1661,8 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
     let bad_sha = AsyncCommand::new("sh")
         .args([
             script_file.to_str().unwrap(),
-            "--version",
-            bad_tag,
+            "--channel",
+            "beta",
             "--install-dir",
             install_dir.to_str().unwrap(),
             "--config-dir",
@@ -1663,7 +1677,7 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
         .unwrap();
     assert!(
         !bad_sha.status.success(),
-        "mismatched SHA256SUMS.txt must abort install"
+        "mismatched channel SHA-256 must abort install"
     );
     assert!(
         String::from_utf8_lossy(&bad_sha.stderr).contains("SHA-256 verification failed"),
@@ -1718,7 +1732,7 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
         Some("script-prod")
     );
     assert_eq!(host_node.public_endpoints, vec!["198.51.100.20:7740"]);
-    assert_eq!(host_node.version.as_deref(), Some(APP_VERSION));
+    assert_eq!(host_node.version.as_deref(), Some(DAEMON_VERSION));
 
     // Single-use token is now exhausted -> reusing it must fail!
     let cfg_dir_2 = tmp.path().join("host-cfg-2");
@@ -1770,7 +1784,7 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
         .unwrap();
     assert!(!rev_out.status.success(), "revoked join token must be rejected");
 
-    // 10g. Launch the freshly installed daemon, verify WSS online + version reporting + live PTY
+    // 10g. Launch the freshly installed daemon (trusting our test release pubkey for self-update)
     let daemon_child = Command::new(&installed_bin)
         .args([
             "--config-dir",
@@ -1779,6 +1793,9 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
             "--listen",
             "127.0.0.1:0",
         ])
+        .env("NYATERMINAL_RELEASE_PUBKEYS", &release_pub)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
         .spawn()
         .unwrap();
     let daemon_pid = daemon_child.id();
@@ -1797,7 +1814,7 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
         if sock.exists() {
             let dir = relay.hub.build_directory().await;
             if let Some(n) = dir.iter().find(|n| n.node_id == host_node.node_id) {
-                if n.online && n.version.as_deref() == Some(APP_VERSION) {
+                if n.online && n.version.as_deref() == Some(DAEMON_VERSION) {
                     online_ok = true;
                     break;
                 }
@@ -1807,7 +1824,7 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
     }
     assert!(
         online_ok,
-        "installed nyaterminald did not connect online to relay with version {APP_VERSION}"
+        "installed nyaterminald did not connect online to relay with version {DAEMON_VERSION}"
     );
 
     // Open a live PTY and capture shell PID + exported env variable
@@ -1857,11 +1874,12 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
     drop(rx);
     drop(client);
 
-    // 10h. ZERO-DOWNTIME UPGRADE via `--upgrade` (NO join token!)
+    // 10h. ZERO-DOWNTIME UPGRADE via `--upgrade --force` (delegates to `nyaterminald self-update`!)
     let upg1 = AsyncCommand::new("sh")
         .args([
             script_file.to_str().unwrap(),
             "--upgrade",
+            "--force",
             "--install-dir",
             install_dir.to_str().unwrap(),
             "--config-dir",
@@ -1870,6 +1888,7 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
         ])
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
+        .env("NYATERMINAL_RELEASE_PUBKEYS", &release_pub)
         .env_remove("NYATERMINAL_JOIN_TOKEN")
         .output()
         .await
@@ -1882,7 +1901,7 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
     );
     assert!(
         upg1_stdout.contains(&format!("pid={daemon_pid}"))
-            && upg1_stdout.contains("generation 1 -> 2")
+            && upg1_stdout.contains("gen 1 -> 2")
             && upg1_stdout.contains("live_windows=1"),
         "expected hot upgrade gen 1 -> 2 with same pid, got:\n{upg1_stdout}"
     );
@@ -1891,6 +1910,7 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
     let upg2 = AsyncCommand::new("sh")
         .args([
             script_file.to_str().unwrap(),
+            "--force",
             "--install-dir",
             install_dir.to_str().unwrap(),
             "--config-dir",
@@ -1899,6 +1919,7 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
         ])
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
+        .env("NYATERMINAL_RELEASE_PUBKEYS", &release_pub)
         .env_remove("NYATERMINAL_JOIN_TOKEN")
         .output()
         .await
@@ -1911,7 +1932,7 @@ async fn test_10_server_install_script_auth_upgrade_and_version_coupling() {
     );
     assert!(
         upg2_stdout.contains(&format!("pid={daemon_pid}"))
-            && upg2_stdout.contains("generation 2 -> 3")
+            && upg2_stdout.contains("gen 2 -> 3")
             && upg2_stdout.contains("live_windows=1"),
         "expected auto-upgrade gen 2 -> 3 with same pid, got:\n{upg2_stdout}"
     );
@@ -2003,8 +2024,8 @@ async fn test_11_container_background_daemon_supervise_init_hook_upgrade_and_sto
         panic!("unsupported test arch")
     };
 
-    let tag = format!("v{APP_VERSION}");
-    let archive_name = format!("nyaterminald-{tag}-{os}-{arch}.tar.gz");
+    let tag = format!("host-v{DAEMON_VERSION}");
+    let archive_name = format!("nyaterminald-{DAEMON_VERSION}-{os}-{arch}.tar.gz");
     let pkg_dir = tmp.path().join("pkg");
     std::fs::create_dir_all(&pkg_dir).unwrap();
     let archive_path = pkg_dir.join(&archive_name);
@@ -2022,14 +2043,42 @@ async fn test_11_container_background_daemon_supervise_init_hook_upgrade_and_sto
 
     let archive_bytes = std::fs::read(&archive_path).unwrap();
     let archive_sha = hex::encode(Sha256::digest(&archive_bytes));
-    let checksums_text = format!("{archive_sha}  {archive_name}\n");
+    let (release_sec, release_pub) = nyaterminal_crypto::generate_release_keypair();
+    let platform_key = format!("{os}-{arch}");
+    let mut assets = BTreeMap::new();
+    assets.insert(
+        platform_key.clone(),
+        ChannelAsset {
+            filename: archive_name.clone(),
+            sha256: archive_sha.clone(),
+            size: archive_bytes.len() as u64,
+        },
+    );
+    let manifest = ChannelManifest {
+        schema: MANIFEST_SCHEMA_VERSION,
+        component: "host".into(),
+        channel: "stable".into(),
+        version: DAEMON_VERSION.into(),
+        tag: tag.clone(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        published_at: "2026-12-20T00:00:00Z".into(),
+        assets,
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+    let manifest_sig = nyaterminal_crypto::sign_release_manifest(&release_sec, &manifest_bytes)
+        .unwrap()
+        .into_bytes();
+    let stable_txt = format!("{platform_key} {tag} {archive_name} {archive_sha}\n");
 
     let mut routes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    routes.insert(format!("/{tag}/{archive_name}"), archive_bytes);
     routes.insert(
-        format!("/{tag}/SHA256SUMS.txt"),
-        checksums_text.into_bytes(),
+        format!("/releases/download/{tag}/{archive_name}"),
+        archive_bytes,
     );
+    routes.insert("/channels/v1/host/stable.json".into(), manifest_bytes);
+    routes.insert("/channels/v1/host/stable.json.sig".into(), manifest_sig);
+    routes.insert("/channels/v1/host/stable.txt".into(), stable_txt.into_bytes());
     let routes = std::sync::Arc::new(routes);
 
     let gh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2083,9 +2132,7 @@ async fn test_11_container_background_daemon_supervise_init_hook_upgrade_and_sto
             enable_tls: true,
             tls_cert_pem: None,
             tls_key_pem: None,
-            github_repo: Some("metolab/nyaterminal".into()),
-            daemon_version: None,
-            download_base_url: Some(gh_base),
+            default_update_source: Some(UpdateSource::Custom(gh_base)),
         },
     )
     .await
@@ -2162,6 +2209,7 @@ async fn test_11_container_background_daemon_supervise_init_hook_upgrade_and_sto
         .env("HOME", &fake_home)
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
+        .env("NYATERMINAL_RELEASE_PUBKEYS", &release_pub)
         .env("NYATERMINAL_JOIN_TOKEN", &plain_token)
         .output()
         .await
@@ -2317,6 +2365,7 @@ async fn test_11_container_background_daemon_supervise_init_hook_upgrade_and_sto
         .args([
             script_file.to_str().unwrap(),
             "--upgrade",
+            "--force",
             "--background",
             "--install-dir",
             install_dir.to_str().unwrap(),
@@ -2326,6 +2375,7 @@ async fn test_11_container_background_daemon_supervise_init_hook_upgrade_and_sto
         .env("HOME", &fake_home)
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost")
+        .env("NYATERMINAL_RELEASE_PUBKEYS", &release_pub)
         .env_remove("NYATERMINAL_JOIN_TOKEN")
         .output()
         .await
@@ -2338,7 +2388,7 @@ async fn test_11_container_background_daemon_supervise_init_hook_upgrade_and_sto
     );
     assert!(
         upg_stdout.contains(&format!("pid={pid_2}"))
-            && upg_stdout.contains("generation 1 -> 2")
+            && upg_stdout.contains("gen 1 -> 2")
             && upg_stdout.contains("live_windows=1"),
         "expected supervised hot upgrade with exact pid={pid_2}, got:\n{upg_stdout}"
     );
@@ -2438,7 +2488,7 @@ async fn test_12_modern_osc_protocols_e2e() {
     .await
     .unwrap();
 
-    let fleet = FleetEngine::new(NodeIdentity::generate());
+    let fleet = FleetEngine::new(NodeIdentity::generate(), "0.3.0");
     let local_id = fleet.connect_local_unix(&sock, "Local").await.unwrap();
     let mut updates = fleet.subscribe_updates();
 
@@ -2762,8 +2812,9 @@ async fn test_13_client_remote_upgrade_mode3_pull_with_ed25519_sig_and_mode2_e2e
 
     let os = current_os_name();
     let arch = current_arch();
-    let tag = format!("v{APP_VERSION}");
-    let archive_name = format!("nyaterminald-{tag}-{os}-{arch}.tar.gz");
+    let platform_key = format!("{os}-{arch}");
+    let tag = format!("host-v{DAEMON_VERSION}");
+    let archive_name = format!("nyaterminald-{DAEMON_VERSION}-{os}-{arch}.tar.gz");
     let pkg_dir = tmp.path().join("pkg");
     std::fs::create_dir_all(&pkg_dir).unwrap();
     let archive_path = pkg_dir.join(&archive_name);
@@ -2782,32 +2833,61 @@ async fn test_13_client_remote_upgrade_mode3_pull_with_ed25519_sig_and_mode2_e2e
 
     let archive_bytes = std::fs::read(&archive_path).unwrap();
     let archive_sha = hex::encode(Sha256::digest(&archive_bytes));
-    let checksums_bytes = format!("{archive_sha}  {archive_name}\n").into_bytes();
 
     let (release_sec, release_pub) = generate_release_keypair();
     let (wrong_sec, _wrong_pub) = generate_release_keypair();
-    let valid_sig = sign_release_manifest(&release_sec, &checksums_bytes)
-        .unwrap()
-        .into_bytes();
-    let wrong_sig = sign_release_manifest(&wrong_sec, &checksums_bytes)
+
+    let mut assets = BTreeMap::new();
+    assets.insert(
+        platform_key.clone(),
+        ChannelAsset {
+            filename: archive_name.clone(),
+            sha256: archive_sha.clone(),
+            size: archive_bytes.len() as u64,
+        },
+    );
+    let stable_manifest = ChannelManifest {
+        schema: MANIFEST_SCHEMA_VERSION,
+        component: "host".into(),
+        channel: "stable".into(),
+        version: DAEMON_VERSION.into(),
+        tag: tag.clone(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        published_at: "2026-12-20T00:00:00Z".into(),
+        assets: assets.clone(),
+    };
+    let stable_bytes = serde_json::to_vec(&stable_manifest).unwrap();
+    let stable_sig = sign_release_manifest(&release_sec, &stable_bytes)
         .unwrap()
         .into_bytes();
 
-    let bad_tag = format!("v{APP_VERSION}-tampered");
-    let bad_archive_name = format!("nyaterminald-{bad_tag}-{os}-{arch}.tar.gz");
-    let bad_checksums = format!("{archive_sha}  {bad_archive_name}\n").into_bytes();
-    let bad_sig = sign_release_manifest(&wrong_sec, &bad_checksums)
+    // Beta channel signed with WRONG key -> must fail with SignatureInvalid!
+    let beta_manifest = ChannelManifest {
+        schema: MANIFEST_SCHEMA_VERSION,
+        component: "host".into(),
+        channel: "beta".into(),
+        version: DAEMON_VERSION.into(),
+        tag: tag.clone(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        published_at: "2026-12-20T00:00:00Z".into(),
+        assets,
+    };
+    let beta_bytes = serde_json::to_vec(&beta_manifest).unwrap();
+    let bad_beta_sig = sign_release_manifest(&wrong_sec, &beta_bytes)
         .unwrap()
         .into_bytes();
 
     let mut routes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    routes.insert(format!("/{tag}/{archive_name}"), archive_bytes.clone());
-    routes.insert(format!("/{tag}/SHA256SUMS.txt"), checksums_bytes.clone());
-    routes.insert(format!("/{tag}/SHA256SUMS.txt.sig"), valid_sig.clone());
-    routes.insert(format!("/{bad_tag}/{bad_archive_name}"), archive_bytes.clone());
-    routes.insert(format!("/{bad_tag}/SHA256SUMS.txt"), bad_checksums);
-    routes.insert(format!("/{bad_tag}/SHA256SUMS.txt.sig"), bad_sig);
-    let _ = wrong_sig;
+    routes.insert(
+        format!("/releases/download/{tag}/{archive_name}"),
+        archive_bytes.clone(),
+    );
+    routes.insert("/channels/v1/host/stable.json".into(), stable_bytes);
+    routes.insert("/channels/v1/host/stable.json.sig".into(), stable_sig);
+    routes.insert("/channels/v1/host/beta.json".into(), beta_bytes);
+    routes.insert("/channels/v1/host/beta.json.sig".into(), bad_beta_sig);
     let routes = std::sync::Arc::new(routes);
 
     let gh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2861,9 +2941,7 @@ async fn test_13_client_remote_upgrade_mode3_pull_with_ed25519_sig_and_mode2_e2e
             enable_tls: false,
             tls_cert_pem: None,
             tls_key_pem: None,
-            github_repo: Some("metolab/nyaterminal".into()),
-            daemon_version: Some(tag.clone()),
-            download_base_url: Some(gh_base.clone()),
+            default_update_source: Some(UpdateSource::Custom(gh_base.clone())),
         },
     )
     .await
@@ -2888,8 +2966,9 @@ async fn test_13_client_remote_upgrade_mode3_pull_with_ed25519_sig_and_mode2_e2e
         insecure_skip_tls_verify: true,
         display_name: Some("remote-host".into()),
         listen_port: Some(0),
+        update_channel: UpdateChannel::Stable,
+        update_source: UpdateSource::Custom(gh_base.clone()),
         trusted_release_pubkeys: vec![release_pub.clone()],
-        require_release_signature: Some(true),
         ..DaemonStoredConfig::default()
     };
     stored_cfg.save(&cfg_dir.join("nyaterminald.json")).unwrap();
@@ -2924,10 +3003,23 @@ async fn test_13_client_remote_upgrade_mode3_pull_with_ed25519_sig_and_mode2_e2e
     }
     assert!(sock.exists(), "daemon unix socket never appeared");
 
-    // Connect FleetEngine client through Relay
-    let fleet = FleetEngine::new(client_id);
+    // Connect FleetEngine client reporting an independent macOS client version ("9.9.9-mac")
+    let fleet = FleetEngine::new(client_id.clone(), "9.9.9-mac");
     fleet.connect_relay_loop(relay_url.clone(), true).await;
     let peer = wait_peer_connected(&fleet, host_id.node_id()).await;
+
+    // Verify Relay directory records decoupled client version vs host version!
+    let dir_now = relay.hub.build_directory().await;
+    let client_rec = dir_now
+        .iter()
+        .find(|n| n.node_id == *client_id.node_id())
+        .unwrap();
+    let host_rec = dir_now
+        .iter()
+        .find(|n| n.node_id == *host_id.node_id())
+        .unwrap();
+    assert_eq!(client_rec.version.as_deref(), Some("9.9.9-mac"));
+    assert_eq!(host_rec.version.as_deref(), Some(DAEMON_VERSION));
 
     // Open a live PTY and record shell PID + exported secret
     let win = fleet
@@ -2966,24 +3058,23 @@ async fn test_13_client_remote_upgrade_mode3_pull_with_ed25519_sig_and_mode2_e2e
 
     // 13a. Verify GetHostInfo RPC
     let info1 = fleet.get_host_info(host_id.node_id()).await.unwrap();
-    assert_eq!(info1.version, APP_VERSION);
+    assert_eq!(info1.version, DAEMON_VERSION);
     assert_eq!(info1.os, os);
     assert_eq!(info1.arch, arch);
     assert_eq!(info1.pid, daemon_pid);
     assert_eq!(info1.generation, 1);
     assert!(info1.can_replace_exe);
 
-    // 13b. Tampered Ed25519 signature MUST fail on Mode 3 pull
+    // 13b. Tampered Ed25519 signature MUST fail on Channel pull with SignatureInvalid
     let mut updates = fleet.subscribe_updates();
     let bad_started = fleet
         .start_node_upgrade(
             host_id.node_id(),
             StartUpgradeRequest {
-                target_version: Some(bad_tag.clone()),
-                source: UpgradeSource::GitHubReleases {
-                    github_repo: Some("metolab/nyaterminal".into()),
-                    download_base_url: Some(gh_base.clone()),
-                    mirror: None,
+                target_version: None,
+                source: UpgradeSource::Channel {
+                    channel: UpdateChannel::Beta,
+                    source: Some(UpdateSource::Custom(gh_base.clone())),
                 },
                 force: true,
             },
@@ -3000,10 +3091,11 @@ async fn test_13_client_remote_upgrade_mode3_pull_with_ed25519_sig_and_mode2_e2e
                 && progress.job_id == bad_started.job_id
                 && progress.stage == UpgradeStage::Failed
             {
-                let err = progress.error.unwrap_or_default();
-                assert!(
-                    err.contains("signature") || err.contains("Ed25519"),
-                    "expected signature failure error, got: {err}"
+                assert_eq!(
+                    progress.error_code,
+                    Some(UpgradeErrorCode::SignatureInvalid),
+                    "expected SignatureInvalid error_code, got: {:?}",
+                    progress
                 );
                 saw_sig_fail = true;
                 break;
@@ -3013,7 +3105,7 @@ async fn test_13_client_remote_upgrade_mode3_pull_with_ed25519_sig_and_mode2_e2e
     assert!(saw_sig_fail, "tampered Ed25519 release signature must be rejected");
     assert_eq!(fleet.get_host_info(host_id.node_id()).await.unwrap().generation, 1);
 
-    // 13c. Unsigned raw binary push MUST also fail when `require_release_signature = true`
+    // 13c. Unsigned raw binary push MUST fail when allow_unsigned=false
     let unsigned_started = fleet
         .push_file_and_upgrade_node(
             host_id.node_id(),
@@ -3022,6 +3114,7 @@ async fn test_13_client_remote_upgrade_mode3_pull_with_ed25519_sig_and_mode2_e2e
             None,
             None,
             None,
+            false,
             true,
         )
         .await
@@ -3036,28 +3129,28 @@ async fn test_13_client_remote_upgrade_mode3_pull_with_ed25519_sig_and_mode2_e2e
                 && progress.job_id == unsigned_started.job_id
                 && progress.stage == UpgradeStage::Failed
             {
-                let err = progress.error.unwrap_or_default();
-                assert!(
-                    err.contains("signed release manifest"),
-                    "expected signed manifest policy error, got: {err}"
+                assert_eq!(
+                    progress.error_code,
+                    Some(UpgradeErrorCode::SignatureInvalid),
+                    "expected SignatureInvalid for unsigned push, got: {:?}",
+                    progress
                 );
                 saw_unsigned_fail = true;
                 break;
             }
         }
     }
-    assert!(saw_unsigned_fail, "unsigned push must be rejected when require_release_signature=true");
+    assert!(saw_unsigned_fail, "unsigned push must be rejected when allow_unsigned=false");
 
-    // 13d. Mode 3 Direct Pull with valid Ed25519 signature -> gen 1 -> 2, same PID, live PTY survives!
+    // 13d. Direct Channel Pull with valid Ed25519 signature -> gen 1 -> 2, same PID, live PTY survives!
     let pull_started = fleet
         .start_node_upgrade(
             host_id.node_id(),
             StartUpgradeRequest {
-                target_version: Some(tag.clone()),
-                source: UpgradeSource::GitHubReleases {
-                    github_repo: Some("metolab/nyaterminal".into()),
-                    download_base_url: Some(gh_base.clone()),
-                    mirror: None,
+                target_version: None,
+                source: UpgradeSource::Channel {
+                    channel: UpdateChannel::Stable,
+                    source: Some(UpdateSource::Custom(gh_base.clone())),
                 },
                 force: true,
             },
@@ -3074,7 +3167,7 @@ async fn test_13_client_remote_upgrade_mode3_pull_with_ed25519_sig_and_mode2_e2e
                 assert_ne!(
                     progress.stage,
                     UpgradeStage::Failed,
-                    "Mode 3 pull failed unexpectedly: {:?}",
+                    "Channel pull failed unexpectedly: {:?}",
                     progress.error
                 );
                 if progress.stage == UpgradeStage::Handoff {
@@ -3084,7 +3177,7 @@ async fn test_13_client_remote_upgrade_mode3_pull_with_ed25519_sig_and_mode2_e2e
             }
         }
     }
-    assert!(saw_handoff, "did not observe Handoff progress event for Mode 3 pull");
+    assert!(saw_handoff, "did not observe Handoff progress event for Channel pull");
 
     let mut info2 = None;
     let d = Instant::now() + Duration::from_secs(15);
@@ -3097,27 +3190,62 @@ async fn test_13_client_remote_upgrade_mode3_pull_with_ed25519_sig_and_mode2_e2e
             }
         }
     }
-    let info2 = info2.expect("host did not reconnect at generation 2 after Mode 3 pull");
+    let info2 = info2.expect("host did not reconnect at generation 2 after Channel pull");
     assert_eq!(info2.pid, daemon_pid, "PID must stay identical across execve hot upgrade");
     assert!(
         install_dir.join(".nyaterminald.prev").is_file(),
         "in-place upgrade must preserve .nyaterminald.prev rollback backup"
     );
 
-    // 13e. Mode 2 Client E2EE Push of signed `.tar.gz` bundle -> gen 2 -> 3, same PID, live PTY survives!
+    // 13e. Unreachable mirror reports NetworkUnreachable -> Client falls back to E2EE Push (gen 2 -> 3)!
+    let unreachable_started = fleet
+        .start_node_upgrade(
+            host_id.node_id(),
+            StartUpgradeRequest {
+                target_version: None,
+                source: UpgradeSource::Channel {
+                    channel: UpdateChannel::Stable,
+                    source: Some(UpdateSource::Custom("http://127.0.0.1:1".into())),
+                },
+                force: true,
+            },
+        )
+        .await
+        .unwrap();
+    let mut saw_net_err = false;
+    let d = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < d {
+        if let Ok(Ok(FleetUpdate::UpgradeProgress { node_id, progress })) =
+            tokio::time::timeout(Duration::from_millis(200), updates.recv()).await
+        {
+            if &node_id == host_id.node_id()
+                && progress.job_id == unreachable_started.job_id
+                && progress.stage == UpgradeStage::Failed
+            {
+                assert_eq!(
+                    progress.error_code,
+                    Some(UpgradeErrorCode::NetworkUnreachable),
+                    "expected NetworkUnreachable for unreachable mirror, got: {:?}",
+                    progress
+                );
+                saw_net_err = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_net_err, "unreachable mirror must emit NetworkUnreachable error_code");
+
     let bundle = fleet
-        .fetch_release_bundle_for_push(
-            &tag,
+        .fetch_host_push_bundle(
+            UpdateChannel::Stable,
+            &UpdateSource::Custom(gh_base.clone()),
             os,
             arch,
-            "metolab/nyaterminal",
-            Some(&gh_base),
-            None,
+            std::slice::from_ref(&release_pub),
             true,
         )
         .await
         .unwrap();
-    assert!(bundle.checksums_sig.is_some());
 
     let push_started = fleet
         .push_release_bundle_and_upgrade_node(host_id.node_id(), &bundle, true)
@@ -3259,7 +3387,7 @@ async fn test_14_client_e2ee_raw_binary_push_and_readonly_managed_dir_upgrade() 
     }
     assert!(sock.exists());
 
-    let fleet = FleetEngine::new(NodeIdentity::generate());
+    let fleet = FleetEngine::new(NodeIdentity::generate(), "0.3.0");
     let local_id = fleet.connect_local_unix(&sock, "LocalRO").await.unwrap();
 
     let info1 = fleet.get_host_info(&local_id).await.unwrap();
@@ -3312,6 +3440,7 @@ async fn test_14_client_e2ee_raw_binary_push_and_readonly_managed_dir_upgrade() 
             None,
             None,
             None,
+            true,
             true,
         )
         .await
@@ -3428,7 +3557,7 @@ async fn test_15_automatic_startup_rollback_preserves_live_pty() {
     }
     assert!(sock.exists());
 
-    let fleet = FleetEngine::new(NodeIdentity::generate());
+    let fleet = FleetEngine::new(NodeIdentity::generate(), "0.3.0");
     let local_id = fleet.connect_local_unix(&sock, "LocalRB").await.unwrap();
     let win = fleet
         .create_window(
@@ -3488,6 +3617,7 @@ exec \"{bin}\" \"$@\" --socket /dev/null/impossible-rollback-test.sock\n",
             None,
             None,
             None,
+            true,
             true,
         )
         .await
@@ -3576,7 +3706,7 @@ async fn test_16_osc7501_poll_stability_done_ack_and_git_branch_e2e() {
     .await
     .unwrap();
 
-    let fleet = FleetEngine::new(NodeIdentity::generate());
+    let fleet = FleetEngine::new(NodeIdentity::generate(), "0.3.0");
     let local_id = fleet.connect_local_unix(&sock, "Local").await.unwrap();
 
     let win = fleet
@@ -3752,9 +3882,7 @@ async fn test_17_multi_client_sort_order_sync_e2e() {
             enable_tls: true,
             tls_cert_pem: None,
             tls_key_pem: None,
-            github_repo: None,
-            daemon_version: None,
-            download_base_url: None,
+            default_update_source: None,
         },
     )
     .await
@@ -3786,8 +3914,8 @@ async fn test_17_multi_client_sort_order_sync_e2e() {
     .await
     .unwrap();
 
-    let fleet_mac = FleetEngine::new(client_mac);
-    let fleet_ios = FleetEngine::new(client_ios);
+    let fleet_mac = FleetEngine::new(client_mac, "0.3.0");
+    let fleet_ios = FleetEngine::new(client_ios, "0.3.0");
     fleet_mac.connect_relay_loop(relay_url.clone(), true).await;
     fleet_ios.connect_relay_loop(relay_url.clone(), true).await;
 
@@ -3937,7 +4065,7 @@ async fn test_17_multi_client_sort_order_sync_e2e() {
     );
 
     // 3. A third client connecting later receives BOTH persisted host orders & window orders
-    let fleet_late = FleetEngine::new(client_late);
+    let fleet_late = FleetEngine::new(client_late, "0.3.0");
     fleet_late.connect_relay_loop(relay_url.clone(), true).await;
     let _ = wait_peer_connected(&fleet_late, host_a.node_id()).await;
 
@@ -4055,7 +4183,7 @@ async fn test_18_fast_path_reattach_resumes_delta_without_ris_snapshot() {
     .await
     .unwrap();
 
-    let fleet = FleetEngine::new(NodeIdentity::generate());
+    let fleet = FleetEngine::new(NodeIdentity::generate(), "0.3.0");
     let local_id = fleet.connect_local_unix(&sock, "Local").await.unwrap();
     let win = fleet
         .create_window(

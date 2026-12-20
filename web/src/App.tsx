@@ -408,8 +408,9 @@ export function App() {
         <div>
           <h1>NyaTerminal Relay</h1>
           <span className="muted">
-            {state.online_nodes}/{state.total_nodes} online · {state.relay_version} (proto v
-            {state.protocol_version}) · Target Daemon {state.recommended_daemon_version}
+            {state.online_nodes}/{state.total_nodes} online · Relay v
+            {normalizeVer(state.relay_version)} (proto v{state.min_protocol_version}..v
+            {state.protocol_version}) · Update Source: {state.default_update_source}
           </span>
         </div>
         <div className="row">
@@ -501,13 +502,6 @@ export function App() {
               <div className="grid">
                 {nodes.map((node) => {
                   const nodeVer = normalizeVer(node.version);
-                  const targetVer = normalizeVer(state.recommended_daemon_version);
-                  const isOutdated =
-                    node.capabilities.host &&
-                    Boolean(nodeVer) &&
-                    Boolean(targetVer) &&
-                    targetVer !== 'latest' &&
-                    nodeVer !== targetVer;
                   return (
                     <div className="card" key={node.node_id}>
                       <div className="card-head">
@@ -517,7 +511,6 @@ export function App() {
                         </div>
                         <div className="row compact">
                           {node.version && <span className="pill">v{nodeVer}</span>}
-                          {isOutdated && <span className="pill warn">Outdated</span>}
                           {node.relay_carrier && (
                             <span className="pill">{node.relay_carrier.toUpperCase()}</span>
                           )}
@@ -552,7 +545,7 @@ export function App() {
                         <button className="btn" onClick={() => openEdit(node)}>
                           Configure
                         </button>
-                        {isOutdated && (
+                        {node.capabilities.host && (
                           <button
                             className="btn"
                             onClick={() => copyText(`upg-${node.node_id}`, state.upgrade_command)}
@@ -580,9 +573,9 @@ export function App() {
             <form className="card" onSubmit={handleIssueToken}>
               <p className="muted small" style={{ marginTop: 0 }}>
                 Generates a short-lived pre-authorized join token. The host generates its own E2EE
-                keypair locally, downloads <code>nyaterminald</code> ({state.recommended_daemon_version})
-                from <code>{state.github_repo}</code> with SHA-256 verification, authorizes
-                automatically, and starts as a persistent service.
+                keypair locally, downloads the latest <code>nyaterminald</code> from the signed
+                release channel (source: <code>{state.default_update_source}</code>) with SHA-256
+                verification, authorizes automatically, and starts as a persistent service.
               </p>
               <div className="form-grid" style={{ marginTop: 12 }}>
                 <label>
@@ -679,14 +672,14 @@ export function App() {
             <h2>Zero-Downtime Host Upgrade</h2>
             <div className="card">
               <div className="card-head">
-                <strong>Upgrade Existing Hosts to {state.recommended_daemon_version}</strong>
+                <strong>Upgrade Existing Hosts to Latest Signed Channel</strong>
                 <span className="pill">Preserves Live PTYs</span>
               </div>
               <p className="muted small">
-                Run this on any already-authorized host. No join token is required — the script
-                downloads <code>{state.recommended_daemon_version}</code> from{' '}
-                <code>{state.download_base_url}</code>, verifies SHA-256, and triggers in-place{' '}
-                <code>execv</code> hot upgrade without interrupting running shells or AI agents.
+                Run this on any already-authorized host (or click <strong>Update</strong> in the
+                macOS/iOS app). It delegates to <code>nyaterminald self-update</code>, verifies the
+                Ed25519 channel signature, and performs a zero-downtime <code>execv</code> hot
+                upgrade without interrupting running shells or AI agents.
               </p>
               <div className="cmd-box">{state.upgrade_command}</div>
               <div className="row">

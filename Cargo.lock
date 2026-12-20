@@ -1835,7 +1835,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterminal-cli"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1857,7 +1857,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterminal-core"
-version = "0.2.4"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1878,7 +1878,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterminal-crypto"
-version = "0.2.4"
+version = "0.0.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -1895,7 +1895,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterminal-e2e"
-version = "0.2.4"
+version = "0.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1919,7 +1919,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterminal-proto"
-version = "0.2.4"
+version = "0.0.0"
 dependencies = [
  "bytes",
  "hex",
@@ -1932,7 +1932,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterminal-relay"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1942,6 +1942,7 @@ dependencies = [
  "clap",
  "dirs",
  "ed25519-dalek",
+ "flate2",
  "futures",
  "hex",
  "hyper",
@@ -1960,28 +1961,34 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "subtle",
+ "tar",
  "tokio",
  "tokio-rustls",
  "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "ulid",
 ]
 
 [[package]]
 name = "nyaterminal-transport"
-version = "0.2.4"
+version = "0.0.0"
 dependencies = [
  "bytes",
  "chrono",
  "futures",
+ "hex",
  "if-addrs",
  "nyaterminal-crypto",
  "nyaterminal-proto",
  "rand 0.8.8",
  "rcgen",
+ "reqwest",
  "rustls",
  "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
@@ -1992,7 +1999,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterminald"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3511,7 +3518,7 @@ dependencies = [
 
 [[package]]
 name = "uniffi-bindgen"
-version = "0.2.4"
+version = "0.0.0"
 dependencies = [
  "uniffi",
 ]

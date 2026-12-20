@@ -1,0 +1,105 @@
+name: Publish macOS Sparkle Appcast & CNB Mirror
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'macOS release tag to publish appcast for (e.g. mac-v0.3.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish-appcast:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'mac-v')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: channels-publish
+      cancel-in-progress: false
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download sparkle-meta.json from GitHub Release
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.tag || github.event.release.tag_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          mkdir -p mac-meta
+          gh release download "$TAG" -p 'sparkle-meta.json' -D mac-meta --clobber
+          cat mac-meta/sparkle-meta.json
+
+      - name: Update v1/mac/appcast.xml & v1/mac/appcast-cnb.xml on channels branch
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+          CNB_REPO: ${{ vars.CNB_REPO || github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p channels-work
+          git -C channels-work init
+          git -C channels-work config user.name "github-actions[bot]"
+          git -C channels-work config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C channels-work remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+
+          if git -C channels-work fetch --depth=1 origin channels 2>/dev/null; then
+            git -C channels-work checkout -B channels FETCH_HEAD
+          else
+            git -C channels-work checkout --orphan channels
+          fi
+
+          python3 scripts/update-channel-manifest.py appcast \
+            --meta mac-meta/sparkle-meta.json \
+            --channels-dir channels-work \
+            --github-repo "${{ github.repository }}" \
+            --cnb-repo "$CNB_REPO"
+
+          git -C channels-work add v1/mac/
+          if ! git -C channels-work diff --cached --quiet; then
+            git -C channels-work commit -m "chore(channels): publish macOS appcast ${TAG}"
+            for attempt in 1 2 3; do
+              if git -C channels-work push origin HEAD:refs/heads/channels; then
+                break
+              fi
+              git -C channels-work fetch --depth=1 origin channels
+              git -C channels-work rebase FETCH_HEAD
+            done
+          fi
+
+  mirror-cnb:
+    needs: publish-appcast
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    concurrency:
+      group: cnb-mirror-sync
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Checkout channels branch
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch channels "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" channels-work
+      - name: Reconcile & mirror macOS release + channels to cnb.cool
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_REPO: ${{ vars.CNB_REPO || github.repository }}
+          TAG: ${{ needs.publish-appcast.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/sync-cnb-release.py \
+            --repo-dir . \
+            --channels-dir channels-work \
+            --github-repo "${{ github.repository }}" \
+            --cnb-repo "$CNB_REPO" \
+            --tag "$TAG"

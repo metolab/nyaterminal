@@ -7,7 +7,8 @@ use nyaterminal_core::{
 use nyaterminal_crypto::{generate_release_keypair, sign_release_manifest};
 use nyaterminal_proto::{
     AgentStatus, ConflictPolicy, EnrollStatusKind, LabelPatch, NodeId, StartUpgradeRequest,
-    UpgradeArchiveFormat, UpgradeSource, UpgradeStage, WindowId, LABEL_GROUP,
+    UpdateChannel, UpdateSource, UpgradeArchiveFormat, UpgradeErrorCode, UpgradeSource,
+    UpgradeStage, WindowId, LABEL_GROUP,
 };
 use qrcode::render::unicode;
 use qrcode::QrCode;
@@ -26,6 +27,7 @@ struct CliConfig {
 #[derive(Parser)]
 #[command(
     name = "nyaterminal-cli",
+    version,
     about = "Headless CLI client & E2E verification tool for NyaTerminal"
 )]
 struct Cli {
@@ -63,33 +65,30 @@ enum Command {
         /// Rolling upgrade all online host nodes.
         #[arg(long, default_value_t = false)]
         all: bool,
-        /// Target release tag (e.g. `v0.2.3` or `latest`). Defaults to relay recommendation or `latest`.
-        #[arg(long)]
-        version: Option<String>,
-        /// Mode 2 (Client E2EE Push): download release archive on this client and push over E2EE.
+        /// Release channel (`stable` or `beta`).
+        #[arg(long, default_value = "stable")]
+        channel: String,
+        /// Update source (`auto`, `github`, `cnb`, or custom `https://...`).
+        #[arg(long, default_value = "auto")]
+        source: String,
+        /// Always download on this client and push over E2EE (default automatically falls back to push only if host cannot reach network).
         #[arg(long, default_value_t = false)]
         push: bool,
-        /// Mode 2 (Local Binary Push): push a local `nyaterminald` binary directly over E2EE.
+        /// Disable automatic E2EE push fallback when host reports network unreachable.
+        #[arg(long, default_value_t = false)]
+        no_fallback: bool,
+        /// Push a local `nyaterminald` binary directly over E2EE (dev / unsigned).
         #[arg(long, conflicts_with_all = ["archive", "push", "all"])]
         binary: Option<PathBuf>,
-        /// Mode 2 (Local Archive Push): push a local `.tar.gz` release archive directly over E2EE.
+        /// Push a local `.tar.gz` release archive directly over E2EE.
         #[arg(long, conflicts_with_all = ["binary", "push", "all"])]
         archive: Option<PathBuf>,
-        /// Optional `SHA256SUMS.txt` to accompany `--archive`.
+        /// Optional signed manifest JSON (`stable.json`) to accompany `--archive`.
         #[arg(long)]
-        checksums: Option<PathBuf>,
-        /// Optional `SHA256SUMS.txt.sig` to accompany `--archive`.
+        manifest: Option<PathBuf>,
+        /// Optional Ed25519 signature (`stable.json.sig`) to accompany `--manifest`.
         #[arg(long)]
         signature: Option<PathBuf>,
-        /// Override GitHub `owner/repo` (default: relay config or `metolab/nyaterminal`).
-        #[arg(long)]
-        github_repo: Option<String>,
-        /// Override release download base URL.
-        #[arg(long)]
-        download_base_url: Option<String>,
-        /// Optional GitHub mirror URL prefix.
-        #[arg(long)]
-        mirror: Option<String>,
         /// Allow reinstalling the same version or downgrading.
         #[arg(long, default_value_t = false)]
         force: bool,
@@ -172,7 +171,7 @@ async fn setup_engine(
     target_node: Option<&str>,
 ) -> Result<FleetEngine> {
     let id = load_or_create_client_identity(data_dir)?;
-    let engine = FleetEngine::new(id);
+    let engine = FleetEngine::new(id, env!("CARGO_PKG_VERSION"));
 
     if let Some(sock) = &cli.local_socket {
         engine.connect_local_unix(sock, "Local Mac").await?;
@@ -238,7 +237,7 @@ async fn main() -> Result<()> {
             no_wait,
         } => {
             let id = load_or_create_client_identity(&data_dir)?;
-            let engine = FleetEngine::new(id.clone());
+            let engine = FleetEngine::new(id.clone(), env!("CARGO_PKG_VERSION"));
             let display = name.clone().unwrap_or_else(|| "nyaterminal-cli".into());
             let resp = engine
                 .start_enrollment(relay_url, &display, false, cli.insecure)
@@ -320,47 +319,40 @@ async fn main() -> Result<()> {
             println!("Managed Versions Dir: {}", info.managed_versions_dir);
             println!("Relay URL:            {}", info.relay_url.as_deref().unwrap_or("-"));
             println!("Auto-Upgrade Policy:  {:?}", info.auto_upgrade);
+            println!(
+                "Update Channel/Src:   {} / {}",
+                info.update_channel.as_str(),
+                info.update_source.as_config_str()
+            );
             if let Some(upg) = info.active_upgrade {
                 println!(
-                    "Active Upgrade:       job={} stage={:?} target={:?} msg={:?} err={:?}",
-                    upg.job_id, upg.stage, upg.target_version, upg.message, upg.error
+                    "Active Upgrade:       job={} stage={:?} target={:?} msg={:?} err={:?} code={:?}",
+                    upg.job_id, upg.stage, upg.target_version, upg.message, upg.error, upg.error_code
                 );
             }
         }
         Command::Upgrade {
             node_id,
             all,
-            version,
+            channel,
+            source,
             push,
+            no_fallback,
             binary,
             archive,
-            checksums,
+            manifest,
             signature,
-            github_repo,
-            download_base_url,
-            mirror,
             force,
             no_wait,
         } => {
             if !all && node_id.is_none() {
                 anyhow::bail!("specify a <node_id> or pass --all");
             }
-            let (relay_url, insecure) = resolve_relay_settings(&cli, &data_dir);
+            let eff_channel = UpdateChannel::parse_str(channel)?;
+            let eff_source = UpdateSource::parse_str(source)?;
+            let (_relay_url, insecure) = resolve_relay_settings(&cli, &data_dir);
             let wait_target = if *all { None } else { node_id.as_deref() };
             let engine = setup_engine(&cli, &data_dir, wait_target).await?;
-
-            // Resolve default repo/base/version from relay `/api/version` when available.
-            let relay_ver_info = match relay_url.as_deref() {
-                Some(url) => engine.fetch_relay_version(url, insecure).await.ok(),
-                None => None,
-            };
-            let eff_repo = github_repo
-                .clone()
-                .or_else(|| relay_ver_info.as_ref().map(|r| r.github_repo.clone()))
-                .unwrap_or_else(|| "metolab/nyaterminal".into());
-            let eff_base = download_base_url
-                .clone()
-                .or_else(|| relay_ver_info.as_ref().map(|r| r.download_base_url.clone()));
 
             let targets: Vec<NodeId> = if *all {
                 let snap = engine.snapshot().await;
@@ -377,23 +369,6 @@ async fn main() -> Result<()> {
                 list
             } else {
                 vec![NodeId(node_id.clone().unwrap())]
-            };
-
-            // Resolve explicit tag upfront when Client Push (`--push`) needs to download bundles.
-            let push_tag = if *push {
-                let raw = version.clone().unwrap_or_else(|| "latest".into());
-                let resolved = if raw.eq_ignore_ascii_case("latest") {
-                    engine
-                        .resolve_latest_release_tag(&eff_repo, mirror.as_deref(), insecure)
-                        .await?
-                } else if raw.starts_with('v') {
-                    raw
-                } else {
-                    format!("v{raw}")
-                };
-                Some(resolved)
-            } else {
-                None
             };
 
             let mut bundle_cache: HashMap<(String, String), DownloadedReleaseBundle> = HashMap::new();
@@ -413,8 +388,6 @@ async fn main() -> Result<()> {
                     before.version, before.generation, before.os, before.arch, before.can_replace_exe
                 );
 
-                let mut updates_rx = engine.subscribe_updates();
-
                 let start_res = if let Some(bin_path) = binary {
                     println!(
                         "[{target_id}] pushing local binary '{}' over E2EE...",
@@ -425,21 +398,17 @@ async fn main() -> Result<()> {
                             target_id,
                             bin_path,
                             UpgradeArchiveFormat::RawBinary,
-                            version.clone(),
                             None,
                             None,
+                            None,
+                            true,
                             *force,
                         )
                         .await
                 } else if let Some(arch_path) = archive {
-                    let sums = checksums
-                        .as_ref()
-                        .map(std::fs::read)
-                        .transpose()?;
-                    let sig = signature
-                        .as_ref()
-                        .map(std::fs::read)
-                        .transpose()?;
+                    let m_bytes = manifest.as_ref().map(std::fs::read).transpose()?;
+                    let s_bytes = signature.as_ref().map(std::fs::read).transpose()?;
+                    let allow_unsigned = m_bytes.is_none() || s_bytes.is_none();
                     println!(
                         "[{target_id}] pushing local archive '{}' over E2EE...",
                         arch_path.display()
@@ -449,27 +418,29 @@ async fn main() -> Result<()> {
                             target_id,
                             arch_path,
                             UpgradeArchiveFormat::TarGz,
-                            version.clone(),
-                            sums,
-                            sig,
+                            None,
+                            m_bytes,
+                            s_bytes,
+                            allow_unsigned,
                             *force,
                         )
                         .await
-                } else if let Some(tag) = &push_tag {
+                } else if *push {
                     let key = (before.os.clone(), before.arch.clone());
                     if !bundle_cache.contains_key(&key) {
                         println!(
-                            "[{target_id}] downloading {tag} ({}/{}) on client for E2EE push...",
-                            before.os, before.arch
+                            "[{target_id}] downloading {} ({}/{}) on client for E2EE push...",
+                            eff_channel.as_str(),
+                            before.os,
+                            before.arch
                         );
                         match engine
-                            .fetch_release_bundle_for_push(
-                                tag,
+                            .fetch_host_push_bundle(
+                                eff_channel,
+                                &eff_source,
                                 &before.os,
                                 &before.arch,
-                                &eff_repo,
-                                eff_base.as_deref(),
-                                mirror.as_deref(),
+                                &[],
                                 insecure,
                             )
                             .await
@@ -494,16 +465,19 @@ async fn main() -> Result<()> {
                         .push_release_bundle_and_upgrade_node(target_id, bundle, *force)
                         .await
                 } else {
-                    println!("[{target_id}] starting remote pull upgrade (GitHub Releases / mirror)...");
+                    println!(
+                        "[{target_id}] starting channel upgrade (channel={}, source={})...",
+                        eff_channel.as_str(),
+                        eff_source.as_config_str()
+                    );
                     engine
                         .start_node_upgrade(
                             target_id,
                             StartUpgradeRequest {
-                                target_version: version.clone(),
-                                source: UpgradeSource::GitHubReleases {
-                                    github_repo: github_repo.clone(),
-                                    download_base_url: download_base_url.clone(),
-                                    mirror: mirror.clone(),
+                                target_version: None,
+                                source: UpgradeSource::Channel {
+                                    channel: eff_channel,
+                                    source: Some(eff_source.clone()),
                                 },
                                 force: *force,
                             },
@@ -511,7 +485,7 @@ async fn main() -> Result<()> {
                         .await
                 };
 
-                let started = match start_res {
+                let mut active_job = match start_res {
                     Ok(s) => s,
                     Err(e) => {
                         eprintln!("[{target_id}] failed to start upgrade: {e}");
@@ -519,141 +493,210 @@ async fn main() -> Result<()> {
                         continue;
                     }
                 };
-                println!("[{target_id}] job {} started.", started.job_id);
+                println!("[{target_id}] job {} started.", active_job.job_id);
                 if *no_wait {
                     continue;
                 }
 
-                // Follow live UpgradeProgress events until Handoff/Failed/Cancelled, then verify reconnect.
-                let mut saw_handoff = false;
-                let mut failed_reason: Option<String> = None;
-                let progress_deadline = tokio::time::Instant::now() + Duration::from_secs(180);
-                while tokio::time::Instant::now() < progress_deadline {
-                    match tokio::time::timeout(Duration::from_millis(500), updates_rx.recv()).await {
-                        Ok(Ok(FleetUpdate::UpgradeProgress { node_id: ev_nid, progress }))
-                            if &ev_nid == target_id && progress.job_id == started.job_id =>
-                        {
-                            match progress.stage {
-                                UpgradeStage::Downloading => {
-                                    if let Some(tot) = progress.total_bytes {
-                                        let pct = (progress.downloaded_bytes * 100)
-                                            .checked_div(tot)
-                                            .unwrap_or(0);
-                                        println!(
-                                            "[{target_id}] downloading: {}/{} bytes ({pct}%)",
-                                            progress.downloaded_bytes, tot
-                                        );
-                                    } else {
-                                        println!(
-                                            "[{target_id}] downloading: {} bytes",
-                                            progress.downloaded_bytes
-                                        );
+                let mut attempted_fallback = *push || *no_fallback || binary.is_some() || archive.is_some();
+                let mut succeeded = false;
+
+                loop {
+                    let mut updates_rx = engine.subscribe_updates();
+                    let mut saw_handoff = false;
+                    let mut failed_reason: Option<(Option<UpgradeErrorCode>, String)> = None;
+                    let progress_deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+
+                    while tokio::time::Instant::now() < progress_deadline {
+                        match tokio::time::timeout(Duration::from_millis(400), updates_rx.recv()).await {
+                            Ok(Ok(FleetUpdate::UpgradeProgress {
+                                node_id: ev_nid,
+                                progress,
+                            })) if &ev_nid == target_id && progress.job_id == active_job.job_id =>
+                            {
+                                match progress.stage {
+                                    UpgradeStage::Downloading => {
+                                        if let Some(tot) = progress.total_bytes {
+                                            let pct = (progress.downloaded_bytes * 100)
+                                                .checked_div(tot)
+                                                .unwrap_or(0);
+                                            println!(
+                                                "[{target_id}] downloading: {}/{} bytes ({pct}%)",
+                                                progress.downloaded_bytes, tot
+                                            );
+                                        } else {
+                                            println!(
+                                                "[{target_id}] downloading: {} bytes",
+                                                progress.downloaded_bytes
+                                            );
+                                        }
                                     }
-                                }
-                                UpgradeStage::Handoff => {
-                                    println!(
-                                        "[{target_id}] handoff: {}",
-                                        progress.message.as_deref().unwrap_or("executing execve")
-                                    );
-                                    saw_handoff = true;
-                                    break;
-                                }
-                                UpgradeStage::Failed => {
-                                    failed_reason = Some(
-                                        progress
-                                            .error
-                                            .unwrap_or_else(|| "unknown upgrade error".into()),
-                                    );
-                                    break;
-                                }
-                                UpgradeStage::Cancelled => {
-                                    failed_reason = Some("upgrade cancelled".into());
-                                    break;
-                                }
-                                stage => {
-                                    println!(
-                                        "[{target_id}] {:?}: {}",
-                                        stage,
-                                        progress.message.as_deref().unwrap_or("")
-                                    );
-                                }
-                            }
-                        }
-                        Ok(Ok(FleetUpdate::NodeReconnected(ev_nid)))
-                            if &ev_nid == target_id =>
-                        {
-                            if let Ok(after) = engine.get_host_info(target_id).await {
-                                if after.generation > before.generation
-                                    || after.version != before.version
-                                {
-                                    saw_handoff = true;
-                                    break;
-                                }
-                            }
-                        }
-                        Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
-                        _ => {
-                            if let Some(active) = engine.upgrade_state(target_id).await {
-                                if active.job_id == started.job_id {
-                                    if active.stage == UpgradeStage::Failed {
-                                        failed_reason = active.error;
+                                    UpgradeStage::Handoff => {
+                                        println!(
+                                            "[{target_id}] handoff: {}",
+                                            progress.message.as_deref().unwrap_or("executing execve")
+                                        );
+                                        saw_handoff = true;
                                         break;
                                     }
-                                    if active.stage == UpgradeStage::Cancelled {
-                                        failed_reason = Some("upgrade cancelled".into());
+                                    UpgradeStage::Failed => {
+                                        failed_reason = Some((
+                                            progress.error_code,
+                                            progress
+                                                .error
+                                                .unwrap_or_else(|| "unknown upgrade error".into()),
+                                        ));
                                         break;
                                     }
-                                    if active.stage == UpgradeStage::Handoff {
+                                    UpgradeStage::Cancelled => {
+                                        failed_reason = Some((
+                                            Some(UpgradeErrorCode::Cancelled),
+                                            "upgrade cancelled".into(),
+                                        ));
+                                        break;
+                                    }
+                                    stage => {
+                                        println!(
+                                            "[{target_id}] {:?}: {}",
+                                            stage,
+                                            progress.message.as_deref().unwrap_or("")
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(Ok(FleetUpdate::NodeReconnected(ev_nid))) if &ev_nid == target_id => {
+                                if let Ok(after) = engine.get_host_info(target_id).await {
+                                    if after.generation > before.generation
+                                        || after.version != before.version
+                                    {
                                         saw_handoff = true;
                                         break;
                                     }
                                 }
                             }
+                            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                            _ => {
+                                if let Some(active) = engine.upgrade_state(target_id).await {
+                                    if active.job_id == active_job.job_id {
+                                        if active.stage == UpgradeStage::Failed {
+                                            failed_reason = Some((
+                                                active.error_code,
+                                                active
+                                                    .error
+                                                    .unwrap_or_else(|| "upgrade failed".into()),
+                                            ));
+                                            break;
+                                        }
+                                        if active.stage == UpgradeStage::Cancelled {
+                                            failed_reason = Some((
+                                                Some(UpgradeErrorCode::Cancelled),
+                                                "upgrade cancelled".into(),
+                                            ));
+                                            break;
+                                        }
+                                        if active.stage == UpgradeStage::Handoff {
+                                            saw_handoff = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                }
 
-                if let Some(reason) = failed_reason {
-                    eprintln!("[{target_id}] upgrade failed: {reason}");
-                    failures.push(target_id.0.clone());
-                    continue;
-                }
-                if !saw_handoff {
-                    eprintln!("[{target_id}] timed out waiting for upgrade handoff");
-                    failures.push(target_id.0.clone());
-                    continue;
-                }
+                    if let Some((code, reason)) = failed_reason {
+                        if code == Some(UpgradeErrorCode::NetworkUnreachable) && !attempted_fallback {
+                            attempted_fallback = true;
+                            println!(
+                                "[{target_id}] host cannot reach update source ({reason}); automatically falling back to Client E2EE Push..."
+                            );
+                            let key = (before.os.clone(), before.arch.clone());
+                            if !bundle_cache.contains_key(&key) {
+                                match engine
+                                    .fetch_host_push_bundle(
+                                        eff_channel,
+                                        &eff_source,
+                                        &before.os,
+                                        &before.arch,
+                                        &[],
+                                        insecure,
+                                    )
+                                    .await
+                                {
+                                    Ok(b) => {
+                                        bundle_cache.insert(key.clone(), b);
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[{target_id}] fallback client download failed: {e}");
+                                        break;
+                                    }
+                                }
+                            }
+                            let bundle = bundle_cache.get(&key).unwrap();
+                            println!(
+                                "[{target_id}] pushing {} ({} bytes) over E2EE...",
+                                bundle.asset_name,
+                                bundle.archive_bytes.len()
+                            );
+                            match engine
+                                .push_release_bundle_and_upgrade_node(target_id, bundle, *force)
+                                .await
+                            {
+                                Ok(next_job) => {
+                                    active_job = next_job;
+                                    continue;
+                                }
+                                Err(e) => {
+                                    eprintln!("[{target_id}] fallback push failed: {e}");
+                                    break;
+                                }
+                            }
+                        }
+                        eprintln!("[{target_id}] upgrade failed: {reason}");
+                        break;
+                    }
 
-                // Wait for the upgraded daemon to reconnect and report incremented generation.
-                tokio::time::sleep(Duration::from_millis(600)).await;
-                let mut verified = None;
-                let reconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
-                while tokio::time::Instant::now() < reconnect_deadline {
+                    if !saw_handoff {
+                        eprintln!("[{target_id}] timed out waiting for upgrade handoff");
+                        break;
+                    }
+
+                    // Wait for the upgraded daemon to reconnect and report incremented generation.
                     tokio::time::sleep(Duration::from_millis(600)).await;
-                    if let Ok(after) = engine.get_host_info(target_id).await {
-                        if after.generation > before.generation || after.version != before.version {
-                            verified = Some(after);
-                            break;
+                    let mut verified = None;
+                    let reconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+                    while tokio::time::Instant::now() < reconnect_deadline {
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        if let Ok(after) = engine.get_host_info(target_id).await {
+                            if after.generation > before.generation || after.version != before.version {
+                                verified = Some(after);
+                                break;
+                            }
                         }
                     }
+                    match verified {
+                        Some(after) => {
+                            println!(
+                                "[{target_id}] upgraded successfully: v{} -> v{} (pid={}, gen {} -> {})",
+                                before.version,
+                                after.version,
+                                after.pid,
+                                before.generation,
+                                after.generation
+                            );
+                            succeeded = true;
+                        }
+                        None => {
+                            eprintln!(
+                                "[{target_id}] handoff triggered, but timed out confirming reconnected host generation"
+                            );
+                        }
+                    }
+                    break;
                 }
-                match verified {
-                    Some(after) => {
-                        println!(
-                            "[{target_id}] upgraded successfully: v{} -> v{} (pid={}, gen {} -> {})",
-                            before.version,
-                            after.version,
-                            after.pid,
-                            before.generation,
-                            after.generation
-                        );
-                    }
-                    None => {
-                        eprintln!(
-                            "[{target_id}] handoff triggered, but timed out confirming reconnected host generation"
-                        );
-                        failures.push(target_id.0.clone());
-                    }
+
+                if !succeeded {
+                    failures.push(target_id.0.clone());
                 }
             }
 

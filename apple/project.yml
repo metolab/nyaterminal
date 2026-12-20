@@ -9,12 +9,13 @@ options:
 packages:
   NyaTerminalKit:
     path: Packages/NyaTerminalKit
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    from: "2.7.0"
 settings:
   base:
     SWIFT_VERSION: "5.10"
     GENERATE_INFOPLIST_FILE: YES
-    CURRENT_PROJECT_VERSION: 12
-    MARKETING_VERSION: 0.2.4
     DEVELOPMENT_TEAM: 69SRA4N9BH
     CODE_SIGN_STYLE: Automatic
 targets:
@@ -37,14 +38,21 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleDisplayName: NyaTerminal Next
         LSApplicationCategoryType: public.app-category.developer-tools
+        SUPublicEDKey: CHqWl5nQgj2ZNGGGzziJJMxswpjNmatJcNHAPXxZXys=
+        SUFeedURL: https://raw.githubusercontent.com/metolab/nyaterminal/channels/v1/mac/appcast.xml
+        SUEnableAutomaticChecks: true
+        SUScheduledCheckInterval: 86400
         CFBundleURLTypes:
           - CFBundleURLName: moe.lyn.nyaterminal.v2.link
             CFBundleURLSchemes: [nyaterminal-v2]
     settings:
       base:
+        MARKETING_VERSION: 0.3.0
+        CURRENT_PROJECT_VERSION: 13
         PRODUCT_NAME: NyaTerminal Next
         # Distinct Bundle ID from legacy moe.lyn.nyaterminal
         PRODUCT_BUNDLE_IDENTIFIER: moe.lyn.nyaterminal.v2
+        ARCHS: arm64
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connects directly to your nyaterminald hosts on the local network.
         ENABLE_HARDENED_RUNTIME: YES
     dependencies:
@@ -56,6 +64,8 @@ targets:
         product: NyaTerminalUI
       - package: NyaTerminalKit
         product: NyaFilesUI
+      - package: Sparkle
+        product: Sparkle
   NyaTerminalIOS:
     type: application
     platform: iOS
@@ -78,6 +88,8 @@ targets:
         LSSupportsOpeningDocumentsInPlace: true
     settings:
       base:
+        MARKETING_VERSION: 0.3.0
+        CURRENT_PROJECT_VERSION: 13
         PRODUCT_NAME: NyaTerminalNext
         PRODUCT_BUNDLE_IDENTIFIER: moe.lyn.nyaterminal.v2.ios
         "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64

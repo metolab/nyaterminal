@@ -12,11 +12,12 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
+use crate::self_update::RELAY_VERSION;
 use nyaterminal_crypto::{decode_32, derive_node_id, pubkey_fingerprint};
 use nyaterminal_proto::{
     decode_wire, encode_wire, EnrollRequest, EnrollResponse, EnrollStatusResponse, NodeId,
-    RelayVersionInfo, RelayWire, TokenEnrollRequest, TokenEnrollResponse, APP_VERSION,
-    PROTOCOL_VERSION,
+    RelayVersionInfo, RelayWire, TokenEnrollRequest, TokenEnrollResponse, UpdateSource,
+    DEFAULT_CNB_REPO, DEFAULT_GITHUB_REPO, MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use nyaterminal_transport::{
     build_rustls_server_config, ensure_crypto_provider, generate_self_signed_cert, PriorityQueue,
@@ -32,7 +33,6 @@ use tokio::net::TcpListener;
 use tracing::{info, warn};
 
 const SESSION_COOKIE: &str = "nyaterminal_relay_session";
-pub const DEFAULT_GITHUB_REPO: &str = "metolab/nyaterminal";
 const INSTALL_SCRIPT_TEMPLATE: &str = include_str!("install.sh");
 
 #[derive(RustEmbed)]
@@ -47,12 +47,8 @@ pub struct RelayConfig {
     pub enable_tls: bool,
     pub tls_cert_pem: Option<String>,
     pub tls_key_pem: Option<String>,
-    /// GitHub `owner/repo` hosting release archives (defaults to `NYATERMINAL_GITHUB_REPO` or `metolab/nyaterminal`).
-    pub github_repo: Option<String>,
-    /// Target `nyaterminald` release tag served by `/install.sh` (defaults to `v<CARGO_PKG_VERSION>`).
-    pub daemon_version: Option<String>,
-    /// Optional base URL for release downloads (defaults to `https://github.com/<repo>/releases/download`).
-    pub download_base_url: Option<String>,
+    /// Default update source injected into `/install.sh` and `/api/version` (`auto`, `github`, `cnb`, or custom URL).
+    pub default_update_source: Option<UpdateSource>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -76,9 +72,9 @@ struct AppState {
     relay_port: u16,
     secure_cookie: bool,
     self_signed_tls: bool,
+    default_update_source: UpdateSource,
     github_repo: String,
-    recommended_daemon_version: String,
-    download_base_url: String,
+    cnb_repo: String,
     challenges: Arc<Mutex<HashMap<String, PendingChallenge>>>,
     token_failures: Arc<Mutex<Vec<i64>>>,
 }
@@ -121,35 +117,27 @@ pub async fn start_relay_server(db: RelayDb, cfg: RelayConfig) -> anyhow::Result
         .clone()
         .unwrap_or_else(|| extract_host_from_url(&public_url));
 
-    let github_repo = cfg
-        .github_repo
+    let default_update_source = cfg
+        .default_update_source
         .clone()
-        .or_else(|| std::env::var("NYATERMINAL_GITHUB_REPO").ok())
+        .or_else(|| {
+            std::env::var("NYATERMINAL_UPDATE_SOURCE")
+                .ok()
+                .and_then(|s| UpdateSource::parse_str(&s).ok())
+        })
+        .unwrap_or(UpdateSource::Auto);
+
+    let github_repo = std::env::var("NYATERMINAL_GITHUB_REPO")
+        .ok()
         .map(|s| s.trim().trim_matches('/').to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_string());
 
-    let raw_daemon_ver = cfg
-        .daemon_version
-        .clone()
-        .or_else(|| std::env::var("NYATERMINAL_DAEMON_VERSION").ok())
-        .map(|s| s.trim().to_string())
+    let cnb_repo = std::env::var("NYATERMINAL_CNB_REPO")
+        .ok()
+        .map(|s| s.trim().trim_matches('/').to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("v{APP_VERSION}"));
-    let recommended_daemon_version =
-        if raw_daemon_ver == "latest" || raw_daemon_ver.starts_with('v') {
-            raw_daemon_ver
-        } else {
-            format!("v{raw_daemon_ver}")
-        };
-
-    let download_base_url = cfg
-        .download_base_url
-        .clone()
-        .or_else(|| std::env::var("NYATERMINAL_DOWNLOAD_BASE_URL").ok())
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("https://github.com/{github_repo}/releases/download"));
+        .unwrap_or_else(|| DEFAULT_CNB_REPO.to_string());
 
     let self_signed_tls = cfg.enable_tls && cfg.tls_cert_pem.is_none();
 
@@ -160,9 +148,9 @@ pub async fn start_relay_server(db: RelayDb, cfg: RelayConfig) -> anyhow::Result
         relay_port: actual_addr.port(),
         secure_cookie: cfg.enable_tls || public_url.starts_with("https://"),
         self_signed_tls,
+        default_update_source,
         github_repo,
-        recommended_daemon_version,
-        download_base_url,
+        cnb_repo,
         challenges: Arc::new(Mutex::new(HashMap::new())),
         token_failures: Arc::new(Mutex::new(Vec::new())),
     };
@@ -374,11 +362,10 @@ fn build_router(state: AppState) -> Router {
 
 async fn api_version(State(state): State<AppState>) -> Response {
     Json(RelayVersionInfo {
-        relay_version: format!("v{APP_VERSION}"),
-        recommended_daemon_version: state.recommended_daemon_version.clone(),
+        relay_version: RELAY_VERSION.to_string(),
         protocol_version: PROTOCOL_VERSION,
-        github_repo: state.github_repo.clone(),
-        download_base_url: state.download_base_url.clone(),
+        min_protocol_version: MIN_SUPPORTED_PROTOCOL_VERSION,
+        default_update_source: state.default_update_source.clone(),
     })
     .into_response()
 }
@@ -402,16 +389,16 @@ fn render_install_script(state: &AppState) -> String {
             &shell_single_quote(&state.public_url),
         )
         .replace(
-            "__NYATERMINAL_DEFAULT_VERSION__",
-            &shell_single_quote(&state.recommended_daemon_version),
+            "__NYATERMINAL_UPDATE_SOURCE__",
+            &shell_single_quote(&state.default_update_source.as_config_str()),
         )
         .replace(
             "__NYATERMINAL_GITHUB_REPO__",
             &shell_single_quote(&state.github_repo),
         )
         .replace(
-            "__NYATERMINAL_DOWNLOAD_BASE__",
-            &shell_single_quote(&state.download_base_url),
+            "__NYATERMINAL_CNB_REPO__",
+            &shell_single_quote(&state.cnb_repo),
         )
         .replace(
             "__NYATERMINAL_INSECURE__",
@@ -610,11 +597,10 @@ async fn api_admin_state(State(state): State<AppState>, headers: HeaderMap) -> R
         "public_url": state.public_url,
         "relay_port": state.relay_port,
         "self_signed_tls": state.self_signed_tls,
-        "relay_version": format!("v{APP_VERSION}"),
-        "recommended_daemon_version": state.recommended_daemon_version,
+        "relay_version": RELAY_VERSION,
         "protocol_version": PROTOCOL_VERSION,
-        "github_repo": state.github_repo,
-        "download_base_url": state.download_base_url,
+        "min_protocol_version": MIN_SUPPORTED_PROTOCOL_VERSION,
+        "default_update_source": state.default_update_source.as_config_str(),
         "upgrade_command": format_upgrade_command(&state.public_url, state.self_signed_tls),
         "online_nodes": online_nodes,
         "total_nodes": total_nodes,
@@ -1300,9 +1286,7 @@ mod tests {
                 enable_tls: true,
                 tls_cert_pem: None,
                 tls_key_pem: None,
-                github_repo: None,
-                daemon_version: None,
-                download_base_url: None,
+                default_update_source: None,
             },
         )
         .await
@@ -1316,6 +1300,7 @@ mod tests {
                 insecure_skip_tls_verify: true,
                 capabilities: Capabilities { host: false, client: true },
                 lan_endpoints: vec![],
+                node_version: "0.3.0".into(),
             },
             Duration::from_secs(5),
         )
@@ -1330,6 +1315,7 @@ mod tests {
                 insecure_skip_tls_verify: true,
                 capabilities: Capabilities { host: true, client: false },
                 lan_endpoints: vec![],
+                node_version: "0.3.0".into(),
             },
             Duration::from_secs(5),
         )
@@ -1490,9 +1476,7 @@ mod tests {
                 enable_tls: false,
                 tls_cert_pem: None,
                 tls_key_pem: None,
-                github_repo: Some("octo/nyaterminal".into()),
-                daemon_version: Some("0.9.1".into()),
-                download_base_url: None,
+                default_update_source: Some(UpdateSource::Cnb),
             },
         )
         .await
@@ -1508,14 +1492,10 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(ver.relay_version, format!("v{APP_VERSION}"));
-        assert_eq!(ver.recommended_daemon_version, "v0.9.1");
+        assert_eq!(ver.relay_version, RELAY_VERSION);
         assert_eq!(ver.protocol_version, PROTOCOL_VERSION);
-        assert_eq!(ver.github_repo, "octo/nyaterminal");
-        assert_eq!(
-            ver.download_base_url,
-            "https://github.com/octo/nyaterminal/releases/download"
-        );
+        assert_eq!(ver.min_protocol_version, MIN_SUPPORTED_PROTOCOL_VERSION);
+        assert_eq!(ver.default_update_source, UpdateSource::Cnb);
 
         let script = client
             .get(format!("{base}/install.sh"))
@@ -1526,8 +1506,7 @@ mod tests {
             .await
             .unwrap();
         assert!(script.contains("RELAY_URL='https://relay.example.test'"));
-        assert!(script.contains("DEFAULT_VERSION='v0.9.1'"));
-        assert!(script.contains("GITHUB_REPO='octo/nyaterminal'"));
+        assert!(script.contains("DEFAULT_UPDATE_SOURCE='cnb'"));
         assert!(script.contains("DEFAULT_INSECURE='0'"));
 
         running.shutdown();

@@ -1,6 +1,6 @@
 [package]
 name = "nyaterminal-relay"
-version.workspace = true
+version = "0.3.0"
 edition.workspace = true
 
 [dependencies]
@@ -35,6 +35,9 @@ rustls.workspace = true
 tokio-rustls.workspace = true
 futures.workspace = true
 dirs.workspace = true
+flate2.workspace = true
+tar.workspace = true
+ulid.workspace = true
 
 [dev-dependencies]
 reqwest.workspace = true

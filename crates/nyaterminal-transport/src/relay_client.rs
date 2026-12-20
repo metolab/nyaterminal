@@ -23,6 +23,8 @@ pub struct RelayConnectConfig {
     pub insecure_skip_tls_verify: bool,
     pub capabilities: Capabilities,
     pub lan_endpoints: Vec<String>,
+    /// Component's own version string reported to the relay directory (e.g. `0.3.0`).
+    pub node_version: String,
 }
 
 enum OutboundWs {
@@ -285,7 +287,7 @@ fn make_auth_hello(identity: &NodeIdentity, cfg: &RelayConnectConfig) -> RelayWi
         capabilities: cfg.capabilities,
         platform: Platform::current(),
         carrier: "wss".into(),
-        version: nyaterminal_proto::APP_VERSION.to_string(),
+        version: cfg.node_version.clone(),
     }
 }
 

@@ -3,7 +3,10 @@
 //! atomic binary replacement with `.prev` backup, managed-version trampoline, and startup rollback.
 
 use anyhow::{anyhow, Result};
-use nyaterminal_proto::{AgentInfo, AgentStatus, AutoUpgradePolicy, BlockedKind, NodeId, WindowId};
+use nyaterminal_proto::{AgentInfo, AgentStatus, BlockedKind, NodeId, WindowId};
+pub use nyaterminal_proto::{
+    compare_semver, normalize_version_str, parse_semver, policy_allows_upgrade, SemVer,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
@@ -290,80 +293,6 @@ pub fn is_dir_writable(dir: &Path) -> bool {
             true
         }
         Err(_) => false,
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SemVer {
-    pub major: u64,
-    pub minor: u64,
-    pub patch: u64,
-    pub pre: Option<String>,
-}
-
-pub fn parse_semver(raw: &str) -> Option<SemVer> {
-    let trimmed = raw.trim().trim_start_matches('v').trim_start_matches('V');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
-    let (core, pre) = match without_build.split_once('-') {
-        Some((c, p)) => (c, Some(p.to_string())),
-        None => (without_build, None),
-    };
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next()?.parse::<u64>().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(SemVer {
-        major,
-        minor,
-        patch,
-        pre,
-    })
-}
-
-pub fn compare_semver(a: &str, b: &str) -> Option<std::cmp::Ordering> {
-    let va = parse_semver(a)?;
-    let vb = parse_semver(b)?;
-    let core_ord = (va.major, va.minor, va.patch).cmp(&(vb.major, vb.minor, vb.patch));
-    if core_ord != std::cmp::Ordering::Equal {
-        return Some(core_ord);
-    }
-    Some(match (&va.pre, &vb.pre) {
-        (None, None) => std::cmp::Ordering::Equal,
-        (None, Some(_)) => std::cmp::Ordering::Greater, // release > pre-release
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (Some(pa), Some(pb)) => pa.cmp(pb),
-    })
-}
-
-pub fn normalize_version_str(raw: &str) -> String {
-    raw.trim().trim_start_matches('v').trim_start_matches('V').to_string()
-}
-
-pub fn policy_allows_upgrade(policy: AutoUpgradePolicy, current: &str, target: &str) -> bool {
-    if matches!(policy, AutoUpgradePolicy::Off) {
-        return false;
-    }
-    let (Some(cur), Some(tgt)) = (parse_semver(current), parse_semver(target)) else {
-        return false;
-    };
-    if compare_semver(target, current) != Some(std::cmp::Ordering::Greater) {
-        return false;
-    }
-    // Never auto-upgrade into a pre-release unless already on a pre-release of the same version.
-    if tgt.pre.is_some() && cur.pre.is_none() {
-        return false;
-    }
-    match policy {
-        AutoUpgradePolicy::Off => false,
-        AutoUpgradePolicy::Patch => tgt.major == cur.major && tgt.minor == cur.minor,
-        AutoUpgradePolicy::Minor => tgt.major == cur.major,
-        AutoUpgradePolicy::All => true,
     }
 }
 
@@ -971,6 +900,7 @@ pub fn exec_replace_with_env(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nyaterminal_proto::AutoUpgradePolicy;
 
     #[test]
     fn versioned_cbor_handoff_roundtrip_and_forward_compat() {

@@ -51,10 +51,15 @@ struct NyaTerminalMacApp: App {
     @State private var store = FleetStore()
     @State private var registry = AppSessionRegistry()
     @StateObject private var menuState = MenuState()
+    @StateObject private var updaterBridge: AppUpdateBridge
+    private let updater: MacUpdateController
     private let notifier = MacAgentNotifier()
     @Environment(\.openWindow) private var openWindow
 
     init() {
+        let ctrl = MacUpdateController()
+        self.updater = ctrl
+        self._updaterBridge = StateObject(wrappedValue: ctrl.bridge)
         notifier.requestAuthorization()
     }
 
@@ -70,6 +75,7 @@ struct NyaTerminalMacApp: App {
                 appDelegate.onReopenMainWindow = { [openWindow] in
                     openWindow(id: "main")
                 }
+                updater.attach(store: store)
                 wireNotifications()
                 menuState.sync(from: store)
                 if ProcessInfo.processInfo.environment["NYATERMINAL_MAC_SMOKE_TEST"] == "1" {
@@ -86,6 +92,14 @@ struct NyaTerminalMacApp: App {
         .defaultSize(width: 1040, height: 760)
         .windowToolbarStyle(.unifiedCompact(showsTitle: false))
         .commands {
+            // App menu: Check for Updates… (Sparkle 2)
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    updater.checkForUpdates()
+                }
+                .disabled(!updaterBridge.canCheckForUpdates)
+            }
+
             // App Settings (⌘,) → dedicated Settings window
             CommandGroup(replacing: .appSettings) {
                 Button("Settings…") {
@@ -216,7 +230,7 @@ struct NyaTerminalMacApp: App {
 
         // Dedicated System Settings-style window (760×580)
         Window("Settings", id: "settings") {
-            SettingsWindowView(store: store)
+            SettingsWindowView(store: store, appUpdater: updaterBridge)
                 .preferredColorScheme(store.preferences.appearance.swiftUIScheme)
         }
         .defaultSize(width: 760, height: 580)

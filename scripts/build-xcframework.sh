@@ -4,7 +4,25 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-PROFILE="${1:-release}"
+PROFILE="release"
+MACOS_ONLY=0
+
+for arg in "$@"; do
+  case "$arg" in
+    debug|release) PROFILE="$arg" ;;
+    --macos-only) MACOS_ONLY=1 ;;
+    -h|--help)
+      echo "usage: $0 [debug|release] [--macos-only]" >&2
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $arg" >&2
+      echo "usage: $0 [debug|release] [--macos-only]" >&2
+      exit 2
+      ;;
+  esac
+done
+
 CARGO_FLAG=""
 TARGET_SUBDIR="debug"
 if [ "$PROFILE" = "release" ]; then
@@ -12,10 +30,15 @@ if [ "$PROFILE" = "release" ]; then
   TARGET_SUBDIR="release"
 fi
 
-echo "==> Building nyaterminal-core for macOS (14.0+), iOS (18.0+), and iOS Simulator (18.0+) ($PROFILE)..."
-MACOSX_DEPLOYMENT_TARGET=14.0 cargo build $CARGO_FLAG -p nyaterminal-core --target aarch64-apple-darwin
-IPHONEOS_DEPLOYMENT_TARGET=18.0 cargo build $CARGO_FLAG -p nyaterminal-core --target aarch64-apple-ios
-IPHONEOS_DEPLOYMENT_TARGET=18.0 cargo build $CARGO_FLAG -p nyaterminal-core --target aarch64-apple-ios-sim
+if [ "$MACOS_ONLY" -eq 1 ]; then
+  echo "==> Building nyaterminal-core for macOS (14.0+, arm64) ($PROFILE)..."
+  MACOSX_DEPLOYMENT_TARGET=14.0 cargo build $CARGO_FLAG -p nyaterminal-core --target aarch64-apple-darwin
+else
+  echo "==> Building nyaterminal-core for macOS (14.0+), iOS (18.0+), and iOS Simulator (18.0+) ($PROFILE)..."
+  MACOSX_DEPLOYMENT_TARGET=14.0 cargo build $CARGO_FLAG -p nyaterminal-core --target aarch64-apple-darwin
+  IPHONEOS_DEPLOYMENT_TARGET=18.0 cargo build $CARGO_FLAG -p nyaterminal-core --target aarch64-apple-ios
+  IPHONEOS_DEPLOYMENT_TARGET=18.0 cargo build $CARGO_FLAG -p nyaterminal-core --target aarch64-apple-ios-sim
+fi
 
 MAC_LIB="target/aarch64-apple-darwin/$TARGET_SUBDIR/libnyaterminal_core.a"
 IOS_LIB="target/aarch64-apple-ios/$TARGET_SUBDIR/libnyaterminal_core.a"
@@ -48,10 +71,16 @@ module nyaterminal_coreFFI {
 EOF
 
 echo "==> Creating NyaTerminalCoreFFI.xcframework..."
-xcodebuild -create-xcframework \
-  -library "$MAC_LIB" -headers "$HDR_DIR" \
-  -library "$IOS_LIB" -headers "$HDR_DIR" \
-  -library "$SIM_LIB" -headers "$HDR_DIR" \
-  -output "$OUT_XCF"
+if [ "$MACOS_ONLY" -eq 1 ]; then
+  xcodebuild -create-xcframework \
+    -library "$MAC_LIB" -headers "$HDR_DIR" \
+    -output "$OUT_XCF"
+else
+  xcodebuild -create-xcframework \
+    -library "$MAC_LIB" -headers "$HDR_DIR" \
+    -library "$IOS_LIB" -headers "$HDR_DIR" \
+    -library "$SIM_LIB" -headers "$HDR_DIR" \
+    -output "$OUT_XCF"
+fi
 
 echo "==> Done: $OUT_XCF"

@@ -585,9 +585,11 @@ public final class FleetStore {
     public private(set) var lastAlert: CoreAgentAlert?
     public private(set) var pendingEnrollment: CoreEnrollmentTicket?
     public private(set) var enrollmentStatus: String?
-    public private(set) var appVersion: String = ""
+    public private(set) var appVersion: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.0"
+    public private(set) var protocolVersion: UInt16 = 3
     public private(set) var relayVersionInfo: CoreRelayVersionInfo?
-    public private(set) var latestReleaseTag: String?
+    public private(set) var hostChannelManifest: CoreHostChannelManifest?
+    public private(set) var hostManifestError: String?
     public private(set) var nodeUpgradeBusy: Set<String> = []
     public private(set) var nodeUpgradeMessages: [String: String] = [:]
 
@@ -605,11 +607,46 @@ public final class FleetStore {
             }
         }
     }
-    public var upgradeMirrorURL: String {
+    public var updateSourceMode: UpdateSourceMode {
         didSet {
             if !ephemeralEnvConfig {
-                UserDefaults.standard.set(upgradeMirrorURL, forKey: Self.upgradeMirrorKey)
+                UserDefaults.standard.set(updateSourceMode.rawValue, forKey: Self.updateSourceKey)
             }
+            onUpdateSourceChanged?()
+            refreshHostChannelManifest()
+        }
+    }
+    public var customUpdateMirrorURL: String {
+        didSet {
+            if !ephemeralEnvConfig {
+                UserDefaults.standard.set(customUpdateMirrorURL, forKey: Self.updateCustomURLKey)
+            }
+            if updateSourceMode == .custom {
+                onUpdateSourceChanged?()
+            }
+        }
+    }
+    public var updateChannel: UpdateChannelMode {
+        didSet {
+            if !ephemeralEnvConfig {
+                UserDefaults.standard.set(updateChannel.rawValue, forKey: Self.updateChannelKey)
+            }
+            refreshHostChannelManifest()
+        }
+    }
+    public var onUpdateSourceChanged: (() -> Void)?
+
+    public var effectiveUpdateSourceString: String {
+        switch updateSourceMode {
+        case .auto:
+            return "auto"
+        case .github:
+            return "github"
+        case .cnb:
+            return "cnb"
+        case .custom:
+            let trimmed = customUpdateMirrorURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "auto" : trimmed
         }
     }
 
@@ -652,7 +689,9 @@ public final class FleetStore {
 
     private static let relayURLKey = "nyaterminal.v2.relay_url"
     private static let insecureKey = "nyaterminal.v2.insecure_tls"
-    private static let upgradeMirrorKey = "nyaterminal.v2.upgrade_mirror"
+    private static let updateSourceKey = "nyaterminal.v3.update_source"
+    private static let updateCustomURLKey = "nyaterminal.v3.update_custom_url"
+    private static let updateChannelKey = "nyaterminal.v3.update_channel"
 
     /// Cached non-blocking computer display name (avoids `Host.current().localizedName` DNS stall).
     public nonisolated static let localMachineDisplayName: String = {
@@ -702,7 +741,11 @@ public final class FleetStore {
         } else {
             self.allowInsecureTLS = UserDefaults.standard.bool(forKey: Self.insecureKey)
         }
-        self.upgradeMirrorURL = UserDefaults.standard.string(forKey: Self.upgradeMirrorKey) ?? ""
+        let savedSourceRaw = UserDefaults.standard.string(forKey: Self.updateSourceKey) ?? UpdateSourceMode.auto.rawValue
+        self.updateSourceMode = UpdateSourceMode(rawValue: savedSourceRaw) ?? .auto
+        self.customUpdateMirrorURL = UserDefaults.standard.string(forKey: Self.updateCustomURLKey) ?? ""
+        let savedChannelRaw = UserDefaults.standard.string(forKey: Self.updateChannelKey) ?? UpdateChannelMode.stable.rawValue
+        self.updateChannel = UpdateChannelMode(rawValue: savedChannelRaw) ?? .stable
 
         let dataDir: URL
         if let dirStr = env["NYATERMINAL_DATA_DIR"], !dirStr.isEmpty {
@@ -713,16 +756,20 @@ public final class FleetStore {
         }
         self.dataDirectory = dataDir
 
+        let resolvedAppVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "0.3.0"
+        self.appVersion = resolvedAppVersion
+
         let createdClient: NyaTerminalClient?
         do {
-            let core = try NyaTerminalClient(dataDir: dataDir.path)
+            let core = try NyaTerminalClient(dataDir: dataDir.path, clientVersion: resolvedAppVersion)
             createdClient = core
             self.client = core
             let nid = core.nodeId()
             self.localNodeId = nid
             self.localNodeIdLock.withLock { $0 = nid }
             self.fingerprint = core.fingerprint()
-            self.appVersion = core.appVersion()
+            self.protocolVersion = core.protocolVersion()
         } catch {
             createdClient = nil
             self.client = nil
@@ -1627,12 +1674,18 @@ public final class FleetStore {
         )
     }
 
-    // MARK: - Remote Daemon Upgrade (Mode 3 Pull & Mode 2 Client E2EE Push)
+    // MARK: - Remote Host Daemon Upgrade (Signed Channel Manifest + Transparent E2EE Fallback)
 
     public nonisolated static func normalizeVersion(_ raw: String?) -> String {
         guard let raw else { return "" }
-        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["host-", "relay-", "mac-", "ios-", "cli-"] {
+            if s.hasPrefix(prefix) {
+                s = String(s.dropFirst(prefix.count))
+                break
+            }
+        }
+        return s.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
     }
 
     public nonisolated static func compareSemVer(_ a: String, _ b: String) -> ComparisonResult? {
@@ -1660,28 +1713,20 @@ public final class FleetStore {
         }
     }
 
-    public var recommendedDaemonVersion: String? {
-        var best: String?
-        func consider(_ raw: String?) {
-            let norm = Self.normalizeVersion(raw)
-            guard !norm.isEmpty, norm.lowercased() != "latest" else { return }
-            if let cur = best {
-                if Self.compareSemVer(norm, cur) == .orderedDescending {
-                    best = norm
-                }
-            } else {
-                best = norm
-            }
-        }
-        consider(relayVersionInfo?.recommendedDaemonVersion)
-        consider(latestReleaseTag)
-        consider(appVersion)
-        return best
+    /// Latest verified Host daemon version from `v1/host/{channel}.json` (strictly decoupled from Client/Relay versions).
+    public var latestHostVersion: String? {
+        guard let ver = hostChannelManifest?.version else { return nil }
+        let norm = Self.normalizeVersion(ver)
+        return norm.isEmpty ? nil : norm
+    }
+
+    public var isHostUpdateProtocolCompatible: Bool {
+        hostChannelManifest?.protocolCompatible ?? true
     }
 
     public func isNodeOutdated(_ node: CoreNodeInfo) -> Bool {
         guard node.isHost else { return false }
-        guard let target = recommendedDaemonVersion else { return false }
+        guard let target = latestHostVersion else { return false }
         guard let cur = node.version, !Self.normalizeVersion(cur).isEmpty else { return false }
         return Self.compareSemVer(cur, target) == .orderedAscending
     }
@@ -1699,6 +1744,7 @@ public final class FleetStore {
     }
 
     public func refreshRelayVersionInfo() {
+        refreshHostChannelManifest()
         guard let client else { return }
         let url = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !url.isEmpty else { return }
@@ -1711,40 +1757,54 @@ public final class FleetStore {
             }
             if let info = infoBox.value {
                 self.relayVersionInfo = info
-                let mirror = self.upgradeMirrorURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                let tagBox: UncheckedSendableBox<String?> = await self.runFFI {
-                    UncheckedSendableBox(value: try? box.value.resolveLatestReleaseTag(
-                        githubRepo: info.githubRepo,
-                        mirror: mirror.isEmpty ? nil : mirror,
-                        insecure: insecure
-                    ))
-                }
-                if let tag = tagBox.value {
-                    self.latestReleaseTag = tag
-                }
             }
         }
     }
 
-    /// Mode 3: Direct GitHub Releases / mirror pull triggered over E2EE.
-    public func upgradeRemoteNodePull(
-        _ nodeId: String,
-        targetVersion: String? = nil,
-        force: Bool = false
-    ) async {
-        await performRemoteNodeUpgrade(nodeId: nodeId, mode: .pull(targetVersion: targetVersion, force: force))
+    public func refreshHostChannelManifest() {
+        guard let client else { return }
+        let channel = updateChannel.rawValue
+        let source = effectiveUpdateSourceString
+        let insecure = allowInsecureTLS
+        let box = UncheckedSendableBox(value: client)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let manifestBox: UncheckedSendableBox<CoreHostChannelManifest> = try await self.runFFIThrowing {
+                    let m = try box.value.fetchHostChannelManifest(
+                        channel: channel,
+                        source: source,
+                        insecure: insecure
+                    )
+                    return UncheckedSendableBox(value: m)
+                }
+                self.hostChannelManifest = manifestBox.value
+                self.hostManifestError = nil
+            } catch {
+                self.hostManifestError = error.localizedDescription
+            }
+        }
     }
 
-    /// Mode 2: Downloads matching release archive on this Client and pushes over E2EE.
+    /// Unified one-click host upgrade: Host fetches directly from the verified channel first; if
+    /// the host cannot reach the update mirror (`network_unreachable`), transparently falls back to
+    /// Client-relayed E2EE Push using the same Ed25519-signed manifest.
+    public func upgradeRemoteNode(
+        _ nodeId: String,
+        force: Bool = false
+    ) async {
+        await performRemoteNodeUpgrade(nodeId: nodeId, mode: .channelWithFallback(force: force))
+    }
+
+    /// Explicit Client-relayed E2EE Push for air-gapped/intranet hosts.
     public func upgradeRemoteNodePush(
         _ nodeId: String,
-        targetVersion: String? = nil,
         force: Bool = false
     ) async {
-        await performRemoteNodeUpgrade(nodeId: nodeId, mode: .pushRelease(targetVersion: targetVersion, force: force))
+        await performRemoteNodeUpgrade(nodeId: nodeId, mode: .pushRelease(force: force))
     }
 
-    /// Mode 2: Pushes a user-selected local binary or `.tar.gz` archive over E2EE.
+    /// Developer action: pushes a user-selected local binary or `.tar.gz` archive over E2EE.
     public func upgradeRemoteNodePushFile(
         _ nodeId: String,
         fileURL: URL,
@@ -1766,37 +1826,35 @@ public final class FleetStore {
         nodeUpgradeMessages.removeValue(forKey: nodeId)
     }
 
-    public func upgradeAllOutdatedHosts(push: Bool) async {
+    public func upgradeAllOutdatedHosts() async {
         let targets = outdatedOnlineHostNodes()
         for node in targets {
-            if push {
-                await upgradeRemoteNodePush(node.nodeId)
-            } else {
-                await upgradeRemoteNodePull(node.nodeId)
-            }
+            await upgradeRemoteNode(node.nodeId)
         }
     }
 
     private enum RemoteUpgradeMode {
-        case pull(targetVersion: String?, force: Bool)
-        case pushRelease(targetVersion: String?, force: Bool)
+        case channelWithFallback(force: Bool)
+        case pushRelease(force: Bool)
         case pushFile(url: URL, force: Bool)
     }
 
     private func performRemoteNodeUpgrade(nodeId: String, mode: RemoteUpgradeMode) async {
         guard let client else { return }
         guard !nodeUpgradeBusy.contains(nodeId) else { return }
+
+        if case .channelWithFallback = mode, let manifest = hostChannelManifest, !manifest.protocolCompatible {
+            nodeUpgradeMessages[nodeId] = "Host v\(manifest.version) requires protocol v\(manifest.minProtocolVersion)+ — please update this app first."
+            return
+        }
+
         nodeUpgradeBusy.insert(nodeId)
         defer { nodeUpgradeBusy.remove(nodeId) }
 
         let box = UncheckedSendableBox(value: client)
-        let mirrorRaw = upgradeMirrorURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let mirror: String? = mirrorRaw.isEmpty ? nil : mirrorRaw
-        let relay = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let relayOpt: String? = relay.isEmpty ? nil : relay
+        let channel = updateChannel.rawValue
+        let source = effectiveUpdateSourceString
         let insecure = allowInsecureTLS
-        let repoOpt = relayVersionInfo?.githubRepo
-        let baseOpt = relayVersionInfo?.downloadBaseUrl
 
         let beforeInfoBox: UncheckedSendableBox<CoreHostRuntimeInfo?> = await runFFI {
             UncheckedSendableBox(value: try? box.value.getHostInfo(nodeId: nodeId))
@@ -1804,31 +1862,32 @@ public final class FleetStore {
         let beforeGen = beforeInfoBox.value?.generation ?? 0
         let beforeVer = beforeInfoBox.value?.version ?? nodes.first(where: { $0.nodeId == nodeId })?.version ?? ""
 
-        let jobId: String
+        var activeJobId: String
+        var allowAutoPushFallback = false
+        var forceFlag = false
+
         do {
             switch mode {
-            case let .pull(targetVersion, force):
-                nodeUpgradeMessages[nodeId] = "Starting pull upgrade…"
-                jobId = try await runFFIThrowing {
-                    try box.value.upgradeRemoteDaemonPull(
+            case let .channelWithFallback(force):
+                allowAutoPushFallback = true
+                forceFlag = force
+                nodeUpgradeMessages[nodeId] = "Checking signed host channel…"
+                activeJobId = try await runFFIThrowing {
+                    try box.value.upgradeRemoteDaemon(
                         nodeId: nodeId,
-                        targetVersion: targetVersion,
-                        githubRepo: repoOpt,
-                        downloadBaseUrl: baseOpt,
-                        mirror: mirror,
+                        channel: channel,
+                        source: source,
                         force: force
                     )
                 }
-            case let .pushRelease(targetVersion, force):
-                nodeUpgradeMessages[nodeId] = "Downloading release on client & pushing via E2EE…"
-                jobId = try await runFFIThrowing {
-                    try box.value.upgradeRemoteDaemonPushRelease(
+            case let .pushRelease(force):
+                forceFlag = force
+                nodeUpgradeMessages[nodeId] = "Downloading signed release & pushing via E2EE…"
+                activeJobId = try await runFFIThrowing {
+                    try box.value.upgradeRemoteDaemonPush(
                         nodeId: nodeId,
-                        targetVersion: targetVersion,
-                        relayUrl: relayOpt,
-                        githubRepo: repoOpt,
-                        downloadBaseUrl: baseOpt,
-                        mirror: mirror,
+                        channel: channel,
+                        source: source,
                         insecure: insecure,
                         force: force
                     )
@@ -1837,12 +1896,11 @@ public final class FleetStore {
                 let isArchive = url.path.lowercased().hasSuffix(".tar.gz")
                     || url.path.lowercased().hasSuffix(".tgz")
                 nodeUpgradeMessages[nodeId] = "Pushing \(url.lastPathComponent) over E2EE…"
-                jobId = try await runFFIThrowing {
+                activeJobId = try await runFFIThrowing {
                     try box.value.upgradeRemoteDaemonPushFile(
                         nodeId: nodeId,
                         localPath: url.path,
                         isArchive: isArchive,
-                        targetVersion: nil,
                         force: force
                     )
                 }
@@ -1852,7 +1910,65 @@ public final class FleetStore {
             return
         }
 
-        // Monitor upgrade progress until Handoff/Failed/Cancelled, then confirm reconnected daemon.
+        // Monitor upgrade progress until Handoff/Failed/Cancelled, auto-falling back to Client E2EE
+        // Push if the remote host cannot reach the update mirrors directly.
+        while true {
+            let outcome = await waitForUpgradeJobOutcome(
+                box: box,
+                nodeId: nodeId,
+                jobId: activeJobId,
+                beforeGen: beforeGen,
+                beforeVer: beforeVer
+            )
+            switch outcome {
+            case .completed:
+                return
+            case .cancelled:
+                nodeUpgradeMessages[nodeId] = "Cancelled"
+                return
+            case let .failed(errorCode, message):
+                if allowAutoPushFallback && errorCode == "network_unreachable" {
+                    allowAutoPushFallback = false
+                    nodeUpgradeMessages[nodeId] = "Host cannot reach mirror — relaying verified update over E2EE…"
+                    do {
+                        activeJobId = try await runFFIThrowing {
+                            try box.value.upgradeRemoteDaemonPush(
+                                nodeId: nodeId,
+                                channel: channel,
+                                source: source,
+                                insecure: insecure,
+                                force: forceFlag
+                            )
+                        }
+                        continue
+                    } catch {
+                        nodeUpgradeMessages[nodeId] = "Failed (E2EE relay): \(error.localizedDescription)"
+                        return
+                    }
+                }
+                nodeUpgradeMessages[nodeId] = "Failed: \(message)"
+                return
+            case .timedOut:
+                nodeUpgradeMessages[nodeId] = "Timed out waiting for daemon upgrade confirmation"
+                return
+            }
+        }
+    }
+
+    private enum UpgradeJobOutcome {
+        case completed
+        case cancelled
+        case failed(errorCode: String?, message: String)
+        case timedOut
+    }
+
+    private func waitForUpgradeJobOutcome(
+        box: UncheckedSendableBox<NyaTerminalClient>,
+        nodeId: String,
+        jobId: String,
+        beforeGen: UInt64,
+        beforeVer: String
+    ) async -> UpgradeJobOutcome {
         let deadline = Date().addingTimeInterval(180)
         var sawHandoff = false
         var handoffAt: Date?
@@ -1864,11 +1980,9 @@ public final class FleetStore {
                 if let upg = curNode.upgrade, upg.jobId == jobId {
                     switch upg.stage {
                     case "failed":
-                        nodeUpgradeMessages[nodeId] = "Failed: \(upg.error ?? "upgrade failed")"
-                        return
+                        return .failed(errorCode: upg.errorCode, message: upg.error ?? "upgrade failed")
                     case "cancelled":
-                        nodeUpgradeMessages[nodeId] = "Cancelled"
-                        return
+                        return .cancelled
                     case "handoff":
                         if !sawHandoff {
                             sawHandoff = true
@@ -1888,13 +2002,12 @@ public final class FleetStore {
                         }
                     }
                 } else if sawHandoff && curNode.connected {
-                    // `upgrade` state was cleared upon reconnection!
                     let newVer = Self.normalizeVersion(curNode.version)
                     let oldVer = Self.normalizeVersion(beforeVer)
                     if !newVer.isEmpty && !oldVer.isEmpty && newVer != oldVer {
                         nodeUpgradeMessages[nodeId] = "Upgraded v\(oldVer) → v\(newVer)"
                         onNodeReconnected?(nodeId)
-                        return
+                        return .completed
                     }
                 }
             }
@@ -1913,11 +2026,11 @@ public final class FleetStore {
                     nodeUpgradeMessages[nodeId] = "Upgraded \(fromText)v\(after.version) (gen \(after.generation))"
                     await refreshSnapshotNow()
                     onNodeReconnected?(nodeId)
-                    return
+                    return .completed
                 }
             }
         }
-        nodeUpgradeMessages[nodeId] = "Timed out waiting for daemon upgrade confirmation"
+        return .timedOut
     }
 
     private static func defaultDataDirectory() -> URL {

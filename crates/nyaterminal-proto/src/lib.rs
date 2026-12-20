@@ -3,8 +3,12 @@ use std::collections::BTreeMap;
 use std::fmt;
 use thiserror::Error;
 
-pub const PROTOCOL_VERSION: u16 = 2;
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const PROTOCOL_VERSION: u16 = 3;
+pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = 3;
+pub const DEFAULT_GITHUB_REPO: &str = "metolab/nyaterminal";
+pub const DEFAULT_CNB_REPO: &str = "lynmoe/nyaterminal";
+pub const CHANNEL_BRANCH: &str = "channels";
+pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_DAEMON_PORT: u16 = 7740;
 pub const FILE_CHUNK_SIZE: usize = 16 * 1024; // 16KB chunks to avoid blocking P0 on TCP fallback
 
@@ -662,6 +666,142 @@ pub enum UpgradeStage {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+impl UpdateChannel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, ProtoError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "stable" => Ok(Self::Stable),
+            "beta" => Ok(Self::Beta),
+            other => Err(ProtoError::InvalidArgument(format!(
+                "unknown update channel '{other}' (expected 'stable' or 'beta')"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateSource {
+    #[default]
+    Auto,
+    GitHub,
+    Cnb,
+    Custom(String),
+}
+
+impl UpdateSource {
+    pub fn parse_str(raw: &str) -> Result<Self, ProtoError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::Auto);
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "github" | "gh" => Ok(Self::GitHub),
+            "cnb" | "cn" | "china" => Ok(Self::Cnb),
+            _ => {
+                let url = trimmed
+                    .strip_prefix("custom:")
+                    .unwrap_or(trimmed)
+                    .trim()
+                    .trim_end_matches('/');
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    Ok(Self::Custom(url.to_string()))
+                } else {
+                    Err(ProtoError::InvalidArgument(format!(
+                        "invalid update source '{trimmed}' (expected auto|github|cnb|https://...)"
+                    )))
+                }
+            }
+        }
+    }
+
+    pub fn as_config_str(&self) -> String {
+        match self {
+            Self::Auto => "auto".into(),
+            Self::GitHub => "github".into(),
+            Self::Cnb => "cnb".into(),
+            Self::Custom(url) => url.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelAsset {
+    pub filename: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelManifest {
+    pub schema: u32,
+    pub component: String,
+    pub channel: String,
+    pub version: String,
+    pub tag: String,
+    pub protocol_version: u16,
+    pub min_protocol_version: u16,
+    pub published_at: String,
+    pub assets: BTreeMap<String, ChannelAsset>,
+}
+
+impl ChannelManifest {
+    pub fn asset_for(&self, os: &str, arch: &str) -> Option<&ChannelAsset> {
+        let key = format!("{os}-{arch}");
+        self.assets.get(&key)
+    }
+
+    pub fn is_protocol_compatible_with(&self, local_protocol_version: u16) -> bool {
+        local_protocol_version >= self.min_protocol_version
+            && local_protocol_version <= self.protocol_version
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpgradeErrorCode {
+    NetworkUnreachable,
+    SignatureInvalid,
+    ChecksumMismatch,
+    AlreadyUpToDate,
+    ProtocolIncompatible,
+    PreflightFailed,
+    InstallFailed,
+    Cancelled,
+    Internal,
+}
+
+impl UpgradeErrorCode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NetworkUnreachable => "network_unreachable",
+            Self::SignatureInvalid => "signature_invalid",
+            Self::ChecksumMismatch => "checksum_mismatch",
+            Self::AlreadyUpToDate => "already_up_to_date",
+            Self::ProtocolIncompatible => "protocol_incompatible",
+            Self::PreflightFailed => "preflight_failed",
+            Self::InstallFailed => "install_failed",
+            Self::Cancelled => "cancelled",
+            Self::Internal => "internal",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonUpgradeProgress {
     pub job_id: String,
@@ -671,6 +811,7 @@ pub struct DaemonUpgradeProgress {
     pub total_bytes: Option<u64>,
     pub message: Option<String>,
     pub error: Option<String>,
+    pub error_code: Option<UpgradeErrorCode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -682,19 +823,19 @@ pub enum UpgradeArchiveFormat {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpgradeSource {
-    /// Mode 3: Daemon downloads directly from GitHub Releases (or configured mirror/base URL).
-    GitHubReleases {
-        github_repo: Option<String>,
-        download_base_url: Option<String>,
-        mirror: Option<String>,
+    /// Host fetches signed channel manifest & archive directly (Auto/GitHub/CNB/Custom).
+    Channel {
+        channel: UpdateChannel,
+        source: Option<UpdateSource>,
     },
-    /// Mode 2: Client pushes artifact over E2EE `PrepareUpgradeUpload` + `FileChunk` + `FinishUpload`.
-    StagedUpload {
+    /// Client pushes artifact over E2EE (`PrepareUpgradeUpload` + `FileChunk` + `FinishUpload`).
+    StagedPush {
         staged_path: String,
         format: UpgradeArchiveFormat,
+        manifest_json: Option<Vec<u8>>,
+        manifest_sig: Option<Vec<u8>>,
         expected_sha256: Option<String>,
-        checksums_txt: Option<Vec<u8>>,
-        checksums_sig: Option<Vec<u8>>,
+        allow_unsigned: bool,
     },
 }
 
@@ -725,6 +866,8 @@ pub struct HostRuntimeInfo {
     pub managed_versions_dir: String,
     pub relay_url: Option<String>,
     pub auto_upgrade: AutoUpgradePolicy,
+    pub update_channel: UpdateChannel,
+    pub update_source: UpdateSource,
     pub active_upgrade: Option<DaemonUpgradeProgress>,
 }
 
@@ -782,17 +925,17 @@ pub struct TokenEnrollResponse {
     pub node: NodeInfo,
 }
 
-/// Public version & release metadata exposed by `nyaterminal-relay` (`GET /api/version`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Public runtime version & protocol info exposed by `nyaterminal-relay` (`GET /api/version`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RelayVersionInfo {
     pub relay_version: String,
-    pub recommended_daemon_version: String,
     pub protocol_version: u16,
-    pub github_repo: String,
-    pub download_base_url: String,
+    pub min_protocol_version: u16,
+    pub default_update_source: UpdateSource,
 }
 
-/// Local IPC request sent by `nyaterminald report`, `status`, or `upgrade` over Unix socket.
+/// Local IPC request sent by `nyaterminald` CLI subcommands over Unix socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum LocalIpcRequest {
     ReportAgent {
@@ -806,6 +949,15 @@ pub enum LocalIpcRequest {
     Upgrade {
         binary_path: Option<String>,
     },
+    /// Delegate a channel self-update to the running daemon's `UpgradeController`.
+    StartSelfUpdate {
+        channel: Option<UpdateChannel>,
+        source: Option<UpdateSource>,
+        target_version: Option<String>,
+        force: bool,
+    },
+    /// Query active/latest upgrade progress from the running daemon.
+    UpgradeStatus,
     /// Gracefully shut down the running `nyaterminald` daemon (and its supervisor, if any).
     Shutdown,
 }
@@ -823,7 +975,95 @@ pub enum LocalIpcResponse {
         relay_connected: bool,
         relay_carrier: Option<String>,
     },
+    UpgradeStarted(StartUpgradeResponse),
+    UpgradeStatus(Option<DaemonUpgradeProgress>),
     Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Option<String>,
+}
+
+pub fn normalize_version_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    // Strip optional component tag prefixes like `host-v`, `relay-v`, `mac-v`, `cli-v`, or `v`/`V`.
+    let without_comp = trimmed
+        .strip_prefix("host-")
+        .or_else(|| trimmed.strip_prefix("relay-"))
+        .or_else(|| trimmed.strip_prefix("mac-"))
+        .or_else(|| trimmed.strip_prefix("ios-"))
+        .or_else(|| trimmed.strip_prefix("cli-"))
+        .unwrap_or(trimmed);
+    without_comp
+        .trim_start_matches('v')
+        .trim_start_matches('V')
+        .to_string()
+}
+
+pub fn parse_semver(raw: &str) -> Option<SemVer> {
+    let norm = normalize_version_str(raw);
+    if norm.is_empty() {
+        return None;
+    }
+    let without_build = norm.split('+').next().unwrap_or(&norm);
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p.to_string())),
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+pub fn compare_semver(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let va = parse_semver(a)?;
+    let vb = parse_semver(b)?;
+    let core_ord = (va.major, va.minor, va.patch).cmp(&(vb.major, vb.minor, vb.patch));
+    if core_ord != std::cmp::Ordering::Equal {
+        return Some(core_ord);
+    }
+    Some(match (&va.pre, &vb.pre) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater, // release > pre-release
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(pa), Some(pb)) => pa.cmp(pb),
+    })
+}
+
+pub fn policy_allows_upgrade(policy: AutoUpgradePolicy, current: &str, target: &str) -> bool {
+    if matches!(policy, AutoUpgradePolicy::Off) {
+        return false;
+    }
+    let (Some(cur), Some(tgt)) = (parse_semver(current), parse_semver(target)) else {
+        return false;
+    };
+    if compare_semver(target, current) != Some(std::cmp::Ordering::Greater) {
+        return false;
+    }
+    // Never auto-upgrade into a pre-release unless already on a pre-release of the same version.
+    if tgt.pre.is_some() && cur.pre.is_none() {
+        return false;
+    }
+    match policy {
+        AutoUpgradePolicy::Off => false,
+        AutoUpgradePolicy::Patch => tgt.major == cur.major && tgt.minor == cur.minor,
+        AutoUpgradePolicy::Minor => tgt.major == cur.major,
+        AutoUpgradePolicy::All => true,
+    }
 }
 
 pub fn encode_wire<T: Serialize>(value: &T) -> Result<Vec<u8>, ProtoError> {

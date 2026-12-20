@@ -1,0 +1,47 @@
+name: Sync Mirror to cnb.cool
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional extra release tag to reconcile & mirror (all tags referenced in channels are synced automatically)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  reconcile-cnb:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: cnb-mirror-sync
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout channels branch
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch channels "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" channels-work
+
+      - name: Reconcile all referenced GitHub Releases & channels branch to cnb.cool
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_REPO: ${{ vars.CNB_REPO || github.repository }}
+          EXTRA_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ -n "$EXTRA_TAG" ]; then
+            EXTRA_ARGS=(--tag "$EXTRA_TAG")
+          fi
+          python3 scripts/sync-cnb-release.py \
+            --repo-dir . \
+            --channels-dir channels-work \
+            --github-repo "${{ github.repository }}" \
+            --cnb-repo "$CNB_REPO" \
+            "${EXTRA_ARGS[@]}"

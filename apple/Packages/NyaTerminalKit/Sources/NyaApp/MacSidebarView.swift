@@ -559,8 +559,8 @@ struct MacSidebarView: View {
                 },
                 onReload: { store.reloadNode(node.nodeId) },
                 onEditLabels: { onEditLabels(.node(node)) },
-                onUpgradePull: { force in
-                    Task { await store.upgradeRemoteNodePull(node.nodeId, force: force) }
+                onUpgrade: { force in
+                    Task { await store.upgradeRemoteNode(node.nodeId, force: force) }
                 },
                 onUpgradePush: { force in
                     Task { await store.upgradeRemoteNodePush(node.nodeId, force: force) }
@@ -922,7 +922,7 @@ private struct MacMachineRowView: View {
     let onShowFiles: () -> Void
     let onReload: () -> Void
     let onEditLabels: () -> Void
-    let onUpgradePull: (Bool) -> Void
+    let onUpgrade: (Bool) -> Void
     let onUpgradePush: (Bool) -> Void
     let onUpgradePushFile: () -> Void
     let onCancelUpgrade: () -> Void
@@ -1000,13 +1000,11 @@ private struct MacMachineRowView: View {
                 if isUpgrading {
                     Button("Cancel Daemon Upgrade", role: .destructive, action: onCancelUpgrade)
                 } else {
-                    Menu("Upgrade Daemon") {
-                        Button("Pull from GitHub Releases") { onUpgradePull(false) }
-                        Button("Push from This Mac (E2EE)") { onUpgradePush(false) }
+                    Button("Update Daemon") { onUpgrade(false) }
+                    Menu("Advanced Upgrade…") {
+                        Button("Force Reinstall") { onUpgrade(true) }
+                        Button("Relay via This Mac (E2EE)") { onUpgradePush(false) }
                         Button("Push Local Binary / Archive…", action: onUpgradePushFile)
-                        Divider()
-                        Button("Force Reinstall (Pull)") { onUpgradePull(true) }
-                        Button("Force Push Release (E2EE)") { onUpgradePush(true) }
                     }
                 }
             }

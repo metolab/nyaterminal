@@ -1,8 +1,9 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use nyaterminal_proto::NodeId;
+use nyaterminal_proto::{NodeId, UpdateChannel, UpdateSource};
 use nyaterminal_relay::{
-    format_install_command, format_upgrade_command, start_relay_server, RelayConfig, RelayDb,
+    format_install_command, format_upgrade_command, run_relay_self_update, start_relay_server,
+    RelayConfig, RelayDb,
 };
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -40,15 +41,24 @@ enum Command {
         tls_cert: Option<String>,
         #[arg(long)]
         tls_key: Option<String>,
-        /// GitHub `owner/repo` hosting release archives (or env NYATERMINAL_GITHUB_REPO).
+        /// Default update source injected into `/install.sh` & `/api/version` (`auto`, `github`, `cnb`, or custom URL).
         #[arg(long)]
-        github_repo: Option<String>,
-        /// Target `nyaterminald` release tag served by `/install.sh` (defaults to `v<CARGO_PKG_VERSION>`).
-        #[arg(long)]
-        daemon_version: Option<String>,
-        /// Override release download base URL (defaults to GitHub Releases; useful for mirrors/private buckets).
-        #[arg(long)]
-        download_base_url: Option<String>,
+        update_source: Option<String>,
+    },
+    /// Download, verify (Ed25519 + SHA-256), and replace the `nyaterminal-relay` binary.
+    SelfUpdate {
+        /// Release channel (`stable` or `beta`).
+        #[arg(long, default_value = "stable")]
+        channel: String,
+        /// Update source (`auto`, `github`, `cnb`, or custom `https://...`).
+        #[arg(long, default_value = "auto")]
+        source: String,
+        #[arg(long, default_value_t = false)]
+        insecure: bool,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
     },
     /// Issue a pre-authorized join token & one-line install script command for a host machine.
     IssueToken {
@@ -129,10 +139,12 @@ async fn main() -> Result<()> {
             tls,
             tls_cert,
             tls_key,
-            github_repo,
-            daemon_version,
-            download_base_url,
+            update_source,
         } => {
+            let parsed_source = update_source
+                .as_deref()
+                .map(UpdateSource::parse_str)
+                .transpose()?;
             let running = start_relay_server(
                 db,
                 RelayConfig {
@@ -142,9 +154,7 @@ async fn main() -> Result<()> {
                     enable_tls: tls || tls_cert.is_some(),
                     tls_cert_pem: tls_cert,
                     tls_key_pem: tls_key,
-                    github_repo,
-                    daemon_version,
-                    download_base_url,
+                    default_update_source: parsed_source,
                 },
             )
             .await?;
@@ -160,6 +170,17 @@ async fn main() -> Result<()> {
             tokio::signal::ctrl_c().await?;
             info!("shutting down nyaterminal-relay");
             running.shutdown();
+        }
+        Command::SelfUpdate {
+            channel,
+            source,
+            insecure,
+            force,
+            dry_run,
+        } => {
+            let ch = UpdateChannel::parse_str(&channel)?;
+            let src = UpdateSource::parse_str(&source)?;
+            run_relay_self_update(ch, &src, insecure, force, dry_run).await?;
         }
         Command::IssueToken {
             label,
