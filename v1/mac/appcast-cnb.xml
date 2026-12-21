@@ -4,6 +4,15 @@
     <title>NyaTerminal Next Updates</title>
     <language>en</language>
     <item>
+      <title>NyaTerminal Next 0.3.2</title>
+      <pubDate>Mon, 21 Dec 2026 05:41:24 +0000</pubDate>
+      <sparkle:version>15</sparkle:version>
+      <sparkle:shortVersionString>0.3.2</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[<ul><li>Remote `$BROWSER` bridge (`nyaterminald open &lt;url&gt;`): clicking links inside remote TUI apps (such as Codex) or running OAuth CLIs now prompts on your active Mac/iOS terminal with a non-modal confirmation card showing the real destination host before opening your local browser.</li><li>Strict client- and host-side URL validation (`http://` / `https://` only), foreground active-window scoping, deduplication/rate-limiting, and a Settings toggle (`Remote Browser Links`).</li></ul>]]></description>
+      <enclosure url="https://cnb.cool/lynmoe/nyaterminal/-/releases/download/mac-v0.3.2/NyaTerminalNext-0.3.2-arm64.zip" length="12812937" type="application/octet-stream" sparkle:edSignature="/5gc6Rj/zNSDN/Xz2kvDW1aX4Wgpa22OubyeTTPoa/hDK0hAJmK3b46YaBPUgDefr1/DChEVJDirE2B+mJWvBg==" />
+    </item>
+    <item>
       <title>NyaTerminal Next 0.3.1</title>
       <pubDate>Sun, 20 Dec 2026 13:27:34 +0000</pubDate>
       <sparkle:version>14</sparkle:version>
