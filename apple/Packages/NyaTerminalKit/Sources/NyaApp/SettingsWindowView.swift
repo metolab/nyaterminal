@@ -814,6 +814,27 @@ public struct SettingsWindowView: View {
                         #endif
                     }
 
+                    #if os(iOS)
+                    Divider()
+                    #endif
+
+                    LabeledContent("Remote Browser Links") {
+                        Picker("", selection: Binding(
+                            get: { prefs.remoteOpenURL },
+                            set: { prefs.remoteOpenURL = $0 }
+                        )) {
+                            ForEach(RemoteOpenURLPolicy.allCases) { p in
+                                Text(p.title).tag(p)
+                            }
+                        }
+                        .labelsHidden()
+                        #if os(macOS)
+                        .frame(width: 240)
+                        #else
+                        .multilineTextAlignment(.trailing)
+                        #endif
+                    }
+
                     #if os(macOS)
                     LabeledContent("Appearance") {
                         Picker("", selection: Binding(

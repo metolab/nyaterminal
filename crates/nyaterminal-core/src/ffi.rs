@@ -194,6 +194,7 @@ pub trait FleetEventCallback: Send + Sync {
     fn on_agent_alert(&self, alert: CoreAgentAlert);
     fn on_relay_status(&self, connected: bool, carrier: Option<String>, error: Option<String>);
     fn on_node_reconnected(&self, node_id: String);
+    fn on_open_url(&self, node_id: String, window_id: String, url: String);
 }
 
 #[derive(uniffi::Object)]
@@ -263,6 +264,11 @@ impl NyaTerminalClient {
                             error,
                         } => callback.on_relay_status(connected, carrier, error),
                         FleetUpdate::NodeReconnected(nid) => callback.on_node_reconnected(nid.0),
+                        FleetUpdate::OpenUrl {
+                            node_id,
+                            window_id,
+                            url,
+                        } => callback.on_open_url(node_id.0, window_id.0, url),
                         FleetUpdate::UpgradeProgress { .. } => {}
                     }
                 }

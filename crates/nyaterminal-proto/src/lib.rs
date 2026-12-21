@@ -29,6 +29,122 @@ pub fn is_runtime_label(key: &str) -> bool {
 
 pub const ENV_WINDOW_ID: &str = "NYATERMINAL_WINDOW_ID";
 pub const ENV_LOCAL_SOCK: &str = "NYATERMINAL_LOCAL_SOCK";
+pub const MAX_OPEN_URL_BYTES: usize = 4096;
+
+/// Strictly validates a remote-requested external browser URL.
+///
+/// Enforces:
+/// - `http://` or `https://` scheme only (blocks `file://`, `javascript:`, `ssh://`, custom app schemes).
+/// - No control characters or internal whitespace; bounded to [`MAX_OPEN_URL_BYTES`].
+/// - Valid non-empty host with no embedded `userinfo@` or backslash authority confusion.
+pub fn validate_external_http_url(raw: &str) -> Result<String, ProtoError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ProtoError::InvalidArgument("url must not be empty".into()));
+    }
+    if trimmed.len() > MAX_OPEN_URL_BYTES {
+        return Err(ProtoError::InvalidArgument(format!(
+            "url exceeds maximum length of {MAX_OPEN_URL_BYTES} bytes"
+        )));
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
+        return Err(ProtoError::InvalidArgument(
+            "url must not contain control characters or whitespace".into(),
+        ));
+    }
+
+    let (scheme, rest) = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        ("https://", &trimmed[8..])
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        ("http://", &trimmed[7..])
+    } else {
+        return Err(ProtoError::InvalidArgument(
+            "only http:// and https:// URLs are allowed".into(),
+        ));
+    };
+
+    let authority_end = rest
+        .find(['/', '?', '#'])
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err(ProtoError::InvalidArgument("url missing host".into()));
+    }
+    if authority.contains('@') {
+        return Err(ProtoError::InvalidArgument(
+            "url must not contain embedded userinfo credentials".into(),
+        ));
+    }
+    if authority.contains('\\') {
+        return Err(ProtoError::InvalidArgument(
+            "url authority contains invalid backslash".into(),
+        ));
+    }
+
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, trailing)) = after_open.split_once(']') else {
+            return Err(ProtoError::InvalidArgument(
+                "url has unterminated IPv6 host".into(),
+            ));
+        };
+        if ipv6.is_empty()
+            || !ipv6
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+        {
+            return Err(ProtoError::InvalidArgument("invalid IPv6 host".into()));
+        }
+        if !trailing.is_empty() {
+            let Some(port_str) = trailing.strip_prefix(':') else {
+                return Err(ProtoError::InvalidArgument(
+                    "invalid port after IPv6 host".into(),
+                ));
+            };
+            validate_url_port(port_str)?;
+        }
+    } else {
+        let (host, port_opt) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if host.is_empty()
+            || host.starts_with('.')
+            || host.ends_with('.')
+            || host.contains("..")
+        {
+            return Err(ProtoError::InvalidArgument("invalid url host".into()));
+        }
+        if host.chars().any(|c| {
+            c.is_ascii()
+                && !(c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+        }) {
+            return Err(ProtoError::InvalidArgument(
+                "url host contains invalid characters".into(),
+            ));
+        }
+        if let Some(port_str) = port_opt {
+            validate_url_port(port_str)?;
+        }
+    }
+
+    Ok(format!("{scheme}{rest}"))
+}
+
+fn validate_url_port(port_str: &str) -> Result<(), ProtoError> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ProtoError::InvalidArgument("invalid url port".into()));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| ProtoError::InvalidArgument("url port out of range".into()))?;
+    if port == 0 {
+        return Err(ProtoError::InvalidArgument("url port must be > 0".into()));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Error, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub enum ProtoError {
@@ -545,6 +661,12 @@ pub enum AppMessage {
         transfer_id: u64,
         reason: String,
     },
+    /// Directed request from the active host window (e.g. remote `$BROWSER` -> `nyaterminald open`)
+    /// asking ONLY the window's active controlling client to prompt the user to open an HTTP(S) URL.
+    TerminalOpenUrl {
+        window_id: WindowId,
+        url: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -639,6 +761,9 @@ pub enum HostEvent {
     WindowRemoved { window_id: WindowId },
     AgentUpdated { window_id: WindowId, agent: AgentInfo },
     UpgradeProgress(DaemonUpgradeProgress),
+    /// Directed open-URL request forwarded internally from `AppMessage::TerminalOpenUrl`
+    /// (never broadcast via daemon `events_tx`).
+    OpenUrl { window_id: WindowId, url: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -960,6 +1085,11 @@ pub enum LocalIpcRequest {
     UpgradeStatus,
     /// Gracefully shut down the running `nyaterminald` daemon (and its supervisor, if any).
     Shutdown,
+    /// Request the window's active controlling client to prompt opening an external HTTP(S) URL.
+    OpenUrl {
+        window_id: WindowId,
+        url: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1122,5 +1252,49 @@ mod tests {
         patch.apply(&mut labels);
         assert_eq!(labels.get(LABEL_GROUP).map(String::as_str), Some("backend"));
         assert!(!labels.contains_key("extra"));
+    }
+
+    #[test]
+    fn validates_external_http_urls_strictly() {
+        assert_eq!(
+            validate_external_http_url("  HTTPS://GitHub.com/openai/codex?tab=1#top  ").unwrap(),
+            "https://GitHub.com/openai/codex?tab=1#top"
+        );
+        assert_eq!(
+            validate_external_http_url("http://localhost:8080/callback").unwrap(),
+            "http://localhost:8080/callback"
+        );
+        assert_eq!(
+            validate_external_http_url("http://[::1]:3000/auth").unwrap(),
+            "http://[::1]:3000/auth"
+        );
+
+        // Dangerous schemes & malformed/spoofed authorities must be rejected.
+        for bad in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "mailto:user@example.com",
+            "ssh://root@1.2.3.4",
+            "raycast://extensions/foo",
+            "https://github.com@evil.com/login",
+            "https://evil.com\\@github.com",
+            "https://example.com/a b",
+            "https://example.com/\nfoo",
+            "https://",
+            "https://.example.com",
+            "https://example..com",
+            "https://example.com:0/path",
+            "https://example.com:99999/path",
+            "https://[::1/bad",
+        ] {
+            assert!(
+                validate_external_http_url(bad).is_err(),
+                "expected URL to be rejected: {bad:?}"
+            );
+        }
+        let too_long = format!("https://example.com/{}", "a".repeat(MAX_OPEN_URL_BYTES));
+        assert!(validate_external_http_url(&too_long).is_err());
     }
 }

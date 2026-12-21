@@ -2,10 +2,10 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use nyaterminal_crypto::NodeIdentity;
 use nyaterminal_proto::{
-    current_arch, current_os_name, decode_wire, encode_wire, AgentStatus, Capabilities,
-    LocalIpcRequest, LocalIpcResponse, Platform, TokenEnrollRequest, TokenEnrollResponse,
-    UpdateChannel, UpdateSource, UpgradeStage, WindowId, ENV_LOCAL_SOCK, ENV_WINDOW_ID,
-    PROTOCOL_VERSION,
+    current_arch, current_os_name, decode_wire, encode_wire, validate_external_http_url,
+    AgentStatus, Capabilities, LocalIpcRequest, LocalIpcResponse, Platform, TokenEnrollRequest,
+    TokenEnrollResponse, UpdateChannel, UpdateSource, UpgradeStage, WindowId, ENV_LOCAL_SOCK,
+    ENV_WINDOW_ID, PROTOCOL_VERSION,
 };
 use nyaterminal_transport::{read_length_prefixed, write_length_prefixed};
 use nyaterminald::daemon::{
@@ -125,6 +125,15 @@ enum Command {
         agent: Option<String>,
         #[arg(long)]
         summary: Option<String>,
+        #[arg(long)]
+        window_id: Option<String>,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Request the active attached NyaTerminal client to prompt opening an HTTP(S) URL.
+    Open {
+        /// Target HTTP(S) URL to open in the client's local browser after user confirmation.
+        url: String,
         #[arg(long)]
         window_id: Option<String>,
         #[arg(long)]
@@ -705,6 +714,34 @@ async fn main() -> Result<()> {
                     status,
                     agent_name: agent,
                     summary,
+                },
+            )
+            .await?;
+            match resp {
+                LocalIpcResponse::Ok => {}
+                LocalIpcResponse::Error(e) => anyhow::bail!(e),
+                _ => {}
+            }
+        }
+        Command::Open {
+            url,
+            window_id,
+            socket,
+        } => {
+            let valid_url =
+                validate_external_http_url(&url).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let wid = window_id
+                .or_else(|| std::env::var(ENV_WINDOW_ID).ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("missing --window-id and {ENV_WINDOW_ID} is not set")
+                })?;
+            let sock = resolve_ipc_socket(socket, explicit_config_dir, &cfg_dir);
+
+            let resp = send_ipc(
+                &sock,
+                &LocalIpcRequest::OpenUrl {
+                    window_id: WindowId(wid),
+                    url: valid_url,
                 },
             )
             .await?;

@@ -401,6 +401,29 @@ public struct NyaRootView: View {
             store.onNodeReconnected = { [registry] nodeId in
                 registry.reattachAll(onNode: nodeId)
             }
+            store.onOpenURLRequest = { [registry, store] nodeId, windowId, url in
+                guard store.preferences.remoteOpenURL == .ask else { return }
+                let sel = WindowSelection(nodeId: nodeId, windowId: windowId)
+                guard store.selection == sel,
+                      let session = registry.currentSession(for: sel),
+                      session.isActiveInUI
+                else { return }
+                #if os(macOS)
+                guard NSApp.isActive,
+                      NSApp.keyWindow?.identifier == NyaTheme.mainWindowIdentifier,
+                      !showSettingsSheet,
+                      !store.showQuickSwitcher,
+                      labelEditorTarget == nil
+                else { return }
+                #else
+                guard UIApplication.shared.applicationState == .active,
+                      !showIOSFilesSheet,
+                      !showSettingsSheet,
+                      !store.showQuickSwitcher
+                else { return }
+                #endif
+                session.enqueueRemoteOpenURL(url)
+            }
             SharedGhosttyController.shared.apply(store.preferences)
             store.start()
             syncActiveSession(for: store.selection)

@@ -15,10 +15,11 @@ use crate::upgrade::{
 use anyhow::Result;
 use chrono::Utc;
 use nyaterminal_proto::{
-    current_arch, current_os_name, is_runtime_label, AgentInfo, AgentStatus, AppMessage,
-    AutoUpgradePolicy, ConflictPolicy, HostEvent, HostRuntimeInfo, LabelPatch, LaneId, NodeId,
-    ProtoError, RpcOp, RpcValue, TerminalSize, UpdateChannel, UpdateSource, WindowId, WindowInfo,
-    ENV_LOCAL_SOCK, ENV_WINDOW_ID, LABEL_AGENT_TITLE, LABEL_GIT_BRANCH, PROTOCOL_VERSION,
+    current_arch, current_os_name, is_runtime_label, validate_external_http_url, AgentInfo,
+    AgentStatus, AppMessage, AutoUpgradePolicy, ConflictPolicy, HostEvent, HostRuntimeInfo,
+    LabelPatch, LaneId, NodeId, ProtoError, RpcOp, RpcValue, TerminalSize, UpdateChannel,
+    UpdateSource, WindowId, WindowInfo, ENV_LOCAL_SOCK, ENV_WINDOW_ID, LABEL_AGENT_TITLE,
+    LABEL_GIT_BRANCH, PROTOCOL_VERSION,
 };
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -80,6 +81,10 @@ enum WindowCommand {
         agent_name: Option<String>,
         summary: Option<String>,
     },
+    OpenUrl {
+        url: String,
+        reply: oneshot::Sender<Result<(), ProtoError>>,
+    },
     ReadHistory {
         before_line: Option<usize>,
         max_lines: usize,
@@ -110,6 +115,7 @@ struct WindowHandle {
 pub struct HostManager {
     node_id: NodeId,
     local_sock_path: PathBuf,
+    browser_helper: Option<PathBuf>,
     windows: Arc<RwLock<HashMap<WindowId, WindowHandle>>>,
     events_tx: broadcast::Sender<HostEvent>,
     /// Per-session upload stores (`sub_id -> Arc<Mutex<UploadStore>>`) so disk I/O does not block
@@ -127,6 +133,7 @@ impl HostManager {
         Self {
             node_id,
             local_sock_path,
+            browser_helper: None,
             windows: Arc::new(RwLock::new(HashMap::new())),
             events_tx,
             uploads: Arc::new(Mutex::new(HashMap::new())),
@@ -134,6 +141,11 @@ impl HostManager {
             next_sub_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             upgrade_ctrl: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub fn with_browser_helper(mut self, helper: Option<PathBuf>) -> Self {
+        self.browser_helper = helper;
+        self
     }
 
     pub fn events_sender(&self) -> broadcast::Sender<HostEvent> {
@@ -327,6 +339,7 @@ impl HostManager {
             resolved_cwd.as_deref(),
             window_id.as_str(),
             self.local_sock_path.to_string_lossy().as_ref(),
+            self.browser_helper.as_deref(),
         );
 
         let child = pair
@@ -459,6 +472,21 @@ impl HostManager {
         })
         .await
         .map_err(|_| ProtoError::NotFound(window_id.0.clone()))
+    }
+
+    pub async fn open_url(&self, window_id: &WindowId, url: String) -> Result<(), ProtoError> {
+        let valid_url = validate_external_http_url(&url)?;
+        let tx = self.get_window_tx(window_id).await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(WindowCommand::OpenUrl {
+            url: valid_url,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| ProtoError::NotFound(window_id.0.clone()))?;
+        reply_rx
+            .await
+            .map_err(|_| ProtoError::Internal("window actor closed".into()))?
     }
 
     async fn get_window_tx(
@@ -1345,6 +1373,54 @@ async fn run_window_actor(
                         }
                     }
 
+                    WindowCommand::OpenUrl { url, reply } => {
+                        // Direct strictly to the window's active controller (or sole attached client
+                        // when no explicit controller is latched yet); never broadcast across devices.
+                        let target_sink = active_sub_id
+                            .and_then(|sid| subs.get(&sid).map(|s| s.sink.clone()))
+                            .or_else(|| {
+                                if subs.len() == 1 {
+                                    subs.values().next().map(|s| s.sink.clone())
+                                } else {
+                                    None
+                                }
+                            });
+                        let res = match target_sink {
+                            None => Err(ProtoError::NotFound(
+                                "no active client attached to window".into(),
+                            )),
+                            Some(sink) => {
+                                let msg = (
+                                    LaneId::CONTROL,
+                                    AppMessage::TerminalOpenUrl {
+                                        window_id: window_id.clone(),
+                                        url,
+                                    },
+                                );
+                                match sink.try_send(msg) {
+                                    Ok(()) => Ok(()),
+                                    Err(mpsc::error::TrySendError::Closed(_)) => Err(
+                                        ProtoError::NotFound("active client disconnected".into()),
+                                    ),
+                                    Err(mpsc::error::TrySendError::Full(item)) => {
+                                        match tokio::time::timeout(
+                                            std::time::Duration::from_millis(100),
+                                            sink.send(item),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(())) => Ok(()),
+                                            _ => Err(ProtoError::Internal(
+                                                "active client busy or disconnected".into(),
+                                            )),
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        let _ = reply.send(res);
+                    }
+
                     WindowCommand::ReadHistory { before_line, max_lines, reply } => {
                         let res = term.read_history(before_line, max_lines);
                         let _ = reply.send(res);
@@ -2220,6 +2296,54 @@ fn apply_login_shell_arg(cmd: &mut CommandBuilder, shell: &str) {
     }
 }
 
+/// Creates or refreshes an executable single-path POSIX `$BROWSER` wrapper (`<config_dir>/nya-browser`)
+/// that delegates URL launches to `<exe_path> open "$@"`.
+///
+/// Returns `None` if `config_dir` contains whitespace or `:`, since POSIX `$BROWSER` consumers
+/// split on colons (and some split on whitespace).
+pub fn ensure_browser_helper(
+    config_dir: &std::path::Path,
+    exe_path: &std::path::Path,
+) -> Option<PathBuf> {
+    let helper_path = config_dir.join("nya-browser");
+    let helper_str = helper_path.to_str()?;
+    if helper_str.is_empty()
+        || helper_str.contains(':')
+        || helper_str.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let exe_str = exe_path.to_str()?;
+    if exe_str.is_empty() || exe_str.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+
+    if std::fs::create_dir_all(config_dir).is_err() {
+        return None;
+    }
+    let escaped_exe = exe_str.replace('\'', "'\\''");
+    let script = format!("#!/bin/sh\nexec '{escaped_exe}' open \"$@\"\n");
+
+    let tmp_path = config_dir.join(format!(".nya-browser.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp_path, script.as_bytes()).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755)).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return None;
+        }
+    }
+    if std::fs::rename(&tmp_path, &helper_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return None;
+    }
+    Some(helper_path)
+}
+
 fn configure_pty_env(
     cmd: &mut CommandBuilder,
     resolved_shell: &str,
@@ -2227,6 +2351,7 @@ fn configure_pty_env(
     resolved_cwd: Option<&std::path::Path>,
     window_id: &str,
     local_sock_path: &str,
+    browser_helper: Option<&std::path::Path>,
 ) {
     for &var in STRIP_PTY_ENV_VARS {
         cmd.env_remove(var);
@@ -2292,6 +2417,11 @@ fn configure_pty_env(
     cmd.env("COLORTERM", "truecolor");
     cmd.env(ENV_WINDOW_ID, window_id);
     cmd.env(ENV_LOCAL_SOCK, local_sock_path);
+    if let Some(helper) = browser_helper {
+        if nonempty_cmd_env(cmd, "BROWSER").is_none() {
+            cmd.env("BROWSER", helper);
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2406,6 +2536,7 @@ mod title_tests {
             Some(Path::new("/root")),
             "01WIN",
             "/root/.config/nyaterminal/nyaterminald.sock",
+            Some(Path::new("/root/.config/nyaterminal/nya-browser")),
         );
 
         assert_eq!(cmd.get_env("SHELL").and_then(|s| s.to_str()), Some("/bin/bash"));
@@ -2420,6 +2551,28 @@ mod title_tests {
         assert_eq!(cmd.get_env("TERM").and_then(|s| s.to_str()), Some("xterm-256color"));
         assert_eq!(cmd.get_env("COLORTERM").and_then(|s| s.to_str()), Some("truecolor"));
         assert_eq!(cmd.get_env(ENV_WINDOW_ID).and_then(|s| s.to_str()), Some("01WIN"));
+        assert_eq!(
+            cmd.get_env("BROWSER").and_then(|s| s.to_str()),
+            Some("/root/.config/nyaterminal/nya-browser")
+        );
+
+        // Explicit BROWSER env must not be overwritten.
+        let mut custom_browser = CommandBuilder::new("/bin/bash");
+        custom_browser.env_clear();
+        custom_browser.env("BROWSER", "/usr/bin/custom-browser");
+        configure_pty_env(
+            &mut custom_browser,
+            "/bin/bash",
+            &passwd,
+            Some(Path::new("/root")),
+            "01WIN",
+            "/root/.config/nyaterminal/nyaterminald.sock",
+            Some(Path::new("/root/.config/nyaterminal/nya-browser")),
+        );
+        assert_eq!(
+            custom_browser.get_env("BROWSER").and_then(|s| s.to_str()),
+            Some("/usr/bin/custom-browser")
+        );
 
         for leaked in [
             "INVOCATION_ID",
@@ -2461,5 +2614,31 @@ mod title_tests {
         assert!(pw.username.is_some(), "expected current user username");
         assert!(pw.home_dir.is_some(), "expected current user home_dir");
         assert!(pw.shell.is_some(), "expected current user shell");
+    }
+
+    #[test]
+    fn ensure_browser_helper_creates_executable_script_and_rejects_unsafe_paths() {
+        let base = PathBuf::from(format!("/tmp/nt-browser-helper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Space or colon in config_dir must be skipped cleanly.
+        assert!(ensure_browser_helper(&base.join("dir with space"), Path::new("/usr/bin/nyaterminald")).is_none());
+        assert!(ensure_browser_helper(&base.join("dir:colon"), Path::new("/usr/bin/nyaterminald")).is_none());
+
+        // Normal path creates an executable POSIX wrapper properly escaping single quotes in exe path.
+        let cfg = base.join("cfg");
+        let helper = ensure_browser_helper(&cfg, Path::new("/opt/it's/nyaterminald"))
+            .expect("helper script should be created");
+        assert_eq!(helper, cfg.join("nya-browser"));
+        let body = std::fs::read_to_string(&helper).unwrap();
+        assert_eq!(body, "#!/bin/sh\nexec '/opt/it'\\''s/nyaterminald' open \"$@\"\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&helper).unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0o111);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

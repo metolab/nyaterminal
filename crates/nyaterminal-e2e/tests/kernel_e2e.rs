@@ -4547,3 +4547,242 @@ async fn test_19_systemd_minimal_env_resolves_passwd_shell_and_sanitizes_pty_env
         }
     }
 }
+
+/// Remote `$BROWSER` -> `nyaterminald open <url>` bridge:
+/// - Validates strict HTTP(S)-only URL policy (rejecting dangerous schemes & spoofed userinfo).
+/// - Routes strictly to the window's active controlling client (never broadcasts to other devices).
+/// - Dynamically follows Last-Input-Wins controller handover between Mac and iOS clients.
+/// - Fails fast with non-zero exit when no client is attached (never blocks caller TUI).
+#[tokio::test]
+async fn test_remote_open_url_bridge_directed_to_active_controller_and_rejects_unsafe() {
+    let tmp = TempDirGuard::new("openurl");
+    let daemon_dir = tmp.path().join("daemon");
+    let sock = daemon_dir.join("nyaterminald.sock");
+
+    let daemon_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("target/debug/nyaterminald");
+    assert!(
+        daemon_bin.exists(),
+        "build nyaterminald binary first (`cargo build -p nyaterminald`)"
+    );
+
+    let host_id = NodeIdentity::generate();
+    let mac_id = NodeIdentity::generate();
+    let ios_id = NodeIdentity::generate();
+
+    let daemon = start_daemon(DaemonOptions {
+        identity: host_id.clone(),
+        config_dir: daemon_dir.clone(),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        socket_path: sock.clone(),
+        relay_url: None,
+        insecure_skip_tls_verify: false,
+        generation: 1,
+        restore_state: None,
+        extra_trusted_peers: vec![],
+    })
+    .await
+    .unwrap();
+
+    // Create two distinct client engines (Mac and iPhone) connected to the same daemon.
+    let fleet_mac = FleetEngine::new(mac_id, "0.3.1");
+    let fleet_ios = FleetEngine::new(ios_id, "0.3.1");
+    let host_node_mac = fleet_mac.connect_local_unix(&sock, "Host").await.unwrap();
+    let host_node_ios = fleet_ios.connect_local_unix(&sock, "Host").await.unwrap();
+
+    let mut mac_updates = fleet_mac.subscribe_updates();
+    let mut ios_updates = fleet_ios.subscribe_updates();
+
+    let win = fleet_mac
+        .create_window(
+            &host_node_mac,
+            80,
+            24,
+            None,
+            Some(vec!["/bin/sh".into(), "-c".into(), "cat".into()]),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+
+    let peer_mac = fleet_mac.peer_for(&host_node_mac).await.unwrap();
+    let peer_ios = fleet_ios.peer_for(&host_node_ios).await.unwrap();
+
+    // Generate the single-path POSIX `$BROWSER` wrapper pointing at the compiled `nyaterminald`.
+    let helper = nyaterminald::manager::ensure_browser_helper(&daemon_dir, &daemon_bin)
+        .expect("helper wrapper must be created");
+
+    // 1. Before any client attaches, `nyaterminald open` must fail fast (non-zero) and never block.
+    let no_client = tokio::process::Command::new(&helper)
+        .arg("https://github.com/openai/codex")
+        .env("NYATERMINAL_WINDOW_ID", &win.window_id.0)
+        .env("NYATERMINAL_LOCAL_SOCK", &sock)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !no_client.status.success(),
+        "open without any attached client must fail with non-zero exit"
+    );
+
+    // 2. Attach both Mac (takes control) and iOS (passive observer).
+    let _mac_rx = peer_mac
+        .attach_terminal(win.window_id.clone(), 120, 40, None, None, true)
+        .await
+        .unwrap();
+    let _ios_rx = peer_ios
+        .attach_terminal(win.window_id.clone(), 50, 30, None, None, false)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Drain any initial snapshot updates.
+    while mac_updates.try_recv().is_ok() {}
+    while ios_updates.try_recv().is_ok() {}
+
+    // 3. Invoke `nya-browser` (simulating Codex's `$BROWSER <url>`): ONLY Mac must receive it.
+    let t0 = Instant::now();
+    let out1 = tokio::process::Command::new(&helper)
+        .arg("https://github.com/openai/codex?tab=readme")
+        .env("NYATERMINAL_WINDOW_ID", &win.window_id.0)
+        .env("NYATERMINAL_LOCAL_SOCK", &sock)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "open with active Mac controller must succeed: stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "open command must return immediately without blocking TUI"
+    );
+
+    let got_mac = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(FleetUpdate::OpenUrl { window_id, url, .. }) = mac_updates.recv().await {
+                return (window_id, url);
+            }
+        }
+    })
+    .await
+    .expect("Mac active controller must receive OpenUrl event");
+    assert_eq!(got_mac.0, win.window_id);
+    assert_eq!(got_mac.1, "https://github.com/openai/codex?tab=readme");
+
+    // Passive iOS observer must NOT receive the OpenUrl event!
+    let ios_unexpected = tokio::time::timeout(Duration::from_millis(250), async {
+        loop {
+            if let Ok(FleetUpdate::OpenUrl { url, .. }) = ios_updates.recv().await {
+                return url;
+            }
+        }
+    })
+    .await;
+    assert!(
+        ios_unexpected.is_err(),
+        "passive observer iOS must NOT receive Mac's OpenUrl request"
+    );
+
+    // 4. iOS sends genuine user input -> Last-Input-Wins transfers control to iOS.
+    peer_ios
+        .send_input(win.window_id.clone(), b"hi\n".to_vec())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    while mac_updates.try_recv().is_ok() {}
+    while ios_updates.try_recv().is_ok() {}
+
+    let out2 = tokio::process::Command::new(&helper)
+        .arg("--")
+        .arg("https://example.com/oauth/device")
+        .env("NYATERMINAL_WINDOW_ID", &win.window_id.0)
+        .env("NYATERMINAL_LOCAL_SOCK", &sock)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "open after iOS takeover must succeed: stderr={}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    let got_ios = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(FleetUpdate::OpenUrl { window_id, url, .. }) = ios_updates.recv().await {
+                return (window_id, url);
+            }
+        }
+    })
+    .await
+    .expect("iOS active controller must receive OpenUrl event after takeover");
+    assert_eq!(got_ios.0, win.window_id);
+    assert_eq!(got_ios.1, "https://example.com/oauth/device");
+
+    let mac_unexpected = tokio::time::timeout(Duration::from_millis(250), async {
+        loop {
+            if let Ok(FleetUpdate::OpenUrl { url, .. }) = mac_updates.recv().await {
+                return url;
+            }
+        }
+    })
+    .await;
+    assert!(
+        mac_unexpected.is_err(),
+        "former controller Mac must NOT receive iOS's OpenUrl request"
+    );
+
+    // 5. Dangerous schemes & spoofed userinfo URLs must be rejected immediately.
+    for bad in [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "ssh://root@1.2.3.4",
+        "raycast://extensions/evil",
+        "https://github.com@evil.com/phish",
+    ] {
+        let res = tokio::process::Command::new(&helper)
+            .arg(bad)
+            .env("NYATERMINAL_WINDOW_ID", &win.window_id.0)
+            .env("NYATERMINAL_LOCAL_SOCK", &sock)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            !res.status.success(),
+            "unsafe URL {bad:?} must be rejected by nyaterminald open"
+        );
+    }
+
+    // Also verify daemon-side rejection directly (bypassing CLI validation).
+    assert!(
+        daemon
+            .manager
+            .open_url(&win.window_id, "file:///etc/passwd".into())
+            .await
+            .is_err(),
+        "daemon must independently reject non-http(s) URLs"
+    );
+
+    // 6. Detach both clients -> subsequent open must fail fast again.
+    peer_mac.detach_terminal(&win.window_id).await;
+    peer_ios.detach_terminal(&win.window_id).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let after_detach = tokio::process::Command::new(&helper)
+        .arg("https://example.com/after-detach")
+        .env("NYATERMINAL_WINDOW_ID", &win.window_id.0)
+        .env("NYATERMINAL_LOCAL_SOCK", &sock)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !after_detach.status.success(),
+        "open after all clients detach must fail"
+    );
+
+    daemon.shutdown();
+}

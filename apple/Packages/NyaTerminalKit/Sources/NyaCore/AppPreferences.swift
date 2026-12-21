@@ -45,6 +45,21 @@ public enum ClipboardPolicy: String, CaseIterable, Identifiable {
     public var ghosttyValue: String { rawValue }
 }
 
+/// Policy controlling remote-initiated browser open requests (`$BROWSER` -> `nyaterminald open`).
+public enum RemoteOpenURLPolicy: String, CaseIterable, Identifiable {
+    case ask
+    case deny
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .ask: return "Ask Before Opening"
+        case .deny: return "Deny"
+        }
+    }
+}
+
 public enum SidebarDetailMode: String, CaseIterable, Identifiable {
     case agent
     case cwd
@@ -118,6 +133,9 @@ public final class AppPreferences {
     public var clipboardWrite: ClipboardPolicy {
         didSet { save(clipboardWrite.rawValue, key: "clipboardWrite") }
     }
+    public var remoteOpenURL: RemoteOpenURLPolicy {
+        didSet { save(remoteOpenURL.rawValue, key: "remoteOpenURL") }
+    }
     public var appearance: AppearanceMode {
         didSet { save(appearance.rawValue, key: "appearance") }
     }
@@ -167,6 +185,7 @@ public final class AppPreferences {
         self.copyOnSelect = d.object(forKey: p + "copyOnSelect") as? Bool ?? true
         self.clipboardRead = d.string(forKey: p + "clipboardRead").flatMap(ClipboardPolicy.init(rawValue:)) ?? .ask
         self.clipboardWrite = d.string(forKey: p + "clipboardWrite").flatMap(ClipboardPolicy.init(rawValue:)) ?? .allow
+        self.remoteOpenURL = d.string(forKey: p + "remoteOpenURL").flatMap(RemoteOpenURLPolicy.init(rawValue:)) ?? .ask
         self.appearance = d.string(forKey: p + "appearance").flatMap(AppearanceMode.init(rawValue:)) ?? .system
         self.sidebarDetail = d.string(forKey: p + "sidebarDetail").flatMap(SidebarDetailMode.init(rawValue:)) ?? .agent
         self.showCarrierPill = d.object(forKey: p + "showCarrierPill") as? Bool ?? true

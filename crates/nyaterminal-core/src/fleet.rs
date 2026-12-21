@@ -2,11 +2,12 @@ use crate::peer::{PeerClient, TerminalStreamEvent};
 use anyhow::{anyhow, Result};
 use nyaterminal_crypto::{effective_trusted_release_pubkeys, NodeIdentity};
 use nyaterminal_proto::{
-    AgentInfo, AgentStatus, BlockedKind, Capabilities, ConflictPolicy, DaemonUpgradeProgress,
-    EnrollRequest, EnrollResponse, EnrollStatusResponse, HostEvent, HostRuntimeInfo, LabelPatch,
-    LaneId, ListDirResult, NodeId, NodeInfo, Platform, ReadFileResult, RelayVersionInfo, RelayWire,
-    StartUpgradeRequest, StartUpgradeResponse, UpdateChannel, UpdateSource, UpgradeArchiveFormat,
-    UpgradeSource, UpgradeStage, UploadResult, WindowId, WindowInfo,
+    validate_external_http_url, AgentInfo, AgentStatus, BlockedKind, Capabilities, ConflictPolicy,
+    DaemonUpgradeProgress, EnrollRequest, EnrollResponse, EnrollStatusResponse, HostEvent,
+    HostRuntimeInfo, LabelPatch, LaneId, ListDirResult, NodeId, NodeInfo, Platform, ReadFileResult,
+    RelayVersionInfo, RelayWire, StartUpgradeRequest, StartUpgradeResponse, UpdateChannel,
+    UpdateSource, UpgradeArchiveFormat, UpgradeSource, UpgradeStage, UploadResult, WindowId,
+    WindowInfo,
 };
 use nyaterminal_transport::{
     connect_relay, download_verified_asset_bytes, fetch_verified_manifest, CarrierKind,
@@ -47,6 +48,11 @@ pub enum FleetUpdate {
     UpgradeProgress {
         node_id: NodeId,
         progress: DaemonUpgradeProgress,
+    },
+    OpenUrl {
+        node_id: NodeId,
+        window_id: WindowId,
+        url: String,
     },
 }
 
@@ -896,6 +902,16 @@ impl FleetEngine {
             let _ = self.update_tx.send(FleetUpdate::SnapshotChanged);
             return;
         }
+        if let HostEvent::OpenUrl { window_id, url } = event {
+            if let Ok(valid_url) = validate_external_http_url(&url) {
+                let _ = self.update_tx.send(FleetUpdate::OpenUrl {
+                    node_id,
+                    window_id,
+                    url: valid_url,
+                });
+            }
+            return;
+        }
 
         let node_name = self
             .nodes
@@ -942,7 +958,7 @@ impl FleetEngine {
                         }
                     }
                 }
-                HostEvent::UpgradeProgress(_) => unreachable!(),
+                HostEvent::UpgradeProgress(_) | HostEvent::OpenUrl { .. } => unreachable!(),
             }
         }
 

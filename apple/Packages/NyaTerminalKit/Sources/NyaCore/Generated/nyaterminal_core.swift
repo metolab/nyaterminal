@@ -2690,6 +2690,8 @@ public protocol FleetEventCallback : AnyObject {
     
     func onNodeReconnected(nodeId: String) 
     
+    func onOpenUrl(nodeId: String, windowId: String, url: String) 
+    
 }
 
 // Magic number for the Rust proxy to call using the same mechanism as every other method,
@@ -2793,6 +2795,34 @@ fileprivate struct UniffiCallbackInterfaceFleetEventCallback {
                 }
                 return uniffiObj.onNodeReconnected(
                      nodeId: try FfiConverterString.lift(nodeId)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onOpenUrl: { (
+            uniffiHandle: UInt64,
+            nodeId: RustBuffer,
+            windowId: RustBuffer,
+            url: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceFleetEventCallback.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onOpenUrl(
+                     nodeId: try FfiConverterString.lift(nodeId),
+                     windowId: try FfiConverterString.lift(windowId),
+                     url: try FfiConverterString.lift(url)
                 )
             }
 
@@ -3226,6 +3256,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_fleeteventcallback_on_node_reconnected() != 21369) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_fleeteventcallback_on_open_url() != 63206) {
         return InitializationResult.apiChecksumMismatch
     }
 

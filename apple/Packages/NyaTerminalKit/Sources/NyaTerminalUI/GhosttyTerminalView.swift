@@ -312,6 +312,7 @@ public final class GhosttyWindowSession:
     @Published public private(set) var attachErrorMessage: String?
     @Published public private(set) var hoveredURL: String?
     @Published public private(set) var pendingClipboardRequest: TerminalClipboardConfirmationRequest?
+    @Published public private(set) var pendingOpenURLRequest: RemoteOpenURLRequest?
     @Published public private(set) var progressState: TerminalProgressState?
     @Published public private(set) var progressPercent: Int?
     @Published public private(set) var isDirectKeyboardActive: Bool = false
@@ -333,6 +334,8 @@ public final class GhosttyWindowSession:
 
     private weak var store: FleetStore?
     private var clipboardRequestQueue: [TerminalClipboardConfirmationRequest] = []
+    private var openURLQueue = RemoteOpenURLQueue()
+    private var openURLExpiryTask: Task<Void, Never>?
     private let fastPathBox = OSAllocatedUnfairLock<TerminalFastPathBridge?>(initialState: nil)
     private let streamTokenBox = OSAllocatedUnfairLock<UInt64?>(initialState: nil)
     private let ownershipBox = OSAllocatedUnfairLock<OwnershipGateState>(initialState: OwnershipGateState())
@@ -500,6 +503,10 @@ public final class GhosttyWindowSession:
               claimState.localDims.cols >= 10,
               claimState.localDims.rows >= 4 else { return nil }
         return (claimState.localDims.cols, claimState.localDims.rows)
+    }
+
+    public var isActiveInUI: Bool {
+        ownershipBox.withLock { $0.isActiveInUI }
     }
 
     public func setActiveInUI(_ active: Bool) {
@@ -673,6 +680,7 @@ public final class GhosttyWindowSession:
     private func showDropError(_ message: String) {
         dropErrorMessage = message
         errorDismissTask?.cancel()
+        openURLExpiryTask?.cancel()
         errorDismissTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             if !Task.isCancelled {
@@ -961,6 +969,7 @@ public final class GhosttyWindowSession:
         resizeDebounceTask?.cancel()
         resizeDebounceTask = nil
         errorDismissTask?.cancel()
+        openURLExpiryTask?.cancel()
         errorDismissTask = nil
         hoveredURL = nil
         ownershipBox.withLock { $0.isConfirmedController = false }
@@ -972,6 +981,7 @@ public final class GhosttyWindowSession:
             scrollPreservationBox.withLock { $0.reset() }
         }
         denyAllClipboardRequests()
+        clearPendingOpenURLRequests()
 
         let bridge = fastPathBox.withLock { val -> TerminalFastPathBridge? in
             let prev = val
@@ -995,6 +1005,7 @@ public final class GhosttyWindowSession:
         attachTask?.cancel()
         resizeDebounceTask?.cancel()
         errorDismissTask?.cancel()
+        openURLExpiryTask?.cancel()
         let bridge = fastPathBox.withLock { val -> TerminalFastPathBridge? in
             let prev = val
             val = nil
@@ -1109,6 +1120,65 @@ public final class GhosttyWindowSession:
         clipboardRequestQueue.removeAll()
         for req in queued {
             req.respond(allow: false)
+        }
+    }
+
+    // MARK: - Remote Open-URL Confirmation Queue (`$BROWSER` -> `nyaterminald open`)
+
+    /// Enqueues a remote-initiated external HTTP(S) URL request for explicit user confirmation.
+    /// Never auto-opens; silently drops requests when disabled, inactive, invalid, duplicate, or full.
+    public func enqueueRemoteOpenURL(_ rawURL: String) {
+        guard store?.preferences.remoteOpenURL == .ask else { return }
+        guard isActiveInUI else { return }
+        _ = openURLQueue.enqueue(rawURL)
+        syncPendingOpenURLRequest()
+    }
+
+    public func resolveOpenURLRequest(action: RemoteOpenURLAction) {
+        switch action {
+        case .open:
+            if let req = openURLQueue.consumeCurrent() {
+                #if canImport(AppKit)
+                NSWorkspace.shared.open(req.url)
+                #elseif canImport(UIKit)
+                UIApplication.shared.open(req.url)
+                #endif
+            }
+        case .copy:
+            if let req = openURLQueue.consumeCurrent() {
+                #if canImport(AppKit)
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(req.rawURL, forType: .string)
+                #elseif canImport(UIKit)
+                UIPasteboard.general.string = req.rawURL
+                #endif
+            }
+        case .dismiss:
+            openURLQueue.dismissCurrent()
+        }
+        syncPendingOpenURLRequest()
+    }
+
+    private func clearPendingOpenURLRequests() {
+        openURLExpiryTask?.cancel()
+        openURLExpiryTask = nil
+        openURLQueue.clearAll()
+        pendingOpenURLRequest = nil
+    }
+
+    private func syncPendingOpenURLRequest() {
+        _ = openURLQueue.pruneExpired()
+        let current = openURLQueue.current
+        pendingOpenURLRequest = current
+        openURLExpiryTask?.cancel()
+        openURLExpiryTask = nil
+
+        guard let current else { return }
+        let remaining = max(0.05, current.expiresAt.timeIntervalSinceNow)
+        openURLExpiryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(remaining))
+            guard !Task.isCancelled else { return }
+            self?.syncPendingOpenURLRequest()
         }
     }
 
@@ -1229,6 +1299,7 @@ public struct NyaTerminalSurface: View {
 
     private var hasBottomOverlay: Bool {
         session.pendingClipboardRequest != nil
+            || session.pendingOpenURLRequest != nil
             || session.dropErrorMessage != nil
             || session.dropStatusMessage != nil
             || session.attachErrorMessage != nil
@@ -1287,6 +1358,12 @@ public struct NyaTerminalSurface: View {
                         if let clipReq = session.pendingClipboardRequest {
                             ClipboardConfirmationCard(request: clipReq) { allowed in
                                 session.resolveClipboardConfirmation(allow: allowed)
+                            }
+                        }
+
+                        if let urlReq = session.pendingOpenURLRequest {
+                            OpenURLConfirmationCard(request: urlReq) { action in
+                                session.resolveOpenURLRequest(action: action)
                             }
                         }
 
@@ -1492,5 +1569,89 @@ private struct ClipboardConfirmationCard: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(.separator.opacity(0.45), lineWidth: 0.5)
         )
+    }
+}
+
+private struct OpenURLConfirmationCard: View {
+    let request: RemoteOpenURLRequest
+    let onAction: (RemoteOpenURLAction) -> Void
+
+    var body: some View {
+        #if os(macOS)
+        HStack(spacing: 10) {
+            headerContent
+            Spacer(minLength: 6)
+            actionButtons
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: 580)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(.separator.opacity(0.45), lineWidth: 0.5)
+        )
+        #else
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                headerContent
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                actionButtons
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .frame(maxWidth: 520)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(.separator.opacity(0.45), lineWidth: 0.5)
+        )
+        #endif
+    }
+
+    @ViewBuilder
+    private var headerContent: some View {
+        Image(systemName: "safari")
+            .foregroundStyle(Color.accentColor)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 5) {
+                Text("Open link in browser?")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                Text(request.displayHost)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Text(request.rawURL)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+    }
+
+    @ViewBuilder
+    private var actionButtons: some View {
+        Button("Dismiss") {
+            onAction(.dismiss)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.mini)
+        Button("Copy") {
+            onAction(.copy)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.mini)
+        Button("Open") {
+            onAction(.open)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.mini)
     }
 }

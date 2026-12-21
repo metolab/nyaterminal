@@ -193,7 +193,16 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         .map(|s| s.generation)
         .unwrap_or(opts.generation.max(1));
 
-    let manager = HostManager::new(node_id.clone(), opts.socket_path.clone());
+    #[cfg(target_os = "linux")]
+    let browser_helper = resolve_stable_exe_path()
+        .ok()
+        .or_else(|| std::env::current_exe().ok())
+        .and_then(|exe| crate::manager::ensure_browser_helper(&opts.config_dir, &exe));
+    #[cfg(not(target_os = "linux"))]
+    let browser_helper = None;
+
+    let manager = HostManager::new(node_id.clone(), opts.socket_path.clone())
+        .with_browser_helper(browser_helper);
 
     let is_restoring = opts.restore_state.is_some();
 
@@ -520,6 +529,12 @@ async fn handle_unix_conn(
                 Ok(LocalIpcRequest::Shutdown) => {
                     trigger_shutdown = true;
                     LocalIpcResponse::Ok
+                }
+                Ok(LocalIpcRequest::OpenUrl { window_id, url }) => {
+                    match manager.open_url(&window_id, url).await {
+                        Ok(()) => LocalIpcResponse::Ok,
+                        Err(e) => LocalIpcResponse::Error(e.to_string()),
+                    }
                 }
                 Err(e) => LocalIpcResponse::Error(e.to_string()),
             };

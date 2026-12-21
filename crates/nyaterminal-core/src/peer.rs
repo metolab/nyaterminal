@@ -1,10 +1,10 @@
 use anyhow::{anyhow, Result};
 use nyaterminal_crypto::NodeIdentity;
 use nyaterminal_proto::{
-    decode_wire, encode_wire, AppMessage, ConflictPolicy, E2eePacket, HostEvent, HostRuntimeInfo,
-    LabelPatch, LaneId, ListDirResult, NodeId, NodeInfo, ReadFileResult, RelayWire, RpcOp,
-    RpcValue, StartUpgradeRequest, StartUpgradeResponse, UploadResult, WindowId, WindowInfo,
-    FILE_CHUNK_SIZE,
+    decode_wire, encode_wire, validate_external_http_url, AppMessage, ConflictPolicy, E2eePacket,
+    HostEvent, HostRuntimeInfo, LabelPatch, LaneId, ListDirResult, NodeId, NodeInfo,
+    ReadFileResult, RelayWire, RpcOp, RpcValue, StartUpgradeRequest, StartUpgradeResponse,
+    UploadResult, WindowId, WindowInfo, FILE_CHUNK_SIZE,
 };
 use sha2::{Digest, Sha256};
 use nyaterminal_transport::{
@@ -1604,6 +1604,21 @@ async fn dispatch_app_message(
         } => {
             if let Some(tx) = downloads.lock().await.remove(&transfer_id) {
                 let _ = tx.send(Err(anyhow!("download aborted: {reason}"))).await;
+            }
+        }
+        AppMessage::TerminalOpenUrl { window_id, url } => {
+            if let Ok(valid_url) = validate_external_http_url(&url) {
+                let _ = event_tx
+                    .send((
+                        node_id.clone(),
+                        HostEvent::OpenUrl {
+                            window_id,
+                            url: valid_url,
+                        },
+                    ))
+                    .await;
+            } else {
+                warn!("ignoring invalid remote open-url payload from {node_id}");
             }
         }
         other => {

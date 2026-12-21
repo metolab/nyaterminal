@@ -508,6 +508,8 @@ ${cfg_xml}
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
     <key>StandardOutPath</key>
     <string>${HOME}/Library/Logs/nyaterminald.log</string>
     <key>StandardErrorPath</key>

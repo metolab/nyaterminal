@@ -670,6 +670,7 @@ public final class FleetStore {
     public var showRenameSheet: Bool = false
     public var onAgentNotification: ((CoreAgentAlert) -> Void)?
     public var onNodeReconnected: ((String) -> Void)?
+    public var onOpenURLRequest: ((String, String, String) -> Void)?
 
     /// Tracks collapsed machines in sidebar (expanded by default).
     private var collapsedMachines: Set<String> = []
@@ -811,6 +812,10 @@ public final class FleetStore {
                     guard let self else { return }
                     self.refreshSnapshot()
                     self.onNodeReconnected?(nodeId)
+                }
+            } onOpenURL: { [weak self] nodeId, windowId, url in
+                Task { @MainActor in
+                    self?.onOpenURLRequest?(nodeId, windowId, url)
                 }
             }
             core.subscribeEvents(callback: bridge)
@@ -2047,17 +2052,20 @@ private final class CallbackAdapter: FleetEventCallback, @unchecked Sendable {
     let onAlert: (CoreAgentAlert) -> Void
     let onRelay: (Bool, String?, String?) -> Void
     let onReconnected: (String) -> Void
+    let onOpenURL: (String, String, String) -> Void
 
     init(
         onChanged: @escaping () -> Void,
         onAlert: @escaping (CoreAgentAlert) -> Void,
         onRelay: @escaping (Bool, String?, String?) -> Void,
-        onReconnected: @escaping (String) -> Void
+        onReconnected: @escaping (String) -> Void,
+        onOpenURL: @escaping (String, String, String) -> Void
     ) {
         self.onChanged = onChanged
         self.onAlert = onAlert
         self.onRelay = onRelay
         self.onReconnected = onReconnected
+        self.onOpenURL = onOpenURL
     }
 
     func onFleetChanged() { onChanged() }
@@ -2067,6 +2075,9 @@ private final class CallbackAdapter: FleetEventCallback, @unchecked Sendable {
     }
     func onNodeReconnected(nodeId: String) {
         onReconnected(nodeId)
+    }
+    func onOpenUrl(nodeId: String, windowId: String, url: String) {
+        onOpenURL(nodeId, windowId, url)
     }
 }
 
