@@ -11,6 +11,7 @@ const MAX_PROGRAM_STATUS_RECORDS: usize = 32;
 const KNOWN_AGENTS: &[(&str, &str)] = &[
     ("claude", "Claude Code"),
     ("codex", "Codex"),
+    ("cursor-agent", "Cursor"),
     ("aider", "Aider"),
     ("opencode", "OpenCode"),
     ("gemini", "Gemini CLI"),
@@ -796,6 +797,9 @@ fn program_state_priority(state: ProgramStatusState) -> u8 {
 
 fn format_app_name(raw: &str) -> String {
     let lower = raw.to_lowercase();
+    if lower == "cursor" {
+        return "Cursor".to_string();
+    }
     for (needle, display) in KNOWN_AGENTS {
         if lower == *needle || lower.starts_with(&format!("{needle}-")) {
             return (*display).to_string();
@@ -831,18 +835,40 @@ pub fn match_known_agent(proc_cmdline: &str) -> Option<String> {
         "node" | "nodejs" | "bun" | "deno" | "python" | "python3" | "uv" | "npx" | "tsx" | "env"
     );
 
-    let mut candidates = vec![bin];
-    if is_interpreter {
-        for tok in tokens.iter().skip(1).take(3) {
-            if tok.starts_with('-') {
-                continue;
+    if bin == "cursor" {
+        if tokens
+            .iter()
+            .skip(1)
+            .find(|tok| !tok.starts_with('-'))
+            .is_some_and(|tok| tok.eq_ignore_ascii_case("agent"))
+        {
+            return Some("Cursor".to_string());
+        }
+    }
+
+    let mut candidates = vec![bin.clone()];
+    if is_interpreter || bin == "agent" {
+        for tok in tokens
+            .iter()
+            .skip(1)
+            .filter(|tok| !tok.starts_with('-'))
+            .take(3)
+        {
+            let path = std::path::Path::new(tok);
+            if path.components().any(|c| {
+                let s = c.as_os_str().to_string_lossy().to_lowercase();
+                s == "cursor-agent" || s.starts_with("cursor-agent-")
+            }) {
+                return Some("Cursor".to_string());
             }
-            let base = std::path::Path::new(tok)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(tok)
-                .to_lowercase();
-            candidates.push(base);
+            if is_interpreter {
+                let base = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(tok)
+                    .to_lowercase();
+                candidates.push(base);
+            }
         }
     }
 
@@ -1556,6 +1582,54 @@ mod tests {
         // Real user input + output resumes Working cleanly
         assert!(!det.on_user_input());
         assert!(det.on_pty_output());
+        assert_eq!(det.info().status, AgentStatus::Working);
+    }
+
+    #[test]
+    fn matches_cursor_agent_invocations_without_false_positives() {
+        assert_eq!(
+            match_known_agent(
+                "/root/.local/bin/cursor-agent --disable-sigusr1 --use-system-ca /root/.local/share/cursor-agent/versions/2026.12.15-99da7c2/index.js"
+            )
+            .as_deref(),
+            Some("Cursor")
+        );
+        assert_eq!(
+            match_known_agent(
+                "/root/.local/bin/agent --disable-sigusr1 --use-system-ca /root/.local/share/cursor-agent/versions/2026.12.15-99da7c2/index.js"
+            )
+            .as_deref(),
+            Some("Cursor")
+        );
+        assert_eq!(
+            match_known_agent(
+                "/root/.local/share/cursor-agent/versions/2026.12.15-99da7c2/node --disable-sigusr1 --use-system-ca /root/.local/share/cursor-agent/versions/2026.12.15-99da7c2/index.js"
+            )
+            .as_deref(),
+            Some("Cursor")
+        );
+        assert_eq!(
+            match_known_agent("cursor agent --resume").as_deref(),
+            Some("Cursor")
+        );
+        assert_eq!(match_known_agent("cursor-agent-sea").as_deref(), Some("Cursor"));
+
+        // Must NOT false-positive on unrelated tools or editors opening cursor files.
+        assert_eq!(match_known_agent("vim cursor-agent.md"), None);
+        assert_eq!(match_known_agent("ssh-agent"), None);
+        assert_eq!(
+            match_known_agent("/usr/local/tencent/tmp_agent/agent -c /etc/client.conf"),
+            None
+        );
+        assert_eq!(match_known_agent("cursor ."), None);
+
+        // L2 poll tick picks up Cursor as Working and clears on shell return.
+        let mut det = AgentDetector::new();
+        assert!(det.on_poll_tick(
+            Some("/root/.local/bin/cursor-agent --disable-sigusr1 /root/.local/share/cursor-agent/versions/2026.12.15/index.js"),
+            ""
+        ));
+        assert_eq!(det.info().agent_name.as_deref(), Some("Cursor"));
         assert_eq!(det.info().status, AgentStatus::Working);
     }
 }

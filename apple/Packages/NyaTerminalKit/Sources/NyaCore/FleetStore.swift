@@ -153,8 +153,8 @@ public func sidebarBranch(for window: CoreWindowInfo) -> String? {
     return nil
 }
 
-/// Conversation title (OSC 7501 `title`) if available, otherwise the terminal name
-/// (custom window rename -> cleaned terminal title -> foreground process basename -> `"Terminal"`).
+/// Conversation title (OSC 7501 `title`) if available, otherwise the raw terminal title
+/// (custom window rename -> raw terminal title -> foreground process basename -> `"Terminal"`).
 public func sidebarConversationOrTerminalTitle(for window: CoreWindowInfo) -> String {
     if let conv = window.agent.title?.trimmingCharacters(in: .whitespacesAndNewlines),
        !conv.isEmpty {
@@ -168,9 +168,9 @@ public func sidebarConversationOrTerminalTitle(for window: CoreWindowInfo) -> St
        !custom.isEmpty {
         return custom
     }
-    let cleaned = stripTitleDecorations(window.title)
-    if !cleaned.isEmpty {
-        return cleaned
+    let rawTitle = window.title.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !rawTitle.isEmpty {
+        return rawTitle
     }
     if let proc = window.foregroundProcess?.trimmingCharacters(in: .whitespacesAndNewlines),
        !proc.isEmpty,
@@ -182,6 +182,65 @@ public func sidebarConversationOrTerminalTitle(for window: CoreWindowInfo) -> St
         }
     }
     return "Terminal"
+}
+
+private let knownAgentForegroundBins: [String] = [
+    "claude",
+    "codex",
+    "cursor-agent",
+    "aider",
+    "opencode",
+    "gemini",
+    "goose",
+    "pi",
+    "agy",
+    "antigravity",
+]
+
+private let knownInterpreterForegroundBins: Set<String> = [
+    "node", "nodejs", "bun", "deno", "python", "python3", "uv", "npx", "tsx", "env",
+]
+
+/// Lightweight client-side fallback mirroring `nyaterminald`'s L2 foreground process check
+/// so active coding agents (e.g. `cursor-agent` on an older host daemon) still surface their
+/// raw terminal title on Line 3 when OSC 7501 is absent.
+private func isKnownAgentForegroundProcess(_ procCmdline: String?) -> Bool {
+    guard let raw = procCmdline?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+        return false
+    }
+    let tokens = raw.split(whereSeparator: \.isWhitespace).map(String.init)
+    guard let first = tokens.first else { return false }
+    let bin = URL(fileURLWithPath: first).lastPathComponent.lowercased()
+
+    if bin == "cursor" {
+        if let sub = tokens.dropFirst().first(where: { !$0.hasPrefix("-") }),
+           sub.lowercased() == "agent" {
+            return true
+        }
+    }
+
+    let isInterpreter = knownInterpreterForegroundBins.contains(bin)
+    var candidates: [String] = [bin]
+    if isInterpreter || bin == "agent" {
+        for tok in tokens.dropFirst().filter({ !$0.hasPrefix("-") }).prefix(3) {
+            let comps = URL(fileURLWithPath: tok).pathComponents.map { $0.lowercased() }
+            if comps.contains(where: { $0 == "cursor-agent" || $0.hasPrefix("cursor-agent-") }) {
+                return true
+            }
+            if isInterpreter {
+                candidates.append(URL(fileURLWithPath: tok).lastPathComponent.lowercased())
+            }
+        }
+    }
+
+    for cand in candidates {
+        for needle in knownAgentForegroundBins {
+            if cand == needle || cand.hasPrefix("\(needle)-") || cand.hasSuffix("-\(needle)") {
+                return true
+            }
+        }
+    }
+    return false
 }
 
 /// Returns `true` when the window has an active agent / OSC status report.
@@ -200,6 +259,9 @@ public func sidebarHasActiveAgent(for window: CoreWindowInfo) -> Bool {
         return true
     }
     if let summary = window.agent.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+        return true
+    }
+    if isKnownAgentForegroundProcess(window.foregroundProcess) {
         return true
     }
     return false

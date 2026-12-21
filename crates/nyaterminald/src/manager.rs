@@ -1508,19 +1508,12 @@ async fn run_window_actor(
                         for sig in &signals {
                             match sig {
                                 OscEvent::Title(t) => {
-                                    let clean = normalize_osc_title(t);
-                                    if !clean.is_empty() {
-                                        if info.title == clean {
-                                            // Transient command finished & shell restored prompt title:
-                                            // cancel pending debounce with zero flicker or event!
-                                            pending_title = None;
-                                        } else {
-                                            pending_title = Some((
-                                                clean,
-                                                tokio::time::Instant::now() + TITLE_SETTLE_DELAY,
-                                            ));
-                                        }
-                                    }
+                                    schedule_pending_title(
+                                        &info.title,
+                                        t,
+                                        tokio::time::Instant::now(),
+                                        &mut pending_title,
+                                    );
                                 }
                                 OscEvent::Cwd(c) => {
                                     if info.cwd.as_deref() != Some(c.as_str()) {
@@ -2043,6 +2036,33 @@ async fn flush_subscriber(
     }
 }
 
+/// Schedules an OSC 0/2 title update with a settle delay (`TITLE_SETTLE_DELAY`) to suppress
+/// transient shell `preexec` flicker (`ls`, `pwd`), while keeping the original deadline when a
+/// title is already pending so animated titles (e.g. 200ms progress/status updates) flush at a
+/// bounded cadence instead of starving forever.
+fn schedule_pending_title(
+    current_title: &str,
+    raw_osc_title: &str,
+    now: tokio::time::Instant,
+    pending_title: &mut Option<(String, tokio::time::Instant)>,
+) {
+    let clean = normalize_osc_title(raw_osc_title);
+    if clean.is_empty() {
+        return;
+    }
+    if current_title == clean {
+        // Transient command finished & shell restored prompt title:
+        // cancel pending debounce with zero flicker or event!
+        *pending_title = None;
+    } else {
+        let deadline = pending_title
+            .as_ref()
+            .map(|(_, at)| *at)
+            .unwrap_or_else(|| now + TITLE_SETTLE_DELAY);
+        *pending_title = Some((clean, deadline));
+    }
+}
+
 /// Strips leading animated spinner decorations (Braille patterns `U+2800..=U+28FF`, CLI glyphs)
 /// so AI agents and build tools don't cause 10Hz sidebar title updates.
 fn normalize_osc_title(raw: &str) -> String {
@@ -2447,6 +2467,67 @@ mod title_tests {
         assert_eq!(normalize_osc_title("✳ Working on auth "), "Working on auth");
         assert_eq!(normalize_osc_title("  nyaterminal  "), "nyaterminal");
         assert_eq!(normalize_osc_title("⠋⠙⠹"), "");
+        assert_eq!(
+            normalize_osc_title("Lua Logic Hotfix - ✅ Ready"),
+            "Lua Logic Hotfix - ✅ Ready"
+        );
+        assert_eq!(
+            normalize_osc_title("Lua Logic Hotfix - ⏳ Working ···"),
+            "Lua Logic Hotfix - ⏳ Working ···"
+        );
+    }
+
+    #[test]
+    fn pending_title_suppresses_transient_commands_without_starving_animations() {
+        let t0 = tokio::time::Instant::now();
+        let mut pending = None;
+
+        // 1. Transient shell command restored within TITLE_SETTLE_DELAY cancels cleanly.
+        schedule_pending_title("root@host: ~/repo", "ls", t0, &mut pending);
+        assert_eq!(
+            pending.as_ref().map(|(s, _)| s.as_str()),
+            Some("ls")
+        );
+        schedule_pending_title(
+            "root@host: ~/repo",
+            "root@host: ~/repo",
+            t0 + std::time::Duration::from_millis(40),
+            &mut pending,
+        );
+        assert!(pending.is_none());
+
+        // 2. Continuously animated 200ms title updates keep the initial 500ms deadline
+        //    instead of pushing it forward forever and starving updates.
+        schedule_pending_title(
+            "Lua Logic Hotfix - ✅ Ready",
+            "Lua Logic Hotfix - ⏳ Working ···",
+            t0,
+            &mut pending,
+        );
+        let initial_deadline = pending.as_ref().unwrap().1;
+        assert_eq!(initial_deadline, t0 + TITLE_SETTLE_DELAY);
+
+        schedule_pending_title(
+            "Lua Logic Hotfix - ✅ Ready",
+            "Lua Logic Hotfix - ⏳ Working .··",
+            t0 + std::time::Duration::from_millis(200),
+            &mut pending,
+        );
+        assert_eq!(
+            pending.as_ref().map(|(s, at)| (s.as_str(), *at)),
+            Some(("Lua Logic Hotfix - ⏳ Working .··", initial_deadline))
+        );
+
+        schedule_pending_title(
+            "Lua Logic Hotfix - ✅ Ready",
+            "Lua Logic Hotfix - ⏳ Working ..·",
+            t0 + std::time::Duration::from_millis(400),
+            &mut pending,
+        );
+        assert_eq!(
+            pending.as_ref().map(|(s, at)| (s.as_str(), *at)),
+            Some(("Lua Logic Hotfix - ⏳ Working ..·", initial_deadline))
+        );
     }
 
     #[test]

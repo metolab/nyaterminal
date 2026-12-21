@@ -176,6 +176,41 @@ final class SidebarPresentationTests: XCTestCase {
         XCTAssertEqual(lines6.directoryLine, "plain")
         XCTAssertNil(lines6.branchLine)
         XCTAssertNil(lines6.titleLine)
+
+        // Active agent WITHOUT OSC 7501 preserves the raw terminal title verbatim on Line 3
+        let cursorWorking = makeWindow(
+            id: "w7",
+            title: "Lua Logic Hotfix - ⏳ Working ···",
+            cwd: "/cbs/wt/tree2/magic",
+            gitBranch: "feat/hot_swap",
+            fg: "/root/.local/bin/cursor-agent --disable-sigusr1 /root/.local/share/cursor-agent/versions/2026.12.15/index.js",
+            status: "working",
+            agentName: "Cursor",
+            agentTitle: nil
+        )
+        let lines7 = sidebarWindowLines(for: cursorWorking, groupedUnderDirectory: false)
+        XCTAssertEqual(lines7.directoryLine, "magic")
+        XCTAssertEqual(lines7.branchLine, "feat/hot_swap")
+        XCTAssertEqual(lines7.titleLine, "Lua Logic Hotfix - ⏳ Working ···")
+        XCTAssertEqual(lines7.dotState, .working)
+
+        // Even when an older daemon hasn't populated agentName yet, cursor-agent in foregroundProcess
+        // still counts as an active agent and shows the raw terminal title without stripping prefixes
+        let cursorLegacyDaemon = makeWindow(
+            id: "w8",
+            title: "✳ PPT 汇报网页 - ✅ Ready",
+            cwd: "/cbs/wt/tree2/magic",
+            gitBranch: "feat/hot_swap",
+            fg: "/root/.local/bin/agent --disable-sigusr1 --use-system-ca /root/.local/share/cursor-agent/versions/2026.12.15/index.js",
+            status: "idle",
+            agentName: nil,
+            agentTitle: nil,
+            summary: nil
+        )
+        let lines8 = sidebarWindowLines(for: cursorLegacyDaemon, groupedUnderDirectory: true)
+        XCTAssertNil(lines8.directoryLine)
+        XCTAssertEqual(lines8.branchLine, "feat/hot_swap")
+        XCTAssertEqual(lines8.titleLine, "✳ PPT 汇报网页 - ✅ Ready")
     }
 
     func testGroupedChildFallsBackToDirectoryNameWhenZeroLines() {
