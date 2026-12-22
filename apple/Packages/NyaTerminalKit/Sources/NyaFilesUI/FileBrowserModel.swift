@@ -3,6 +3,12 @@ import NyaCore
 import Observation
 import os
 
+#if canImport(AppKit)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
+
 public enum FileSortKey: String, CaseIterable, Sendable {
     case name
     case modified
@@ -709,24 +715,81 @@ public final class FileBrowserModel {
         showToast("Copied \(countText)")
     }
 
-    public func canPasteFromClipboard() -> Bool {
-        #if canImport(AppKit)
-        clipboardService.hasPasteableFileOrImage()
-        #else
-        clipboardService.readPayload() != nil
-        #endif
+    #if canImport(AppKit)
+    public func canPasteFromClipboard(from pasteboard: NSPasteboard = .general) -> Bool {
+        clipboardService.hasPasteableFileOrImage(in: pasteboard)
     }
 
-    public func pasteFromClipboard(intoDirectory overrideDir: String? = nil) {
-        guard let payload = clipboardService.readPayload(allowImageWhenPlainTextPresent: true) else {
+    public func pasteClipboardActionTitle(from pasteboard: NSPasteboard = .general) -> String {
+        "Paste"
+    }
+
+    public func pasteFromClipboard(intoDirectory overrideDir: String? = nil, from pasteboard: NSPasteboard = .general) {
+        let targetDir = overrideDir ?? resolvedPath
+        guard let payload = clipboardService.readPayload(from: pasteboard, allowImageWhenPlainTextPresent: true) else {
             return
         }
-        ingestPayload(payload, intoDirectory: overrideDir ?? resolvedPath, verb: "Pasting")
+        ingestPayload(payload, intoDirectory: targetDir, verb: "Pasting")
     }
+    #elseif canImport(UIKit)
+    public func canPasteFromClipboard(from pasteboard: UIPasteboard = .general) -> Bool {
+        clipboardService.hasPasteableFileOrImage(in: pasteboard, allowImageWhenPlainTextPresent: true)
+    }
+
+    public func pasteClipboardActionTitle(from pasteboard: UIPasteboard = .general) -> String {
+        clipboardService.inspect(pasteboard: pasteboard).pasteActionTitle
+    }
+
+    public func pasteFromClipboard(intoDirectory overrideDir: String? = nil, from pasteboard: UIPasteboard = .general) {
+        let targetDir = overrideDir ?? resolvedPath
+        guard let pending = clipboardService.beginReadingPayload(
+            from: pasteboard,
+            allowImageWhenPlainTextPresent: true
+        ) else {
+            return
+        }
+        let count = pending.inspection.itemCount
+        busyMessage = count <= 1 ? "Pasting 1 item…" : "Pasting \(count) items…"
+        errorMessage = nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let payload = await pending.task.value, !payload.isEmpty {
+                self.ingestPayload(payload, intoDirectory: targetDir, verb: "Pasting")
+            } else {
+                self.busyMessage = nil
+                self.errorMessage = "Could not read clipboard items"
+            }
+        }
+    }
+    #else
+    public func canPasteFromClipboard() -> Bool { false }
+    public func pasteClipboardActionTitle() -> String { "Paste" }
+    public func pasteFromClipboard(intoDirectory overrideDir: String? = nil) {}
+    #endif
 
     public func handleDrop(payload: ClipboardFilePayload, intoDirectory overrideDir: String? = nil) {
         ingestPayload(payload, intoDirectory: overrideDir ?? resolvedPath, verb: "Uploading")
     }
+
+    #if canImport(AppKit)
+    public func handleFilePromisesDrop(_ receivers: [NSFilePromiseReceiver], intoDirectory overrideDir: String? = nil) {
+        guard !receivers.isEmpty else { return }
+        let targetDir = overrideDir ?? resolvedPath
+        let count = receivers.count
+        busyMessage = count == 1 ? "Preparing 1 item…" : "Preparing \(count) items…"
+        errorMessage = nil
+        let clipboard = clipboardService
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let payload = await clipboard.receiveFilePromises(receivers), !payload.isEmpty {
+                self.ingestPayload(payload, intoDirectory: targetDir, verb: "Uploading")
+            } else {
+                self.busyMessage = nil
+                self.errorMessage = "Could not read dropped files"
+            }
+        }
+    }
+    #endif
 
     public func upload(localURLs: [URL], intoDirectory overrideDir: String? = nil) {
         guard !localURLs.isEmpty else { return }

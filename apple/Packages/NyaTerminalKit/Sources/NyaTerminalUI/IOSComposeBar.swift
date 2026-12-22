@@ -106,7 +106,15 @@ public struct IOSComposeBar: View {
             accessibilityLabel: placeholder,
             heightHold: heightHold,
             onSend: { send(pressingReturn: true) },
-            onLeave: { switchToTerminalKeyboard() }
+            onLeave: { switchToTerminalKeyboard() },
+            onCanSmartPaste: {
+                session.canHandleIOSClipboardPaste(allowImageWhenPlainTextPresent: false)
+            },
+            onSmartPaste: { insertAtCaret in
+                session.tryHandleIOSClipboardPaste(allowImageWhenPlainTextPresent: false) { escapedPaths in
+                    insertAtCaret(escapedPaths)
+                }
+            }
         )
         .frame(maxHeight: isExpanded ? .infinity : nil)
         .overlay(alignment: .topLeading) {
@@ -349,6 +357,8 @@ struct ComposeTextView: UIViewRepresentable {
     let heightHold: TerminalHeightHold
     let onSend: () -> Void
     let onLeave: () -> Void
+    let onCanSmartPaste: () -> Bool
+    let onSmartPaste: (@escaping @MainActor (String) -> Void) -> Bool
 
     static let insets = UIEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
     static let cornerRadius: CGFloat = 19
@@ -394,6 +404,21 @@ struct ComposeTextView: UIViewRepresentable {
         view.heightHold = heightHold
         view.onSend = { context.coordinator.parent.onSend() }
         view.onLeave = { context.coordinator.parent.onLeave() }
+        view.onCanSmartPaste = { context.coordinator.parent.onCanSmartPaste() }
+        view.onSmartPaste = { [weak view] in
+            context.coordinator.parent.onSmartPaste { insertedPaths in
+                guard let view else {
+                    let existing = context.coordinator.parent.text
+                    context.coordinator.parent.text = ComposeUITextView.insertingPaths(
+                        insertedPaths,
+                        into: existing
+                    )
+                    return
+                }
+                view.insertPastedPaths(insertedPaths)
+                context.coordinator.parent.text = view.text
+            }
+        }
 
         // Never clobber an open IME composition that only UIKit holds.
         if view.text != text, view.markedTextRange == nil {
@@ -465,6 +490,8 @@ struct ComposeTextView: UIViewRepresentable {
 final class ComposeUITextView: UITextView {
     var onSend: () -> Void = {}
     var onLeave: () -> Void = {}
+    var onCanSmartPaste: () -> Bool = { false }
+    var onSmartPaste: () -> Bool = { false }
     var wantsFocus = false
     var heightHold: TerminalHeightHold?
 
@@ -560,6 +587,61 @@ final class ComposeUITextView: UITextView {
         )
         leave.wantsPriorityOverSystemBehavior = true
         return (super.keyCommands ?? []) + [send, leave]
+    }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(paste(_:)), onCanSmartPaste() {
+            return true
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func paste(_ sender: Any?) {
+        if onSmartPaste() {
+            return
+        }
+        super.paste(sender)
+    }
+
+    /// Inserts space-separated remote paths at the current caret/selection with clean spacing.
+    func insertPastedPaths(_ paths: String) {
+        guard !paths.isEmpty else { return }
+        let current = text ?? ""
+        let nsCurrent = current as NSString
+        let range = selectedRange
+        let safeLoc = min(max(range.location, 0), nsCurrent.length)
+        let safeLen = min(max(range.length, 0), nsCurrent.length - safeLoc)
+        let safeRange = NSRange(location: safeLoc, length: safeLen)
+
+        let prefixSpace: String
+        if safeLoc > 0 {
+            let prev = nsCurrent.substring(with: NSRange(location: safeLoc - 1, length: 1))
+            prefixSpace = prev.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : " "
+        } else {
+            prefixSpace = ""
+        }
+        let suffixSpace: String
+        let afterLoc = safeLoc + safeLen
+        if afterLoc < nsCurrent.length {
+            let next = nsCurrent.substring(with: NSRange(location: afterLoc, length: 1))
+            suffixSpace = next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : " "
+        } else {
+            suffixSpace = ""
+        }
+
+        let insertion = prefixSpace + paths + suffixSpace
+        let updated = nsCurrent.replacingCharacters(in: safeRange, with: insertion)
+        text = updated
+        let newCaret = safeLoc + (insertion as NSString).length
+        selectedRange = NSRange(location: newCaret, length: 0)
+        textDidChange()
+    }
+
+    static func insertingPaths(_ paths: String, into existing: String) -> String {
+        guard !paths.isEmpty else { return existing }
+        guard !existing.isEmpty else { return paths }
+        let needsSpace = !existing.last!.isWhitespace
+        return existing + (needsSpace ? " " : "") + paths
     }
 
     @objc private func sendCommand() { onSend() }

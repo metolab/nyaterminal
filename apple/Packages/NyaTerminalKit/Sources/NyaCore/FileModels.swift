@@ -65,21 +65,127 @@ public struct FileTransferRef: Codable, Hashable, Sendable {
     }
 }
 
+/// One in-memory file or image payload extracted from a clipboard or drag-and-drop operation.
+public struct ClipboardDataItem: Sendable, Equatable {
+    public let data: Data
+    public let fileName: String
+    public let isImage: Bool
+
+    public init(data: Data, fileName: String, isImage: Bool = false) {
+        self.data = data
+        self.fileName = fileName
+        self.isImage = isImage
+    }
+}
+
 /// Unified clipboard / drag-and-drop payload shared between File Manager and Terminal.
 public enum ClipboardFilePayload: Sendable {
     /// Files or directories originating from any NyaTerminal node (local or remote).
     case nyaFiles([FileTransferRef])
-    /// Local filesystem URLs from Finder or other macOS/iOS apps.
-    case localURLs([URL])
-    /// Raw PNG image bytes (e.g. screenshot or copied/dragged web image).
-    case imageData(Data, fileName: String)
+    /// Local filesystem URLs from Finder, iOS Files, or staged provider/promise exports.
+    /// Any directories in `cleanupDirectories` are removed automatically once ingestion finishes.
+    case localURLs([URL], cleanupDirectories: [URL] = [])
+    /// One or more raw file/image byte payloads (e.g. copied photos, screenshots, or clipboard files).
+    case dataItems([ClipboardDataItem])
+    /// Heterogeneous batch preserving original item order across mixed clipboard items.
+    case mixed([ClipboardFilePayload])
+
+    /// Convenience factory for a single image payload.
+    public static func imageData(_ data: Data, fileName: String) -> ClipboardFilePayload {
+        .dataItems([ClipboardDataItem(data: data, fileName: fileName, isImage: true)])
+    }
 
     public var itemCount: Int {
         switch self {
         case .nyaFiles(let refs): return refs.count
-        case .localURLs(let urls): return urls.count
-        case .imageData: return 1
+        case .localURLs(let urls, _): return urls.count
+        case .dataItems(let items): return items.count
+        case .mixed(let parts): return parts.reduce(0) { $0 + $1.itemCount }
         }
+    }
+
+    public var isEmpty: Bool {
+        itemCount == 0
+    }
+
+    /// True when every item in the payload is an image (used for status/menu wording).
+    public var isAllImages: Bool {
+        guard !isEmpty else { return false }
+        switch self {
+        case .nyaFiles(let refs):
+            return refs.allSatisfy { $0.category == .image }
+        case .localURLs(let urls, _):
+            return urls.allSatisfy {
+                FileClassification.classify(name: $0.lastPathComponent, isDirectory: false) == .image
+            }
+        case .dataItems(let items):
+            return items.allSatisfy(\.isImage)
+        case .mixed(let parts):
+            return parts.allSatisfy(\.isAllImages)
+        }
+    }
+
+    /// Removes any temporary staging directories created while materializing async providers/promises.
+    public func cleanupStagingDirectories() {
+        switch self {
+        case .nyaFiles, .dataItems:
+            break
+        case .localURLs(_, let dirs):
+            for dir in dirs {
+                try? FileManager.default.removeItem(at: dir)
+            }
+        case .mixed(let parts):
+            for part in parts {
+                part.cleanupStagingDirectories()
+            }
+        }
+    }
+
+    /// Combines an ordered list of sub-payloads, coalescing homogeneous cases cleanly.
+    public static func combining(_ parts: [ClipboardFilePayload]) -> ClipboardFilePayload? {
+        var flattened: [ClipboardFilePayload] = []
+        for part in parts {
+            switch part {
+            case .mixed(let nested):
+                flattened.append(contentsOf: nested.filter { !$0.isEmpty })
+            default:
+                if !part.isEmpty {
+                    flattened.append(part)
+                }
+            }
+        }
+        guard !flattened.isEmpty else { return nil }
+        if flattened.count == 1 { return flattened[0] }
+
+        if flattened.allSatisfy({ if case .nyaFiles = $0 { return true }; return false }) {
+            let allRefs = flattened.flatMap { part -> [FileTransferRef] in
+                if case .nyaFiles(let refs) = part { return refs }
+                return []
+            }
+            return .nyaFiles(allRefs)
+        }
+        if flattened.allSatisfy({ if case .localURLs = $0 { return true }; return false }) {
+            var allURLs: [URL] = []
+            var allDirs: [URL] = []
+            var seenDirs = Set<URL>()
+            for part in flattened {
+                if case .localURLs(let urls, let dirs) = part {
+                    allURLs.append(contentsOf: urls)
+                    for d in dirs where seenDirs.insert(d).inserted {
+                        allDirs.append(d)
+                    }
+                }
+            }
+            return .localURLs(allURLs, cleanupDirectories: allDirs)
+        }
+        if flattened.allSatisfy({ if case .dataItems = $0 { return true }; return false }) {
+            let allItems = flattened.flatMap { part -> [ClipboardDataItem] in
+                if case .dataItems(let items) = part { return items }
+                return []
+            }
+            return .dataItems(allItems)
+        }
+        return .mixed(flattened)
     }
 }
 

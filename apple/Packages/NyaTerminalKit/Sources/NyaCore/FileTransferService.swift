@@ -26,6 +26,19 @@ public final class FileTransferService: Sendable {
         targetNodeId: String,
         dropDirectory: String = FileTransferService.defaultTerminalDropDirectory
     ) async throws -> [String] {
+        defer { payload.cleanupStagingDirectories() }
+        return try await ingestForTerminalInner(
+            payload: payload,
+            targetNodeId: targetNodeId,
+            dropDirectory: dropDirectory
+        )
+    }
+
+    private func ingestForTerminalInner(
+        payload: ClipboardFilePayload,
+        targetNodeId: String,
+        dropDirectory: String
+    ) async throws -> [String] {
         switch payload {
         case .nyaFiles(let refs):
             var resultPaths: [String] = []
@@ -45,7 +58,7 @@ public final class FileTransferService: Sendable {
             }
             return resultPaths
 
-        case .localURLs(let urls):
+        case .localURLs(let urls, _):
             var resultPaths: [String] = []
             for url in urls {
                 let accessed = url.startAccessingSecurityScopedResource()
@@ -60,14 +73,30 @@ public final class FileTransferService: Sendable {
             }
             return resultPaths
 
-        case .imageData(let pngData, let fileName):
-            let finalPath = try await writeImageData(
-                pngData,
-                fileName: fileName,
-                toNodeId: targetNodeId,
-                targetDirectory: dropDirectory
-            )
-            return [finalPath]
+        case .dataItems(let items):
+            var resultPaths: [String] = []
+            for item in items {
+                let finalPath = try await writeBytesData(
+                    item.data,
+                    fileName: item.fileName,
+                    toNodeId: targetNodeId,
+                    targetDirectory: dropDirectory
+                )
+                resultPaths.append(finalPath)
+            }
+            return resultPaths
+
+        case .mixed(let parts):
+            var resultPaths: [String] = []
+            for part in parts {
+                let subPaths = try await ingestForTerminalInner(
+                    payload: part,
+                    targetNodeId: targetNodeId,
+                    dropDirectory: dropDirectory
+                )
+                resultPaths.append(contentsOf: subPaths)
+            }
+            return resultPaths
         }
     }
 
@@ -77,6 +106,19 @@ public final class FileTransferService: Sendable {
     /// semantics so existing files are never overwritten unexpectedly.
     /// Returns the created destination paths on `targetNodeId`.
     public func pasteIntoDirectory(
+        payload: ClipboardFilePayload,
+        targetNodeId: String,
+        targetDirectory: String
+    ) async throws -> [String] {
+        defer { payload.cleanupStagingDirectories() }
+        return try await pasteIntoDirectoryInner(
+            payload: payload,
+            targetNodeId: targetNodeId,
+            targetDirectory: targetDirectory
+        )
+    }
+
+    private func pasteIntoDirectoryInner(
         payload: ClipboardFilePayload,
         targetNodeId: String,
         targetDirectory: String
@@ -104,7 +146,7 @@ public final class FileTransferService: Sendable {
             }
             return created
 
-        case .localURLs(let urls):
+        case .localURLs(let urls, _):
             var created: [String] = []
             for url in urls {
                 let accessed = url.startAccessingSecurityScopedResource()
@@ -119,14 +161,30 @@ public final class FileTransferService: Sendable {
             }
             return created
 
-        case .imageData(let pngData, let fileName):
-            let finalPath = try await writeImageData(
-                pngData,
-                fileName: fileName,
-                toNodeId: targetNodeId,
-                targetDirectory: targetDirectory
-            )
-            return [finalPath]
+        case .dataItems(let items):
+            var created: [String] = []
+            for item in items {
+                let finalPath = try await writeBytesData(
+                    item.data,
+                    fileName: item.fileName,
+                    toNodeId: targetNodeId,
+                    targetDirectory: targetDirectory
+                )
+                created.append(finalPath)
+            }
+            return created
+
+        case .mixed(let parts):
+            var created: [String] = []
+            for part in parts {
+                let subCreated = try await pasteIntoDirectoryInner(
+                    payload: part,
+                    targetNodeId: targetNodeId,
+                    targetDirectory: targetDirectory
+                )
+                created.append(contentsOf: subCreated)
+            }
+            return created
         }
     }
 
@@ -208,8 +266,8 @@ public final class FileTransferService: Sendable {
         return baseRemoteFolder
     }
 
-    private func writeImageData(
-        _ pngData: Data,
+    private func writeBytesData(
+        _ bytes: Data,
         fileName: String,
         toNodeId targetNodeId: String,
         targetDirectory: String
@@ -217,7 +275,7 @@ public final class FileTransferService: Sendable {
         let remotePath = Self.joinPath(targetDirectory, fileName)
         let res = try await backend.uploadBytes(
             nodeId: targetNodeId,
-            data: pngData,
+            data: bytes,
             fileName: fileName,
             remotePath: remotePath,
             policy: "rename"

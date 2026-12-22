@@ -28,9 +28,13 @@ public final class NyaIOSTerminalView: TerminalView {
     var onRequestCompose: (() -> Void)?
     /// Fires on direct user touch/focus interaction inside this terminal surface.
     var onUserInteraction: (() -> Void)?
-    /// Returns `true` if clipboard contained an image handled natively via remote upload;
+    /// Zero-prompt check of whether clipboard contains files/images handled by smart paste.
+    var onCanSmartPaste: (() -> Bool)?
+    /// Returns `true` if clipboard contained files/images handled natively via remote upload;
     /// `false` delegates to Ghostty's native paste.
     var onSmartPaste: (() -> Bool)?
+    /// Hardware keyboard `⇧⌘V`: explicitly pastes clipboard files/images even if plain text is also present.
+    var onForcePasteFileOrImage: (() -> Void)?
     /// Keeps the terminal's height steady while the software keyboard is active.
     var heightHold: TerminalHeightHold?
 
@@ -162,11 +166,33 @@ public final class NyaIOSTerminalView: TerminalView {
             modifierFlags: [.command, .shift]
         )
         compose.wantsPriorityOverSystemBehavior = true
-        return (super.keyCommands ?? []) + [compose]
+        let pasteFileOrImage = UIKeyCommand(
+            title: "Paste File or Image",
+            action: #selector(forcePasteFileOrImageKeyCommand),
+            input: "v",
+            modifierFlags: [.command, .shift]
+        )
+        pasteFileOrImage.wantsPriorityOverSystemBehavior = true
+        return (super.keyCommands ?? []) + [compose, pasteFileOrImage]
     }
 
     @objc private func composeKeyCommand() {
         onRequestCompose?()
+    }
+
+    @objc private func forcePasteFileOrImageKeyCommand() {
+        if let onForcePasteFileOrImage {
+            onForcePasteFileOrImage()
+        } else {
+            paste(nil)
+        }
+    }
+
+    public override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(paste(_:)), onCanSmartPaste?() == true {
+            return true
+        }
+        return super.canPerformAction(action, withSender: sender)
     }
 
     @IBAction public override func paste(_ sender: Any?) {
@@ -187,16 +213,29 @@ public final class NyaIOSTerminalView: TerminalView {
     }
 
     private func reroutePasteAction(in items: [UIMenuElement]) -> [UIMenuElement] {
-        items.map { element in
+        var foundPaste = false
+        var mapped = items.map { element -> UIMenuElement in
             guard let action = element as? UIAction,
                   action.identifier.rawValue == "terminal.paste"
             else {
                 return element
             }
+            foundPaste = true
             return UIAction(title: action.title, image: action.image, identifier: action.identifier) { [weak self] _ in
                 self?.paste(nil)
             }
         }
+        if !foundPaste, onCanSmartPaste?() == true {
+            let pasteAction = UIAction(
+                title: "Paste",
+                image: UIImage(systemName: "doc.on.clipboard"),
+                identifier: UIAction.Identifier("terminal.paste")
+            ) { [weak self] _ in
+                self?.paste(nil)
+            }
+            mapped.insert(pasteAction, at: 0)
+        }
+        return mapped
     }
 
     public override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {

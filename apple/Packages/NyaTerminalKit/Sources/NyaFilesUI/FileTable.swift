@@ -368,7 +368,7 @@ final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDel
         table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         table.setDraggingSourceOperationMask(.copy, forLocal: false)
         table.setDraggingSourceOperationMask(.copy, forLocal: true)
-        table.registerForDraggedTypes([NyaPasteboardType.fileRefs, .fileURL, .png, .tiff])
+        table.registerForDraggedTypes(FileClipboardService.supportedDragTypes)
 
         let rowMenu = NSMenu()
         rowMenu.delegate = self
@@ -537,13 +537,6 @@ final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDel
         row: Int,
         dropOperation: NSTableView.DropOperation
     ) -> Bool {
-        guard let payload = model.clipboardService.readPayload(
-            from: info.draggingPasteboard,
-            allowImageWhenPlainTextPresent: true
-        ) else {
-            return false
-        }
-
         let targetDir: String
         if dropOperation == .on, rows.indices.contains(row), rows[row].isDirectory {
             targetDir = rows[row].path
@@ -551,7 +544,17 @@ final class FileTableController: NSObject, NSTableViewDataSource, NSTableViewDel
             targetDir = model.resolvedPath
         }
 
-        model.handleDrop(payload: payload, intoDirectory: targetDir)
+        if let payload = model.clipboardService.readPayload(
+            from: info.draggingPasteboard,
+            allowImageWhenPlainTextPresent: true
+        ) {
+            model.handleDrop(payload: payload, intoDirectory: targetDir)
+            return true
+        }
+
+        let promises = model.clipboardService.readFilePromises(from: info.draggingPasteboard)
+        guard !promises.isEmpty else { return false }
+        model.handleFilePromisesDrop(promises, intoDirectory: targetDir)
         return true
     }
 

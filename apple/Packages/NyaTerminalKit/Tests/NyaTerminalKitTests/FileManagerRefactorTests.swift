@@ -419,10 +419,12 @@ final class FileClipboardServiceTests: XCTestCase {
         // Smart ⌘V (`allowImageWhenPlainTextPresent: false`) defers to Ghostty bracketed text paste!
         XCTAssertNil(clipboard.readPayload(from: pb, allowImageWhenPlainTextPresent: false))
         // Explicit ⇧⌘V (`allowImageWhenPlainTextPresent: true`) extracts the image cleanly!
-        if case .imageData(let data, _) = clipboard.readPayload(from: pb, allowImageWhenPlainTextPresent: true) {
-            XCTAssertEqual(data, png)
+        if case .dataItems(let items) = clipboard.readPayload(from: pb, allowImageWhenPlainTextPresent: true),
+           items.count == 1 {
+            XCTAssertEqual(items[0].data, png)
+            XCTAssertTrue(items[0].isImage)
         } else {
-            XCTFail("Expected .imageData when allowImageWhenPlainTextPresent is true")
+            XCTFail("Expected single .dataItems image when allowImageWhenPlainTextPresent is true")
         }
     }
 

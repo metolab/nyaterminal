@@ -163,7 +163,7 @@ public struct FileBrowserView: View {
                         Button {
                             model.pasteFromClipboard()
                         } label: {
-                            Label("Paste Image", systemImage: "doc.on.clipboard")
+                            Label(model.pasteClipboardActionTitle(), systemImage: "doc.on.clipboard")
                         }
                     }
                     Button {

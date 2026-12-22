@@ -174,7 +174,10 @@ public final class NyaMacTerminalView: TerminalView {
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        registerForDraggedTypes([NyaPasteboardType.fileRefs, .fileURL, .png, .tiff])
+        // Remote sessions must upload files/images via FileTransferService rather than letting
+        // AppTerminalView stage local macOS temp paths. Text and web URL drops still pass through.
+        acceptsFileDrops = false
+        registerForDraggedTypes(FileClipboardService.supportedDragTypes)
     }
 
     @available(*, unavailable)
@@ -442,8 +445,14 @@ public final class GhosttyWindowSession:
             self?.handleDirectUserInteraction(claimsControl: false)
         }
         #elseif canImport(UIKit)
+        view.onCanSmartPaste = { [weak self] in
+            self?.canHandleIOSClipboardPaste(allowImageWhenPlainTextPresent: false) ?? false
+        }
         view.onSmartPaste = { [weak self] in
-            self?.tryHandleIOSClipboardImage() ?? false
+            self?.tryHandleIOSClipboardPaste(allowImageWhenPlainTextPresent: false) ?? false
+        }
+        view.onForcePasteFileOrImage = { [weak self] in
+            self?.pasteClipboardFileOrImage()
         }
         view.onUserInteraction = { [weak self] in
             self?.handleDirectUserInteraction(claimsControl: true)
@@ -699,17 +708,34 @@ public final class GhosttyWindowSession:
     }
 
     private func handleDroppedPasteboard(_ pasteboard: NSPasteboard) -> Bool {
-        guard let store,
-              let payload = store.fileClipboard.readPayload(
-                  from: pasteboard,
-                  allowImageWhenPlainTextPresent: true
-              )
-        else { return false }
-        ingestTerminalPayload(payload)
+        guard let store else { return false }
+        if let payload = store.fileClipboard.readPayload(
+            from: pasteboard,
+            allowImageWhenPlainTextPresent: true
+        ) {
+            ingestTerminalPayload(payload)
+            return true
+        }
+        let promises = store.fileClipboard.readFilePromises(from: pasteboard)
+        guard !promises.isEmpty else { return false }
+        dropErrorMessage = nil
+        dropStatusMessage = promises.count == 1
+            ? "Preparing 1 item…"
+            : "Preparing \(promises.count) items…"
+        let clipboardSvc = store.fileClipboard
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let payload = await clipboardSvc.receiveFilePromises(promises) {
+                self.ingestTerminalPayload(payload)
+            } else {
+                self.dropStatusMessage = nil
+                self.showDropError("Could not read dropped files")
+            }
+        }
         return true
     }
 
-    /// Checks whether the clipboard holds NyaTerminal files, Finder file URLs, or an image (screenshot).
+    /// Checks whether the clipboard holds NyaTerminal files, Finder file URLs, or image(s).
     /// Returns `true` if handled via shared `FileTransferService`, `false` if normal text should be pasted.
     private func tryHandleClipboardFileOrImage() -> Bool {
         guard let store,
@@ -722,7 +748,7 @@ public final class GhosttyWindowSession:
         return true
     }
 
-    /// Menu command (⇧⌘V): explicitly pastes clipboard files or image via shared `FileTransferService`,
+    /// Menu command (⇧⌘V): explicitly pastes clipboard files or image(s) via shared `FileTransferService`,
     /// or delegates plain text to Ghostty's native bracketed paste.
     public func pasteClipboardFileOrImage() {
         if let store,
@@ -736,39 +762,94 @@ public final class GhosttyWindowSession:
         surfaceView.performBindingAction("paste_from_clipboard")
     }
     #elseif canImport(UIKit)
-    /// Checks whether the iOS pasteboard holds an image (without plain text) using non-prompting
-    /// `hasStrings`/`hasImages` flags first, uploading it to the target host and pasting the
-    /// remote path via bracketed paste so remote TUI agents recognize it as an image attachment.
-    private func tryHandleIOSClipboardImage() -> Bool {
-        let pb = UIPasteboard.general
-        guard !pb.hasStrings, pb.hasImages,
-              let store,
-              let payload = store.fileClipboard.readPayload(allowImageWhenPlainTextPresent: false)
+    /// Zero-prompt check of whether the iOS pasteboard contains pasteable files or images.
+    public func canHandleIOSClipboardPaste(
+        allowImageWhenPlainTextPresent: Bool = false,
+        pasteboard: UIPasteboard = .general
+    ) -> Bool {
+        store?.fileClipboard.hasPasteableFileOrImage(
+            in: pasteboard,
+            allowImageWhenPlainTextPresent: allowImageWhenPlainTextPresent
+        ) ?? false
+    }
+
+    /// Synchronously kicks off async multi-file / multi-image loading from `UIPasteboard` while
+    /// UIKit's iOS 16+ paste grant is active, uploading all items to the target host and delivering
+    /// space-joined shell-quoted remote paths (default: bracketed paste into the terminal).
+    @discardableResult
+    public func tryHandleIOSClipboardPaste(
+        allowImageWhenPlainTextPresent: Bool = false,
+        pasteboard: UIPasteboard = .general,
+        deliver: (@MainActor (String) -> Void)? = nil
+    ) -> Bool {
+        guard let store,
+              let pending = store.fileClipboard.beginReadingPayload(
+                  from: pasteboard,
+                  allowImageWhenPlainTextPresent: allowImageWhenPlainTextPresent
+              )
         else { return false }
-        ingestTerminalPayload(payload)
+
+        dropErrorMessage = nil
+        dropStatusMessage = Self.statusMessage(
+            itemCount: pending.inspection.itemCount,
+            isAllImages: pending.inspection.isAllImages
+        )
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let payload = await pending.task.value, !payload.isEmpty {
+                self.ingestTerminalPayload(payload, deliver: deliver)
+            } else {
+                self.dropStatusMessage = nil
+                self.showDropError("Could not read clipboard items")
+            }
+        }
         return true
+    }
+
+    /// Hardware keyboard command (⇧⌘V): explicitly pastes clipboard files/images even when plain text
+    /// is also present on the pasteboard, or delegates plain text to Ghostty's native bracketed paste.
+    public func pasteClipboardFileOrImage() {
+        if tryHandleIOSClipboardPaste(allowImageWhenPlainTextPresent: true) {
+            return
+        }
+        surfaceView.paste(nil)
     }
     #endif
 
-    private func ingestTerminalPayload(_ payload: ClipboardFilePayload) {
-        guard let store else { return }
+    private static func statusMessage(itemCount: Int, isAllImages: Bool) -> String {
+        if isAllImages {
+            return itemCount <= 1 ? "Uploading image…" : "Uploading \(itemCount) images…"
+        }
+        return itemCount <= 1 ? "Transferring 1 item…" : "Transferring \(itemCount) items…"
+    }
+
+    private func ingestTerminalPayload(
+        _ payload: ClipboardFilePayload,
+        deliver: (@MainActor (String) -> Void)? = nil
+    ) {
+        guard let store else {
+            payload.cleanupStagingDirectories()
+            return
+        }
         let targetNode = nodeId
 
         // Instant zero-async fast path when all refs are already on this exact host (no transfer needed!).
         if case .nyaFiles(let refs) = payload, refs.allSatisfy({ $0.nodeId == targetNode }) {
             let escaped = refs.map { shellQuotePath($0.path) }.joined(separator: " ")
-            pasteText(escaped)
+            if let deliver {
+                deliver(escaped)
+            } else {
+                pasteText(escaped)
+            }
             return
         }
 
         dropErrorMessage = nil
-        switch payload {
-        case .imageData:
-            dropStatusMessage = "Uploading image…"
-        default:
-            let count = payload.itemCount
-            dropStatusMessage = count == 1 ? "Transferring 1 item…" : "Transferring \(count) items…"
-        }
+        dropStatusMessage = Self.statusMessage(
+            itemCount: payload.itemCount,
+            isAllImages: payload.isAllImages
+        )
 
         let transferSvc = store.fileTransfer
         Task { @MainActor [weak self] in
@@ -779,7 +860,11 @@ public final class GhosttyWindowSession:
                 )
                 if !paths.isEmpty {
                     let escaped = paths.map(shellQuotePath).joined(separator: " ")
-                    self?.pasteText(escaped)
+                    if let deliver {
+                        deliver(escaped)
+                    } else {
+                        self?.pasteText(escaped)
+                    }
                 }
             } catch {
                 self?.showDropError("Transfer failed — \(error.localizedDescription)")
