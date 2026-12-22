@@ -47,8 +47,8 @@ targets:
             CFBundleURLSchemes: [nyaterminal-v2]
     settings:
       base:
-        MARKETING_VERSION: 0.3.2
-        CURRENT_PROJECT_VERSION: 15
+        MARKETING_VERSION: 0.3.3
+        CURRENT_PROJECT_VERSION: 16
         PRODUCT_NAME: NyaTerminal Next
         # Distinct Bundle ID from legacy moe.lyn.nyaterminal
         PRODUCT_BUNDLE_IDENTIFIER: moe.lyn.nyaterminal.v2
@@ -88,8 +88,8 @@ targets:
         LSSupportsOpeningDocumentsInPlace: true
     settings:
       base:
-        MARKETING_VERSION: 0.3.2
-        CURRENT_PROJECT_VERSION: 15
+        MARKETING_VERSION: 0.3.3
+        CURRENT_PROJECT_VERSION: 16
         PRODUCT_NAME: NyaTerminalNext
         PRODUCT_BUNDLE_IDENTIFIER: moe.lyn.nyaterminal.v2.ios
         "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
