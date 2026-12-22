@@ -621,6 +621,10 @@ public struct NyaRootView: View {
         .background(NyaTheme.terminalBackground.ignoresSafeArea())
         .background(SeamlessWindowChrome())
         .modifier(ChromelessMacToolbar(
+            hostUpgradeState: SidebarHostUpgradeState.resolve(store: store, requireSidebarShown: true),
+            onUpgradeAllHosts: {
+                Task { await store.upgradeAllOutdatedHosts() }
+            },
             showFilesToggle: store.selectedNode() != nil,
             filesOpen: store.filesShown,
             toggleFiles: {
@@ -819,22 +823,13 @@ public struct NyaRootView: View {
             .navigationTitle(Brand.name)
             .navigationBarTitleDisplayMode(.inline)
             .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 340)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { triggerSettings() } label: {
-                        Image(systemName: "gearshape")
-                    }
-                    .accessibilityLabel("Settings")
+            .modifier(IOSSidebarToolbar(
+                hostUpgradeState: SidebarHostUpgradeState.resolve(store: store, requireSidebarShown: false),
+                onTriggerSettings: { triggerSettings() },
+                onUpgradeAllHosts: {
+                    Task { await store.upgradeAllOutdatedHosts() }
                 }
-                ToolbarItem(placement: .principal) {
-                    ViewThatFits(in: .horizontal) {
-                        BrandLockup(height: 34, showsMark: false).padding(.horizontal, 8)
-                        BrandLockup(height: 28, showsMark: false).padding(.horizontal, 8)
-                        BrandLockup(height: 22, showsMark: false, showsProduct: false)
-                    }
-                    .accessibilityIdentifier("sidebar.logo")
-                }
-            }
+            ))
         } detail: {
             if let sel = store.selection {
                 iOSTerminalDetail(sel: sel)
@@ -1101,10 +1096,154 @@ public struct NyaRootView: View {
     }
 }
 
+// MARK: - Cross-Platform Sidebar Top-Bar Host Batch Upgrade State & Circular Icon Button
+
+struct SidebarHostUpgradeState: Equatable, Sendable {
+    let tooltip: String
+    let isUpgrading: Bool
+    let readyCount: Int
+    let upgradingCount: Int
+
+    @MainActor
+    static func resolve(
+        store: FleetStore,
+        requireSidebarShown: Bool = true
+    ) -> SidebarHostUpgradeState? {
+        if requireSidebarShown, !store.sidebarShown { return nil }
+
+        let outdatedOnline = store.outdatedOnlineHostNodes()
+        let readyTargets = outdatedOnline.filter { !store.isNodeUpgrading($0) }
+        let upgradingHosts = store.orderedHostNodes().filter { store.isNodeUpgrading($0) }
+        let activeUpgradingCount = max(upgradingHosts.count, store.nodeUpgradeBusy.count)
+
+        if store.isUpgradingAllHosts {
+            let tooltip: String
+            if upgradingHosts.count == 1, let host = upgradingHosts.first {
+                tooltip = "Upgrading \(host.displayName)…"
+            } else if activeUpgradingCount > 1 {
+                tooltip = "Upgrading \(activeUpgradingCount) hosts…"
+            } else {
+                tooltip = "Upgrading hosts…"
+            }
+            return SidebarHostUpgradeState(
+                tooltip: tooltip,
+                isUpgrading: true,
+                readyCount: readyTargets.count,
+                upgradingCount: max(activeUpgradingCount, 1)
+            )
+        }
+
+        guard store.isHostUpdateProtocolCompatible else { return nil }
+
+        if !readyTargets.isEmpty {
+            let versionSuffix = store.latestHostVersion.map { " to v\($0)" } ?? ""
+            let tooltip: String
+            if readyTargets.count == 1, let single = readyTargets.first {
+                tooltip = "Update \(single.displayName)\(versionSuffix)"
+            } else {
+                tooltip = "Update all \(readyTargets.count) hosts\(versionSuffix)"
+            }
+            return SidebarHostUpgradeState(
+                tooltip: tooltip,
+                isUpgrading: false,
+                readyCount: readyTargets.count,
+                upgradingCount: activeUpgradingCount
+            )
+        }
+
+        // All currently outdated online hosts are already mid-upgrade (e.g. triggered via Settings or context menu).
+        if !outdatedOnline.isEmpty {
+            let tooltip: String
+            if outdatedOnline.count == 1, let host = outdatedOnline.first {
+                tooltip = "Upgrading \(host.displayName)…"
+            } else {
+                tooltip = "Upgrading \(outdatedOnline.count) hosts…"
+            }
+            return SidebarHostUpgradeState(
+                tooltip: tooltip,
+                isUpgrading: true,
+                readyCount: 0,
+                upgradingCount: outdatedOnline.count
+            )
+        }
+
+        return nil
+    }
+}
+
+private struct OrangeIconToolbarButtonStyle: ButtonStyle {
+    let hitSize: CGFloat
+    let isUpgrading: Bool
+    #if os(macOS)
+    @State private var isHovered: Bool = false
+    #endif
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(isUpgrading ? Color.orange.opacity(0.8) : Color.orange)
+            .frame(width: hitSize, height: hitSize)
+            #if os(macOS)
+            .background(
+                Circle()
+                    .fill(
+                        configuration.isPressed
+                            ? Color.orange.opacity(0.20)
+                            : (isHovered && !isUpgrading ? Color.orange.opacity(0.12) : Color.clear)
+                    )
+            )
+            #endif
+            .contentShape(Circle())
+            .opacity(configuration.isPressed && !isUpgrading ? 0.65 : 1.0)
+            .scaleEffect(configuration.isPressed && !isUpgrading ? 0.92 : 1.0)
+            #if os(macOS)
+            .animation(.easeOut(duration: 0.12), value: isHovered)
+            #endif
+            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
+            #if os(macOS)
+            .onHover { inside in
+                isHovered = inside
+            }
+            #endif
+    }
+}
+
+private struct HostUpgradeToolbarButton: View {
+    let state: SidebarHostUpgradeState
+    let hitSize: CGFloat
+    let iconSize: CGFloat
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            if state.isUpgrading {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(.orange)
+                    #if os(macOS)
+                    .scaleEffect(0.82)
+                    #endif
+            } else {
+                Image(systemName: "arrow.up.circle")
+                    .font(.system(size: iconSize, weight: .medium))
+            }
+        }
+        .buttonStyle(OrangeIconToolbarButtonStyle(hitSize: hitSize, isUpgrading: state.isUpgrading))
+        .disabled(state.isUpgrading)
+        #if os(macOS)
+        .focusEffectDisabled()
+        .help(state.tooltip)
+        #endif
+        .accessibilityLabel(state.tooltip)
+        .accessibilityIdentifier("sidebar.upgradeHosts")
+    }
+}
+
 #if os(macOS)
 // MARK: - Original NyaTerminal Chromeless Floating macOS Toolbar (No Sidebar Toggle Button)
 
 private struct ChromelessMacToolbar<MoreMenu: View>: ViewModifier {
+    let hostUpgradeState: SidebarHostUpgradeState?
+    let onUpgradeAllHosts: () -> Void
     let showFilesToggle: Bool
     let filesOpen: Bool
     let toggleFiles: () -> Void
@@ -1119,6 +1258,18 @@ private struct ChromelessMacToolbar<MoreMenu: View>: ViewModifier {
             base
                 .toolbar(removing: .title)
                 .toolbar {
+                    if let hostUpgradeState {
+                        ToolbarItem(placement: .navigation) {
+                            HostUpgradeToolbarButton(
+                                state: hostUpgradeState,
+                                hitSize: 22,
+                                iconSize: 16,
+                                action: onUpgradeAllHosts
+                            )
+                        }
+                        .sharedBackgroundVisibility(.hidden)
+                    }
+
                     ToolbarSpacer(.flexible)
 
                     ToolbarItemGroup(placement: .primaryAction) {
@@ -1136,6 +1287,17 @@ private struct ChromelessMacToolbar<MoreMenu: View>: ViewModifier {
             base
                 .toolbar(removing: .title)
                 .toolbar {
+                    if let hostUpgradeState {
+                        ToolbarItem(placement: .navigation) {
+                            HostUpgradeToolbarButton(
+                                state: hostUpgradeState,
+                                hitSize: 22,
+                                iconSize: 16,
+                                action: onUpgradeAllHosts
+                            )
+                        }
+                    }
+
                     ToolbarItemGroup(placement: .primaryAction) {
                         if showFilesToggle {
                             Button(action: toggleFiles) {
@@ -1150,6 +1312,17 @@ private struct ChromelessMacToolbar<MoreMenu: View>: ViewModifier {
         } else {
             base
                 .toolbar {
+                    if let hostUpgradeState {
+                        ToolbarItem(placement: .navigation) {
+                            HostUpgradeToolbarButton(
+                                state: hostUpgradeState,
+                                hitSize: 22,
+                                iconSize: 16,
+                                action: onUpgradeAllHosts
+                            )
+                        }
+                    }
+
                     ToolbarItemGroup(placement: .primaryAction) {
                         if showFilesToggle {
                             Button(action: toggleFiles) {
@@ -1165,6 +1338,72 @@ private struct ChromelessMacToolbar<MoreMenu: View>: ViewModifier {
     }
 }
 #else
+// MARK: - iOS Sidebar Navigation Bar (Settings + Host Batch Upgrade + Brand Logo)
+
+private struct IOSSidebarToolbar: ViewModifier {
+    let hostUpgradeState: SidebarHostUpgradeState?
+    let onTriggerSettings: () -> Void
+    let onUpgradeAllHosts: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(action: onTriggerSettings) {
+                        Image(systemName: "gearshape")
+                    }
+                    .accessibilityLabel("Settings")
+                }
+                if let hostUpgradeState {
+                    ToolbarItem(placement: .topBarLeading) {
+                        HostUpgradeToolbarButton(
+                            state: hostUpgradeState,
+                            hitSize: 28,
+                            iconSize: 20,
+                            action: onUpgradeAllHosts
+                        )
+                    }
+                    .sharedBackgroundVisibility(.hidden)
+                }
+                ToolbarItem(placement: .principal) {
+                    brandLockup
+                }
+            }
+        } else {
+            content.toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(action: onTriggerSettings) {
+                        Image(systemName: "gearshape")
+                    }
+                    .accessibilityLabel("Settings")
+                }
+                if let hostUpgradeState {
+                    ToolbarItem(placement: .topBarLeading) {
+                        HostUpgradeToolbarButton(
+                            state: hostUpgradeState,
+                            hitSize: 28,
+                            iconSize: 20,
+                            action: onUpgradeAllHosts
+                        )
+                    }
+                }
+                ToolbarItem(placement: .principal) {
+                    brandLockup
+                }
+            }
+        }
+    }
+
+    private var brandLockup: some View {
+        ViewThatFits(in: .horizontal) {
+            BrandLockup(height: 34, showsMark: false).padding(.horizontal, 8)
+            BrandLockup(height: 28, showsMark: false).padding(.horizontal, 8)
+            BrandLockup(height: 22, showsMark: false, showsProduct: false)
+        }
+        .accessibilityIdentifier("sidebar.logo")
+    }
+}
+
 // MARK: - Legacy iOS Terminal Navigation Bar Menus & Subtitle (PhonePaneScreen Structure)
 
 private extension View {

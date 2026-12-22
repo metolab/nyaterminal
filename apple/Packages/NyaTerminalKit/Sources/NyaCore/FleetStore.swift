@@ -653,6 +653,7 @@ public final class FleetStore {
     public private(set) var hostChannelManifest: CoreHostChannelManifest?
     public private(set) var hostManifestError: String?
     public private(set) var nodeUpgradeBusy: Set<String> = []
+    public private(set) var isUpgradingAllHosts: Bool = false
     public private(set) var nodeUpgradeMessages: [String: String] = [:]
 
     public var relayURL: String {
@@ -950,6 +951,16 @@ public final class FleetStore {
 
     internal func setNodesForTesting(_ nodes: [CoreNodeInfo]) {
         self.nodes = nodes
+    }
+
+    internal func setHostUpdateStateForTesting(
+        manifest: CoreHostChannelManifest?,
+        busyNodeIds: Set<String> = [],
+        isUpgradingAll: Bool = false
+    ) {
+        self.hostChannelManifest = manifest
+        self.nodeUpgradeBusy = busyNodeIds
+        self.isUpgradingAllHosts = isUpgradingAll
     }
 
     private func applySnapshot(_ snap: CoreFleetSnapshot) {
@@ -1894,9 +1905,19 @@ public final class FleetStore {
     }
 
     public func upgradeAllOutdatedHosts() async {
-        let targets = outdatedOnlineHostNodes()
-        for node in targets {
-            await upgradeRemoteNode(node.nodeId)
+        guard !isUpgradingAllHosts else { return }
+        guard isHostUpdateProtocolCompatible else { return }
+        let targets = outdatedOnlineHostNodes().filter { !isNodeUpgrading($0) }
+        guard !targets.isEmpty else { return }
+        isUpgradingAllHosts = true
+        defer { isUpgradingAllHosts = false }
+        await withTaskGroup(of: Void.self) { group in
+            for node in targets {
+                let nodeId = node.nodeId
+                group.addTask { @MainActor in
+                    await self.upgradeRemoteNode(nodeId)
+                }
+            }
         }
     }
 

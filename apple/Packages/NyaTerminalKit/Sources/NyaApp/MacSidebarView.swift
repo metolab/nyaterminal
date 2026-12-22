@@ -890,20 +890,24 @@ private struct MacMachineRowView: View {
                 .foregroundStyle(.tertiary)
                 .frame(width: 12, height: 14)
 
-            Text(node.displayName)
-                .font(.body.weight(.semibold))
-                .foregroundStyle(node.online ? Color.primary : Color.secondary)
-                .lineLimit(1)
+            HStack(alignment: .top, spacing: 2) {
+                Text(node.displayName)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(node.online ? Color.primary : Color.secondary)
+                    .lineLimit(1)
+                if isOutdated && !isUpgrading {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 5, height: 5)
+                        .padding(.top, 1.5)
+                }
+            }
 
             Spacer(minLength: 4)
 
             if isUpgrading {
                 ProgressView()
                     .controlSize(.mini)
-            } else if isOutdated {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.orange)
             } else if let agentColor = rolledUpAgent {
                 Circle()
                     .fill(agentColor)

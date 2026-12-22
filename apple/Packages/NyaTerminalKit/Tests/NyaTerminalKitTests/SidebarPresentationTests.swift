@@ -537,5 +537,147 @@ final class SidebarPresentationTests: XCTestCase {
         XCTAssertGreaterThan(qsDone.g, 0.55)
         XCTAssertLessThan(qsDone.r, 0.45)
     }
+
+    @MainActor
+    func testSidebarHostUpgradeToolbarState() {
+        func makeHostNode(
+            id: String,
+            name: String,
+            version: String?,
+            isHost: Bool = true,
+            online: Bool = true,
+            connected: Bool = true,
+            upgradeStage: String? = nil
+        ) -> CoreNodeInfo {
+            let progress: CoreDaemonUpgradeProgress? = upgradeStage.map { stage in
+                CoreDaemonUpgradeProgress(
+                    jobId: "job-\(id)",
+                    stage: stage,
+                    targetVersion: "0.3.4",
+                    downloadedBytes: 0,
+                    totalBytes: nil,
+                    message: nil,
+                    error: nil,
+                    errorCode: nil
+                )
+            }
+            return CoreNodeInfo(
+                nodeId: id,
+                displayName: name,
+                platform: "linux",
+                isHost: isHost,
+                isClient: !isHost,
+                online: online,
+                connected: connected,
+                activeCarrier: connected ? "direct-tcp" : nil,
+                lastSeenUnix: 100,
+                lanEndpoints: [],
+                publicEndpoints: [],
+                labels: [:],
+                version: version,
+                upgrade: progress,
+                windows: []
+            )
+        }
+
+        func makeManifest(version: String = "0.3.4", compatible: Bool = true) -> CoreHostChannelManifest {
+            CoreHostChannelManifest(
+                version: version,
+                tag: "host-v\(version)",
+                channel: "stable",
+                protocolVersion: 3,
+                minProtocolVersion: compatible ? 3 : 4,
+                publishedAt: "2026-12-22T00:00:00Z",
+                resolvedMirror: "github",
+                protocolCompatible: compatible
+            )
+        }
+
+        let store = FleetStore()
+        store.sidebarShown = true
+
+        // 1. No manifest -> hidden
+        store.setNodesForTesting([makeHostNode(id: "h1", name: "prod-1", version: "0.3.3")])
+        store.setHostUpdateStateForTesting(manifest: nil)
+        XCTAssertNil(SidebarHostUpgradeState.resolve(store: store))
+
+        // 2. All hosts up to date -> hidden
+        store.setNodesForTesting([makeHostNode(id: "h1", name: "prod-1", version: "0.3.4")])
+        store.setHostUpdateStateForTesting(manifest: makeManifest(version: "0.3.4"))
+        XCTAssertNil(SidebarHostUpgradeState.resolve(store: store))
+
+        // 3. Only offline/disconnected host or client-only device outdated -> hidden
+        store.setNodesForTesting([
+            makeHostNode(id: "h1", name: "prod-1", version: "0.3.3", online: false, connected: false),
+            makeHostNode(id: "c1", name: "iPhone", version: "0.3.0", isHost: false, online: true, connected: true),
+        ])
+        XCTAssertNil(SidebarHostUpgradeState.resolve(store: store))
+
+        // 4. Incompatible protocol -> hidden
+        store.setNodesForTesting([makeHostNode(id: "h1", name: "prod-1", version: "0.3.3")])
+        store.setHostUpdateStateForTesting(manifest: makeManifest(version: "0.4.0", compatible: false))
+        XCTAssertNil(SidebarHostUpgradeState.resolve(store: store))
+
+        // 5. Single outdated connected host -> ready state with host name + target version tooltip
+        store.setHostUpdateStateForTesting(manifest: makeManifest(version: "0.3.4", compatible: true))
+        let single = SidebarHostUpgradeState.resolve(store: store)
+        XCTAssertEqual(single?.tooltip, "Update prod-1 to v0.3.4")
+        XCTAssertEqual(single?.isUpgrading, false)
+        XCTAssertEqual(single?.readyCount, 1)
+
+        // 6. Sidebar hidden -> hidden on macOS (`requireSidebarShown: true`), still active for iOS (`requireSidebarShown: false`)
+        store.sidebarShown = false
+        XCTAssertNil(SidebarHostUpgradeState.resolve(store: store, requireSidebarShown: true))
+        XCTAssertEqual(
+            SidebarHostUpgradeState.resolve(store: store, requireSidebarShown: false)?.readyCount,
+            1
+        )
+        store.sidebarShown = true
+
+        // 7. Multiple outdated connected hosts (+ 1 up-to-date + 1 offline) -> readyCount == 2
+        store.setNodesForTesting([
+            makeHostNode(id: "h1", name: "prod-1", version: "0.3.3"),
+            makeHostNode(id: "h2", name: "prod-2", version: "0.3.2"),
+            makeHostNode(id: "h3", name: "prod-3", version: "0.3.4"),
+            makeHostNode(id: "h4", name: "offline-box", version: "0.3.1", online: false, connected: false),
+        ])
+        let multi = SidebarHostUpgradeState.resolve(store: store)
+        XCTAssertEqual(multi?.tooltip, "Update all 2 hosts to v0.3.4")
+        XCTAssertEqual(multi?.isUpgrading, false)
+        XCTAssertEqual(multi?.readyCount, 2)
+
+        // 8. Batch upgrade in progress (even while hosts transiently disconnect during handoff) -> upgrading
+        store.setNodesForTesting([
+            makeHostNode(id: "h1", name: "prod-1", version: "0.3.3", online: false, connected: false),
+            makeHostNode(id: "h2", name: "prod-2", version: "0.3.2", online: false, connected: false),
+        ])
+        store.setHostUpdateStateForTesting(
+            manifest: makeManifest(version: "0.3.4"),
+            busyNodeIds: ["h1", "h2"],
+            isUpgradingAll: true
+        )
+        let batchBusy = SidebarHostUpgradeState.resolve(store: store)
+        XCTAssertEqual(batchBusy?.tooltip, "Upgrading 2 hosts…")
+        XCTAssertEqual(batchBusy?.isUpgrading, true)
+
+        // 9. Single outdated host already upgrading individually (via context menu/Settings) -> upgrading
+        store.setNodesForTesting([
+            makeHostNode(id: "h1", name: "prod-1", version: "0.3.3", upgradeStage: "downloading"),
+        ])
+        store.setHostUpdateStateForTesting(manifest: makeManifest(version: "0.3.4"), busyNodeIds: [], isUpgradingAll: false)
+        let individualBusy = SidebarHostUpgradeState.resolve(store: store)
+        XCTAssertEqual(individualBusy?.tooltip, "Upgrading prod-1…")
+        XCTAssertEqual(individualBusy?.isUpgrading, true)
+
+        // 10. Mixed: 1 host upgrading individually, 1 host still idle & outdated -> ready for remaining host
+        store.setNodesForTesting([
+            makeHostNode(id: "h1", name: "prod-1", version: "0.3.3", upgradeStage: "downloading"),
+            makeHostNode(id: "h2", name: "prod-2", version: "0.3.2"),
+        ])
+        let mixed = SidebarHostUpgradeState.resolve(store: store)
+        XCTAssertEqual(mixed?.tooltip, "Update prod-2 to v0.3.4")
+        XCTAssertEqual(mixed?.isUpgrading, false)
+        XCTAssertEqual(mixed?.readyCount, 1)
+    }
     #endif
 }

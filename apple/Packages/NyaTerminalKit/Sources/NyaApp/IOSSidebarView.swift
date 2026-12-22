@@ -40,7 +40,7 @@ struct IOSSidebarView: View {
                 showRelayBanner: showRelayBanner,
                 relayError: store.relayError,
                 selection: store.selection,
-                upgradeMessages: store.nodeUpgradeMessages,
+                latestHostVersion: store.latestHostVersion,
                 upgradeBusy: store.nodeUpgradeBusy,
                 onTriggerSettings: onTriggerSettings,
                 onSelectWindow: onSelectWindow,
@@ -78,7 +78,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
     let showRelayBanner: Bool
     let relayError: String?
     let selection: WindowSelection?
-    let upgradeMessages: [String: String]
+    let latestHostVersion: String?
     let upgradeBusy: Set<String>
     let onTriggerSettings: () -> Void
     let onSelectWindow: (WindowSelection) -> Void
@@ -226,7 +226,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                 nodes: nodes,
                 isHostExpanded: { store.isExpanded($0) },
                 isDirectoryExpanded: { store.isDirectoryExpanded($0) },
-                hasUpgradeMessage: { !(parent.upgradeMessages[$0]?.isEmpty ?? true) }
+                hasUpgradeMessage: { _ in false }
             )
 
             self.nodeById = nextNodeById
@@ -279,11 +279,8 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                     let wins = store.orderedWindows(for: n)
                     h.combine(highestPriorityDotState(in: wins))
                 }
-            case .hostUpgradeStatus(let nid):
-                h.combine(parent.upgradeMessages[nid])
-                if let n = nodeById[nid] {
-                    h.combine(store.isNodeUpgrading(n))
-                }
+            case .hostUpgradeStatus:
+                break
             case .hostEmptyPlaceholder(let nid):
                 if let n = nodeById[nid] {
                     h.combine(n.online)
@@ -384,20 +381,24 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                             .foregroundStyle(.secondary)
                             .frame(width: 18, height: 24)
 
-                        Text(node.displayName)
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(node.online ? Color.primary : Color.secondary)
-                            .lineLimit(1)
+                        HStack(alignment: .top, spacing: 2) {
+                            Text(node.displayName)
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(node.online ? Color.primary : Color.secondary)
+                                .lineLimit(1)
+                            if outdated && !upgrading {
+                                Circle()
+                                    .fill(Color.orange)
+                                    .frame(width: 5.5, height: 5.5)
+                                    .padding(.top, 2)
+                            }
+                        }
 
                         Spacer(minLength: 4)
 
                         if upgrading {
                             ProgressView()
                                 .controlSize(.mini)
-                        } else if outdated {
-                            Image(systemName: "arrow.up.circle.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.orange)
                         } else if !expanded, let rolledDot = highestPriorityDotState(in: wins) {
                             Circle()
                                 .fill(sidebarDotColor(for: rolledDot))
@@ -425,38 +426,8 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                 .margins(.all, EdgeInsets(top: hostGapAbove ? 12 : 4, leading: 12, bottom: 3, trailing: 16))
                 .minSize(height: 0)
 
-            case .hostUpgradeStatus(let nid):
-                guard let msg = parent.upgradeMessages[nid], !msg.isEmpty else { return }
-                let upgrading = nodeById[nid].map { store.isNodeUpgrading($0) } ?? false
-                cell.contentConfiguration = UIHostingConfiguration {
-                    HStack(spacing: 6) {
-                        if upgrading {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: msg.hasPrefix("Failed") ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                                .font(.caption2)
-                                .foregroundStyle(msg.hasPrefix("Failed") ? Color.red : Color.green)
-                        }
-                        Text(msg)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                        Spacer(minLength: 4)
-                        if !upgrading {
-                            Button {
-                                store.clearNodeUpgradeMessage(nid)
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.leading, 24)
-                }
-                .margins(.all, EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 16))
-                .minSize(height: 0)
+            case .hostUpgradeStatus:
+                break
 
             case .hostEmptyPlaceholder(let nid):
                 guard let node = nodeById[nid] else { return }
@@ -1031,7 +1002,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                 showRelayBanner: !store.relayURL.isEmpty && !store.relayConnected,
                 relayError: store.relayError,
                 selection: store.selection,
-                upgradeMessages: store.nodeUpgradeMessages,
+                latestHostVersion: store.latestHostVersion,
                 upgradeBusy: store.nodeUpgradeBusy,
                 onTriggerSettings: parent.onTriggerSettings,
                 onSelectWindow: parent.onSelectWindow,

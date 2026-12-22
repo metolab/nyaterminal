@@ -467,11 +467,12 @@ public struct SettingsWindowView: View {
                                 .font(.caption2.weight(.medium))
                                 .foregroundStyle(.orange)
                         } else if !outdated.isEmpty {
-                            Button("Update All (\(outdated.count))") {
+                            Button(store.isUpgradingAllHosts ? "Updating…" : "Update All (\(outdated.count))") {
                                 Task { await store.upgradeAllOutdatedHosts() }
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
+                            .disabled(store.isUpgradingAllHosts)
                         }
                     }
                     #else
@@ -484,11 +485,12 @@ public struct SettingsWindowView: View {
                                 .font(.caption2)
                                 .foregroundStyle(.orange)
                         } else if !outdated.isEmpty {
-                            Button("Update All (\(outdated.count))") {
+                            Button(store.isUpgradingAllHosts ? "Updating…" : "Update All (\(outdated.count))") {
                                 Task { await store.upgradeAllOutdatedHosts() }
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
+                            .disabled(store.isUpgradingAllHosts)
                         }
                     }
                     #endif
