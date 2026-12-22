@@ -4,6 +4,15 @@
     <title>NyaTerminal Next Updates</title>
     <language>en</language>
     <item>
+      <title>NyaTerminal Next 0.3.3</title>
+      <pubDate>Tue, 22 Dec 2026 07:41:44 +0000</pubDate>
+      <sparkle:version>16</sparkle:version>
+      <sparkle:shortVersionString>0.3.3</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[<ul><li>Multi-file &amp; multi-image paste and drag-and-drop: pasting or dragging multiple Finder files/folders, multiple raw clipboard images (PNG/JPEG/GIF/WebP/SVG/TIFF/HEIC), mixed items, or macOS file promises (e.g. Photos.app drag-in) now uploads all items in order and pastes their space-separated shell-quoted remote paths with bracketed-paste framing.</li><li>Agent &amp; sidebar improvements: added `cursor-agent` detection and raw terminal title display on sidebar line 3 when OSC 7501 is not present.</li></ul>]]></description>
+      <enclosure url="https://github.com/metolab/nyaterminal/releases/download/mac-v0.3.3/NyaTerminalNext-0.3.3-arm64.zip" length="12844495" type="application/octet-stream" sparkle:edSignature="d/coS86JpcrwoWMNnQd6w9jHwuxIGgqJBOG65Qb2kdUmT1zXmdj4wGr3+vrulQv/G019Gz+AzglXvBJKdtIWBA==" />
+    </item>
+    <item>
       <title>NyaTerminal Next 0.3.2</title>
       <pubDate>Mon, 21 Dec 2026 05:41:24 +0000</pubDate>
       <sparkle:version>15</sparkle:version>
