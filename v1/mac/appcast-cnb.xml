@@ -4,6 +4,15 @@
     <title>NyaTerminal Next Updates</title>
     <language>en</language>
     <item>
+      <title>NyaTerminal Next 0.3.4</title>
+      <pubDate>Wed, 23 Dec 2026 10:50:00 +0000</pubDate>
+      <sparkle:version>17</sparkle:version>
+      <sparkle:shortVersionString>0.3.4</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[<ul><li>Sidebar &amp; Host Update UI**: Added a top-bar batch host upgrade button with progress state and superscript update indicator dots on both macOS and iOS.</li><li>Multi-Device Ownership &amp; iOS Background Fix**: Hard-gated background/offscreen terminal surfaces and suspended background Rust reconnects/writes on iOS; returning to foreground stays passive until explicit interaction, and expanded automatic terminal reply filtering (`XTQMODKEYS`, `XTSMGRAPHICS`, `XTWINOPS`, `OSC 21`, `OSC 5522`).</li><li>Prevent Passive Attach PTY Shrinks**: Paired with `nyaterminald v0.3.5`, passive returning-owner attaches never resize the remote PTY, eliminating stray `100×30` shrinks and improving Mac sleep/wake ownership recovery.</li></ul>]]></description>
+      <enclosure url="https://cnb.cool/lynmoe/nyaterminal/-/releases/download/mac-v0.3.4/NyaTerminalNext-0.3.4-arm64.zip" length="12865535" type="application/octet-stream" sparkle:edSignature="9vVqDLfbZoDhQnl2ozf8nVSvJutQzgMMJatVJn3WcSm9gfXOnWH9cxWKJWRrXS0ch+0eS3Zssb8/wwOCXab6Bw==" />
+    </item>
+    <item>
       <title>NyaTerminal Next 0.3.3</title>
       <pubDate>Tue, 22 Dec 2026 07:41:44 +0000</pubDate>
       <sparkle:version>16</sparkle:version>
