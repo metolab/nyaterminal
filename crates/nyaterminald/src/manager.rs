@@ -1133,11 +1133,31 @@ async fn run_window_actor(
                                 owner == &client_id
                             }
                         });
-                        let should_take = take_control || is_virgin_window || is_returning_owner;
-                        if should_take {
+                        let should_latch_owner =
+                            take_control || is_virgin_window || is_returning_owner;
+                        if should_latch_owner {
+                            let prev_controller = last_input_client_id.clone();
+                            let prev_cols = term.cols();
+                            let prev_rows = term.rows();
                             active_sub_id = Some(sub_id);
                             last_input_client_id = Some(client_id.clone());
-                            if cols != term.cols() || rows != term.rows() {
+                            // Passive attach (`take_control == false`) — including returning-owner
+                            // reconnects and virgin-window initial attaches — must NEVER resize
+                            // the PTY so fallback/stale attach dimensions (e.g. 100×30 before
+                            // first layout) cannot shrink an active session.
+                            if take_control && (cols != prev_cols || rows != prev_rows) {
+                                info!(
+                                    window_id = %window_id,
+                                    trigger = "attach",
+                                    client_id = %client_id,
+                                    take_control,
+                                    old_cols = prev_cols,
+                                    old_rows = prev_rows,
+                                    new_cols = cols,
+                                    new_rows = rows,
+                                    old_controller = ?prev_controller,
+                                    "terminal ownership/resize update"
+                                );
                                 let _ = resize_pty_fd(raw_fd, cols, rows);
                                 apply_resize(
                                     &window_id,
@@ -1151,6 +1171,18 @@ async fn run_window_actor(
                                     &events_tx,
                                 ).await;
                             } else {
+                                if prev_controller.as_ref() != Some(&client_id) {
+                                    info!(
+                                        window_id = %window_id,
+                                        trigger = "attach",
+                                        client_id = %client_id,
+                                        take_control,
+                                        cols = prev_cols,
+                                        rows = prev_rows,
+                                        old_controller = ?prev_controller,
+                                        "terminal controller latched without resize"
+                                    );
+                                }
                                 update_controller_and_notify(
                                     &window_id,
                                     lane,
@@ -1234,24 +1266,66 @@ async fn run_window_actor(
                     WindowCommand::Input { client_id, sub_id, data } => {
                         let genuine_user_input = is_genuine_user_input(&data);
                         if genuine_user_input {
+                            let prev_controller = last_input_client_id.clone();
+                            let prev_cols = term.cols();
+                            let prev_rows = term.rows();
                             let writer_dims = subs.get(&sub_id).map(|s| (s.cols, s.rows));
+                            let controller_changed = active_sub_id != Some(sub_id);
+                            let dims_mismatch =
+                                writer_dims.is_some_and(|(c, r)| c != prev_cols || r != prev_rows);
                             last_input_client_id = Some(client_id.clone());
-                            if active_sub_id != Some(sub_id) {
+                            if controller_changed || dims_mismatch {
                                 active_sub_id = Some(sub_id);
                                 if let Some((c, r)) = writer_dims {
-                                    if c != term.cols() || r != term.rows() {
+                                    if c != prev_cols || r != prev_rows {
+                                        info!(
+                                            window_id = %window_id,
+                                            trigger = "input",
+                                            client_id = %client_id,
+                                            old_cols = prev_cols,
+                                            old_rows = prev_rows,
+                                            new_cols = c,
+                                            new_rows = r,
+                                            old_controller = ?prev_controller,
+                                            data_len = data.len(),
+                                            "terminal ownership/resize update"
+                                        );
                                         let _ = resize_pty_fd(raw_fd, c, r);
                                         apply_resize(
                                             &window_id, lane, &mut term, c, r,
                                             Some(client_id.clone()), &info_shared, &mut subs, &events_tx,
                                         ).await;
                                     } else {
+                                        if prev_controller.as_ref() != Some(&client_id) {
+                                            info!(
+                                                window_id = %window_id,
+                                                trigger = "input",
+                                                client_id = %client_id,
+                                                cols = prev_cols,
+                                                rows = prev_rows,
+                                                old_controller = ?prev_controller,
+                                                data_len = data.len(),
+                                                "terminal ownership transferred without resize"
+                                            );
+                                        }
                                         update_controller_and_notify(
                                             &window_id, lane, &term, Some(client_id.clone()),
                                             &info_shared, &mut subs, &events_tx,
                                         ).await;
                                     }
                                 } else {
+                                    if prev_controller.as_ref() != Some(&client_id) {
+                                        info!(
+                                            window_id = %window_id,
+                                            trigger = "input",
+                                            client_id = %client_id,
+                                            cols = prev_cols,
+                                            rows = prev_rows,
+                                            old_controller = ?prev_controller,
+                                            data_len = data.len(),
+                                            "terminal ownership transferred without resize"
+                                        );
+                                    }
                                     update_controller_and_notify(
                                         &window_id, lane, &term, Some(client_id.clone()),
                                         &info_shared, &mut subs, &events_tx,
@@ -1309,17 +1383,44 @@ async fn run_window_actor(
                             || active_sub_id == Some(sub_id)
                             || is_virgin_window;
                         if can_resize {
+                            let prev_controller = last_input_client_id.clone();
+                            let prev_cols = term.cols();
+                            let prev_rows = term.rows();
                             active_sub_id = Some(sub_id);
                             if take_control || is_virgin_window {
                                 last_input_client_id = Some(client_id.clone());
                             }
-                            if cols != term.cols() || rows != term.rows() {
+                            if cols != prev_cols || rows != prev_rows {
+                                info!(
+                                    window_id = %window_id,
+                                    trigger = "resize",
+                                    client_id = %client_id,
+                                    take_control,
+                                    old_cols = prev_cols,
+                                    old_rows = prev_rows,
+                                    new_cols = cols,
+                                    new_rows = rows,
+                                    old_controller = ?prev_controller,
+                                    "terminal ownership/resize update"
+                                );
                                 let _ = resize_pty_fd(raw_fd, cols, rows);
                                 apply_resize(
                                     &window_id, lane, &mut term, cols, rows,
                                     Some(client_id), &info_shared, &mut subs, &events_tx,
                                 ).await;
                             } else if take_control {
+                                if prev_controller.as_ref() != Some(&client_id) {
+                                    info!(
+                                        window_id = %window_id,
+                                        trigger = "resize",
+                                        client_id = %client_id,
+                                        take_control,
+                                        cols = prev_cols,
+                                        rows = prev_rows,
+                                        old_controller = ?prev_controller,
+                                        "terminal ownership transferred without resize"
+                                    );
+                                }
                                 update_controller_and_notify(
                                     &window_id, lane, &term, Some(client_id),
                                     &info_shared, &mut subs, &events_tx,

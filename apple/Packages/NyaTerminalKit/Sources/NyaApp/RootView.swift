@@ -19,6 +19,9 @@ public final class AppSessionRegistry {
     public private(set) var sessions: [WindowSelection: GhosttyWindowSession] = [:]
     /// Cached session keys ordered from least-recently-used (`first`) to most-recently-used (`last`).
     public private(set) var lruOrder: [WindowSelection] = []
+    /// Tracks whether the app scene is actively in the foreground (on iOS, `scenePhase == .active`).
+    /// When `false`, every cached session is forced to `isActiveInUI = false`.
+    public private(set) var isAppForeground: Bool = true
 
     private var activeSelection: WindowSelection?
     /// Preserves unsent compose-bar drafts when an inactive session is evicted by the LRU cap.
@@ -47,6 +50,7 @@ public final class AppSessionRegistry {
             store: store,
             nodeId: selection.nodeId,
             windowId: selection.windowId,
+            initiallyActiveInUI: isAppForeground && selection == activeSelection,
             onOpenPath: onOpenPath
         )
         if let savedDraft = savedComposeDrafts.removeValue(forKey: selection) {
@@ -62,13 +66,23 @@ public final class AppSessionRegistry {
         return sessions[selection]
     }
 
+    public func setAppForeground(_ foreground: Bool) {
+        guard isAppForeground != foreground else { return }
+        isAppForeground = foreground
+        applyActiveUIState()
+    }
+
     public func setActiveSelection(_ activeSelection: WindowSelection?) {
         self.activeSelection = activeSelection
         if let activeSelection, sessions[activeSelection] != nil {
             touch(activeSelection)
         }
+        applyActiveUIState()
+    }
+
+    private func applyActiveUIState() {
         for (sel, sess) in sessions {
-            sess.setActiveInUI(sel == activeSelection)
+            sess.setActiveInUI(isAppForeground && sel == activeSelection)
         }
     }
 
@@ -222,7 +236,7 @@ public struct NyaRootView: View {
         #else
         registry.setActiveSelection(isIOSTerminalDetailVisible ? sel : nil)
         #endif
-        if claimControl {
+        if claimControl, registry.isAppForeground {
             sess.claimControl()
         }
     }
@@ -248,6 +262,10 @@ public struct NyaRootView: View {
                 return
             }
             let escaped = paths.map(shellQuotePath).joined(separator: " ")
+            #if !os(macOS)
+            iosCompactColumn = .detail
+            registry.setActiveSelection(sel)
+            #endif
             sess.pasteText(escaped)
             #if os(macOS)
             sess.focusTerminal()
@@ -310,7 +328,157 @@ public struct NyaRootView: View {
         #endif
     }
 
+    private func handleOnAppear() {
+        liveSidebarWidth = CGFloat(savedSidebarWidth)
+        liveFilesWidth = CGFloat(savedFilesWidth)
+        BundledFonts.register()
+        previewCoordinator.onOpenDirectory = { nodeId, path in
+            openDirectoryInFiles(nodeId: nodeId, path: path)
+        }
+        store.onNodeReconnected = { [registry] nodeId in
+            registry.reattachAll(onNode: nodeId)
+        }
+        store.onOpenURLRequest = { [registry, store] nodeId, windowId, url in
+            guard store.preferences.remoteOpenURL == .ask else { return }
+            let sel = WindowSelection(nodeId: nodeId, windowId: windowId)
+            guard store.selection == sel,
+                  let session = registry.currentSession(for: sel),
+                  session.isActiveInUI
+            else { return }
+            #if os(macOS)
+            guard NSApp.isActive,
+                  NSApp.keyWindow?.identifier == NyaTheme.mainWindowIdentifier,
+                  !showSettingsSheet,
+                  !store.showQuickSwitcher,
+                  labelEditorTarget == nil
+            else { return }
+            #else
+            guard UIApplication.shared.applicationState == .active,
+                  !showIOSFilesSheet,
+                  !showSettingsSheet,
+                  !store.showQuickSwitcher
+            else { return }
+            #endif
+            session.enqueueRemoteOpenURL(url)
+        }
+        SharedGhosttyController.shared.apply(store.preferences)
+        #if !os(macOS)
+        registry.setAppForeground(scenePhase == .active)
+        if scenePhase == .background {
+            store.setAppSuspended(true)
+        }
+        #endif
+        store.start()
+        syncActiveSession(for: store.selection)
+        #if canImport(AppKit)
+        DispatchQueue.main.async {
+            FileTypes.prewarmCommonIcons()
+        }
+        #endif
+    }
+
+    private func handleSelectionChange(_ next: WindowSelection?) {
+        let shouldClaim = store.userSelectionRevision != lastHandledUserSelectionRevision
+        if shouldClaim {
+            lastHandledUserSelectionRevision = store.userSelectionRevision
+        }
+        #if !os(macOS)
+        SoftwareKeyboard.dismiss()
+        if next == nil {
+            iosCompactColumn = .sidebar
+        } else if shouldClaim {
+            iosCompactColumn = .detail
+        }
+        #endif
+        syncActiveSession(for: next, claimControl: shouldClaim)
+        if let sel = next {
+            if shouldClaim {
+                store.acknowledgeAgent(nodeId: sel.nodeId, windowId: sel.windowId)
+            }
+            if store.filesShown {
+                syncFileWorkspace()
+            }
+            focusActiveTerminal()
+        }
+    }
+
+    private func handleFilesShownChange(_ shown: Bool) {
+        if shown {
+            syncFileWorkspace()
+            #if !os(macOS)
+            if !showIOSFilesSheet {
+                if previewCoordinator.isPresented {
+                    previewCoordinator.close()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        showIOSFilesSheet = true
+                    }
+                } else {
+                    showIOSFilesSheet = true
+                }
+            }
+            #endif
+        } else {
+            #if !os(macOS)
+            if showIOSFilesSheet {
+                showIOSFilesSheet = false
+            }
+            #endif
+            fileWorkspace.persistActiveState()
+            focusActiveTerminal()
+        }
+    }
+
+    #if !os(macOS)
+    private func handleIOSCompactColumnChange(_ column: NavigationSplitViewColumn) {
+        if column == .sidebar {
+            SoftwareKeyboard.dismiss()
+        }
+        if let sel = store.selection {
+            let visible = isIOSTerminalDetailVisible
+            registry.setActiveSelection(visible ? sel : nil)
+            if visible {
+                if activeSession?.nodeId != sel.nodeId || activeSession?.windowId != sel.windowId {
+                    syncActiveSession(for: sel, claimControl: false)
+                }
+                store.acknowledgeAgentIfNeeded(nodeId: sel.nodeId, windowId: sel.windowId)
+            }
+        }
+    }
+    #endif
+
     public var body: some View {
+        baseWithLifecycleHandlers
+            .onChange(of: store.filesShown) { _, shown in
+                handleFilesShownChange(shown)
+            }
+            .onChange(of: store.showQuickSwitcher) { _, open in
+                #if !os(macOS)
+                if open {
+                    SoftwareKeyboard.dismiss()
+                }
+                #endif
+                if !open { focusActiveTerminal() }
+            }
+            .onChange(of: labelEditorTarget?.id) { _, id in
+                if id == nil { focusActiveTerminal() }
+            }
+            .onChange(of: store.fileJump?.id) { _, _ in
+                guard let req = store.fileJump else { return }
+                store.fileJump = nil
+                handleFileJump(req)
+            }
+            .onChange(of: store.showRenameSheet) { _, shouldShow in
+                guard shouldShow else { return }
+                store.showRenameSheet = false
+                if let win = store.selectedWindow() {
+                    labelEditorTarget = .window(win)
+                } else if let node = store.selectedNode() {
+                    labelEditorTarget = .node(node)
+                }
+            }
+    }
+
+    private var baseWithSheets: some View {
         Group {
             #if os(macOS)
             macOSBody
@@ -335,237 +503,122 @@ public struct NyaRootView: View {
         .sheet(item: $labelEditorTarget) { target in
             LabelEditorSheet(store: store, target: target)
         }
+    }
+
+    private var baseWithPlatformSheets: some View {
         #if !os(macOS)
-        .sheet(isPresented: $showIOSFilesSheet) {
-            NavigationStack {
-                if let model = fileWorkspace.activeModel {
-                    FileBrowserView(model: model)
-                        .navigationTitle("Files")
-                        .navigationBarTitleDisplayMode(.inline)
-                        .toolbar {
-                            ToolbarItem(placement: .cancellationAction) {
-                                Button("Done") { showIOSFilesSheet = false }
+        let standalonePreviewBinding = Binding<Bool>(
+            get: { previewCoordinator.isPresented && !showIOSFilesSheet },
+            set: { next in if !next { previewCoordinator.close() } }
+        )
+        return baseWithSheets
+            .sheet(isPresented: $showIOSFilesSheet) {
+                NavigationStack {
+                    if let model = fileWorkspace.activeModel {
+                        FileBrowserView(model: model)
+                            .navigationTitle("Files")
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button("Done") { showIOSFilesSheet = false }
+                                }
                             }
-                        }
-                } else {
-                    ContentUnavailableView("No Machine Selected", systemImage: "folder")
-                        .toolbar {
-                            ToolbarItem(placement: .cancellationAction) {
-                                Button("Done") { showIOSFilesSheet = false }
+                    } else {
+                        ContentUnavailableView("No Machine Selected", systemImage: "folder")
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button("Done") { showIOSFilesSheet = false }
+                                }
                             }
-                        }
+                    }
+                }
+                .preferredColorScheme(store.preferences.appearance.swiftUIScheme)
+                .sheet(isPresented: $previewCoordinator.isPresented) {
+                    UnifiedPreviewView(
+                        session: previewCoordinator.session,
+                        onClose: { previewCoordinator.close() }
+                    )
+                    .preferredColorScheme(store.preferences.appearance.swiftUIScheme)
                 }
             }
-            .preferredColorScheme(store.preferences.appearance.swiftUIScheme)
-            .sheet(isPresented: $previewCoordinator.isPresented) {
+            .sheet(isPresented: standalonePreviewBinding) {
                 UnifiedPreviewView(
                     session: previewCoordinator.session,
                     onClose: { previewCoordinator.close() }
                 )
                 .preferredColorScheme(store.preferences.appearance.swiftUIScheme)
             }
-        }
-        .sheet(isPresented: Binding(
-            get: { previewCoordinator.isPresented && !showIOSFilesSheet },
-            set: { next in if !next { previewCoordinator.close() } }
-        )) {
-            UnifiedPreviewView(
-                session: previewCoordinator.session,
-                onClose: { previewCoordinator.close() }
-            )
-            .preferredColorScheme(store.preferences.appearance.swiftUIScheme)
-        }
-        .onChange(of: showIOSFilesSheet) { _, open in
-            if open {
-                SoftwareKeyboard.dismiss()
-            } else {
-                if store.filesShown {
-                    store.filesShown = false
+            .onChange(of: showIOSFilesSheet) { _, open in
+                if open {
+                    SoftwareKeyboard.dismiss()
+                } else {
+                    if store.filesShown {
+                        store.filesShown = false
+                    }
+                    fileWorkspace.persistActiveState()
                 }
-                fileWorkspace.persistActiveState()
             }
-        }
-        .onChange(of: showSettingsSheet) { _, open in
-            if open {
-                SoftwareKeyboard.dismiss()
+            .onChange(of: showSettingsSheet) { _, open in
+                if open {
+                    SoftwareKeyboard.dismiss()
+                }
             }
-        }
+        #else
+        return baseWithSheets
         #endif
-        .onAppear {
-            liveSidebarWidth = CGFloat(savedSidebarWidth)
-            liveFilesWidth = CGFloat(savedFilesWidth)
-            BundledFonts.register()
-            previewCoordinator.onOpenDirectory = { nodeId, path in
-                openDirectoryInFiles(nodeId: nodeId, path: path)
+    }
+
+    private var baseWithLifecycleHandlers: some View {
+        baseWithPlatformSheets
+            .onAppear(perform: handleOnAppear)
+            .onChange(of: store.preferences.revision) { _, _ in
+                SharedGhosttyController.shared.apply(store.preferences)
             }
-            store.onNodeReconnected = { [registry] nodeId in
-                registry.reattachAll(onNode: nodeId)
+            .onChange(of: store.flatOrderedWindows()) { _, valid in
+                registry.pruneDeadSessions(validSelections: Set(valid))
+                if let sel = store.selection, activeSession == nil {
+                    syncActiveSession(for: sel)
+                }
             }
-            store.onOpenURLRequest = { [registry, store] nodeId, windowId, url in
-                guard store.preferences.remoteOpenURL == .ask else { return }
-                let sel = WindowSelection(nodeId: nodeId, windowId: windowId)
-                guard store.selection == sel,
-                      let session = registry.currentSession(for: sel),
-                      session.isActiveInUI
-                else { return }
-                #if os(macOS)
-                guard NSApp.isActive,
-                      NSApp.keyWindow?.identifier == NyaTheme.mainWindowIdentifier,
-                      !showSettingsSheet,
-                      !store.showQuickSwitcher,
-                      labelEditorTarget == nil
-                else { return }
-                #else
-                guard UIApplication.shared.applicationState == .active,
-                      !showIOSFilesSheet,
-                      !showSettingsSheet,
-                      !store.showQuickSwitcher
-                else { return }
-                #endif
-                session.enqueueRemoteOpenURL(url)
+            .onChange(of: store.selection) { _, next in
+                handleSelectionChange(next)
             }
-            SharedGhosttyController.shared.apply(store.preferences)
-            store.start()
-            syncActiveSession(for: store.selection)
-            #if canImport(AppKit)
-            DispatchQueue.main.async {
-                FileTypes.prewarmCommonIcons()
-            }
-            #endif
-        }
-        .onChange(of: store.preferences.revision) { _, _ in
-            SharedGhosttyController.shared.apply(store.preferences)
-        }
-        .onChange(of: store.flatOrderedWindows()) { _, valid in
-            registry.pruneDeadSessions(validSelections: Set(valid))
-            if let sel = store.selection, activeSession == nil {
-                syncActiveSession(for: sel)
-            }
-        }
-        .onChange(of: store.selection) { _, next in
-            let shouldClaim = store.userSelectionRevision != lastHandledUserSelectionRevision
-            if shouldClaim {
-                lastHandledUserSelectionRevision = store.userSelectionRevision
-            }
-            #if !os(macOS)
-            SoftwareKeyboard.dismiss()
-            if next == nil {
-                iosCompactColumn = .sidebar
-            } else if shouldClaim {
+            .onChange(of: store.userSelectionRevision) { _, rev in
+                guard rev != lastHandledUserSelectionRevision else { return }
+                lastHandledUserSelectionRevision = rev
+                guard let sel = store.selection else { return }
+                #if !os(macOS)
                 iosCompactColumn = .detail
-            }
-            #endif
-            syncActiveSession(for: next, claimControl: shouldClaim)
-            if let sel = next {
-                if shouldClaim {
-                    store.acknowledgeAgent(nodeId: sel.nodeId, windowId: sel.windowId)
-                }
-                if store.filesShown {
-                    syncFileWorkspace()
-                }
+                #endif
+                store.acknowledgeAgent(nodeId: sel.nodeId, windowId: sel.windowId)
+                syncActiveSession(for: sel, claimControl: true)
                 focusActiveTerminal()
             }
-        }
-        .onChange(of: store.userSelectionRevision) { _, rev in
-            guard rev != lastHandledUserSelectionRevision else { return }
-            lastHandledUserSelectionRevision = rev
-            guard let sel = store.selection else { return }
-            #if !os(macOS)
-            iosCompactColumn = .detail
-            #endif
-            store.acknowledgeAgent(nodeId: sel.nodeId, windowId: sel.windowId)
-            syncActiveSession(for: sel, claimControl: true)
-            focusActiveTerminal()
-        }
-        #if os(macOS)
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
-            guard let win = note.object as? NSWindow,
-                  win.identifier == NyaTheme.mainWindowIdentifier else { return }
-            if !showSettingsSheet && !store.showQuickSwitcher && labelEditorTarget == nil {
-                activeSession?.claimControl()
-            }
-        }
-        #else
-        .onChange(of: iosCompactColumn) { _, column in
-            if column == .sidebar {
-                SoftwareKeyboard.dismiss()
-            }
-            if let sel = store.selection {
-                let visible = isIOSTerminalDetailVisible
-                registry.setActiveSelection(visible ? sel : nil)
-                if visible {
-                    syncActiveSession(for: sel, claimControl: true)
-                    store.acknowledgeAgentIfNeeded(nodeId: sel.nodeId, windowId: sel.windowId)
-                }
-            }
-        }
-        .onChange(of: horizontalSizeClass) { _, _ in
-            if let sel = store.selection {
-                registry.setActiveSelection(isIOSTerminalDetailVisible ? sel : nil)
-            }
-        }
-        .onChange(of: scenePhase) { oldPhase, newPhase in
-            if newPhase == .active && oldPhase != .active {
-                if isIOSTerminalDetailVisible,
-                   store.selection != nil,
-                   !showIOSFilesSheet,
-                   !showSettingsSheet,
-                   !store.showQuickSwitcher {
+            #if os(macOS)
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+                guard let win = note.object as? NSWindow,
+                      win.identifier == NyaTheme.mainWindowIdentifier else { return }
+                if !showSettingsSheet && !store.showQuickSwitcher && labelEditorTarget == nil {
                     activeSession?.claimControl()
                 }
             }
-        }
-        #endif
-        .onChange(of: store.filesShown) { _, shown in
-            if shown {
-                syncFileWorkspace()
-                #if !os(macOS)
-                if !showIOSFilesSheet {
-                    if previewCoordinator.isPresented {
-                        previewCoordinator.close()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            showIOSFilesSheet = true
-                        }
-                    } else {
-                        showIOSFilesSheet = true
-                    }
-                }
-                #endif
-            } else {
-                #if !os(macOS)
-                if showIOSFilesSheet {
-                    showIOSFilesSheet = false
-                }
-                #endif
-                fileWorkspace.persistActiveState()
-                focusActiveTerminal()
+            #else
+            .onChange(of: iosCompactColumn) { _, column in
+                handleIOSCompactColumnChange(column)
             }
-        }
-        .onChange(of: store.showQuickSwitcher) { _, open in
-            #if !os(macOS)
-            if open {
-                SoftwareKeyboard.dismiss()
+            .onChange(of: horizontalSizeClass) { _, _ in
+                if let sel = store.selection {
+                    registry.setActiveSelection(isIOSTerminalDetailVisible ? sel : nil)
+                }
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                // Never auto-claim terminal control on `scenePhase == .active` (prevents Face ID
+                // unlocks, brief App Switcher peeks, or Control Center dismissals from shrinking
+                // desktop PTYs). Explicit user interactions (tapping terminal, focusing compose bar,
+                // selecting a window) claim control immediately.
+                registry.setAppForeground(newPhase == .active)
             }
             #endif
-            if !open { focusActiveTerminal() }
-        }
-        .onChange(of: labelEditorTarget?.id) { _, id in
-            if id == nil { focusActiveTerminal() }
-        }
-        .onChange(of: store.fileJump?.id) { _, _ in
-            guard let req = store.fileJump else { return }
-            store.fileJump = nil
-            handleFileJump(req)
-        }
-        .onChange(of: store.showRenameSheet) { _, shouldShow in
-            guard shouldShow else { return }
-            store.showRenameSheet = false
-            if let win = store.selectedWindow() {
-                labelEditorTarget = .window(win)
-            } else if let node = store.selectedNode() {
-                labelEditorTarget = .node(node)
-            }
-        }
     }
 
     // MARK: - Original NyaTerminal macOS Layout (Full-Bleed Terminal to Top Edge, No Header, No Tabs)

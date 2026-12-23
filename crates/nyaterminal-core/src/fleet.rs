@@ -15,7 +15,7 @@ use nyaterminal_transport::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Notify, RwLock};
@@ -164,6 +164,8 @@ pub struct FleetEngine {
     relay_envelopes: Arc<RwLock<HashMap<NodeId, mpsc::Sender<(LaneId, Vec<u8>)>>>>,
     relay_status: Arc<RwLock<(bool, Option<String>)>>,
     relay_wake: Arc<Notify>,
+    suspended: Arc<AtomicBool>,
+    resume_notify: Arc<Notify>,
     host_event_tx: mpsc::Sender<(NodeId, HostEvent)>,
     peer_closed_tx: mpsc::UnboundedSender<NodeId>,
     update_tx: tokio::sync::broadcast::Sender<FleetUpdate>,
@@ -192,6 +194,8 @@ impl FleetEngine {
             relay_envelopes: Arc::new(RwLock::new(HashMap::new())),
             relay_status: Arc::new(RwLock::new((false, None))),
             relay_wake: Arc::new(Notify::new()),
+            suspended: Arc::new(AtomicBool::new(false)),
+            resume_notify: Arc::new(Notify::new()),
             host_event_tx,
             peer_closed_tx,
             update_tx,
@@ -231,6 +235,31 @@ impl FleetEngine {
         self.update_tx.subscribe()
     }
 
+    pub fn is_suspended(&self) -> bool {
+        self.suspended.load(Ordering::Acquire)
+    }
+
+    /// Suspends or resumes background network/reconnect/stream-write activity (used on iOS when
+    /// entering/leaving `.background`). Lock-free and safe to invoke synchronously from any thread.
+    pub fn set_suspended(&self, suspended: bool) {
+        let prev = self.suspended.swap(suspended, Ordering::AcqRel);
+        if prev && !suspended {
+            self.resume_notify.notify_waiters();
+        }
+    }
+
+    async fn wait_while_suspended(&self) {
+        while self.suspended.load(Ordering::Acquire) {
+            let notified = self.resume_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.suspended.load(Ordering::Acquire) {
+                break;
+            }
+            notified.await;
+        }
+    }
+
     async fn handle_peer_disconnected(&self, node_id: NodeId) {
         let removed_dead = {
             let mut peers = self.peers.write().await;
@@ -247,6 +276,10 @@ impl FleetEngine {
         self.relay_envelopes.write().await.remove(&node_id);
         let _ = self.update_tx.send(FleetUpdate::SnapshotChanged);
 
+        if self.is_suspended() {
+            return;
+        }
+
         // Auto-reconnect local daemon after hot upgrade or restart, or remote online host.
         if node_id.0 == "local" {
             let local_info = self.local_socket_info.read().await.clone();
@@ -255,6 +288,9 @@ impl FleetEngine {
                 tokio::spawn(async move {
                     for delay_ms in [150u64, 300, 600, 1200, 2000] {
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        if eng.is_suspended() {
+                            return;
+                        }
                         if eng
                             .peers
                             .read()
@@ -282,6 +318,9 @@ impl FleetEngine {
                 tokio::spawn(async move {
                     for delay_ms in [350u64, 1000, 2500] {
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        if eng.is_suspended() {
+                            return;
+                        }
                         let still_online = eng
                             .nodes
                             .read()
@@ -321,6 +360,9 @@ impl FleetEngine {
     /// Wakes relay backoff & probes all active direct/relayed peers immediately (for macOS wake
     /// from sleep or network interface changes).
     pub async fn poke_connectivity(&self) {
+        if self.is_suspended() {
+            return;
+        }
         self.relay_wake.notify_waiters();
 
         // Trigger immediate keepalive probes on all live remote peers.
@@ -505,6 +547,8 @@ impl FleetEngine {
         let mut backoff = Duration::from_secs(1);
 
         loop {
+            self.wait_while_suspended().await;
+
             let cfg = RelayConnectConfig {
                 relay_url: relay_url.clone(),
                 insecure_skip_tls_verify,
@@ -575,6 +619,23 @@ impl FleetEngine {
                                 }
                             }
                             _ = self.relay_wake.notified() => {
+                                if self.is_suspended() {
+                                    continue;
+                                }
+                                nonce = nonce.wrapping_add(1);
+                                let ts_ms = chrono::Utc::now().timestamp_millis() as u64;
+                                if conn.send(&RelayWire::Ping { nonce, ts_ms }).await.is_err() {
+                                    break;
+                                }
+                                if probe_deadline.is_none() {
+                                    probe_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(4));
+                                }
+                            }
+                            _ = self.resume_notify.notified() => {
+                                if self.is_suspended() {
+                                    continue;
+                                }
+                                last_pong = tokio::time::Instant::now();
                                 nonce = nonce.wrapping_add(1);
                                 let ts_ms = chrono::Utc::now().timestamp_millis() as u64;
                                 if conn.send(&RelayWire::Ping { nonce, ts_ms }).await.is_err() {
@@ -590,7 +651,10 @@ impl FleetEngine {
                                 break;
                             }
                             _ = ping_interval.tick() => {
-                                if last_pong.elapsed() > Duration::from_secs(15) {
+                                if self.is_suspended() {
+                                    continue;
+                                }
+                                if probe_deadline.is_none() && last_pong.elapsed() > Duration::from_secs(15) {
                                     conn.close();
                                     break;
                                 }
@@ -631,12 +695,21 @@ impl FleetEngine {
                     });
                     let _ = self.update_tx.send(FleetUpdate::SnapshotChanged);
 
+                    if self.is_suspended() {
+                        self.wait_while_suspended().await;
+                        backoff = Duration::from_secs(1);
+                        continue;
+                    }
+
                     if connected_at.elapsed() >= Duration::from_secs(RELAY_HEALTHY_RESET_SECS) {
                         backoff = Duration::from_secs(1);
                     } else {
                         tokio::select! {
                             _ = tokio::time::sleep(backoff) => {}
                             _ = self.relay_wake.notified() => {
+                                backoff = Duration::from_secs(1);
+                            }
+                            _ = self.resume_notify.notified() => {
                                 backoff = Duration::from_secs(1);
                             }
                         }
@@ -650,11 +723,19 @@ impl FleetEngine {
                         carrier: None,
                         error: Some(e.to_string()),
                     });
+                    if self.is_suspended() {
+                        self.wait_while_suspended().await;
+                        backoff = Duration::from_secs(1);
+                        continue;
+                    }
                     tokio::select! {
                         _ = tokio::time::sleep(backoff) => {
                             backoff = (backoff * 2).min(Duration::from_secs(20));
                         }
                         _ = self.relay_wake.notified() => {
+                            backoff = Duration::from_secs(1);
+                        }
+                        _ = self.resume_notify.notified() => {
                             backoff = Duration::from_secs(1);
                         }
                     }
@@ -762,6 +843,10 @@ impl FleetEngine {
 
         let _ = self.update_tx.send(FleetUpdate::SnapshotChanged);
 
+        if self.is_suspended() {
+            return;
+        }
+
         for node in to_connect {
             let already_connected = {
                 let peers = self.peers.read().await;
@@ -798,6 +883,9 @@ impl FleetEngine {
     }
 
     async fn connect_host_peer_inner(&self, node: NodeInfo) -> Result<PeerClient> {
+        if self.is_suspended() {
+            return Err(anyhow!("fleet engine is suspended"));
+        }
         let direct_res = if !node.lan_endpoints.is_empty() || !node.public_endpoints.is_empty() {
             PeerClient::connect_direct_with_notify(
                 &self.identity,
@@ -856,6 +944,11 @@ impl FleetEngine {
                 return Err(e);
             }
         };
+        if self.is_suspended() {
+            peer.close();
+            self.relay_envelopes.write().await.remove(&node.node_id);
+            return Err(anyhow!("fleet engine suspended during connect"));
+        }
         self.agent_tracker
             .lock()
             .await
@@ -1167,6 +1260,9 @@ impl FleetEngine {
         resume_epoch: Option<u64>,
         last_seq: Option<u64>,
     ) -> Result<u64> {
+        if self.is_suspended() {
+            return Err(anyhow!("fleet engine is suspended"));
+        }
         let peer = self.peer_for(node_id).await?;
         let (attach_id, mut rx) = peer
             .attach_terminal_tracked(
@@ -1185,6 +1281,7 @@ impl FleetEngine {
             token,
             peer.clone(),
             window_id.clone(),
+            self.suspended.clone(),
             sink_ready.clone(),
             pause_notify.clone(),
         );
@@ -1318,6 +1415,9 @@ impl FleetEngine {
         rows: u16,
         take_control: bool,
     ) -> Result<()> {
+        if self.is_suspended() {
+            return Ok(());
+        }
         let (peer, wid) = {
             let map = self.streams.read().await;
             let st = map

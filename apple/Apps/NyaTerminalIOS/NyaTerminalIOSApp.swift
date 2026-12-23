@@ -12,9 +12,19 @@ struct NyaTerminalIOSApp: App {
         WindowGroup {
             NyaRootView(store: store, registry: registry)
                 .onChange(of: scenePhase) { _, phase in
-                    if phase == .active {
+                    switch phase {
+                    case .active:
+                        registry.setAppForeground(true)
+                        store.setAppSuspended(false)
                         store.pokeConnectivity()
                         store.refreshSnapshot()
+                    case .inactive:
+                        registry.setAppForeground(false)
+                    case .background:
+                        registry.setAppForeground(false)
+                        store.setAppSuspended(true)
+                    @unknown default:
+                        registry.setAppForeground(false)
                     }
                 }
         }

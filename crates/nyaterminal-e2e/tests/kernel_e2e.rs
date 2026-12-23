@@ -4786,3 +4786,287 @@ async fn test_remote_open_url_bridge_directed_to_active_controller_and_rejects_u
 
     daemon.shutdown();
 }
+
+/// 20. Root-cause regression suite for background iOS focus/resize theft & dummy-dimension shrinks:
+/// - Passive returning-owner `Attach(100, 30, take_control: false)` must NEVER shrink a 171×58 PTY.
+/// - Expanded `libghostty` automatic replies (XTQMODKEYS `>4;2m`, XTSMGRAPHICS `?1;0;256S`,
+///   XTWINOPS `1t`/`2t`/`3;...t`/`5;...t`/`7t`/`9;...t`, OSC 21, OSC 5522) must NEVER steal
+///   ownership or resize the PTY.
+/// - `FleetEngine::set_suspended(true)` must block `nyaterminal_write_input`,
+///   `resize_terminal_fast_path`, `attach_terminal_fast_path`, `poke_connectivity`, and background
+///   peer auto-reconnects; `set_suspended(false)` resumes cleanly and passive reattach keeps desktop
+///   PTY dimensions intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_20_background_suspend_and_passive_attach_never_shrink_or_steal() {
+    use nyaterminal_core::fast_path::nyaterminal_write_input;
+
+    let tmp = TempDirGuard::new("bgsuspend");
+    let db = RelayDb::open(&tmp.path().join("relay.sqlite")).unwrap();
+    let relay = start_relay_server(
+        db.clone(),
+        RelayConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            public_url: None,
+            rp_id: Some("localhost".into()),
+            enable_tls: true,
+            tls_cert_pem: None,
+            tls_key_pem: None,
+            default_update_source: None,
+        },
+    )
+    .await
+    .unwrap();
+    let relay_url = format!("https://127.0.0.1:{}", relay.local_addr.port());
+
+    let host_id = NodeIdentity::generate();
+    let mac_id = NodeIdentity::generate();
+    let ios_id = NodeIdentity::generate();
+    approve(&db, &host_id, "mbp-host", true, false);
+    approve(&db, &mac_id, "mac-client", false, true);
+    approve(&db, &ios_id, "iphone-client", false, true);
+
+    let daemon = start_daemon(DaemonOptions {
+        identity: host_id.clone(),
+        config_dir: tmp.path().join("daemon"),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        socket_path: tmp.path().join("daemon/nyaterminald.sock"),
+        relay_url: Some(relay_url.clone()),
+        insecure_skip_tls_verify: true,
+        generation: 1,
+        restore_state: None,
+        extra_trusted_peers: vec![],
+    })
+    .await
+    .unwrap();
+
+    let fleet_mac = FleetEngine::new(mac_id.clone(), "0.3.4");
+    let fleet_ios = FleetEngine::new(ios_id.clone(), "0.3.4");
+    fleet_mac.connect_relay_loop(relay_url.clone(), true).await;
+    fleet_ios.connect_relay_loop(relay_url.clone(), true).await;
+
+    let peer_mac = wait_peer_connected(&fleet_mac, host_id.node_id()).await;
+    let peer_ios = wait_peer_connected(&fleet_ios, host_id.node_id()).await;
+
+    // Create a desktop 171×58 window and have Mac explicitly take ownership.
+    let win = peer_mac
+        .create_window(171, 58, None, Some(vec!["/bin/sh".into()]), BTreeMap::new())
+        .await
+        .unwrap();
+    let mut rx_mac = peer_mac
+        .attach_terminal(win.window_id.clone(), 171, 58, None, None, true)
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), rx_mac.recv()).await;
+
+    // Part A: Simulate LRU-10 eviction of Mac's own window, followed by passive fallback
+    // attach (100×30, take_control: false) before first layout finishes.
+    peer_mac.detach_terminal(&win.window_id).await;
+    drop(rx_mac);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut rx_mac2 = peer_mac
+        .attach_terminal(win.window_id.clone(), 100, 30, None, None, false)
+        .await
+        .unwrap();
+    let snap_mac2 = tokio::time::timeout(Duration::from_secs(2), rx_mac2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match snap_mac2 {
+        TerminalStreamEvent::Snapshot {
+            cols,
+            rows,
+            active_controller,
+            ..
+        } => {
+            assert_eq!(
+                (cols, rows),
+                (171, 58),
+                "passive returning-owner attach(100, 30, false) must NOT shrink 171×58 PTY"
+            );
+            assert_eq!(
+                active_controller.as_ref(),
+                Some(mac_id.node_id()),
+                "returning owner should still latch as active_controller without shrinking"
+            );
+        }
+        other => panic!("expected Snapshot for returning Mac, got {other:?}"),
+    }
+
+    // Verify no Resize event was emitted and window metadata still reports 171×58.
+    let wins_after_fallback = peer_mac.list_windows().await.unwrap();
+    let w_fb = wins_after_fallback
+        .iter()
+        .find(|w| w.window_id == win.window_id)
+        .unwrap();
+    assert_eq!(
+        (w_fb.size.cols, w_fb.size.rows),
+        (171, 58),
+        "window metadata must remain 171×58 after passive fallback attach(100, 30, false)"
+    );
+
+    // Once Mac's real viewport settles (171×58), verify real kernel PTY size via `stty size`
+    // never shrank (still 58 171) and stays 58 171 on user input!
+    peer_mac
+        .send_resize(win.window_id.clone(), 171, 58, false)
+        .await
+        .unwrap();
+    let mut vt_mac = vt100::Parser::new(
+        NonZeroU16::new(58).unwrap(),
+        NonZeroU16::new(171).unwrap(),
+        1000,
+    );
+    peer_mac
+        .send_input(win.window_id.clone(), b"stty size\n".to_vec())
+        .await
+        .unwrap();
+    assert!(
+        wait_for_text(&mut rx_mac2, &mut vt_mac, "58 171", Duration::from_secs(4)).await,
+        "kernel PTY size must remain 58 171 after passive fallback reattach; screen:\n{}",
+        vt_mac.screen().contents()
+    );
+
+    // Part B: Passive iPhone attaches at 46×38 and emits all newly covered libghostty automatic
+    // replies -> must NEVER steal control or shrink Mac's 171×58 PTY!
+    let ios_token = fleet_ios
+        .attach_terminal_fast_path(host_id.node_id(), &win.window_id, 46, 38, false, None, None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let auto_replies = concat!(
+        "\x1b[>4;2m",
+        "\x1b[?1;0;256S",
+        "\x1b[1t",
+        "\x1b[2t",
+        "\x1b[3;0;0t",
+        "\x1b[5;1080;1920t",
+        "\x1b[7t",
+        "\x1b[9;50;160t",
+        "\x1b]21;background=rgb:1c1c/1e1e/2222\x1b\\",
+        "\x1b]5522;type=read:status=OK\x1b\\"
+    );
+    peer_ios
+        .send_input(win.window_id.clone(), auto_replies.as_bytes().to_vec())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(80), rx_mac2.recv()).await {
+        if let TerminalStreamEvent::Resize { cols, rows, .. } = ev {
+            panic!(
+                "automatic terminal replies from passive iPhone must NOT resize PTY (got {cols}x{rows})"
+            );
+        }
+    }
+    let wins_mid = peer_mac.list_windows().await.unwrap();
+    let w_mid = wins_mid
+        .iter()
+        .find(|w| w.window_id == win.window_id)
+        .unwrap();
+    assert_eq!((w_mid.size.cols, w_mid.size.rows), (171, 58));
+    assert_eq!(w_mid.active_controller.as_ref(), Some(mac_id.node_id()));
+
+    // Part C: iPhone enters background (`set_suspended(true)`):
+    // fast-path input, resize, new attach, poke_connectivity, and peer reconnects are ALL blocked!
+    fleet_ios.set_suspended(true);
+    assert!(fleet_ios.is_suspended());
+
+    let blocked_bytes = b"echo stolen_in_bg\n";
+    let wrote = nyaterminal_write_input(ios_token, blocked_bytes.as_ptr(), blocked_bytes.len());
+    assert!(
+        !wrote,
+        "nyaterminal_write_input must return false while FleetEngine is suspended"
+    );
+
+    fleet_ios
+        .resize_terminal_fast_path(ios_token, 46, 38, true)
+        .await
+        .unwrap();
+    assert!(
+        fleet_ios
+            .attach_terminal_fast_path(host_id.node_id(), &win.window_id, 46, 38, true, None, None)
+            .await
+            .is_err(),
+        "attach_terminal_fast_path must reject while suspended"
+    );
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(80), rx_mac2.recv()).await {
+        if let TerminalStreamEvent::Resize { cols, rows, .. } = ev {
+            panic!("suspended iPhone must NOT resize Mac PTY (got {cols}x{rows})");
+        }
+    }
+
+    // Drop iPhone's peer connection while suspended -> must NOT auto-reconnect in background!
+    peer_ios.close();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        fleet_ios.peer_for(host_id.node_id()).await.is_err(),
+        "suspended FleetEngine must NOT auto-reconnect dead peers in background"
+    );
+
+    // Even poke_connectivity while suspended must remain a no-op.
+    fleet_ios.poke_connectivity().await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(
+        fleet_ios.peer_for(host_id.node_id()).await.is_err(),
+        "poke_connectivity while suspended must not reconnect peers"
+    );
+
+    // iPhone returns to foreground (`set_suspended(false)` + `poke_connectivity`):
+    // reconnects cleanly, passive reattach preserves Mac's 171×58, explicit user action works!
+    fleet_ios.set_suspended(false);
+    assert!(!fleet_ios.is_suspended());
+    fleet_ios.poke_connectivity().await;
+    let _peer_ios_resumed = wait_peer_connected(&fleet_ios, host_id.node_id()).await;
+
+    fleet_ios.detach_terminal_fast_path(ios_token).await;
+    let ios_token2 = fleet_ios
+        .attach_terminal_fast_path(host_id.node_id(), &win.window_id, 46, 38, false, None, None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let wins_after_resume = peer_mac.list_windows().await.unwrap();
+    let w_after = wins_after_resume
+        .iter()
+        .find(|w| w.window_id == win.window_id)
+        .unwrap();
+    assert_eq!(
+        (w_after.size.cols, w_after.size.rows),
+        (171, 58),
+        "passive reattach after foreground resume must still preserve Mac's 171×58 PTY"
+    );
+    assert_eq!(w_after.active_controller.as_ref(), Some(mac_id.node_id()));
+
+    // Explicit user claim on resumed iPhone immediately takes control and resizes to 46×38!
+    fleet_ios
+        .resize_terminal_fast_path(ios_token2, 46, 38, true)
+        .await
+        .unwrap();
+    let mut saw_ios_takeover = false;
+    let d_take = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < d_take {
+        if let Ok(Some(TerminalStreamEvent::Resize {
+            cols: 46,
+            rows: 38,
+            active_controller,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(150), rx_mac2.recv()).await
+        {
+            if active_controller.as_ref() == Some(ios_id.node_id()) {
+                saw_ios_takeover = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_ios_takeover,
+        "explicit user claim after resume must resize PTY to 46×38 and transfer controller to iPhone"
+    );
+
+    fleet_ios.detach_terminal_fast_path(ios_token2).await;
+    daemon.shutdown();
+    relay.shutdown();
+}

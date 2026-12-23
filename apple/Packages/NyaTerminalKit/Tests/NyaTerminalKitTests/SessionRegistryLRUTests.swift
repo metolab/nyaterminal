@@ -170,4 +170,35 @@ final class SessionRegistryLRUTests: XCTestCase {
         let recreated = registry.session(for: sel(1), store: store) { _, _ in }
         XCTAssertEqual(recreated.composeDraft, "")
     }
+
+    func testAppForegroundTransitionsGateAllCachedAndNewlyCreatedSessions() {
+        let store = FleetStore()
+        let registry = AppSessionRegistry(maxCachedSessions: 4)
+
+        let s1 = registry.session(for: sel(1), store: store) { _, _ in }
+        registry.setActiveSelection(sel(1))
+        let s2 = registry.session(for: sel(2), store: store) { _, _ in }
+        registry.setActiveSelection(sel(2))
+
+        XCTAssertTrue(registry.isAppForeground)
+        XCTAssertFalse(s1.isActiveInUI)
+        XCTAssertTrue(s2.isActiveInUI)
+
+        // Entering .inactive/.background forces every cached session offscreen/inactive.
+        registry.setAppForeground(false)
+        XCTAssertFalse(registry.isAppForeground)
+        XCTAssertFalse(s1.isActiveInUI)
+        XCTAssertFalse(s2.isActiveInUI)
+
+        // Any session allocated while not in foreground starts inactive immediately.
+        let s3 = registry.session(for: sel(3), store: store) { _, _ in }
+        XCTAssertFalse(s3.isActiveInUI)
+
+        // Returning to .active restores only the activeSelection (offscreen LRU sessions stay inactive).
+        registry.setAppForeground(true)
+        XCTAssertTrue(registry.isAppForeground)
+        XCTAssertFalse(s1.isActiveInUI)
+        XCTAssertTrue(s2.isActiveInUI)
+        XCTAssertFalse(s3.isActiveInUI)
+    }
 }

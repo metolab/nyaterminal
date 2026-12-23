@@ -50,6 +50,7 @@ public struct IOSComposeBar: View {
         .onChange(of: isFocused) { _, focused in
             if focused {
                 session.acknowledgeAgentIfNeeded()
+                session.claimControl()
             } else {
                 isExpanded = false
             }

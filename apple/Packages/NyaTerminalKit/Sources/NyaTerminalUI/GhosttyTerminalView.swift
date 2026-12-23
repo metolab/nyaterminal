@@ -341,7 +341,7 @@ public final class GhosttyWindowSession:
     private var openURLExpiryTask: Task<Void, Never>?
     private let fastPathBox = OSAllocatedUnfairLock<TerminalFastPathBridge?>(initialState: nil)
     private let streamTokenBox = OSAllocatedUnfairLock<UInt64?>(initialState: nil)
-    private let ownershipBox = OSAllocatedUnfairLock<OwnershipGateState>(initialState: OwnershipGateState())
+    private let ownershipBox: OSAllocatedUnfairLock<OwnershipGateState>
     private let resumeCursorBox = OSAllocatedUnfairLock<StreamResumeCursor?>(initialState: nil)
     private let scrollPreservationBox = OSAllocatedUnfairLock<TerminalScrollPreservationState>(
         initialState: TerminalScrollPreservationState()
@@ -362,12 +362,20 @@ public final class GhosttyWindowSession:
         store: FleetStore,
         nodeId: String,
         windowId: String,
+        initiallyActiveInUI: Bool = true,
         onOpenPath: ((String, Int?) -> Void)? = nil
     ) {
         self.store = store
         self.nodeId = nodeId
         self.windowId = windowId
         self.onOpenPath = onOpenPath
+        self.ownershipBox = OSAllocatedUnfairLock<OwnershipGateState>(
+            initialState: OwnershipGateState(
+                isConfirmedController: false,
+                isActiveInUI: initiallyActiveInUI
+            )
+        )
+        self.claimState.setActiveInUI(initiallyActiveInUI)
 
         let fpBox = self.fastPathBox
         let ownBox = self.ownershipBox
@@ -377,15 +385,14 @@ public final class GhosttyWindowSession:
 
         let memSession = InMemoryTerminalSession(
             write: { data in
-                // Under strict Last-Input-Wins, only genuine user input may claim ownership.
-                // Automatic terminal-emulator writeback (DA1/DA2/DSR/CPR/DECRQM/OSC color/
-                // Kitty query replies/focus reports/passive mouse hover) is forwarded ONLY
-                // when this surface is both visible and the confirmed active controller —
-                // eliminating multi-device resize ping-pong and duplicate escape replies.
+                let gate = ownBox.withLock { $0 }
+                // Hard gate: offscreen / LRU-cached / backgrounded surfaces must NEVER emit
+                // bytes to the remote PTY (neither automatic writebacks nor unexpected reports),
+                // preventing inactive surfaces from ever stealing control or shrinking desktop PTYs.
+                guard gate.isActiveInUI else { return }
                 let isGenuine = TerminalInputClassifier.isGenuineUserInput(data)
                 if !isGenuine {
-                    let allowed = ownBox.withLock { $0.isConfirmedController && $0.isActiveInUI }
-                    guard allowed else { return }
+                    guard gate.isConfirmedController else { return }
                 } else {
                     scrollBox.withLock { $0.cancelPendingRestore() }
                     genuineInputRef.withLock { $0 }?()
@@ -521,6 +528,10 @@ public final class GhosttyWindowSession:
     public func setActiveInUI(_ active: Bool) {
         ownershipBox.withLock { $0.isActiveInUI = active }
         claimState.setActiveInUI(active)
+        if !active {
+            resizeDebounceTask?.cancel()
+            resizeDebounceTask = nil
+        }
     }
 
     public nonisolated static func controllerMatchesSelf(
@@ -892,6 +903,10 @@ public final class GhosttyWindowSession:
 
     private func attach() {
         guard let store else { return }
+        if store.isAppSuspended {
+            store.deferReattach(nodeId: nodeId)
+            return
+        }
         waitingForInitialViewport = false
         initialAttachFallbackTask?.cancel()
         initialAttachFallbackTask = nil

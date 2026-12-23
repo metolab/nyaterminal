@@ -655,6 +655,7 @@ public final class FleetStore {
     public private(set) var nodeUpgradeBusy: Set<String> = []
     public private(set) var isUpgradingAllHosts: Bool = false
     public private(set) var nodeUpgradeMessages: [String: String] = [:]
+    public private(set) var isAppSuspended: Bool = false
 
     public var relayURL: String {
         didSet {
@@ -786,6 +787,7 @@ public final class FleetStore {
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
     @ObservationIgnored private var lastPathStatus: NWPath.Status?
     @ObservationIgnored private var lastPokeAt: Date = .distantPast
+    @ObservationIgnored private var pendingReattachNodeIds: Set<String> = []
     #if os(macOS)
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     #endif
@@ -874,7 +876,11 @@ public final class FleetStore {
                 Task { @MainActor in
                     guard let self else { return }
                     self.refreshSnapshot()
-                    self.onNodeReconnected?(nodeId)
+                    if self.isAppSuspended {
+                        self.pendingReattachNodeIds.insert(nodeId)
+                    } else {
+                        self.onNodeReconnected?(nodeId)
+                    }
                 }
             } onOpenURL: { [weak self] nodeId, windowId, url in
                 Task { @MainActor in
@@ -903,9 +909,32 @@ public final class FleetStore {
         refreshSnapshot()
     }
 
+    /// Suspends or resumes background reconnects and stream writes (used on iOS when entering or
+    /// leaving `.background`). Synchronously updates Rust's lock-free suspend flag so concurrent
+    /// FFI queue tasks cannot reorder suspend/resume transitions.
+    public func setAppSuspended(_ suspended: Bool) {
+        guard isAppSuspended != suspended else { return }
+        isAppSuspended = suspended
+        client?.setSuspended(suspended: suspended)
+        if !suspended {
+            lastPokeAt = .distantPast
+            let pending = pendingReattachNodeIds
+            pendingReattachNodeIds.removeAll()
+            for nodeId in pending {
+                onNodeReconnected?(nodeId)
+            }
+        }
+    }
+
+    /// Defers passive reattach for `nodeId` until the app leaves `.background`.
+    public func deferReattach(nodeId: String) {
+        pendingReattachNodeIds.insert(nodeId)
+    }
+
     /// Triggers an immediate connectivity check & keepalive probe in Rust (after macOS wake or
-    /// network path change). Throttled to avoid redundant storms.
+    /// network path change). Throttled to avoid redundant storms and suppressed while suspended.
     public func pokeConnectivity() {
+        guard !isAppSuspended else { return }
         let now = Date()
         guard now.timeIntervalSince(lastPokeAt) > 1.0 else { return }
         lastPokeAt = now
@@ -1132,7 +1161,7 @@ public final class FleetStore {
                 guard let self else { return }
                 let prev = self.lastPathStatus
                 self.lastPathStatus = status
-                if prev != nil && status == .satisfied {
+                if prev != nil && status == .satisfied && !self.isAppSuspended {
                     self.pokeConnectivity()
                 }
             }

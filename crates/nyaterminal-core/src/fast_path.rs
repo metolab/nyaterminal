@@ -94,7 +94,7 @@ struct StreamControl {
 #[derive(Default)]
 struct FastPathState {
     sinks: HashMap<u64, Arc<RegisteredSink>>,
-    writers: HashMap<u64, (PeerClient, WindowId)>,
+    writers: HashMap<u64, (PeerClient, WindowId, Arc<AtomicBool>)>,
     controls: HashMap<u64, StreamControl>,
     pending_before_sink: HashMap<u64, Vec<PendingEvent>>,
 }
@@ -132,11 +132,12 @@ pub(crate) fn register_stream_writer(
     token: u64,
     peer: PeerClient,
     window_id: WindowId,
+    suspended: Arc<AtomicBool>,
     sink_ready: Arc<Notify>,
     pause_notify: Arc<Notify>,
 ) {
     let mut st = lock_registry();
-    st.writers.insert(token, (peer, window_id));
+    st.writers.insert(token, (peer, window_id, suspended));
     let already_has_sink = st.sinks.contains_key(&token);
     st.controls.insert(
         token,
@@ -425,9 +426,12 @@ pub extern "C" fn nyaterminal_write_input(
         let st = lock_registry();
         st.writers.get(&stream_token).cloned()
     };
-    let Some((peer, wid)) = writer else {
+    let Some((peer, wid, suspended)) = writer else {
         return false;
     };
+    if suspended.load(Ordering::Acquire) {
+        return false;
+    }
     peer.try_send_input(wid, slice.to_vec())
 }
 
@@ -437,7 +441,7 @@ pub extern "C" fn nyaterminal_add_credits(stream_token: u64, credits: u32) -> bo
         let st = lock_registry();
         st.writers.get(&stream_token).cloned()
     };
-    let Some((peer, wid)) = writer else {
+    let Some((peer, wid, _)) = writer else {
         return false;
     };
     peer.try_send_credit(wid, credits)

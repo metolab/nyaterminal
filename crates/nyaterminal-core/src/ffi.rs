@@ -306,6 +306,10 @@ impl NyaTerminalClient {
         self.rt.block_on(self.engine.poke_connectivity());
     }
 
+    pub fn set_suspended(&self, suspended: bool) {
+        self.engine.set_suspended(suspended);
+    }
+
     pub fn start_enrollment(
         &self,
         relay_url: String,

@@ -842,16 +842,38 @@ fn consume_auto_csi(input: &[u8], body_start: usize) -> Option<usize> {
                 false
             }
         }
-        // XTWINOPS / Mode 2048 in-band resize notifications (CSI 4;/6;/8;/48; ... t)
+        // XTWINOPS / Mode 2048 in-band resize notifications & window/screen geometry reports
         b't' => {
-            (body.starts_with(b"4;")
-                || body.starts_with(b"6;")
-                || body.starts_with(b"8;")
-                || body.starts_with(b"48;"))
-                && body.iter().all(|b| b.is_ascii_digit() || *b == b';' || *b == b':')
+            matches!(body, b"1" | b"2" | b"7")
+                || ((body.starts_with(b"3;")
+                    || body.starts_with(b"4;")
+                    || body.starts_with(b"5;")
+                    || body.starts_with(b"6;")
+                    || body.starts_with(b"8;")
+                    || body.starts_with(b"9;")
+                    || body.starts_with(b"48;"))
+                    && body.iter().all(|b| b.is_ascii_digit() || *b == b';' || *b == b':'))
         }
-        // SGR mouse passive hover motion without any button held (cb has motion bit 32 + button 3)
+        // XTSMGRAPHICS query reply (CSI ? Pi ; Ps [; Pv...] S — F4 key never starts with '?')
+        b'S' => {
+            if let Some(params) = body.strip_prefix(b"?") {
+                !params.is_empty() && params.iter().all(|b| b.is_ascii_digit() || *b == b';')
+            } else {
+                false
+            }
+        }
+        // SGR mouse passive hover motion without any button held (cb has motion bit 32 + button 3),
+        // and XTQMODKEYS (`modifyOtherKeys` query reply: CSI > 4 ; n m).
         b'M' | b'm' => {
+            if final_byte == b'm' {
+                if let Some(params) = body.strip_prefix(b">") {
+                    if !params.is_empty()
+                        && params.iter().all(|b| b.is_ascii_digit() || *b == b';')
+                    {
+                        return Some(next);
+                    }
+                }
+            }
             if let Some(params) = body.strip_prefix(b"<") {
                 if let Some(first) = params.split(|&b| b == b';').next() {
                     if let Ok(s) = std::str::from_utf8(first) {
@@ -914,8 +936,10 @@ fn consume_auto_osc(input: &[u8], body_start: usize) -> Option<usize> {
         || body.starts_with(b"12;")
         || body.starts_with(b"17;")
         || body.starts_with(b"19;")
+        || body.starts_with(b"21;")
         || body.starts_with(b"52;")
         || body.starts_with(b"104;")
+        || body.starts_with(b"5522;")
         || body.starts_with(b"7501;");
     if is_auto {
         Some(next)
@@ -1405,8 +1429,20 @@ mod tests {
         assert!(!is_genuine_user_input(b"\x1b[?0u"));
         assert!(!is_genuine_user_input(b"\x1b[8;24;80t"));
         assert!(!is_genuine_user_input(b"\x1b[48;24;80;1600;960t"));
+        assert!(!is_genuine_user_input(b"\x1b[1t"));
+        assert!(!is_genuine_user_input(b"\x1b[2t"));
+        assert!(!is_genuine_user_input(b"\x1b[3;100;200t"));
+        assert!(!is_genuine_user_input(b"\x1b[5;1080;1920t"));
+        assert!(!is_genuine_user_input(b"\x1b[7t"));
+        assert!(!is_genuine_user_input(b"\x1b[9;50;160t"));
+        assert!(!is_genuine_user_input(b"\x1b[>4;2m"));
+        assert!(!is_genuine_user_input(b"\x1b[>4;0m"));
+        assert!(!is_genuine_user_input(b"\x1b[?1;0;256S"));
+        assert!(!is_genuine_user_input(b"\x1b[?2;0;1000;1000S"));
         assert!(!is_genuine_user_input(b"\x1b]11;rgb:1c1c/1e1e/2222\x1b\\"));
         assert!(!is_genuine_user_input(b"\x1b]10;rgb:d8d8/dada/dddd\x07"));
+        assert!(!is_genuine_user_input(b"\x1b]21;background=rgb:1c1c/1e1e/2222\x1b\\"));
+        assert!(!is_genuine_user_input(b"\x1b]5522;type=read:status=OK\x1b\\"));
         assert!(!is_genuine_user_input(b"\x1b]7501;?:states=idle\x1b\\"));
         assert!(!is_genuine_user_input(b"\x1bP>|ghostty 1.0\x1b\\"));
         assert!(!is_genuine_user_input(b"\x1bP1+r544e=787465726d\x1b\\"));
@@ -1415,7 +1451,7 @@ mod tests {
         assert!(!is_genuine_user_input(b"\x1b[<35;10;20M"));
         // Multiple automatic replies concatenated
         assert!(!is_genuine_user_input(
-            b"\x1b[?62;22c\x1b[1;1R\x1b]11;rgb:1c1c/1e1e/2222\x1b\\\x1b[I"
+            b"\x1b[?62;22c\x1b[1;1R\x1b[>4;2m\x1b[?1;0;256S\x1b]11;rgb:1c1c/1e1e/2222\x1b\\\x1b[I"
         ));
 
         // Genuine user input MUST count as user input
@@ -1425,6 +1461,8 @@ mod tests {
         assert!(is_genuine_user_input(b"\x1b")); // bare Escape key
         assert!(is_genuine_user_input(b"\x1b[A")); // Up arrow
         assert!(is_genuine_user_input(b"\x1b[1;5C")); // Ctrl+Right
+        assert!(is_genuine_user_input(b"\x1b[S")); // F4 / CSI S (no '?')
+        assert!(is_genuine_user_input(b"\x1b[1;2S")); // Shift+F4
         assert!(is_genuine_user_input(b"\x1b[Z")); // Shift+Tab
         assert!(is_genuine_user_input(b"\x1b[97u")); // Kitty key 'a'
         assert!(is_genuine_user_input(b"\x1b[13;2u")); // Kitty Shift+Enter

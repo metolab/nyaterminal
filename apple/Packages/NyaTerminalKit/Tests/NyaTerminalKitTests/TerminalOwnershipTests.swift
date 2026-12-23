@@ -21,11 +21,23 @@ final class TerminalOwnershipTests: XCTestCase {
             ("XTWINOPS pixel size", "\u{1B}[4;800;1200t"),
             ("XTWINOPS cell size", "\u{1B}[6;16;8t"),
             ("XTWINOPS text area size", "\u{1B}[8;30;120t"),
+            ("XTWINOPS state open", "\u{1B}[1t"),
+            ("XTWINOPS state iconified", "\u{1B}[2t"),
+            ("XTWINOPS window position", "\u{1B}[3;100;200t"),
+            ("XTWINOPS screen pixel size", "\u{1B}[5;1080;1920t"),
+            ("XTWINOPS report 7", "\u{1B}[7t"),
+            ("XTWINOPS screen char size", "\u{1B}[9;50;160t"),
             ("Mode 2048 in-band resize report", "\u{1B}[48;30;120;600;960t"),
+            ("XTQMODKEYS modifyOtherKeys reply", "\u{1B}[>4;2m"),
+            ("XTQMODKEYS level 0 reply", "\u{1B}[>4;0m"),
+            ("XTSMGRAPHICS color register reply", "\u{1B}[?1;0;256S"),
+            ("XTSMGRAPHICS sixel geometry reply", "\u{1B}[?2;0;1000;1000S"),
             ("OSC 11 background color reply BEL", "\u{1B}]11;rgb:1c1c/1e1e/2222\u{07}"),
             ("OSC 10 foreground color reply ST", "\u{1B}]10;rgb:d8d8/dada/dddd\u{1B}\\"),
             ("OSC 4 palette reply", "\u{1B}]4;0;rgb:0000/0000/0000\u{1B}\\"),
+            ("OSC 21 Kitty color reply", "\u{1B}]21;background=rgb:1c1c/1e1e/2222\u{1B}\\"),
             ("OSC 52 clipboard reply", "\u{1B}]52;c;aGVsbG8=\u{07}"),
+            ("OSC 5522 Kitty clipboard reply", "\u{1B}]5522;type=read:status=OK\u{1B}\\"),
             ("OSC 7501 probe reply", "\u{1B}]7501;v=1;caps=notify\u{1B}\\"),
             ("XTVERSION DCS reply", "\u{1B}P>|ghostty 1.2.0\u{1B}\\"),
             ("XTGETTCAP DCS reply", "\u{1B}P1+r544E=787465726D\u{1B}\\"),
@@ -53,6 +65,8 @@ final class TerminalOwnershipTests: XCTestCase {
             ("Escape key", "\u{1B}"),
             ("Arrow Up", "\u{1B}[A"),
             ("Arrow Down", "\u{1B}[B"),
+            ("F4 key CSI S", "\u{1B}[S"),
+            ("Shift+F4 key CSI 1;2S", "\u{1B}[1;2S"),
             ("Page Up", "\u{1B}[5~"),
             ("Kitty key press (Ctrl+C CSI u)", "\u{1B}[99;5u"),
             ("SGR left mouse click", "\u{1B}[<0;12;8M"),
@@ -298,5 +312,101 @@ final class TerminalOwnershipTests: XCTestCase {
         // Passive assignment does not bump revision
         store.selection = sel1
         XCTAssertEqual(store.userSelectionRevision, 3)
+    }
+
+    func testInactiveOrBackgroundSessionNeverClaimsResizesOrCarriesAcrossReconnect() {
+        var state = TerminalControlClaimState()
+        let t0 = Date(timeIntervalSince1970: 5_000)
+
+        XCTAssertEqual(state.recordLocalViewport(cols: 46, rows: 38, now: t0), .none)
+        _ = state.beginAttach(now: t0)
+        _ = state.completeAttach(attachCols: 46, attachRows: 38, now: t0)
+        state.recordRemoteResize(cols: 171, rows: 58, isSelfController: false)
+
+        // User briefly tapped iPhone (arming carry window), then swiped to background (.inactive).
+        XCTAssertEqual(
+            state.requestClaim(confirmedControllerOverride: false, now: t0),
+            .sendResize(cols: 46, rows: 38, takeControl: true)
+        )
+        state.setActiveInUI(false)
+        XCTAssertFalse(state.pendingTakeControl)
+
+        // While inactive/background: claims, passive debounced resizes, and reattaches are all blocked/passive.
+        XCTAssertEqual(
+            state.requestClaim(confirmedControllerOverride: false, now: t0.addingTimeInterval(0.5)),
+            .none
+        )
+        XCTAssertFalse(state.pendingTakeControl)
+        XCTAssertEqual(state.consumeDebouncedPassiveResize(cols: 48, rows: 40), .none)
+
+        state.prepareReattach(explicitClaim: false, now: t0.addingTimeInterval(0.6))
+        XCTAssertFalse(state.beginAttach(now: t0.addingTimeInterval(0.6)).takeControl)
+
+        state.prepareReattach(explicitClaim: true, now: t0.addingTimeInterval(0.7))
+        XCTAssertFalse(state.beginAttach(now: t0.addingTimeInterval(0.7)).takeControl)
+
+        // Returning to foreground later must NOT resurrect the cleared pre-background carry window.
+        state.setActiveInUI(true)
+        state.prepareReattach(explicitClaim: false, now: t0.addingTimeInterval(1.0))
+        XCTAssertFalse(state.beginAttach(now: t0.addingTimeInterval(1.0)).takeControl)
+    }
+
+    func testConfirmedSessionWakeReclaimCarriesWhileLiveTakeoverClearsCarry() {
+        var state = TerminalControlClaimState()
+        let t0 = Date(timeIntervalSince1970: 6_000)
+
+        XCTAssertEqual(state.recordLocalViewport(cols: 171, rows: 58, now: t0), .none)
+        _ = state.beginAttach(now: t0)
+        _ = state.completeAttach(attachCols: 171, attachRows: 58, now: t0)
+        state.recordRemoteResize(cols: 171, rows: 58, isSelfController: true)
+
+        // Case A: Mac wakes from sleep (local state still thinks it is confirmed on a secretly dead
+        // socket). Clicking Mac refreshes carry window (0 RPC) so the reconnect 0.4s later takes control.
+        XCTAssertEqual(
+            state.requestClaim(confirmedControllerOverride: true, now: t0.addingTimeInterval(1.0)),
+            .none
+        )
+        state.prepareReattach(explicitClaim: false, now: t0.addingTimeInterval(1.4))
+        XCTAssertTrue(
+            state.beginAttach(now: t0.addingTimeInterval(1.4)).takeControl,
+            "fresh explicit click on stale-confirmed Mac session must carry across wake reconnect"
+        )
+        _ = state.completeAttach(attachCols: 171, attachRows: 58, now: t0.addingTimeInterval(1.45))
+        state.recordRemoteResize(cols: 171, rows: 58, isSelfController: true)
+
+        // Case B: User clicks Mac (refreshes carry window), then iPhone takes over on LIVE stream ->
+        // carry window MUST be cleared so a subsequent transient reconnect never steals back!
+        XCTAssertEqual(
+            state.requestClaim(confirmedControllerOverride: true, now: t0.addingTimeInterval(2.0)),
+            .none
+        )
+        state.recordRemoteResize(cols: 46, rows: 38, isSelfController: false)
+        state.prepareReattach(explicitClaim: false, now: t0.addingTimeInterval(2.5))
+        XCTAssertFalse(
+            state.beginAttach(now: t0.addingTimeInterval(2.5)).takeControl,
+            "losing control on a live stream must clear carry window so reconnect stays passive"
+        )
+    }
+
+    @MainActor
+    func testFleetStoreSuspendDefersReconnectCallbacksUntilResume() {
+        let store = FleetStore()
+        var reconnectedNodes: [String] = []
+        store.onNodeReconnected = { reconnectedNodes.append($0) }
+
+        XCTAssertFalse(store.isAppSuspended)
+        store.setAppSuspended(true)
+        XCTAssertTrue(store.isAppSuspended)
+
+        store.deferReattach(nodeId: "host-mbp")
+        XCTAssertTrue(reconnectedNodes.isEmpty, "deferred reattach must wait while suspended")
+
+        store.setAppSuspended(false)
+        XCTAssertFalse(store.isAppSuspended)
+        XCTAssertEqual(reconnectedNodes, ["host-mbp"])
+
+        // Calling resume again is idempotent and must not re-fire drained reattach callbacks.
+        store.setAppSuspended(false)
+        XCTAssertEqual(reconnectedNodes, ["host-mbp"])
     }
 }

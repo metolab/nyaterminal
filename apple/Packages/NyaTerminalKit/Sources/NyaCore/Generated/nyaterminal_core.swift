@@ -624,6 +624,8 @@ public protocol NyaTerminalClientProtocol : AnyObject {
     
     func resizeTerminal(streamToken: UInt64, cols: UInt16, rows: UInt16, takeControl: Bool) throws 
     
+    func setSuspended(suspended: Bool) 
+    
     func snapshot()  -> CoreFleetSnapshot
     
     func startEnrollment(relayUrl: String, displayName: String, insecure: Bool) throws  -> CoreEnrollmentTicket
@@ -906,6 +908,13 @@ open func resizeTerminal(streamToken: UInt64, cols: UInt16, rows: UInt16, takeCo
         FfiConverterUInt16.lower(cols),
         FfiConverterUInt16.lower(rows),
         FfiConverterBool.lower(takeControl),$0
+    )
+}
+}
+    
+open func setSuspended(suspended: Bool) {try! rustCall() {
+    uniffi_nyaterminal_core_fn_method_nyaterminalclient_set_suspended(self.uniffiClonePointer(),
+        FfiConverterBool.lower(suspended),$0
     )
 }
 }
@@ -3217,6 +3226,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_resize_terminal() != 31425) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_set_suspended() != 10192) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_snapshot() != 52405) {

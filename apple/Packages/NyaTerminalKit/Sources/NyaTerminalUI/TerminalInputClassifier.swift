@@ -125,29 +125,47 @@ public enum TerminalInputClassifier {
                 isAuto = false
             }
 
-        case 0x74: // 't' XTWINOPS / Mode 2048 in-band resize notification (CSI 4;/6;/8;/48;...t)
-            let matchedPrefix = hasPrefix([0x34, 0x3B])
-                || hasPrefix([0x36, 0x3B])
-                || hasPrefix([0x38, 0x3B])
-                || hasPrefix([0x34, 0x38, 0x3B])
-            if matchedPrefix {
-                var ok = true
-                var k = bodyStart
-                while k < i {
-                    let b = bytes[k]
-                    if !((b >= 0x30 && b <= 0x39) || b == 0x3B || b == 0x3A) {
-                        ok = false
-                        break
+        case 0x74: // 't' XTWINOPS / Mode 2048 in-band resize notifications & geometry reports
+            let isSingleDigitReport = bodyCount == 1
+                && (bytes[bodyStart] == 0x31 || bytes[bodyStart] == 0x32 || bytes[bodyStart] == 0x37)
+            if isSingleDigitReport {
+                isAuto = true
+            } else {
+                let matchedPrefix = hasPrefix([0x33, 0x3B])
+                    || hasPrefix([0x34, 0x3B])
+                    || hasPrefix([0x35, 0x3B])
+                    || hasPrefix([0x36, 0x3B])
+                    || hasPrefix([0x38, 0x3B])
+                    || hasPrefix([0x39, 0x3B])
+                    || hasPrefix([0x34, 0x38, 0x3B])
+                if matchedPrefix {
+                    var ok = true
+                    var k = bodyStart
+                    while k < i {
+                        let b = bytes[k]
+                        if !((b >= 0x30 && b <= 0x39) || b == 0x3B || b == 0x3A) {
+                            ok = false
+                            break
+                        }
+                        k += 1
                     }
-                    k += 1
+                    isAuto = ok
+                } else {
+                    isAuto = false
                 }
-                isAuto = ok
+            }
+
+        case 0x53: // 'S' XTSMGRAPHICS query reply (CSI ? Pi ; Ps [; Pv...] S — F4 never has '?')
+            if bodyCount >= 2, bytes[bodyStart] == 0x3F {
+                isAuto = allDigitsOrSemi(from: bodyStart + 1, to: i)
             } else {
                 isAuto = false
             }
 
-        case 0x4D, 0x6D: // 'M' / 'm' SGR mouse passive hover motion without any button pressed
-            if bodyCount >= 2, bytes[bodyStart] == 0x3C /* '<' */ {
+        case 0x4D, 0x6D: // 'M' / 'm' SGR mouse passive hover & XTQMODKEYS (CSI > 4 ; n m)
+            if finalByte == 0x6D, bodyCount >= 2, bytes[bodyStart] == 0x3E /* '>' */ {
+                isAuto = allDigitsOrSemi(from: bodyStart + 1, to: i)
+            } else if bodyCount >= 2, bytes[bodyStart] == 0x3C /* '<' */ {
                 var cb: UInt32 = 0
                 var digits = 0
                 var k = bodyStart + 1
@@ -229,8 +247,10 @@ public enum TerminalInputClassifier {
             Array("12;".utf8),
             Array("17;".utf8),
             Array("19;".utf8),
+            Array("21;".utf8),
             Array("52;".utf8),
             Array("104;".utf8),
+            Array("5522;".utf8),
             Array("7501;".utf8),
         ]
         for p in autoPrefixes where sliceStartsWith(bytes, start: bodyStart, end: end, prefix: p) {
@@ -323,6 +343,8 @@ public struct TerminalControlClaimState: Sendable {
         confirmedControllerOverride: Bool? = nil,
         now: Date = Date()
     ) -> ClaimAction {
+        guard isActiveInUI else { return .none }
+
         let confirmed = confirmedControllerOverride ?? isConfirmedController
         if !confirmed && isConfirmedController {
             isConfirmedController = false
@@ -334,6 +356,10 @@ public struct TerminalControlClaimState: Sendable {
            hasMeasuredViewport,
            remoteDims == localDims,
            !pendingTakeControl {
+            // Refresh the carry deadline (0 RPC) so explicitly focusing a window after wake
+            // whose local state still believes it owns a secretly dead socket preserves
+            // `takeControl: true` if reconnect happens within `reconnectCarryWindow`.
+            unconfirmedClaimDeadline = now.addingTimeInterval(Self.reconnectCarryWindow)
             return .none
         }
 
@@ -430,7 +456,7 @@ public struct TerminalControlClaimState: Sendable {
 
     /// Evaluates whether a debounced passive resize should be sent.
     public mutating func consumeDebouncedPassiveResize(cols: UInt16, rows: UInt16) -> ClaimAction {
-        guard isAttached else { return .none }
+        guard isAttached, isActiveInUI else { return .none }
         let target = Dimensions(cols: cols, rows: rows)
         guard target != lastSentDims else { return .none }
         lastSentDims = target
@@ -450,11 +476,17 @@ public struct TerminalControlClaimState: Sendable {
         rows: UInt16,
         isSelfController: Bool
     ) {
+        let wasConfirmed = isConfirmedController
         remoteDims = Dimensions(cols: cols, rows: rows)
         isConfirmedController = isSelfController
         if isSelfController {
             unconfirmedClaimDeadline = nil
         } else {
+            if wasConfirmed {
+                // Lost control to another device on a live stream: clear any carry deadline so
+                // a subsequent transient reconnect never steals control back.
+                unconfirmedClaimDeadline = nil
+            }
             lastClaimSentAt = nil
             lastClaimSentDims = nil
         }
@@ -471,10 +503,10 @@ public struct TerminalControlClaimState: Sendable {
 
     /// Prepares state for a reattach (background reconnect or explicit Retry).
     /// Idle background reconnects remain strictly passive; a fresh unconfirmed claim on an
-    /// active session (e.g. foregrounding iOS while its previous socket was dead) is preserved.
+    /// active session (e.g. clicking a Mac window whose previous socket died during sleep) is preserved.
     public mutating func prepareReattach(explicitClaim: Bool, now: Date = Date()) {
         let hasFreshClaim = unconfirmedClaimDeadline.map { $0 > now } ?? false
-        let preserve = explicitClaim || (isActiveInUI && (pendingTakeControl || hasFreshClaim))
+        let preserve = isActiveInUI && (explicitClaim || pendingTakeControl || hasFreshClaim)
         resetOnDetach()
         if preserve {
             pendingTakeControl = true
