@@ -3,6 +3,7 @@ import NyaApp
 import NyaCore
 import NyaFilesUI
 import NyaTerminalUI
+import os
 import SwiftUI
 import UserNotifications
 
@@ -31,10 +32,20 @@ final class MenuState: ObservableObject {
 
 final class MacAppDelegate: NSObject, NSApplicationDelegate {
     var onReopenMainWindow: (() -> Void)?
+    let notifier = MacAgentNotifier()
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         // Ensure AppKit never hijacks ⌘T for native window tabbing.
         NSWindow.allowsAutomaticWindowTabbing = false
+        // Register the UNUserNotificationCenter delegate before launch finishes so clicking
+        // a notification from Notification Center can launch and route to the target window.
+        notifier.registerDelegate()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Request notification authorization only after launch completes (never in App.init()
+        // and never during headless smoke tests) and only when status is still .notDetermined.
+        notifier.requestAuthorizationIfNeeded()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -53,14 +64,12 @@ struct NyaTerminalMacApp: App {
     @StateObject private var menuState = MenuState()
     @StateObject private var updaterBridge: AppUpdateBridge
     private let updater: MacUpdateController
-    private let notifier = MacAgentNotifier()
     @Environment(\.openWindow) private var openWindow
 
     init() {
         let ctrl = MacUpdateController()
         self.updater = ctrl
         self._updaterBridge = StateObject(wrappedValue: ctrl.bridge)
-        notifier.requestAuthorization()
     }
 
     var body: some Scene {
@@ -267,30 +276,46 @@ struct NyaTerminalMacApp: App {
     }
 
     private func wireNotifications() {
+        let notifier = appDelegate.notifier
         store.onAgentNotification = { alert in
             let prefs = store.preferences
-            guard prefs.notificationsEnabled else { return }
-            if alert.status == "done" && !prefs.notifyOnDone { return }
-            if alert.status == "waiting" && !prefs.notifyOnWaiting { return }
-            if alert.status == "error" && !prefs.notifyOnError { return }
-
             // Suppress the macOS banner only when this exact window is actively visible, key,
-            // and unlocked in the foreground — NEVER auto-acknowledge here so unattended Macs
-            // never clear unread completion badges on companion devices (e.g. iPhone).
-            let mainVisibleAndKey = NSApp.keyWindow?.identifier == NyaTheme.mainWindowIdentifier
-                && (NSApp.keyWindow?.isVisible ?? false)
+            // unoccluded, and unlocked in the foreground — NEVER auto-acknowledge here so
+            // unattended Macs never clear unread completion badges on companion devices (e.g. iPhone).
+            let keyWin = NSApp.keyWindow
+            let mainVisibleAndKey = keyWin?.identifier == NyaTheme.mainWindowIdentifier
+                && (keyWin?.isVisible ?? false)
+                && !(keyWin?.isMiniaturized ?? false)
+                && (keyWin?.occlusionState.contains(.visible) ?? false)
             let target = WindowSelection(nodeId: alert.nodeId, windowId: alert.windowId)
-            if NSApp.isActive && mainVisibleAndKey && store.selection == target && !Self.isScreenLocked() {
+            let isTargetFocused = NSApp.isActive && mainVisibleAndKey && store.selection == target
+            guard AgentNotificationPolicy.shouldPost(
+                alert: alert,
+                preferences: prefs,
+                isTargetWindowActivelyFocused: isTargetFocused,
+                isScreenLocked: Self.isScreenLocked()
+            ) else {
                 return
             }
             notifier.post(alert: alert, withSound: prefs.notificationSound)
         }
 
-        notifier.onSelectWindow = { nodeId, windowId in
+        store.onAgentNotificationCleared = { nodeId, windowId in
+            notifier.withdraw(nodeId: nodeId, windowId: windowId)
+        }
+
+        notifier.setSelectWindowHandler { nodeId, windowId in
             Task { @MainActor in
                 openWindow(id: "main")
+                if let mainWin = NSApp.windows.first(where: { $0.identifier == NyaTheme.mainWindowIdentifier }) {
+                    if mainWin.isMiniaturized {
+                        mainWin.deminiaturize(nil)
+                    }
+                    mainWin.makeKeyAndOrderFront(nil)
+                }
                 store.selectWindow(WindowSelection(nodeId: nodeId, windowId: windowId))
                 NSApp.activate(ignoringOtherApps: true)
+                notifier.withdraw(nodeId: nodeId, windowId: windowId)
             }
         }
     }
@@ -375,38 +400,121 @@ struct NyaTerminalMacApp: App {
 // MARK: - Native macOS Notification Delegate
 
 final class MacAgentNotifier: NSObject, UNUserNotificationCenterDelegate {
-    var onSelectWindow: ((String, String) -> Void)?
+    private static let logger = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "moe.lyn.nyaterminal.v2",
+        category: "notifications"
+    )
 
-    func requestAuthorization() {
+    private let stateLock = NSLock()
+    private var onSelectWindow: ((String, String) -> Void)?
+    private var pendingSelection: (String, String)?
+
+    private static var isRunningInAppBundle: Bool {
+        Bundle.main.bundleURL.pathExtension == "app"
+    }
+
+    private static var isSmokeTest: Bool {
+        ProcessInfo.processInfo.environment["NYATERMINAL_MAC_SMOKE_TEST"] == "1"
+    }
+
+    func setSelectWindowHandler(_ handler: @escaping (String, String) -> Void) {
+        let pending: (String, String)?
+        stateLock.lock()
+        onSelectWindow = handler
+        pending = pendingSelection
+        pendingSelection = nil
+        stateLock.unlock()
+        if let pending {
+            handler(pending.0, pending.1)
+        }
+    }
+
+    func registerDelegate() {
         // Avoid crashing if launched as a raw executable outside an .app bundle during CLI tests
-        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        guard Self.isRunningInAppBundle else { return }
+        UNUserNotificationCenter.current().delegate = self
+    }
+
+    func requestAuthorizationIfNeeded() {
+        guard Self.isRunningInAppBundle, !Self.isSmokeTest else { return }
         let center = UNUserNotificationCenter.current()
         center.delegate = self
-        center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        center.getNotificationSettings { settings in
+            guard settings.authorizationStatus == .notDetermined else { return }
+            center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
+                if let error {
+                    Self.logger.error("Notification authorization error: \(error.localizedDescription, privacy: .public)")
+                } else {
+                    Self.logger.info("Notification authorization prompt completed: granted=\(granted)")
+                }
+            }
+        }
     }
 
     func post(alert: CoreAgentAlert, withSound: Bool) {
-        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
-        let content = UNMutableNotificationContent()
-        let actor = alert.agentName ?? "Agent"
-        switch alert.status {
-        case "waiting":
-            switch alert.blockedKind {
-            case "permission":
-                content.title = "\(actor) needs permission · \(alert.nodeName)"
-            case "question":
-                content.title = "\(actor) has a question · \(alert.nodeName)"
-            case "auth":
-                content.title = "\(actor) needs authentication · \(alert.nodeName)"
-            default:
-                content.title = "\(actor) needs input · \(alert.nodeName)"
+        guard Self.isRunningInAppBundle, !Self.isSmokeTest else { return }
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        let formatted = AgentNotificationPolicy.format(alert)
+
+        center.getNotificationSettings { settings in
+            switch settings.authorizationStatus {
+            case .notDetermined:
+                center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
+                    if let error {
+                        Self.logger.error("Notification authorization error before post: \(error.localizedDescription, privacy: .public)")
+                        return
+                    }
+                    guard granted else {
+                        Self.logger.warning("Agent notification skipped: user declined macOS notification permission")
+                        return
+                    }
+                    Self.deliver(center: center, alert: alert, formatted: formatted, withSound: withSound)
+                }
+            case .denied:
+                Self.logger.warning("Agent notification skipped: macOS notifications are disabled in System Settings")
+            case .authorized, .provisional, .ephemeral:
+                Self.deliver(center: center, alert: alert, formatted: formatted, withSound: withSound)
+            @unknown default:
+                Self.deliver(center: center, alert: alert, formatted: formatted, withSound: withSound)
             }
-        case "error":
-            content.title = "\(actor) failed · \(alert.nodeName)"
-        default:
-            content.title = "\(actor) finished · \(alert.nodeName)"
         }
-        content.body = alert.summary ?? alert.windowTitle
+    }
+
+    func withdraw(nodeId: String, windowId: String) {
+        guard Self.isRunningInAppBundle else { return }
+        let center = UNUserNotificationCenter.current()
+        let threadId = AgentNotificationPolicy.threadIdentifier(nodeId: nodeId, windowId: windowId)
+        center.getDeliveredNotifications { delivered in
+            let ids = delivered
+                .map(\.request)
+                .filter { Self.matchesWindow($0, nodeId: nodeId, windowId: windowId, threadId: threadId) }
+                .map(\.identifier)
+            if !ids.isEmpty {
+                center.removeDeliveredNotifications(withIdentifiers: ids)
+            }
+        }
+        center.getPendingNotificationRequests { pending in
+            let ids = pending
+                .filter { Self.matchesWindow($0, nodeId: nodeId, windowId: windowId, threadId: threadId) }
+                .map(\.identifier)
+            if !ids.isEmpty {
+                center.removePendingNotificationRequests(withIdentifiers: ids)
+            }
+        }
+    }
+
+    private static func deliver(
+        center: UNUserNotificationCenter,
+        alert: CoreAgentAlert,
+        formatted: FormattedAgentNotification,
+        withSound: Bool
+    ) {
+        let content = UNMutableNotificationContent()
+        content.title = formatted.title
+        content.body = formatted.body
+        content.threadIdentifier = formatted.threadIdentifier
+        content.interruptionLevel = .active
         if withSound {
             content.sound = .default
         }
@@ -414,12 +522,53 @@ final class MacAgentNotifier: NSObject, UNUserNotificationCenterDelegate {
             "node_id": alert.nodeId,
             "window_id": alert.windowId,
         ]
+        // Use a fresh unique identifier for every alert while clearing any prior delivered
+        // notification for the same window so macOS always presents a fresh banner + sound
+        // instead of silently updating an existing delivered item in place.
         let req = UNNotificationRequest(
-            identifier: "nyaterminal.agent.\(alert.nodeId).\(alert.windowId)",
+            identifier: AgentNotificationPolicy.requestIdentifier(
+                nodeId: alert.nodeId,
+                windowId: alert.windowId
+            ),
             content: content,
             trigger: nil
         )
-        UNUserNotificationCenter.current().add(req)
+        center.getDeliveredNotifications { delivered in
+            let staleIds = delivered
+                .map(\.request)
+                .filter {
+                    Self.matchesWindow(
+                        $0,
+                        nodeId: alert.nodeId,
+                        windowId: alert.windowId,
+                        threadId: formatted.threadIdentifier
+                    )
+                }
+                .map(\.identifier)
+            if !staleIds.isEmpty {
+                center.removeDeliveredNotifications(withIdentifiers: staleIds)
+            }
+            center.add(req) { error in
+                if let error {
+                    Self.logger.error("Failed to post agent notification: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+        }
+    }
+
+    private static func matchesWindow(
+        _ request: UNNotificationRequest,
+        nodeId: String,
+        windowId: String,
+        threadId: String
+    ) -> Bool {
+        let info = request.content.userInfo
+        if let nid = info["node_id"] as? String, let wid = info["window_id"] as? String {
+            return nid == nodeId && wid == windowId
+        }
+        return request.identifier == threadId
+            || request.identifier.hasPrefix("\(threadId).")
+            || request.content.threadIdentifier == threadId
     }
 
     func userNotificationCenter(
@@ -428,8 +577,8 @@ final class MacAgentNotifier: NSObject, UNUserNotificationCenterDelegate {
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
         let options: UNNotificationPresentationOptions = notification.request.content.sound != nil
-            ? [.banner, .sound]
-            : [.banner]
+            ? [.banner, .list, .sound]
+            : [.banner, .list]
         completionHandler(options)
     }
 
@@ -438,9 +587,20 @@ final class MacAgentNotifier: NSObject, UNUserNotificationCenterDelegate {
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else {
+            completionHandler()
+            return
+        }
         let info = response.notification.request.content.userInfo
         if let nid = info["node_id"] as? String, let wid = info["window_id"] as? String {
-            onSelectWindow?(nid, wid)
+            let handler: ((String, String) -> Void)?
+            stateLock.lock()
+            handler = onSelectWindow
+            if handler == nil {
+                pendingSelection = (nid, wid)
+            }
+            stateLock.unlock()
+            handler?(nid, wid)
         }
         completionHandler()
     }

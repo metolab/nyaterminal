@@ -94,8 +94,27 @@ struct ActiveStream {
     pump_task: tokio::task::JoinHandle<()>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrackedAgentState {
+    status: AgentStatus,
+    unread: bool,
+    blocked_kind: Option<BlockedKind>,
+    summary: Option<String>,
+}
+
+impl TrackedAgentState {
+    fn from_window(w: &WindowInfo) -> Self {
+        Self {
+            status: w.agent.status,
+            unread: w.agent.unread,
+            blocked_kind: w.agent.blocked_kind,
+            summary: w.agent.summary.clone(),
+        }
+    }
+}
+
 struct AgentStateTracker {
-    known: HashMap<(NodeId, WindowId), (AgentStatus, bool)>,
+    known: HashMap<(NodeId, WindowId), TrackedAgentState>,
 }
 
 impl AgentStateTracker {
@@ -109,7 +128,7 @@ impl AgentStateTracker {
         for w in windows {
             self.known
                 .entry((node_id.clone(), w.window_id.clone()))
-                .or_insert((w.agent.status, w.agent.unread));
+                .or_insert_with(|| TrackedAgentState::from_window(w));
         }
     }
 
@@ -120,16 +139,20 @@ impl AgentStateTracker {
         window: &WindowInfo,
     ) -> Option<AgentAlert> {
         let key = (node_id.clone(), window.window_id.clone());
-        let new_state = (window.agent.status, window.agent.unread);
-        let prev = self.known.insert(key, new_state);
+        let new_state = TrackedAgentState::from_window(window);
+        let prev = self.known.insert(key, new_state.clone());
         // Never fire alerts on the very first observation of an existing window.
-        let (prev_status, prev_unread) = prev?;
+        let prev = prev?;
+        let is_alert_status = matches!(
+            window.agent.status,
+            AgentStatus::Done | AgentStatus::Waiting | AgentStatus::Error
+        );
         let transitioned_to_alert = window.agent.unread
-            && matches!(
-                window.agent.status,
-                AgentStatus::Done | AgentStatus::Waiting | AgentStatus::Error
-            )
-            && (prev_status != window.agent.status || !prev_unread);
+            && is_alert_status
+            && (prev.status != new_state.status
+                || !prev.unread
+                || prev.blocked_kind != new_state.blocked_kind
+                || prev.summary != new_state.summary);
         if transitioned_to_alert {
             Some(AgentAlert {
                 node_id: node_id.clone(),
@@ -1597,3 +1620,155 @@ pub fn default_client_data_dir() -> PathBuf {
 
 #[allow(dead_code)]
 fn _keep_agent_info(_: AgentInfo) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nyaterminal_proto::TerminalSize;
+
+    fn sample_window(
+        node_id: &str,
+        window_id: &str,
+        status: AgentStatus,
+        unread: bool,
+        blocked_kind: Option<BlockedKind>,
+        summary: Option<&str>,
+    ) -> WindowInfo {
+        WindowInfo {
+            window_id: WindowId(window_id.to_string()),
+            node_id: NodeId(node_id.to_string()),
+            title: "zsh".to_string(),
+            cwd: Some("/tmp".to_string()),
+            foreground_process: None,
+            size: TerminalSize { cols: 80, rows: 24 },
+            active_controller: None,
+            agent: AgentInfo {
+                status,
+                agent_name: Some("Claude Code".to_string()),
+                summary: summary.map(str::to_string),
+                updated_at: 100,
+                unread,
+                blocked_kind,
+                progress: None,
+            },
+            progress: None,
+            last_command_exit_code: None,
+            exited: false,
+            exit_code: None,
+            created_at: 1,
+            last_activity_at: 100,
+            labels: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn tracker_suppresses_initial_observation_and_dedups_identical_events() {
+        let mut tracker = AgentStateTracker::new();
+        let node = NodeId("host-1".into());
+
+        // Existing unread window at startup must NOT alert on seed or first observe.
+        let initial_done =
+            sample_window("host-1", "w-1", AgentStatus::Done, true, None, Some("Old"));
+        tracker.seed(&node, std::slice::from_ref(&initial_done));
+        assert!(tracker.observe(&node, "Mac", &initial_done).is_none());
+
+        // New window starting Idle -> Working -> Done alerts once even when WindowUpserted +
+        // AgentUpdated deliver the same Done state back-to-back.
+        let w2_idle = sample_window("host-1", "w-2", AgentStatus::Idle, false, None, None);
+        assert!(tracker.observe(&node, "Mac", &w2_idle).is_none());
+
+        let w2_working = sample_window("host-1", "w-2", AgentStatus::Working, false, None, None);
+        assert!(tracker.observe(&node, "Mac", &w2_working).is_none());
+
+        let w2_done = sample_window(
+            "host-1",
+            "w-2",
+            AgentStatus::Done,
+            true,
+            None,
+            Some("Build finished"),
+        );
+        let first = tracker.observe(&node, "Mac", &w2_done);
+        assert!(first.is_some());
+        assert_eq!(first.unwrap().summary.as_deref(), Some("Build finished"));
+        assert!(tracker.observe(&node, "Mac", &w2_done).is_none());
+    }
+
+    #[test]
+    fn tracker_emits_alert_for_distinct_consecutive_unread_notifications() {
+        let mut tracker = AgentStateTracker::new();
+        let node = NodeId("host-1".into());
+
+        let idle = sample_window("host-1", "w-1", AgentStatus::Idle, false, None, None);
+        assert!(tracker.observe(&node, "Mac", &idle).is_none());
+
+        // First unread Done alert
+        let done1 = sample_window(
+            "host-1",
+            "w-1",
+            AgentStatus::Done,
+            true,
+            None,
+            Some("Task 1 finished"),
+        );
+        assert!(tracker.observe(&node, "Mac", &done1).is_some());
+
+        // Second unread Done alert with a different summary must NOT be dropped
+        let done2 = sample_window(
+            "host-1",
+            "w-1",
+            AgentStatus::Done,
+            true,
+            None,
+            Some("Task 2 finished"),
+        );
+        let alert2 = tracker.observe(&node, "Mac", &done2);
+        assert!(alert2.is_some());
+        assert_eq!(alert2.unwrap().summary.as_deref(), Some("Task 2 finished"));
+
+        // Distinct consecutive Waiting blocked_kind also alerts
+        let wait_perm = sample_window(
+            "host-1",
+            "w-1",
+            AgentStatus::Waiting,
+            true,
+            Some(BlockedKind::Permission),
+            Some("Run bash?"),
+        );
+        assert!(tracker.observe(&node, "Mac", &wait_perm).is_some());
+
+        let wait_q = sample_window(
+            "host-1",
+            "w-1",
+            AgentStatus::Waiting,
+            true,
+            Some(BlockedKind::Question),
+            Some("Pick an option"),
+        );
+        let q_alert = tracker.observe(&node, "Mac", &wait_q);
+        assert!(q_alert.is_some());
+        assert_eq!(q_alert.unwrap().blocked_kind, Some(BlockedKind::Question));
+    }
+
+    #[test]
+    fn tracker_fires_once_after_reconnect_if_finished_while_offline() {
+        let mut tracker = AgentStateTracker::new();
+        let node = NodeId("host-1".into());
+
+        let working = sample_window("host-1", "w-1", AgentStatus::Working, false, None, None);
+        tracker.seed(&node, std::slice::from_ref(&working));
+
+        // Reconnect: seed preserves existing tracked state, then WindowSnapshot observes Done.
+        let done = sample_window(
+            "host-1",
+            "w-1",
+            AgentStatus::Done,
+            true,
+            None,
+            Some("Finished offline"),
+        );
+        tracker.seed(&node, std::slice::from_ref(&done));
+        assert!(tracker.observe(&node, "Mac", &done).is_some());
+        assert!(tracker.observe(&node, "Mac", &done).is_none());
+    }
+}

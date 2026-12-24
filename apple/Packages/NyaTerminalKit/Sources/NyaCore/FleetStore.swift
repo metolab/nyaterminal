@@ -733,6 +733,7 @@ public final class FleetStore {
     public var showQuickSwitcher: Bool = false
     public var showRenameSheet: Bool = false
     public var onAgentNotification: ((CoreAgentAlert) -> Void)?
+    public var onAgentNotificationCleared: ((String, String) -> Void)?
     public var onNodeReconnected: ((String) -> Void)?
     public var onOpenURLRequest: ((String, String, String) -> Void)?
 
@@ -1003,6 +1004,36 @@ public final class FleetStore {
 
         let mergedNodes = mergePendingLabelOverrides(into: snap.nodes)
         if self.nodes != mergedNodes { self.nodes = mergedNodes }
+
+        if let onCleared = onAgentNotificationCleared, !previousNodes.isEmpty {
+            var nextBySel: [WindowSelection: CoreWindowInfo] = [:]
+            for node in mergedNodes {
+                for win in node.windows {
+                    nextBySel[WindowSelection(nodeId: node.nodeId, windowId: win.windowId)] = win
+                }
+            }
+            for prevNode in previousNodes {
+                for prevWin in prevNode.windows {
+                    let wasAlertable = prevWin.agent.unread
+                        || prevWin.agent.status == "done"
+                        || prevWin.agent.status == "waiting"
+                        || prevWin.agent.status == "error"
+                    guard wasAlertable else { continue }
+                    let sel = WindowSelection(nodeId: prevNode.nodeId, windowId: prevWin.windowId)
+                    guard let nextWin = nextBySel[sel] else {
+                        onCleared(sel.nodeId, sel.windowId)
+                        continue
+                    }
+                    let cleared = !nextWin.agent.unread
+                        && (prevWin.agent.unread
+                            || nextWin.agent.status == "idle"
+                            || nextWin.agent.status == "working")
+                    if cleared {
+                        onCleared(sel.nodeId, sel.windowId)
+                    }
+                }
+            }
+        }
 
         if let sel = selection {
             let exists = nodes.contains { n in
@@ -1465,6 +1496,7 @@ public final class FleetStore {
         try await runFFIThrowing {
             try box.value.closeWindow(nodeId: nodeId, windowId: windowId)
         }
+        onAgentNotificationCleared?(nodeId, windowId)
         await refreshSnapshotNow()
         if claimFallback && closedWasSelected && selection != nil {
             markUserSelectionInteraction()
@@ -1673,6 +1705,7 @@ public final class FleetStore {
                 )
             }
         }
+        onAgentNotificationCleared?(nodeId, windowId)
         guard let client else { return }
         let box = UncheckedSendableBox(value: client)
         ffiQueue.async {

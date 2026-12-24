@@ -107,8 +107,10 @@ public struct SettingsWindowView: View {
     }()
     @State private var enrollBusy: Bool = false
     @State private var enrollError: String?
-    @State private var testNotificationSent: Bool = false
+    @State private var notificationStatus: SystemNotificationStatus = .unknown
+    @State private var testNotificationFeedback: (message: String, isError: Bool)?
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
 
     public init(
         store: FleetStore,
@@ -893,68 +895,271 @@ public struct SettingsWindowView: View {
 
     private var notificationsPane: some View {
         let prefs = store.preferences
-        return settingsCard("Agent Activity Notifications") {
-            VStack(alignment: .leading, spacing: 12) {
-                Toggle("Enable Agent Notifications", isOn: Binding(
-                    get: { prefs.notificationsEnabled },
-                    set: { prefs.notificationsEnabled = $0 }
-                ))
-                Toggle("Notify When Agent Needs Input (Waiting)", isOn: Binding(
-                    get: { prefs.notifyOnWaiting },
-                    set: { prefs.notifyOnWaiting = $0 }
-                ))
-                .disabled(!prefs.notificationsEnabled)
+        return VStack(alignment: .leading, spacing: 16) {
+            settingsCard("System Permission") {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .center, spacing: 10) {
+                        notificationPermissionBadge
+                        Spacer()
+                        notificationPermissionAction
+                    }
 
-                Toggle("Notify When Agent Completes Task (Done)", isOn: Binding(
-                    get: { prefs.notifyOnDone },
-                    set: { prefs.notifyOnDone = $0 }
-                ))
-                .disabled(!prefs.notificationsEnabled)
+                    Text(notificationPermissionDescription)
+                        .font(.caption)
+                        .foregroundStyle(
+                            (notificationStatus == .denied || notificationStatus == .allowedNoBanners)
+                                ? .orange
+                                : .secondary
+                        )
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
 
-                Toggle("Notify When Agent Reports Error (Error)", isOn: Binding(
-                    get: { prefs.notifyOnError },
-                    set: { prefs.notifyOnError = $0 }
-                ))
-                .disabled(!prefs.notificationsEnabled)
+            settingsCard("Agent Activity Notifications") {
+                VStack(alignment: .leading, spacing: 12) {
+                    Toggle("Enable Agent Notifications", isOn: Binding(
+                        get: { prefs.notificationsEnabled },
+                        set: { prefs.notificationsEnabled = $0 }
+                    ))
+                    Toggle("Notify When Agent Needs Input (Waiting)", isOn: Binding(
+                        get: { prefs.notifyOnWaiting },
+                        set: { prefs.notifyOnWaiting = $0 }
+                    ))
+                    .disabled(!prefs.notificationsEnabled)
 
-                Toggle("Play Notification Sound", isOn: Binding(
-                    get: { prefs.notificationSound },
-                    set: { prefs.notificationSound = $0 }
-                ))
-                .disabled(!prefs.notificationsEnabled)
+                    Toggle("Notify When Agent Completes Task (Done)", isOn: Binding(
+                        get: { prefs.notifyOnDone },
+                        set: { prefs.notifyOnDone = $0 }
+                    ))
+                    .disabled(!prefs.notificationsEnabled)
 
-                Divider()
+                    Toggle("Notify When Agent Reports Error (Error)", isOn: Binding(
+                        get: { prefs.notifyOnError },
+                        set: { prefs.notifyOnError = $0 }
+                    ))
+                    .disabled(!prefs.notificationsEnabled)
 
-                HStack {
-                    Button("Send Test Notification") {
-                        let center = UNUserNotificationCenter.current()
-                        let soundEnabled = prefs.notificationSound
-                        center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in
-                            let content = UNMutableNotificationContent()
-                            content.title = "NyaTerminal Next"
-                            content.body = "Agent notifications are configured and working."
-                            if soundEnabled {
-                                content.sound = .default
-                            }
-                            let req = UNNotificationRequest(
-                                identifier: "nyaterminal.test.\(UUID().uuidString)",
-                                content: content,
-                                trigger: nil
-                            )
-                            center.add(req)
-                            DispatchQueue.main.async {
-                                testNotificationSent = true
-                            }
+                    Toggle("Play Notification Sound", isOn: Binding(
+                        get: { prefs.notificationSound },
+                        set: { prefs.notificationSound = $0 }
+                    ))
+                    .disabled(!prefs.notificationsEnabled)
+
+                    Divider()
+
+                    HStack(spacing: 10) {
+                        Button("Send Test Notification") {
+                            sendTestNotification(soundEnabled: prefs.notificationSound)
+                        }
+                        .buttonStyle(.bordered)
+
+                        if let feedback = testNotificationFeedback {
+                            Text(feedback.message)
+                                .font(.caption)
+                                .foregroundStyle(feedback.isError ? .orange : .green)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    .buttonStyle(.bordered)
+                }
+            }
+        }
+        .task {
+            refreshNotificationStatus()
+        }
+        #if os(macOS)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshNotificationStatus()
+        }
+        #else
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                refreshNotificationStatus()
+            }
+        }
+        #endif
+    }
 
-                    if testNotificationSent {
-                        Text("Sent!")
-                            .font(.caption)
-                            .foregroundStyle(.green)
+    @ViewBuilder
+    private var notificationPermissionBadge: some View {
+        switch notificationStatus {
+        case .allowed:
+            Label("Allowed", systemImage: "checkmark.circle.fill")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.green)
+        case .allowedNoBanners:
+            Label("Banners Disabled", systemImage: "exclamationmark.triangle.fill")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.orange)
+        case .denied:
+            Label("Turned Off in System Settings", systemImage: "bell.slash.fill")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.orange)
+        case .notDetermined:
+            Label("Not Yet Enabled", systemImage: "bell.badge")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+        case .unknown:
+            Label("Unavailable", systemImage: "questionmark.circle")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var notificationPermissionAction: some View {
+        switch notificationStatus {
+        case .notDetermined:
+            Button("Allow Notifications…") {
+                requestNotificationPermission()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        case .denied, .allowedNoBanners:
+            Button("Open System Settings…") {
+                openSystemNotificationSettings()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        case .allowed:
+            Button("System Settings…") {
+                openSystemNotificationSettings()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        case .unknown:
+            EmptyView()
+        }
+    }
+
+    private var notificationPermissionDescription: String {
+        switch notificationStatus {
+        case .allowed:
+            return "System notifications are enabled for NyaTerminal Next."
+        case .allowedNoBanners:
+            return "Notifications are allowed, but Banners/Alerts are set to None in System Settings. Change the alert style to Banners or Alerts to see popups."
+        case .denied:
+            return "Notifications for NyaTerminal Next are disabled in System Settings. Enable Allow Notifications there so agent alerts can appear."
+        case .notDetermined:
+            return "Grant system notification permission so NyaTerminal Next can alert you when an agent finishes or waits for input."
+        case .unknown:
+            return "Notification status is only available when running as a bundled app."
+        }
+    }
+
+    private var canAccessUserNotificationCenter: Bool {
+        #if os(macOS)
+        return Bundle.main.bundleURL.pathExtension == "app"
+        #else
+        return true
+        #endif
+    }
+
+    private func refreshNotificationStatus() {
+        guard canAccessUserNotificationCenter else {
+            notificationStatus = .unknown
+            return
+        }
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let next = SystemNotificationStatus.from(
+                authorizationStatus: settings.authorizationStatus,
+                alertSetting: settings.alertSetting
+            )
+            DispatchQueue.main.async {
+                notificationStatus = next
+            }
+        }
+    }
+
+    private func requestNotificationPermission() {
+        guard canAccessUserNotificationCenter else { return }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in
+            refreshNotificationStatus()
+        }
+    }
+
+    private func openSystemNotificationSettings() {
+        #if os(macOS)
+        if let url = SystemNotificationStatus.macSystemSettingsURL() {
+            openURL(url)
+        }
+        #else
+        if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
+            openURL(url)
+        }
+        #endif
+    }
+
+    private func sendTestNotification(soundEnabled: Bool) {
+        guard canAccessUserNotificationCenter else {
+            testNotificationFeedback = ("Notifications require a bundled app.", true)
+            return
+        }
+        let center = UNUserNotificationCenter.current()
+        testNotificationFeedback = nil
+
+        func deliverIfAllowed(_ settings: UNNotificationSettings) {
+            let status = SystemNotificationStatus.from(
+                authorizationStatus: settings.authorizationStatus,
+                alertSetting: settings.alertSetting
+            )
+            DispatchQueue.main.async {
+                notificationStatus = status
+            }
+            if status == .denied {
+                DispatchQueue.main.async {
+                    testNotificationFeedback = ("Blocked: enable Allow Notifications in System Settings.", true)
+                }
+                return
+            }
+
+            let content = UNMutableNotificationContent()
+            content.title = "NyaTerminal Next"
+            content.body = "Agent notifications are configured and working."
+            content.interruptionLevel = .active
+            if soundEnabled {
+                content.sound = .default
+            }
+            let req = UNNotificationRequest(
+                identifier: "nyaterminal.test.\(UUID().uuidString)",
+                content: content,
+                trigger: nil
+            )
+            center.add(req) { error in
+                DispatchQueue.main.async {
+                    if let error {
+                        testNotificationFeedback = ("Failed: \(error.localizedDescription)", true)
+                    } else if status == .allowedNoBanners {
+                        testNotificationFeedback = ("Sent, but Banners are set to None in System Settings.", true)
+                    } else {
+                        testNotificationFeedback = ("Sent!", false)
                     }
                 }
+            }
+        }
+
+        center.getNotificationSettings { settings in
+            if settings.authorizationStatus == .notDetermined {
+                center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
+                    if let error {
+                        DispatchQueue.main.async {
+                            testNotificationFeedback = ("Failed: \(error.localizedDescription)", true)
+                        }
+                        refreshNotificationStatus()
+                        return
+                    }
+                    guard granted else {
+                        refreshNotificationStatus()
+                        DispatchQueue.main.async {
+                            testNotificationFeedback = ("Permission declined. Enable Allow Notifications in System Settings.", true)
+                        }
+                        return
+                    }
+                    center.getNotificationSettings { updated in
+                        deliverIfAllowed(updated)
+                    }
+                }
+            } else {
+                deliverIfAllowed(settings)
             }
         }
     }
