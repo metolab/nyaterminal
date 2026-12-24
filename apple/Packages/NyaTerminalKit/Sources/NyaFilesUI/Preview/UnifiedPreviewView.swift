@@ -204,27 +204,34 @@ public struct UnifiedPreviewView: View {
     private var iOSMoreMenuContent: some View {
         switch session.contentState {
         case .text(let txt):
-            if txt.isMarkdown {
-                Picker("View Mode", selection: $session.markdownMode) {
-                    Label("Rendered Preview", systemImage: "doc.richtext").tag(MarkdownDisplayMode.rendered)
-                    Label("Source Code", systemImage: "chevron.left.forwardslash.chevron.right").tag(MarkdownDisplayMode.source)
+            if txt.supportsRenderedMode {
+                Picker("View Mode", selection: $session.documentMode) {
+                    Label("Rendered Preview", systemImage: txt.isHTML ? "globe" : "doc.richtext").tag(DocumentDisplayMode.rendered)
+                    Label("Source Code", systemImage: "chevron.left.forwardslash.chevron.right").tag(DocumentDisplayMode.source)
                 }
                 Divider()
             }
 
-            if !txt.isMarkdown || session.markdownMode == .source {
-                Button {
-                    session.triggerFind()
-                } label: {
-                    Label("Find in File", systemImage: "magnifyingglass")
+            if txt.isHTML && session.documentMode == .rendered {
+                Toggle(isOn: $session.htmlJavaScriptEnabled) {
+                    Label("Enable JavaScript", systemImage: "curlybraces")
                 }
+                Divider()
+            }
 
+            Button {
+                session.triggerFind()
+            } label: {
+                Label("Find in File", systemImage: "magnifyingglass")
+            }
+
+            if !txt.supportsRenderedMode || session.documentMode == .source {
                 Toggle(isOn: $session.wordWrap) {
                     Label("Word Wrap", systemImage: "text.word.spacing")
                 }
-
-                Divider()
             }
+
+            Divider()
 
             Button {
                 session.copyCurrentTextContent()
@@ -348,20 +355,29 @@ public struct UnifiedPreviewView: View {
     private var iOSBottomCenterControls: some View {
         switch session.contentState {
         case .text(let txt):
-            if txt.isMarkdown {
+            if txt.supportsRenderedMode {
                 HStack(spacing: 4) {
-                    Picker("", selection: $session.markdownMode) {
-                        Text("Preview").tag(MarkdownDisplayMode.rendered)
-                        Text("Source").tag(MarkdownDisplayMode.source)
+                    if txt.isHTML && session.documentMode == .rendered,
+                       let web = session.activeWebController,
+                       web.canGoBack || web.canGoForward {
+                        iOSToolbarButton("chevron.backward", disabled: !web.canGoBack, label: "Back") {
+                            web.goBack()
+                        }
+                        iOSToolbarButton("chevron.forward", disabled: !web.canGoForward, label: "Forward") {
+                            web.goForward()
+                        }
+                    }
+
+                    Picker("", selection: $session.documentMode) {
+                        Text("Preview").tag(DocumentDisplayMode.rendered)
+                        Text("Source").tag(DocumentDisplayMode.source)
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .frame(maxWidth: session.markdownMode == .source ? 156 : 190)
+                    .frame(maxWidth: 156)
 
-                    if session.markdownMode == .source {
-                        iOSToolbarButton("magnifyingglass", label: "Find in File") {
-                            session.triggerFind()
-                        }
+                    iOSToolbarButton("magnifyingglass", label: "Find in File") {
+                        session.triggerFind()
                     }
                 }
             } else {
@@ -754,18 +770,56 @@ public struct UnifiedPreviewView: View {
         switch session.contentState {
         case .text(let textContent):
             HStack(spacing: 6) {
-                if textContent.isMarkdown {
-                    Picker("", selection: $session.markdownMode) {
-                        Label("Preview", systemImage: "doc.richtext").tag(MarkdownDisplayMode.rendered)
-                        Label("Source", systemImage: "chevron.left.forwardslash.chevron.right").tag(MarkdownDisplayMode.source)
+                if textContent.supportsRenderedMode {
+                    if textContent.isHTML && session.documentMode == .rendered,
+                       let web = session.activeWebController,
+                       web.canGoBack || web.canGoForward {
+                        HStack(spacing: 2) {
+                            headerIconButton("chevron.backward", help: "Back", disabled: !web.canGoBack) {
+                                web.goBack()
+                            }
+                            headerIconButton("chevron.forward", help: "Forward", disabled: !web.canGoForward) {
+                                web.goForward()
+                            }
+                        }
+                    }
+
+                    Picker("", selection: $session.documentMode) {
+                        Label("Preview", systemImage: textContent.isHTML ? "globe" : "doc.richtext")
+                            .tag(DocumentDisplayMode.rendered)
+                        Label("Source", systemImage: "chevron.left.forwardslash.chevron.right")
+                            .tag(DocumentDisplayMode.source)
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .frame(width: 174)
-                    .help("Switch Markdown Preview / Source (⌘M)")
+                    .help("Switch Preview / Source (⌘M)")
                 }
 
-                if !textContent.isMarkdown || session.markdownMode == .source {
+                if textContent.isHTML && session.documentMode == .rendered {
+                    headerIconButton(
+                        "curlybraces",
+                        help: session.htmlJavaScriptEnabled
+                            ? "JavaScript Enabled (Click to Disable)"
+                            : "JavaScript Disabled (Click to Enable)",
+                        active: session.htmlJavaScriptEnabled
+                    ) {
+                        session.htmlJavaScriptEnabled.toggle()
+                        session.showToast(session.htmlJavaScriptEnabled ? "JavaScript enabled" : "JavaScript disabled")
+                    }
+
+                    headerIconButton("arrow.clockwise", help: "Reload Page (⌘R)") {
+                        session.reloadCurrent()
+                    }
+                }
+
+                if textContent.supportsRenderedMode && session.documentMode == .rendered {
+                    headerIconButton("magnifyingglass", help: "Find in Page (⌘F)") {
+                        session.webController.openFind()
+                    }
+                }
+
+                if !textContent.supportsRenderedMode || session.documentMode == .source {
                     headerIconButton(
                         "text.word.spacing",
                         help: session.wordWrap ? "Disable Word Wrap" : "Enable Word Wrap",
@@ -843,20 +897,17 @@ public struct UnifiedPreviewView: View {
             ImagePreviewPane(session: session, content: imgContent)
 
         case .text(let textContent):
-            if textContent.isMarkdown && session.markdownMode == .rendered {
+            if textContent.isMarkdown && session.documentMode == .rendered,
+               let item = session.currentItem {
                 MarkdownPreviewPane(
-                    markdown: textContent.text,
-                    nodeId: session.currentItem?.nodeId ?? "",
-                    documentDirectory: session.currentItem?.parentDirectory ?? "/",
-                    materializer: session.materializer,
-                    clipboardService: session.clipboardService,
-                    codeFontSize: session.codeFontSize,
-                    onOpenRelativeLink: { resolvedPath in
-                        if let nid = session.currentItem?.nodeId {
-                            session.openPath(nodeId: nid, path: resolvedPath)
-                        }
-                    }
+                    session: session,
+                    content: textContent,
+                    item: item,
+                    onLoadFull: { session.loadFullTextFile() }
                 )
+            } else if textContent.isHTML && session.documentMode == .rendered,
+                      let item = session.currentItem {
+                HTMLPreviewPane(session: session, item: item)
             } else {
                 CodePreviewPane(
                     content: textContent,
@@ -1129,14 +1180,22 @@ public struct UnifiedPreviewView: View {
                     Text("\(txt.lineCount) lines")
                     Text("·").foregroundStyle(.tertiary)
                     Text(FileMetadataFormatter.formatSize(txt.totalSize, isDirectory: false))
-                    if txt.isMarkdown {
+                    if txt.supportsRenderedMode {
                         Text("·").foregroundStyle(.tertiary)
-                        Text(session.markdownMode == .rendered ? "Rendered" : "Source")
+                        Text(session.documentMode == .rendered ? "Rendered" : "Source")
                     }
-                    if !txt.isMarkdown || session.markdownMode == .source {
+                    if txt.isHTML && session.documentMode == .rendered {
                         Text("·").foregroundStyle(.tertiary)
-                        Text("⌘F Find")
+                        Text(session.htmlJavaScriptEnabled ? "JS On" : "JS Off")
                     }
+                    if txt.supportsRenderedMode && session.documentMode == .rendered,
+                       let web = session.activeWebController,
+                       abs(web.pageZoom - 1.0) > 0.01 {
+                        Text("·").foregroundStyle(.tertiary)
+                        Text("\(Int((web.pageZoom * 100).rounded()))%")
+                    }
+                    Text("·").foregroundStyle(.tertiary)
+                    Text("⌘F Find")
 
                 case .media:
                     if let meta = session.resolvedMediaMetadata {
@@ -1195,6 +1254,31 @@ public struct UnifiedPreviewView: View {
 
     // MARK: - Save As Helper (macOS)
 
+    private func previewHostWindow() -> NSWindow? {
+        if let match = NSApp.windows.first(where: { $0.identifier == FilePreviewCoordinator.previewWindowIdentifier && $0.isVisible }) {
+            return match
+        }
+        return NSApp.keyWindow ?? NSApp.mainWindow
+    }
+
+    private func presentSaveOrOpenPanel(
+        _ panel: NSSavePanel,
+        completion: @escaping @MainActor (NSApplication.ModalResponse) -> Void
+    ) {
+        if let host = previewHostWindow(), host.attachedSheet == nil {
+            panel.beginSheetModal(for: host) { resp in
+                Task { @MainActor in completion(resp) }
+            }
+        } else {
+            panel.level = NSWindow.Level(
+                rawValue: max(NSWindow.Level.modalPanel.rawValue, NSWindow.Level.floating.rawValue + 1)
+            )
+            panel.begin { resp in
+                Task { @MainActor in completion(resp) }
+            }
+        }
+    }
+
     private func saveCurrentFileMac() {
         guard let item = session.currentItem else { return }
         if item.isDirectory {
@@ -1203,7 +1287,7 @@ public struct UnifiedPreviewView: View {
             panel.canChooseDirectories = true
             panel.canCreateDirectories = true
             panel.prompt = "Download Folder Here"
-            panel.begin { resp in
+            presentSaveOrOpenPanel(panel) { resp in
                 guard resp == .OK, let dir = panel.url else { return }
                 let svc = session.transferService
                 let ref = item.transferRef
@@ -1219,7 +1303,7 @@ public struct UnifiedPreviewView: View {
         } else {
             let panel = NSSavePanel()
             panel.nameFieldStringValue = item.name
-            panel.begin { resp in
+            presentSaveOrOpenPanel(panel) { resp in
                 guard resp == .OK, let dest = panel.url else { return }
                 let mat = session.materializer
                 let ref = item.transferRef

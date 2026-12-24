@@ -19,11 +19,44 @@ public struct PreviewItem: Identifiable, Equatable, Sendable {
         modifiedUnix > 0 ? Date(timeIntervalSince1970: TimeInterval(modifiedUnix)) : nil
     }
     public var parentDirectory: String {
-        let p = URL(fileURLWithPath: path).deletingLastPathComponent().path
-        return p.isEmpty ? "/" : p
+        Self.lexicalParentDirectory(of: path)
     }
     public var fileExtension: String {
         (name as NSString).pathExtension.lowercased()
+    }
+
+    /// Pure lexical POSIX parent directory (never hits local filesystem or local CWD for remote `~/` paths).
+    public static func lexicalParentDirectory(of rawPath: String) -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "/" }
+        var s = trimmed
+        while s.count > 1 && s.hasSuffix("/") {
+            s.removeLast()
+        }
+        if s == "/" { return "/" }
+        if s == "~" { return "~" }
+        guard let lastSlash = s.lastIndex(of: "/") else {
+            return "."
+        }
+        if lastSlash == s.startIndex {
+            return "/"
+        }
+        return String(s[..<lastSlash])
+    }
+
+    /// Pure lexical POSIX last path component (avoids `URL(fileURLWithPath:)` CWD/stat side effects).
+    public static func lexicalLastPathComponent(of rawPath: String) -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var s = trimmed
+        while s.count > 1 && s.hasSuffix("/") {
+            s.removeLast()
+        }
+        if s == "/" || s == "~" { return s }
+        if let lastSlash = s.lastIndex(of: "/") {
+            return String(s[s.index(after: lastSlash)...])
+        }
+        return s
     }
     public var transferRef: FileTransferRef {
         FileTransferRef(
@@ -59,7 +92,7 @@ public struct PreviewItem: Identifiable, Equatable, Sendable {
         mode: UInt32 = 0,
         symlinkTarget: String? = nil
     ) {
-        let resolvedName = name ?? URL(fileURLWithPath: path).lastPathComponent
+        let resolvedName = name ?? Self.lexicalLastPathComponent(of: path)
         self.id = "\(nodeId)::\(path)"
         self.nodeId = nodeId
         self.path = path
@@ -73,9 +106,17 @@ public struct PreviewItem: Identifiable, Equatable, Sendable {
     }
 }
 
-public enum MarkdownDisplayMode: String, CaseIterable, Sendable {
+public enum DocumentDisplayMode: String, CaseIterable, Sendable {
     case rendered
     case source
+}
+
+public typealias MarkdownDisplayMode = DocumentDisplayMode
+
+public enum DocumentRenderKind: String, Equatable, Sendable {
+    case plain
+    case markdown
+    case html
 }
 
 public struct ImageMetadata: Equatable, Sendable {
@@ -138,8 +179,34 @@ public struct TextPreviewContent: Equatable, Sendable {
     public let characterCount: Int
     public let totalSize: UInt64
     public let isTruncated: Bool
-    public let isMarkdown: Bool
+    public let renderKind: DocumentRenderKind
     public let highlightLine: Int?
+
+    public var isMarkdown: Bool { renderKind == .markdown }
+    public var isHTML: Bool { renderKind == .html }
+    public var supportsRenderedMode: Bool { renderKind != .plain }
+
+    public init(
+        text: String,
+        fileExtension: String,
+        language: String,
+        lineCount: Int,
+        characterCount: Int,
+        totalSize: UInt64,
+        isTruncated: Bool,
+        renderKind: DocumentRenderKind = .plain,
+        highlightLine: Int? = nil
+    ) {
+        self.text = text
+        self.fileExtension = fileExtension
+        self.language = language
+        self.lineCount = lineCount
+        self.characterCount = characterCount
+        self.totalSize = totalSize
+        self.isTruncated = isTruncated
+        self.renderKind = renderKind
+        self.highlightLine = highlightLine
+    }
 }
 
 public enum MediaSource: Equatable, Sendable {

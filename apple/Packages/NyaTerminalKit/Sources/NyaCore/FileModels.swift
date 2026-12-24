@@ -11,6 +11,7 @@ public enum FileCategory: String, Sendable, Equatable, Hashable, CaseIterable {
     case directory
     case image
     case markdown
+    case html
     case code
     case plainText
     case video
@@ -21,7 +22,7 @@ public enum FileCategory: String, Sendable, Equatable, Hashable, CaseIterable {
 
     public var isTextLike: Bool {
         switch self {
-        case .markdown, .code, .plainText: return true
+        case .markdown, .html, .code, .plainText: return true
         default: return false
         }
     }
@@ -200,6 +201,10 @@ public enum FileClassification {
         "md", "markdown", "mdown", "mkd", "mkdn", "mdx",
     ]
 
+    private static let htmlExtensions: Set<String> = [
+        "html", "htm", "xhtml",
+    ]
+
     private static let videoExtensions: Set<String> = [
         "mp4", "m4v", "mov", "webm", "mkv", "avi", "m2ts", "mts", "mpg", "mpeg", "ogv", "3gp",
     ]
@@ -223,7 +228,7 @@ public enum FileClassification {
         "sh", "bash", "zsh", "fish", "ksh", "csh", "ps1", "bat", "cmd",
         "json", "jsonc", "json5", "jsonl", "ndjson", "yaml", "yml", "toml",
         "xml", "plist", "xcconfig", "pbxproj", "entitlements", "storyboard", "xib",
-        "html", "htm", "xhtml", "css", "scss", "sass", "less", "vue", "svelte", "astro",
+        "css", "scss", "sass", "less", "vue", "svelte", "astro",
         "sql", "graphql", "gql", "proto", "thrift", "avsc", "prisma",
         "cmake", "mk", "mak", "dockerfile", "containerfile", "diff", "patch",
         "asm", "s", "glsl", "metal", "wgsl", "hlsl", "tex", "bib",
@@ -262,6 +267,7 @@ public enum FileClassification {
 
         if imageExtensions.contains(ext) { return .image }
         if markdownExtensions.contains(ext) { return .markdown }
+        if htmlExtensions.contains(ext) { return .html }
         if ext == "pdf" { return .pdf }
         if videoExtensions.contains(ext) { return .video }
         if audioExtensions.contains(ext) { return .audio }
@@ -337,7 +343,7 @@ public enum FileClassification {
         case "css": return "CSS"
         case "scss", "sass": return "SCSS"
         case "sql": return "SQL"
-        case "md", "markdown", "mdown", "mkd", "mdx": return "Markdown"
+        case "md", "markdown", "mdown", "mkd", "mkdn", "mdx": return "Markdown"
         case "diff", "patch": return "Diff"
         case "proto": return "Protobuf"
         case "graphql", "gql": return "GraphQL"

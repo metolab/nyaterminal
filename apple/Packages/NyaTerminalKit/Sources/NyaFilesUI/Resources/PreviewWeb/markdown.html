@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' nya-app:; style-src 'self' 'unsafe-inline' nya-app:; font-src 'self' nya-app: data:; img-src 'self' nya-fs: nya-app: https: http: data: blob:; media-src 'self' nya-fs: https: http: data: blob:; frame-src 'none'; object-src 'none'; connect-src 'self' nya-app:;">
+  <link rel="stylesheet" href="/assets/katex.min.css">
+  <link rel="stylesheet" href="/assets/viewer.css">
+</head>
+<body>
+  <main id="nya-root" class="nya-markdown"></main>
+
+  <div id="nya-lightbox" class="nya-lightbox" hidden aria-modal="true" role="dialog">
+    <div class="nya-lightbox-stage" id="nya-lightbox-stage">
+      <div class="nya-lightbox-content" id="nya-lightbox-content"></div>
+    </div>
+    <button class="nya-lightbox-close" id="nya-lightbox-close" type="button" title="Close (Esc)" aria-label="Close">✕</button>
+    <div class="nya-lightbox-controls" id="nya-lightbox-controls">
+      <button type="button" data-action="zoom-out" title="Zoom Out">−</button>
+      <span class="nya-lightbox-zoom" id="nya-lightbox-zoom">100%</span>
+      <button type="button" data-action="zoom-in" title="Zoom In">+</button>
+      <span class="nya-lightbox-sep"></span>
+      <button type="button" data-action="reset" title="Fit to Window">Fit</button>
+      <button type="button" data-action="actual" title="100%">1:1</button>
+      <span class="nya-lightbox-sep"></span>
+      <button type="button" data-action="copy" id="nya-lightbox-copy" title="Copy">Copy</button>
+    </div>
+  </div>
+
+  <script src="/assets/markdown-viewer.js"></script>
+</body>
+</html>

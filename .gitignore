@@ -6,6 +6,7 @@
 web/node_modules
 web/dist
 web/tsconfig.tsbuildinfo
+preview-web/node_modules
 
 # Apple / Xcode / Swift
 apple/.build

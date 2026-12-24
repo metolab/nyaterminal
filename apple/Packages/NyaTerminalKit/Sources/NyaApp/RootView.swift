@@ -533,7 +533,9 @@ public struct NyaRootView: View {
                     }
                 }
                 .preferredColorScheme(store.preferences.appearance.swiftUIScheme)
-                .sheet(isPresented: $previewCoordinator.isPresented) {
+                .sheet(isPresented: $previewCoordinator.isPresented, onDismiss: {
+                    previewCoordinator.close()
+                }) {
                     UnifiedPreviewView(
                         session: previewCoordinator.session,
                         onClose: { previewCoordinator.close() }
@@ -541,7 +543,9 @@ public struct NyaRootView: View {
                     .preferredColorScheme(store.preferences.appearance.swiftUIScheme)
                 }
             }
-            .sheet(isPresented: standalonePreviewBinding) {
+            .sheet(isPresented: standalonePreviewBinding, onDismiss: {
+                previewCoordinator.close()
+            }) {
                 UnifiedPreviewView(
                     session: previewCoordinator.session,
                     onClose: { previewCoordinator.close() }

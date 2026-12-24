@@ -37,6 +37,9 @@ let package = Package(
         .target(
             name: "NyaFilesUI",
             dependencies: ["NyaCore"],
+            resources: [
+                .copy("Resources/PreviewWeb"),
+            ],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .target(

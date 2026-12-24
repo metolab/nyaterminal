@@ -160,6 +160,7 @@ public enum FileTypes {
             case .pdf: return ("doc.richtext.fill", .red)
             case .archive: return ("doc.zipper", .brown)
             case .markdown: return ("doc.text.magnifyingglass", .blue)
+            case .html: return ("globe", .orange)
             case .code: return ("chevron.left.forwardslash.chevron.right", .indigo)
             case .plainText: return ("doc.text.fill", .gray)
             case .directory: return ("folder.fill", Color(red: 0.35, green: 0.68, blue: 0.96))

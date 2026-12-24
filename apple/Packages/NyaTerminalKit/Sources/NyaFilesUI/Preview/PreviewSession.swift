@@ -3,7 +3,9 @@ import ImageIO
 import NyaCore
 import Observation
 import PDFKit
-#if canImport(UIKit)
+#if canImport(AppKit)
+import AppKit
+#elseif canImport(UIKit)
 import UIKit
 #endif
 
@@ -26,7 +28,19 @@ public final class PreviewSession {
 
     public var isInfoVisible: Bool = false
     public var isPinned: Bool = false
-    public var markdownMode: MarkdownDisplayMode = .rendered
+    public var documentMode: DocumentDisplayMode = .rendered {
+        didSet {
+            if documentMode == .source {
+                _webController?.stopAndClear()
+            }
+        }
+    }
+    /// Backwards-compatible alias forwarding to unified `documentMode` (shared by Markdown & HTML).
+    public var markdownMode: MarkdownDisplayMode {
+        get { documentMode }
+        set { documentMode = newValue }
+    }
+    public var htmlJavaScriptEnabled: Bool = true
     #if os(iOS)
     public var wordWrap: Bool = true
     #else
@@ -38,7 +52,45 @@ public final class PreviewSession {
     }
     public var imageTransform = ImageTransformState()
     public private(set) var findTriggerToken: UInt64 = 0
+    public private(set) var webReloadToken: UInt64 = 0
     public var isPreparingShare: Bool = false
+
+    /// Observable backing slot so header/footer toolbars update reactively on first web document open.
+    private var _webController: PreviewWebController?
+
+    /// Lazily instantiated unified WebKit controller (zero WebKit overhead until Markdown or HTML is previewed).
+    /// Callbacks are wired once here using `[weak self]` to guarantee zero retain cycles.
+    public var webController: PreviewWebController {
+        if let existing = _webController { return existing }
+        let created = PreviewWebController(backend: backend)
+        created.onOpenRemoteFile = { [weak self] nodeId, remotePath in
+            self?.openRelativeLink(nodeId: nodeId, remotePath: remotePath)
+        }
+        created.onCopyText = { [weak self] text, toast in
+            self?.clipboardService.copyText(text)
+            self?.showToast(toast)
+        }
+        created.onCopyRemoteImage = { [weak self] nodeId, remotePath in
+            self?.copyRemoteImageToPasteboard(nodeId: nodeId, remotePath: remotePath)
+        }
+        created.onShowToast = { [weak self] msg in
+            self?.showToast(msg)
+        }
+        _webController = created
+        return created
+    }
+
+    /// Returns the web controller only if it has already been initialized.
+    public var activeWebController: PreviewWebController? {
+        _webController
+    }
+
+    public var isShowingRenderedWebDocument: Bool {
+        if case .text(let txt) = contentState, txt.supportsRenderedMode, documentMode == .rendered {
+            return true
+        }
+        return false
+    }
 
     /// Live media metadata reported asynchronously by `MediaPreviewPane` once AVAsset inspects tracks.
     public var resolvedMediaMetadata: MediaMetadata?
@@ -145,12 +197,20 @@ public final class PreviewSession {
         loadCurrent(highlightLine: nil, forceAsText: false)
     }
 
+    public func toggleDocumentMode() {
+        documentMode = (documentMode == .rendered) ? .source : .rendered
+    }
+
     public func toggleMarkdownMode() {
-        markdownMode = (markdownMode == .rendered) ? .source : .rendered
+        toggleDocumentMode()
     }
 
     public func triggerFind() {
         findTriggerToken &+= 1
+    }
+
+    public func reloadWebPreview() {
+        webReloadToken &+= 1
     }
 
     public func materializeForShare() async throws -> URL {
@@ -178,6 +238,10 @@ public final class PreviewSession {
     }
 
     public func reloadCurrent() {
+        _webController?.invalidateRenderCache()
+        if isShowingRenderedWebDocument {
+            webReloadToken &+= 1
+        }
         loadCurrent(highlightLine: nil, forceAsText: false)
     }
 
@@ -188,6 +252,7 @@ public final class PreviewSession {
         loadTask = nil
         siblingsTask = nil
         resolvedMediaMetadata = nil
+        _webController?.stopAndClear()
         // Immediately unmount active video/audio/heavy panes when closing the floating preview window
         // so AVPlayer never keeps playing audio in the background after `orderOut`.
         if case .media = contentState {
@@ -206,11 +271,16 @@ public final class PreviewSession {
         resolvedMediaMetadata = nil
 
         if item.isDirectory {
+            _webController?.stopAndClear()
             contentState = .folderInfo
             return
         }
 
         let category = forceAsText ? .plainText : item.category
+        let willUseWebView = (category == .markdown || category == .html) && documentMode == .rendered
+        if !willUseWebView {
+            _webController?.stopAndClear()
+        }
 
         // Fast path: already-cached image/PDF renders without a loading flash if local/cached.
         if category == .image, let cached = materializer.cachedURL(for: item.transferRef) {
@@ -237,8 +307,8 @@ public final class PreviewSession {
                 case .image:
                     try await self.loadImage(item: item, gen: gen)
 
-                case .markdown, .code, .plainText:
-                    try await self.loadText(item: item, highlightLine: highlightLine, gen: gen)
+                case .markdown, .html, .code, .plainText:
+                    try await self.loadText(item: item, highlightLine: highlightLine, forceAsText: forceAsText, gen: gen)
 
                 case .video, .audio:
                     try await self.loadMedia(item: item, isAudioOnly: category == .audio, gen: gen)
@@ -286,7 +356,20 @@ public final class PreviewSession {
         contentState = .image(ImagePreviewContent(localURL: url, isSVG: isSVG, metadata: metadata))
     }
 
-    private func loadText(item: PreviewItem, highlightLine: Int?, gen: UInt64) async throws {
+    private nonisolated static func decodeTextAndCount(_ data: Data) -> (text: String, lineCount: Int, characterCount: Int) {
+        let decoded: String
+        if let utf8 = String(data: data, encoding: .utf8) {
+            decoded = utf8
+        } else if let latin1 = String(data: data, encoding: .isoLatin1) {
+            decoded = latin1
+        } else {
+            decoded = String(decoding: data, as: UTF8.self)
+        }
+        let lineCount = data.isEmpty ? 0 : data.reduce(1) { $0 + ($1 == 0x0A ? 1 : 0) }
+        return (decoded, lineCount, decoded.count)
+    }
+
+    private func loadText(item: PreviewItem, highlightLine: Int?, forceAsText: Bool, gen: UInt64) async throws {
         let res = try await backend.readFileRange(
             nodeId: item.nodeId,
             path: item.path,
@@ -295,31 +378,46 @@ public final class PreviewSession {
         )
         try Task.checkCancellation()
 
-        let decoded: String
-        if let utf8 = String(data: res.data, encoding: .utf8) {
-            decoded = utf8
-        } else if let latin1 = String(data: res.data, encoding: .isoLatin1) {
-            decoded = latin1
+        let rawData = res.data
+        let (decoded, lineCount, charCount): (String, Int, Int)
+        if rawData.count > 65_536 {
+            (decoded, lineCount, charCount) = await Task.detached(priority: .userInitiated) {
+                Self.decodeTextAndCount(rawData)
+            }.value
         } else {
-            decoded = String(decoding: res.data, as: UTF8.self)
+            (decoded, lineCount, charCount) = Self.decodeTextAndCount(rawData)
+        }
+        try Task.checkCancellation()
+
+        let renderKind: DocumentRenderKind
+        if forceAsText {
+            renderKind = .plain
+        } else if item.category == .markdown {
+            renderKind = .markdown
+        } else if item.category == .html {
+            renderKind = .html
+        } else {
+            renderKind = .plain
         }
 
-        let isMd = item.category == .markdown
-        let lineCount = decoded.isEmpty ? 0 : decoded.reduce(1) { $0 + ($1 == "\n" ? 1 : 0) }
         let content = TextPreviewContent(
             text: decoded,
             fileExtension: item.fileExtension,
             language: FileClassification.languageDisplayName(for: item.name),
             lineCount: lineCount,
-            characterCount: decoded.count,
+            characterCount: charCount,
             totalSize: res.totalSize,
             isTruncated: !res.eof,
-            isMarkdown: isMd,
+            renderKind: renderKind,
             highlightLine: highlightLine
         )
 
         guard loadGeneration == gen else { return }
-        // Default `.md` files to rendered view when switching into a markdown document unless user already explicitly toggled.
+        // If jumping to a specific source line (e.g. terminal `README.md:42` or `index.html:12` link),
+        // switch automatically to Source view so the target line is immediately highlighted!
+        if highlightLine != nil && content.supportsRenderedMode {
+            documentMode = .source
+        }
         contentState = .text(content)
     }
 
@@ -339,19 +437,22 @@ public final class PreviewSession {
             do {
                 let localURL = try await self.materializer.materialize(item.transferRef, trackTransfer: false)
                 try Task.checkCancellation()
-                let data = try Data(contentsOf: localURL)
-                let decoded = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
-                let lineCount = decoded.isEmpty ? 0 : decoded.reduce(1) { $0 + ($1 == "\n" ? 1 : 0) }
+                let (decoded, lineCount, charCount, byteCount) = try await Task.detached(priority: .userInitiated) {
+                    let data = try Data(contentsOf: localURL)
+                    let parsed = Self.decodeTextAndCount(data)
+                    return (parsed.text, parsed.lineCount, parsed.characterCount, UInt64(data.count))
+                }.value
+                try Task.checkCancellation()
                 guard self.loadGeneration == gen else { return }
                 self.contentState = .text(TextPreviewContent(
                     text: decoded,
                     fileExtension: current.fileExtension,
                     language: current.language,
                     lineCount: lineCount,
-                    characterCount: decoded.count,
-                    totalSize: UInt64(data.count),
+                    characterCount: charCount,
+                    totalSize: byteCount,
                     isTruncated: false,
-                    isMarkdown: current.isMarkdown,
+                    renderKind: current.renderKind,
                     highlightLine: highlight
                 ))
             } catch is CancellationError {
@@ -444,11 +545,11 @@ public final class PreviewSession {
                     characterCount: decoded.count,
                     totalSize: probe.totalSize,
                     isTruncated: false,
-                    isMarkdown: false,
+                    renderKind: .plain,
                     highlightLine: highlightLine
                 ))
             } else {
-                try await loadText(item: item, highlightLine: highlightLine, gen: gen)
+                try await loadText(item: item, highlightLine: highlightLine, forceAsText: true, gen: gen)
             }
             return
         }
@@ -637,6 +738,60 @@ public final class PreviewSession {
         if case .text(let content) = contentState {
             clipboardService.copyText(content.text)
             showToast("Copied text")
+        }
+    }
+
+    /// Opens a relative file or directory link clicked inside Markdown or HTML preview.
+    public func openRelativeLink(nodeId: String, remotePath: String) {
+        let backendRef = backend
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if (try? await backendRef.readFileRange(nodeId: nodeId, path: remotePath, offset: 0, length: 1)) == nil,
+               let dirRes = try? await backendRef.listDir(nodeId: nodeId, path: remotePath),
+               dirRes.exists,
+               let onOpenDirectory = self.onOpenDirectory {
+                onOpenDirectory(nodeId, dirRes.resolvedPath)
+                return
+            }
+            self.openPath(nodeId: nodeId, path: remotePath)
+        }
+    }
+
+    private func copyRemoteImageToPasteboard(nodeId: String, remotePath: String) {
+        let name = PreviewItem.lexicalLastPathComponent(of: remotePath)
+        let ref = FileTransferRef(nodeId: nodeId, path: remotePath, name: name.isEmpty ? "image" : name, isDirectory: false)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let localURL = try await self.materializer.materialize(ref, trackTransfer: false)
+                #if canImport(AppKit)
+                if FileClassification.isSVG(name: name), let svg = try? String(contentsOf: localURL, encoding: .utf8) {
+                    self.clipboardService.copyText(svg)
+                    self.showToast("Copied SVG")
+                } else if let img = NSImage(contentsOf: localURL) {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.writeObjects([img])
+                    self.showToast("Copied image")
+                } else {
+                    self.clipboardService.copyFiles([ref])
+                    self.showToast("Copied \(name)")
+                }
+                #elseif canImport(UIKit)
+                if FileClassification.isSVG(name: name), let svg = try? String(contentsOf: localURL, encoding: .utf8) {
+                    self.clipboardService.copyText(svg)
+                    self.showToast("Copied SVG")
+                } else if let img = UIImage(contentsOfFile: localURL.path) {
+                    UIPasteboard.general.image = img
+                    self.showToast("Copied image")
+                } else {
+                    self.clipboardService.copyPaths([remotePath])
+                    self.showToast("Copied path")
+                }
+                #endif
+            } catch {
+                self.showToast("Failed to copy image")
+            }
         }
     }
 

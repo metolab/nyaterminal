@@ -127,6 +127,9 @@ private final class MacPreviewWindowController: NSObject, NSWindowDelegate {
     private var panel: PreviewFloatingPanel?
     private var activeObserver: NSObjectProtocol?
     private var resignObserver: NSObjectProtocol?
+    private var willBeginSheetObserver: NSObjectProtocol?
+    private var didEndSheetObserver: NSObjectProtocol?
+    private var otherWindowSheetDepth: Int = 0
 
     private static let frameAutosaveName = NSWindow.FrameAutosaveName("moe.lyn.nyaterminal.v2.preview.frame")
 
@@ -140,6 +143,8 @@ private final class MacPreviewWindowController: NSObject, NSWindowDelegate {
     deinit {
         if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
         if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
+        if let willBeginSheetObserver { NotificationCenter.default.removeObserver(willBeginSheetObserver) }
+        if let didEndSheetObserver { NotificationCenter.default.removeObserver(didEndSheetObserver) }
     }
 
     var isVisible: Bool {
@@ -252,6 +257,9 @@ private final class MacPreviewWindowController: NSObject, NSWindowDelegate {
         guard let win = panel else { return }
         if session.isPinned {
             win.level = .floating
+        } else if otherWindowSheetDepth > 0 {
+            // Let modal sheets (e.g. Save/Open dialogs) on the main window stay cleanly above an unpinned preview.
+            win.level = .normal
         } else {
             // Float smoothly over NyaTerminal's main window while app is active,
             // and drop to `.normal` when user switches to Finder/Safari so it never blocks other apps!
@@ -277,6 +285,30 @@ private final class MacPreviewWindowController: NSObject, NSWindowDelegate {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.updateWindowLevel()
+            }
+        }
+        willBeginSheetObserver = nc.addObserver(
+            forName: NSWindow.willBeginSheetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let host = note.object as? NSWindow
+            Task { @MainActor [weak self] in
+                guard let self, let host, host !== self.panel else { return }
+                self.otherWindowSheetDepth += 1
+                self.updateWindowLevel()
+            }
+        }
+        didEndSheetObserver = nc.addObserver(
+            forName: NSWindow.didEndSheetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let host = note.object as? NSWindow
+            Task { @MainActor [weak self] in
+                guard let self, let host, host !== self.panel else { return }
+                self.otherWindowSheetDepth = max(0, self.otherWindowSheetDepth - 1)
+                self.updateWindowLevel()
             }
         }
     }
@@ -320,6 +352,17 @@ private final class PreviewFloatingPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     override func cancelOperation(_ sender: Any?) {
+        guard attachedSheet == nil else { return }
+        if let web = previewSession?.activeWebController {
+            if web.isLightboxOpen {
+                web.closeLightbox()
+                return
+            }
+            if web.isFindBarVisible {
+                web.dismissFind()
+                return
+            }
+        }
         if let editor = findFirstDescendant(ofType: MacCodeEditorView.self),
            editor.dismissFindBarIfVisible() {
             return
@@ -354,20 +397,35 @@ private final class PreviewFloatingPanel: NSPanel {
     }
 
     private func handlePreviewKeyDown(_ event: NSEvent) -> Bool {
-        guard let session = previewSession else { return false }
+        guard attachedSheet == nil, let session = previewSession else { return false }
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
         let key = event.charactersIgnoringModifiers?.lowercased()
 
-        // Never hijack typing inside the Find bar or editable search fields (except Esc -> close Find bar, ⌘W -> close).
+        // Never hijack typing inside the Find bar or editable search fields (except Esc -> close Find bar, ⌘G/⇧⌘G -> Find Next/Prev, ⌘W -> close).
         if isEditingTextInput {
             if mods == .command && key == "w" {
                 onRequestClose?()
                 return true
             }
-            if mods.isEmpty && event.keyCode == 53,
-               let editor = findFirstDescendant(ofType: MacCodeEditorView.self),
-               editor.dismissFindBarIfVisible() {
+            if mods == .command && key == "g",
+               let web = session.activeWebController, web.isFindBarVisible {
+                web.performFind(backwards: false)
                 return true
+            }
+            if mods == [.command, .shift] && key == "g",
+               let web = session.activeWebController, web.isFindBarVisible {
+                web.performFind(backwards: true)
+                return true
+            }
+            if mods.isEmpty && event.keyCode == 53 {
+                if let web = session.activeWebController, web.isFindBarVisible {
+                    web.dismissFind()
+                    return true
+                }
+                if let editor = findFirstDescendant(ofType: MacCodeEditorView.self),
+                   editor.dismissFindBarIfVisible() {
+                    return true
+                }
             }
             return false
         }
@@ -379,12 +437,26 @@ private final class PreviewFloatingPanel: NSPanel {
                 onRequestClose?()
                 return true
             case "f":
+                if session.isShowingRenderedWebDocument {
+                    session.webController.openFind()
+                    return true
+                }
                 if let editor = findFirstDescendant(ofType: MacCodeEditorView.self) {
                     editor.openFindBar()
                     return true
                 }
+            case "g":
+                if session.isShowingRenderedWebDocument,
+                   let web = session.activeWebController, web.isFindBarVisible {
+                    web.performFind(backwards: false)
+                    return true
+                }
             case "c":
-                // If user selected text inside NSTextView or PDFView, let the native view copy the selection!
+                // If user selected text inside WebView, NSTextView, or PDFView, let the native view copy the selection!
+                if session.isShowingRenderedWebDocument,
+                   session.activeWebController?.hasTextSelection == true {
+                    return false
+                }
                 if let tv = firstResponder as? NSTextView, tv.selectedRange().length > 0 {
                     return false
                 }
@@ -395,11 +467,15 @@ private final class PreviewFloatingPanel: NSPanel {
                 session.copyCurrentFile()
                 return true
             case "m", "e":
-                if case .text(let txt) = session.contentState, txt.isMarkdown {
-                    session.toggleMarkdownMode()
+                if case .text(let txt) = session.contentState, txt.supportsRenderedMode {
+                    session.toggleDocumentMode()
                     return true
                 }
             case "+", "=":
+                if session.isShowingRenderedWebDocument {
+                    session.webController.zoomIn()
+                    return true
+                }
                 if case .image = session.contentState {
                     session.imageTransform.zoom(by: 1.25)
                     return true
@@ -409,6 +485,10 @@ private final class PreviewFloatingPanel: NSPanel {
                     return true
                 }
             case "-":
+                if session.isShowingRenderedWebDocument {
+                    session.webController.zoomOut()
+                    return true
+                }
                 if case .image = session.contentState {
                     session.imageTransform.zoom(by: 1.0 / 1.25)
                     return true
@@ -418,6 +498,10 @@ private final class PreviewFloatingPanel: NSPanel {
                     return true
                 }
             case "0":
+                if session.isShowingRenderedWebDocument {
+                    session.webController.resetZoom()
+                    return true
+                }
                 if case .image = session.contentState {
                     session.imageTransform.fitToWindow()
                     return true
@@ -437,6 +521,10 @@ private final class PreviewFloatingPanel: NSPanel {
                     return true
                 }
             case "r":
+                if session.isShowingRenderedWebDocument {
+                    session.reloadCurrent()
+                    return true
+                }
                 if case .image = session.contentState {
                     session.imageTransform.rotateClockwise()
                     return true
@@ -446,6 +534,13 @@ private final class PreviewFloatingPanel: NSPanel {
             }
         }
 
+        if mods == [.command, .shift], key == "g",
+           session.isShowingRenderedWebDocument,
+           let web = session.activeWebController, web.isFindBarVisible {
+            web.performFind(backwards: true)
+            return true
+        }
+
         if mods == [.command, .option], key == "c" {
             session.copyCurrentPath()
             return true
@@ -453,8 +548,18 @@ private final class PreviewFloatingPanel: NSPanel {
 
         guard mods.isEmpty else { return false }
 
-        // Escape -> dismiss Find bar first if visible, otherwise close floating preview
+        // Escape -> dismiss lightbox / web find bar / code find bar first, otherwise close floating preview
         if event.keyCode == 53 {
+            if let web = session.activeWebController {
+                if web.isLightboxOpen {
+                    web.closeLightbox()
+                    return true
+                }
+                if web.isFindBarVisible {
+                    web.dismissFind()
+                    return true
+                }
+            }
             if let editor = findFirstDescendant(ofType: MacCodeEditorView.self),
                editor.dismissFindBarIfVisible() {
                 return true
@@ -463,8 +568,31 @@ private final class PreviewFloatingPanel: NSPanel {
             return true
         }
 
-        // Space -> Play/Pause when viewing video/audio; otherwise close preview popup!
+        // Never hijack printable/navigation keys while typing inside an HTML form input/textarea.
+        if session.isShowingRenderedWebDocument,
+           session.activeWebController?.isTextInputFocused == true {
+            return false
+        }
+
+        // While the Markdown image/Mermaid lightbox is open, never close the whole panel or switch files underneath it!
+        if session.isShowingRenderedWebDocument,
+           let web = session.activeWebController,
+           web.isLightboxOpen {
+            if key == " " {
+                web.closeLightbox()
+                return true
+            }
+            if event.keyCode == 123 || event.keyCode == 124 {
+                return true
+            }
+        }
+
+        // Space -> Play/Pause when viewing video/audio (or focused HTML media control); otherwise close preview popup!
         if key == " " {
+            if session.isShowingRenderedWebDocument,
+               session.activeWebController?.isMediaControlFocused == true {
+                return false
+            }
             if case .media = session.contentState {
                 NotificationCenter.default.post(name: .nyaPreviewToggleMediaPlayback, object: nil)
             } else {
@@ -476,11 +604,13 @@ private final class PreviewFloatingPanel: NSPanel {
         // Left / Right arrows -> Previous / Next sibling file
         if event.keyCode == 123 { // Left arrow
             if let tv = firstResponder as? NSTextView, tv.selectedRange().length > 0 { return false }
+            if session.isShowingRenderedWebDocument, session.activeWebController?.hasTextSelection == true { return false }
             session.goPrevious()
             return true
         }
         if event.keyCode == 124 { // Right arrow
             if let tv = firstResponder as? NSTextView, tv.selectedRange().length > 0 { return false }
+            if session.isShowingRenderedWebDocument, session.activeWebController?.hasTextSelection == true { return false }
             session.goNext()
             return true
         }

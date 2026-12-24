@@ -538,13 +538,31 @@ public struct FileBrowserView: View {
     }
 
     #if canImport(AppKit)
+    private func presentBrowserPanel(
+        _ panel: NSSavePanel,
+        completion: @escaping @MainActor (NSApplication.ModalResponse) -> Void
+    ) {
+        if let host = NSApp.mainWindow ?? NSApp.keyWindow, host.attachedSheet == nil {
+            panel.beginSheetModal(for: host) { resp in
+                Task { @MainActor in completion(resp) }
+            }
+        } else {
+            panel.level = NSWindow.Level(
+                rawValue: max(NSWindow.Level.modalPanel.rawValue, NSWindow.Level.floating.rawValue + 1)
+            )
+            panel.begin { resp in
+                Task { @MainActor in completion(resp) }
+            }
+        }
+    }
+
     private func downloadWithPanel(_ rows: [FileRowItem]) {
         guard !rows.isEmpty else { return }
 
         if rows.count == 1, let single = rows.first, !single.isDirectory {
             let panel = NSSavePanel()
             panel.nameFieldStringValue = single.name
-            panel.begin { resp in
+            presentBrowserPanel(panel) { resp in
                 guard resp == .OK, let dest = panel.url else { return }
                 let nid = model.nodeId
                 let backend = model.backend
@@ -568,7 +586,7 @@ public struct FileBrowserView: View {
             panel.canChooseDirectories = true
             panel.canCreateDirectories = true
             panel.prompt = "Download Here"
-            panel.begin { resp in
+            presentBrowserPanel(panel) { resp in
                 guard resp == .OK, let dir = panel.url else { return }
                 model.download(rows: rows, to: dir)
             }
