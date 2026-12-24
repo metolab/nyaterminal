@@ -4,6 +4,15 @@
     <title>NyaTerminal Next Updates</title>
     <language>en</language>
     <item>
+      <title>NyaTerminal Next 0.3.5</title>
+      <pubDate>Thu, 24 Dec 2026 12:31:11 +0000</pubDate>
+      <sparkle:version>18</sparkle:version>
+      <sparkle:shortVersionString>0.3.5</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[<ul><li>HTML File Preview**: Added live rendered HTML preview (`.html`/`.htm`/`.xhtml`) with `Preview | Source` toggle, on-demand remote relative asset loading (CSS/JS/ES modules/images/fonts/video/audio via HTTP 206 streaming), directory sandbox isolation, one-click JavaScript toggle, in-page navigation, zoom, and `⌘F` find.</li><li>Markdown Multimedia, KaTeX &amp; Offline Mermaid**: Upgraded Markdown preview with full GFM + offline KaTeX math (`$...$` / `$$...$$`), lazy-loaded offline Mermaid v11 diagrams (live dark/light theme sync, interactive zoom/pan lightbox, source toggle, SVG copy, error fallback), full multimedia support (PNG/SVG/animated GIF/WebP, `&lt;picture&gt;` dark/light sets, `&lt;video&gt;`/`&lt;audio&gt;` + `![caption](./demo.mp4)` syntax sugar with remote 206 streaming), and strict CSP + DOMPurify XSS protection.</li><li>macOS Save Sheet &amp; Agent Notifications**: Attached preview &amp; file-browser Save/Open dialogs as native window sheets so they always appear above the floating preview panel, and hardened agent desktop notification tracking, permission status UI, and click-to-focus routing.</li></ul>]]></description>
+      <enclosure url="https://github.com/metolab/nyaterminal/releases/download/mac-v0.3.5/NyaTerminalNext-0.3.5-arm64.zip" length="14472834" type="application/octet-stream" sparkle:edSignature="YYR+Ei8D7Hjww8v6Y752s968QdLDbi2EZoJ8O57pM5DhkQqslbuevRXcI6q2V8Q88Xh2NnvTArJN7bl8pfbwBw==" />
+    </item>
+    <item>
       <title>NyaTerminal Next 0.3.4</title>
       <pubDate>Wed, 23 Dec 2026 10:50:00 +0000</pubDate>
       <sparkle:version>17</sparkle:version>
