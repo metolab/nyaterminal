@@ -4,6 +4,15 @@
     <title>NyaTerminal Next Updates</title>
     <language>en</language>
     <item>
+      <title>NyaTerminal Next 0.3.6</title>
+      <pubDate>Fri, 25 Dec 2026 05:21:30 +0000</pubDate>
+      <sparkle:version>19</sparkle:version>
+      <sparkle:shortVersionString>0.3.6</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[<ul><li>Large Single-Line JSON &amp; Minified File Preview Fix**: Fixed a macOS/iOS freeze when opening large single-line JSON or minified files caused by CoreText `JetBrains Mono` OpenType `calt` shaping × tens of thousands of single-line syntax runs.</li><li>Streaming JSON Formatter**: Added a fast single-pass UTF-8 streaming JSON pretty-printer (works even on 512 KB truncated previews, preserves key ordering, and skips JSONC/commented configs) with auto-formatting for minified `.json` files and a `Format JSON` / `Show Raw JSON` toggle.</li><li>Non-Contiguous Viewport Layout &amp; Long-Line Protection**: Switched code preview to TextKit 1 non-contiguous viewport layout with automatic soft-wrap protection for ultra-long single lines (`&gt;4 KB`), safe truncated multi-byte UTF-8 decoding (preventing Chinese mojibake at chunk boundaries), and improved horizontal-scroll gutter &amp; line-jump rendering.</li></ul>]]></description>
+      <enclosure url="https://github.com/metolab/nyaterminal/releases/download/mac-v0.3.6/NyaTerminalNext-0.3.6-arm64.zip" length="14491710" type="application/octet-stream" sparkle:edSignature="QTPQVGgtTR+poeevZJUdPMEh8UN3TnwrWcdzsH5GnY9y3NuVM06voepvhI2C5mBoQMCrV4Qf28YLupE7j56/Dg==" />
+    </item>
+    <item>
       <title>NyaTerminal Next 0.3.5</title>
       <pubDate>Thu, 24 Dec 2026 12:31:11 +0000</pubDate>
       <sparkle:version>18</sparkle:version>
