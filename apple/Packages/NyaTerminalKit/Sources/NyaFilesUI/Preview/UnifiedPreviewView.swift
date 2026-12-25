@@ -174,7 +174,8 @@ public struct UnifiedPreviewView: View {
             parts.append(FileMetadataFormatter.formatSize(img.metadata.fileSize, isDirectory: false))
         case .text(let txt):
             parts.append(txt.language)
-            parts.append("\(txt.lineCount) lines")
+            let lines = txt.displayedLineCount(formatted: session.formatJSON)
+            parts.append("\(lines) \(lines == 1 ? "line" : "lines")")
         case .media:
             if let meta = session.resolvedMediaMetadata {
                 if let res = meta.resolutionText { parts.append(res) }
@@ -226,6 +227,11 @@ public struct UnifiedPreviewView: View {
             }
 
             if !txt.supportsRenderedMode || session.documentMode == .source {
+                if txt.canFormatJSON {
+                    Toggle(isOn: $session.formatJSON) {
+                        Label("Format JSON", systemImage: "curlybraces")
+                    }
+                }
                 Toggle(isOn: $session.wordWrap) {
                     Label("Word Wrap", systemImage: "text.word.spacing")
                 }
@@ -384,6 +390,11 @@ public struct UnifiedPreviewView: View {
                 HStack(spacing: 4) {
                     iOSToolbarButton("magnifyingglass", label: "Find in File") {
                         session.triggerFind()
+                    }
+                    if txt.canFormatJSON {
+                        iOSToolbarButton("curlybraces", active: session.formatJSON, label: "Format JSON") {
+                            session.formatJSON.toggle()
+                        }
                     }
                     iOSToolbarButton("text.word.spacing", active: session.wordWrap, label: "Word Wrap") {
                         session.wordWrap.toggle()
@@ -547,7 +558,10 @@ public struct UnifiedPreviewView: View {
                 case .text(let txt):
                     Section("Document") {
                         iOSInfoRow("Language", txt.language)
-                        iOSInfoRow("Lines", "\(txt.lineCount)")
+                        iOSInfoRow("Lines", "\(txt.displayedLineCount(formatted: session.formatJSON))")
+                        if txt.canFormatJSON && session.formatJSON {
+                            iOSInfoRow("Raw Lines", "\(txt.lineCount)")
+                        }
                         iOSInfoRow("Characters", "\(txt.characterCount)")
                         iOSInfoRow("Encoding", "UTF-8")
                     }
@@ -820,6 +834,16 @@ public struct UnifiedPreviewView: View {
                 }
 
                 if !textContent.supportsRenderedMode || session.documentMode == .source {
+                    if textContent.canFormatJSON {
+                        headerIconButton(
+                            "curlybraces",
+                            help: session.formatJSON ? "Show Raw JSON" : "Format JSON",
+                            active: session.formatJSON
+                        ) {
+                            session.formatJSON.toggle()
+                        }
+                    }
+
                     headerIconButton(
                         "text.word.spacing",
                         help: session.wordWrap ? "Disable Word Wrap" : "Enable Word Wrap",
@@ -911,6 +935,7 @@ public struct UnifiedPreviewView: View {
             } else {
                 CodePreviewPane(
                     content: textContent,
+                    isFormatted: session.formatJSON && textContent.canFormatJSON,
                     fontSize: session.codeFontSize,
                     wordWrap: session.wordWrap,
                     fontFamily: session.preferences.fontFamily,
@@ -1074,7 +1099,10 @@ public struct UnifiedPreviewView: View {
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
                         hudRow("Language", txt.language)
-                        hudRow("Lines", "\(txt.lineCount)")
+                        hudRow("Lines", "\(txt.displayedLineCount(formatted: session.formatJSON))")
+                        if txt.canFormatJSON && session.formatJSON {
+                            hudRow("Raw Lines", "\(txt.lineCount)")
+                        }
                         hudRow("Characters", "\(txt.characterCount)")
                         hudRow("Encoding", "UTF-8")
 
@@ -1175,11 +1203,16 @@ public struct UnifiedPreviewView: View {
                     }
 
                 case .text(let txt):
+                    let lines = txt.displayedLineCount(formatted: session.formatJSON)
                     Text(txt.language)
                     Text("·").foregroundStyle(.tertiary)
-                    Text("\(txt.lineCount) lines")
+                    Text("\(lines) \(lines == 1 ? "line" : "lines")")
                     Text("·").foregroundStyle(.tertiary)
                     Text(FileMetadataFormatter.formatSize(txt.totalSize, isDirectory: false))
+                    if txt.canFormatJSON && session.formatJSON {
+                        Text("·").foregroundStyle(.tertiary)
+                        Text("Formatted")
+                    }
                     if txt.supportsRenderedMode {
                         Text("·").foregroundStyle(.tertiary)
                         Text(session.documentMode == .rendered ? "Rendered" : "Source")

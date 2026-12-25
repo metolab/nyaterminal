@@ -172,6 +172,7 @@ public struct ImagePreviewContent: Equatable, Sendable {
 }
 
 public struct TextPreviewContent: Equatable, Sendable {
+    public let contentID: UUID
     public let text: String
     public let fileExtension: String
     public let language: String
@@ -181,10 +182,28 @@ public struct TextPreviewContent: Equatable, Sendable {
     public let isTruncated: Bool
     public let renderKind: DocumentRenderKind
     public let highlightLine: Int?
+    public let formattedText: String?
+    public let formattedLineCount: Int?
+    public let defaultToFormatted: Bool
 
     public var isMarkdown: Bool { renderKind == .markdown }
     public var isHTML: Bool { renderKind == .html }
     public var supportsRenderedMode: Bool { renderKind != .plain }
+    public var canFormatJSON: Bool { formattedText != nil }
+
+    public func displayedText(formatted: Bool) -> String {
+        if formatted, let formattedText {
+            return formattedText
+        }
+        return text
+    }
+
+    public func displayedLineCount(formatted: Bool) -> Int {
+        if formatted, let formattedLineCount {
+            return formattedLineCount
+        }
+        return lineCount
+    }
 
     public init(
         text: String,
@@ -195,8 +214,12 @@ public struct TextPreviewContent: Equatable, Sendable {
         totalSize: UInt64,
         isTruncated: Bool,
         renderKind: DocumentRenderKind = .plain,
-        highlightLine: Int? = nil
+        highlightLine: Int? = nil,
+        formattedText: String? = nil,
+        formattedLineCount: Int? = nil,
+        defaultToFormatted: Bool = false
     ) {
+        self.contentID = UUID()
         self.text = text
         self.fileExtension = fileExtension
         self.language = language
@@ -206,6 +229,25 @@ public struct TextPreviewContent: Equatable, Sendable {
         self.isTruncated = isTruncated
         self.renderKind = renderKind
         self.highlightLine = highlightLine
+        self.formattedText = formattedText
+        self.formattedLineCount = formattedLineCount
+        self.defaultToFormatted = defaultToFormatted
+    }
+
+    public static func == (lhs: TextPreviewContent, rhs: TextPreviewContent) -> Bool {
+        if lhs.contentID == rhs.contentID { return true }
+        return lhs.fileExtension == rhs.fileExtension
+            && lhs.language == rhs.language
+            && lhs.lineCount == rhs.lineCount
+            && lhs.characterCount == rhs.characterCount
+            && lhs.totalSize == rhs.totalSize
+            && lhs.isTruncated == rhs.isTruncated
+            && lhs.renderKind == rhs.renderKind
+            && lhs.highlightLine == rhs.highlightLine
+            && lhs.formattedLineCount == rhs.formattedLineCount
+            && lhs.defaultToFormatted == rhs.defaultToFormatted
+            && lhs.text == rhs.text
+            && lhs.formattedText == rhs.formattedText
     }
 }
 

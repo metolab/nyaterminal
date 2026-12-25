@@ -1,3 +1,4 @@
+import CoreText
 import Foundation
 import SwiftUI
 
@@ -195,6 +196,14 @@ public enum SyntaxHighlighter {
 
     // MARK: - Full Document Multi-Line NSAttributedString Highlighter
 
+    /// Cap total tokenized characters per document so huge files stay instantaneous.
+    public static let maxTokenizeUTF16: Int = 512 * 1024
+
+    /// Cap per-line tokenization length (similar to VS Code's `maxTokenizationLineLength`).
+    /// Prevents minified/single-line files from producing tens of thousands of attribute runs on one
+    /// paragraph, which causes catastrophic O(N²) layout stalls in CoreText / TextKit 1.
+    public static let maxLineTokenizeUTF16: Int = 8 * 1024
+
     public static func highlightDocument(
         _ text: String,
         fileExtension: String,
@@ -204,7 +213,7 @@ public enum SyntaxHighlighter {
     ) -> NSAttributedString {
         let ext = normalizeLanguage(fileExtension)
         let palette = isDark ? Palette.dark : Palette.light
-        let font = resolveMonospaceFont(size: fontSize, name: fontName)
+        let font = resolvePreviewFont(size: fontSize, name: fontName)
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineHeightMultiple = 1.28
@@ -216,8 +225,6 @@ public enum SyntaxHighlighter {
         ]
         let out = NSMutableAttributedString(string: text, attributes: baseAttrs)
 
-        // Cap deep tokenization at 512 KB to keep large file rendering under 25ms.
-        let maxTokenizeUTF16 = 512 * 1024
         let nsText = text as NSString
         guard nsText.length > 0 else { return out }
 
@@ -238,11 +245,34 @@ public enum SyntaxHighlighter {
         var lineStart = 0
         let totalLen = min(nsText.length, maxTokenizeUTF16)
 
+        out.beginEditing()
+        defer { out.endEditing() }
+
         while lineStart < totalLen {
             var lineEnd = lineStart
             var contentsEnd = lineStart
             nsText.getLineStart(nil, end: &lineEnd, contentsEnd: &contentsEnd, for: NSRange(location: lineStart, length: 0))
-            let lineRange = NSRange(location: lineStart, length: contentsEnd - lineStart)
+            let lineLen = contentsEnd - lineStart
+
+            // Empty lines preserve multi-line comment / triple-quote state.
+            if lineLen <= 0 {
+                lineStart = lineEnd
+                continue
+            }
+
+            // Guard against ultra-long lines (e.g. minified JSON/JS/base64) — never allocate a huge
+            // substring or emit thousands of color runs onto a single TextKit paragraph, and never let
+            // a single giant line bypass `maxTokenizeUTF16`. Clear multi-line states so a closing
+            // delimiter inside the skipped line can never poison the remainder of the document.
+            if lineLen > maxLineTokenizeUTF16 {
+                inBlockComment = false
+                inHTMLComment = false
+                inTripleQuote = nil
+                lineStart = lineEnd
+                continue
+            }
+
+            let lineRange = NSRange(location: lineStart, length: lineLen)
             let lineStr = nsText.substring(with: lineRange)
 
             if isDiff {
@@ -666,11 +696,56 @@ public enum SyntaxHighlighter {
         }
     }
 
-    private static func resolveMonospaceFont(size: CGFloat, name: String?) -> PlatformFont {
+    /// Resolves the code preview monospace font with OpenType contextual alternates (`calt`) and
+    /// ligatures (`liga`) disabled. Fonts like JetBrains Mono ship extensive `calt` GSUB rules that
+    /// trigger O(N²) `TRunGlue::SelectRunForIndex` shaping hangs in CoreText when combined with many
+    /// syntax-highlight color runs on long lines, and also slow normal multi-line layout by ~3.5x.
+    public static func resolvePreviewFont(size: CGFloat, name: String?) -> PlatformFont {
+        let base: PlatformFont
         if let name, !name.isEmpty, let custom = PlatformFont(name: name, size: size) {
-            return custom
+            base = custom
+        } else {
+            base = PlatformFont.monospacedSystemFont(ofSize: size, weight: .regular)
         }
-        return PlatformFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        #if canImport(AppKit)
+        let desc = base.fontDescriptor.addingAttributes([
+            .featureSettings: [
+                [
+                    NSFontDescriptor.FeatureKey.typeIdentifier: kContextualAlternatesType,
+                    NSFontDescriptor.FeatureKey.selectorIdentifier: kContextualAlternatesOffSelector,
+                ],
+                [
+                    NSFontDescriptor.FeatureKey.typeIdentifier: kLigaturesType,
+                    NSFontDescriptor.FeatureKey.selectorIdentifier: kCommonLigaturesOffSelector,
+                ],
+                [
+                    NSFontDescriptor.FeatureKey.typeIdentifier: kLigaturesType,
+                    NSFontDescriptor.FeatureKey.selectorIdentifier: kRareLigaturesOffSelector,
+                ],
+            ]
+        ])
+        return NSFont(descriptor: desc, size: size) ?? base
+        #elseif canImport(UIKit)
+        let desc = base.fontDescriptor.addingAttributes([
+            .featureSettings: [
+                [
+                    UIFontDescriptor.FeatureKey.type: kContextualAlternatesType,
+                    UIFontDescriptor.FeatureKey.selector: kContextualAlternatesOffSelector,
+                ],
+                [
+                    UIFontDescriptor.FeatureKey.type: kLigaturesType,
+                    UIFontDescriptor.FeatureKey.selector: kCommonLigaturesOffSelector,
+                ],
+                [
+                    UIFontDescriptor.FeatureKey.type: kLigaturesType,
+                    UIFontDescriptor.FeatureKey.selector: kRareLigaturesOffSelector,
+                ],
+            ]
+        ])
+        return UIFont(descriptor: desc, size: size)
+        #else
+        return base
+        #endif
     }
 
     @inline(__always) private static func isDigit(_ u: UInt16) -> Bool { u >= 0x30 && u <= 0x39 }

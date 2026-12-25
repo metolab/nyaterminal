@@ -8,11 +8,13 @@ import UIKit
 
 /// High-performance Code & Text Preview pane:
 /// - macOS: Clean container holding a clipped sibling `CodeLineGutterView` (`NSView`) beside an explicit
-///   TextKit 1 `NSScrollView` + `HighlightableCodeTextView` — avoiding macOS 14+/26 unclipped `NSRulerView`
-///   rendering bugs, supporting native `⌘F` Find Bar, off-main-thread highlighting, and `file:line` jump highlights!
+///   TextKit 1 `NSScrollView` + `HighlightableCodeTextView` with non-contiguous viewport layout,
+///   avoiding macOS 14+/26 unclipped `NSRulerView` rendering bugs and CoreText single-line hangs,
+///   supporting native `⌘F` Find Bar, off-main-thread highlighting, and `file:line` jump highlights!
 /// - iOS: Responsive syntax-highlighted scrollable code view with line numbers and text selection.
 struct CodePreviewPane: View {
     let content: TextPreviewContent
+    let isFormatted: Bool
     let fontSize: CGFloat
     let wordWrap: Bool
     let fontFamily: String?
@@ -21,6 +23,7 @@ struct CodePreviewPane: View {
 
     init(
         content: TextPreviewContent,
+        isFormatted: Bool = false,
         fontSize: CGFloat,
         wordWrap: Bool,
         fontFamily: String?,
@@ -28,6 +31,7 @@ struct CodePreviewPane: View {
         onLoadFull: @escaping () -> Void
     ) {
         self.content = content
+        self.isFormatted = isFormatted
         self.fontSize = fontSize
         self.wordWrap = wordWrap
         self.fontFamily = fontFamily
@@ -37,6 +41,14 @@ struct CodePreviewPane: View {
 
     @Environment(\.colorScheme) private var colorScheme
 
+    private var displayedText: String {
+        content.displayedText(formatted: isFormatted)
+    }
+
+    private var activeHighlightLine: Int? {
+        isFormatted ? nil : content.highlightLine
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if content.isTruncated {
@@ -44,9 +56,12 @@ struct CodePreviewPane: View {
                     Image(systemName: "doc.text.magnifyingglass")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text("Showing first \(FileMetadataFormatter.formatSize(UInt64(content.text.utf8.count), isDirectory: false)) of \(FileMetadataFormatter.formatSize(content.totalSize, isDirectory: false))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text(
+                        "Showing first \(FileMetadataFormatter.formatSize(UInt64(content.text.utf8.count), isDirectory: false)) of \(FileMetadataFormatter.formatSize(content.totalSize, isDirectory: false))"
+                            + (isFormatted ? " · Formatted" : "")
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     Spacer()
                     Button("Load Full File") {
                         onLoadFull()
@@ -62,9 +77,11 @@ struct CodePreviewPane: View {
 
             #if canImport(AppKit)
             MacCodeTextView(
-                text: content.text,
+                contentID: content.contentID,
+                isFormatted: isFormatted,
+                text: displayedText,
                 fileExtension: content.fileExtension,
-                highlightLine: content.highlightLine,
+                highlightLine: activeHighlightLine,
                 fontSize: fontSize,
                 wordWrap: wordWrap,
                 fontFamily: fontFamily,
@@ -73,9 +90,11 @@ struct CodePreviewPane: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             #else
             IOSCodeTextView(
-                text: content.text,
+                contentID: content.contentID,
+                isFormatted: isFormatted,
+                text: displayedText,
                 fileExtension: content.fileExtension,
-                highlightLine: content.highlightLine,
+                highlightLine: activeHighlightLine,
                 fontSize: fontSize,
                 wordWrap: wordWrap,
                 fontFamily: fontFamily,
@@ -86,6 +105,177 @@ struct CodePreviewPane: View {
             #endif
         }
     }
+}
+
+private struct LineScanMetrics {
+    let lineStarts: [Int]
+    let gutterWidth: CGFloat
+    let lineCount: Int
+    let maxLineUTF16: Int
+    let widestLineRange: NSRange
+    let longestUTF16LineRange: NSRange
+    let hasTokenizableLine: Bool
+}
+
+private enum CodeLineScanner {
+    /// Single-pass line scanner computing UTF-16 line starts, max UTF-16 line length, visually
+    /// widest / longest UTF-16 line ranges, and whether any line falls within syntax-highlighting
+    /// bounds — with zero Objective-C bridging calls on the common UTF-8 fast path.
+    static func scan(
+        _ text: String,
+        gutterDigitWidth: CGFloat,
+        gutterPadding: CGFloat
+    ) -> LineScanMetrics {
+        let ns = text as NSString
+        let totalUTF16 = ns.length
+        guard totalUTF16 > 0 else {
+            let width = ceil(3 * gutterDigitWidth + gutterPadding)
+            return LineScanMetrics(
+                lineStarts: [0],
+                gutterWidth: width,
+                lineCount: 1,
+                maxLineUTF16: 0,
+                widestLineRange: NSRange(location: 0, length: 0),
+                longestUTF16LineRange: NSRange(location: 0, length: 0),
+                hasTokenizableLine: false
+            )
+        }
+
+        // Fast pure-Swift UTF-8 pass -> exact UTF-16 offsets + visual column estimate.
+        if let fast = scanUTF8(text, expectedUTF16Length: totalUTF16, gutterDigitWidth: gutterDigitWidth, gutterPadding: gutterPadding) {
+            return fast
+        }
+
+        // Fallback for any unusual bridged NSString representation.
+        var starts: [Int] = [0]
+        var pos = 0
+        var maxLineLen = 0
+        var widestStart = 0
+        var hasTokenizableLine = false
+
+        while pos < totalUTF16 {
+            let nl = ns.range(of: "\n", options: [], range: NSRange(location: pos, length: totalUTF16 - pos))
+            let lineEnd = (nl.location == NSNotFound) ? totalUTF16 : nl.location
+            let segLen = lineEnd - pos
+            if pos < SyntaxHighlighter.maxTokenizeUTF16 && segLen > 0 && segLen <= SyntaxHighlighter.maxLineTokenizeUTF16 {
+                hasTokenizableLine = true
+            }
+            if segLen > maxLineLen {
+                maxLineLen = segLen
+                widestStart = pos
+            }
+            if nl.location == NSNotFound { break }
+            let next = nl.location + 1
+            if next <= totalUTF16 {
+                starts.append(next)
+            }
+            pos = next
+        }
+
+        let digits = max(3, String(starts.count).count)
+        let longestRange = NSRange(location: widestStart, length: maxLineLen)
+        return LineScanMetrics(
+            lineStarts: starts,
+            gutterWidth: ceil(CGFloat(digits) * gutterDigitWidth + gutterPadding),
+            lineCount: starts.count,
+            maxLineUTF16: maxLineLen,
+            widestLineRange: longestRange,
+            longestUTF16LineRange: longestRange,
+            hasTokenizableLine: hasTokenizableLine
+        )
+    }
+
+    private static func scanUTF8(
+        _ text: String,
+        expectedUTF16Length: Int,
+        gutterDigitWidth: CGFloat,
+        gutterPadding: CGFloat
+    ) -> LineScanMetrics? {
+        var starts: [Int] = [0]
+        var u16Pos = 0
+        var lineStartU16 = 0
+        var lineCols = 0
+        var maxLineU16 = 0
+        var maxVisualCols = 0
+        var widestRange = NSRange(location: 0, length: 0)
+        var longestRange = NSRange(location: 0, length: 0)
+        var hasTokenizableLine = false
+
+        @inline(__always)
+        func finishLine(endU16: Int) {
+            let lineLen = endU16 - lineStartU16
+            if lineStartU16 < SyntaxHighlighter.maxTokenizeUTF16
+                && lineLen > 0
+                && lineLen <= SyntaxHighlighter.maxLineTokenizeUTF16 {
+                hasTokenizableLine = true
+            }
+            if lineLen > maxLineU16 {
+                maxLineU16 = lineLen
+                longestRange = NSRange(location: lineStartU16, length: lineLen)
+            }
+            if lineCols > maxVisualCols {
+                maxVisualCols = lineCols
+                widestRange = NSRange(location: lineStartU16, length: lineLen)
+            }
+        }
+
+        let utf8 = text.utf8
+        for byte in utf8 {
+            if byte < 0x80 {
+                if byte == 0x0A { // '\n'
+                    finishLine(endU16: u16Pos)
+                    u16Pos += 1
+                    starts.append(u16Pos)
+                    lineStartU16 = u16Pos
+                    lineCols = 0
+                } else if byte == 0x0D { // '\r'
+                    u16Pos += 1
+                } else {
+                    u16Pos += 1
+                    lineCols += (byte == 0x09) ? 4 : 1
+                }
+            } else if byte < 0xC0 {
+                // UTF-8 continuation byte — does not start a new code unit.
+                continue
+            } else if byte < 0xE3 {
+                // 2-byte UTF-8 and narrow 3-byte symbols (U+0080...U+2FFF, e.g. ─, →, —, •, “”)
+                u16Pos += 1
+                lineCols += 1
+            } else if byte < 0xF0 {
+                // 3-byte wide scripts (U+3000+, CJK / Hiragana / Katakana / Hangul / Fullwidth)
+                u16Pos += 1
+                lineCols += 2
+            } else {
+                // 4-byte UTF-8 (astral / emoji -> UTF-16 surrogate pair)
+                u16Pos += 2
+                lineCols += 2
+            }
+        }
+        finishLine(endU16: u16Pos)
+
+        guard u16Pos == expectedUTF16Length else { return nil }
+        let digits = max(3, String(starts.count).count)
+        return LineScanMetrics(
+            lineStarts: starts,
+            gutterWidth: ceil(CGFloat(digits) * gutterDigitWidth + gutterPadding),
+            lineCount: starts.count,
+            maxLineUTF16: maxLineU16,
+            widestLineRange: widestRange,
+            longestUTF16LineRange: longestRange,
+            hasTokenizableLine: hasTokenizableLine
+        )
+    }
+}
+
+private enum CodePreviewThresholds {
+    /// Documents smaller than this (and with normal line lengths) use exact full layout (<2 ms).
+    static let fullLayoutMaxUTF16: Int = 48 * 1024
+    static let fullLayoutMaxLineUTF16: Int = 2 * 1024
+    /// Single lines longer than this force effective soft word-wrap so TextKit 1 never creates
+    /// multi-million-pixel-wide frames or redraws hundreds of thousands of glyphs per frame.
+    static let ultraLongLineAutoWrapUTF16: Int = 4 * 1024
+    /// Files smaller than this are syntax-highlighted synchronously to avoid a plain-text flash.
+    static let syncHighlightMaxUTF8: Int = 80_000
 }
 
 #if canImport(AppKit)
@@ -101,12 +291,27 @@ final class MacCodeEditorView: NSView {
     private var highlightTask: Task<Void, Never>?
     private var lastRenderKey: RenderKey?
     private var currentWordWrap: Bool = false
+    private var currentFontSize: CGFloat = 13
+    private var currentFontFamily: String?
     private var isDark: Bool = true
     private var gutterWidth: CGFloat = 46
 
+    private var currentTextUTF16Count: Int = 0
+    private var currentLineCount: Int = 1
+    private var currentMaxLineUTF16: Int = 0
+    private var currentHasTokenizableLine: Bool = false
+    private var cachedMaxUnwrappedLineWidth: CGFloat = 0
+    private var lastViewportSize: NSSize = .zero
+
+    /// Whether effective word wrap is active (user preference OR automatic protection for ultra-long lines).
+    var isEffectiveWordWrapActive: Bool {
+        currentWordWrap || currentMaxLineUTF16 > CodePreviewThresholds.ultraLongLineAutoWrapUTF16
+    }
+
     private struct RenderKey: Equatable {
-        let textHash: Int
-        let textCount: Int
+        let contentID: UUID
+        let isFormatted: Bool
+        let textUTF16Count: Int
         let fileExtension: String
         let highlightLine: Int?
         let fontSize: CGFloat
@@ -115,11 +320,12 @@ final class MacCodeEditorView: NSView {
     }
 
     init() {
-        // Build an explicit TextKit 1 stack with non-zero frame and unbounded maxSize.
+        // Build an explicit TextKit 1 stack with non-zero frame, non-contiguous layout, and unbounded maxSize.
         // Calling `NSTextView()` (init(frame: .zero)) leaves `maxSize = .zero` and defaults to TextKit 2,
         // which causes NSTextView to collapse to 0x0 inside NSScrollView.
         let textStorage = NSTextStorage()
         let layoutManager = NSLayoutManager()
+        layoutManager.allowsNonContiguousLayout = true
         textStorage.addLayoutManager(layoutManager)
 
         let textContainer = NSTextContainer(
@@ -143,8 +349,8 @@ final class MacCodeEditorView: NSView {
         tv.allowsUndo = false
         tv.textContainerInset = NSSize(width: 12, height: 10)
         tv.isVerticallyResizable = true
-        tv.isHorizontallyResizable = true
-        tv.autoresizingMask = [.width]
+        tv.isHorizontallyResizable = false
+        tv.autoresizingMask = []
         tv.drawsBackground = true
         tv.postsFrameChangedNotifications = true
 
@@ -197,11 +403,19 @@ final class MacCodeEditorView: NSView {
     override func layout() {
         super.layout()
         layoutPanes()
-        syncLayoutGeometry()
+        let viewport = scrollView.contentView.bounds.size
+        if abs(viewport.width - lastViewportSize.width) >= 1 || abs(viewport.height - lastViewportSize.height) >= 1 {
+            lastViewportSize = viewport
+            syncLayoutGeometry()
+        }
     }
 
     @objc private func viewportFrameChanged() {
-        syncLayoutGeometry()
+        let viewport = scrollView.contentView.bounds.size
+        if abs(viewport.width - lastViewportSize.width) >= 1 || abs(viewport.height - lastViewportSize.height) >= 1 {
+            lastViewportSize = viewport
+            syncLayoutGeometry()
+        }
     }
 
     private func layoutPanes() {
@@ -236,6 +450,8 @@ final class MacCodeEditorView: NSView {
     }
 
     func apply(
+        contentID: UUID = UUID(),
+        isFormatted: Bool = false,
         text: String,
         fileExtension: String,
         highlightLine: Int?,
@@ -245,6 +461,9 @@ final class MacCodeEditorView: NSView {
         isDark: Bool
     ) {
         self.isDark = isDark
+        self.currentFontSize = fontSize
+        self.currentFontFamily = fontFamily
+
         let bg = isDark
             ? NSColor(srgbRed: 0x18 / 255.0, green: 0x1A / 255.0, blue: 0x1E / 255.0, alpha: 1)
             : NSColor(srgbRed: 0xFB / 255.0, green: 0xFB / 255.0, blue: 0xFA / 255.0, alpha: 1)
@@ -256,28 +475,35 @@ final class MacCodeEditorView: NSView {
         gutter.fontSize = fontSize
         textView.highlightedLineNumber = highlightLine
 
-        if currentWordWrap != wordWrap {
+        let wordWrapChanged = (currentWordWrap != wordWrap)
+        if wordWrapChanged {
             currentWordWrap = wordWrap
-            syncLayoutGeometry()
         }
 
         let key = RenderKey(
-            textHash: text.hashValue,
-            textCount: text.utf16.count,
+            contentID: contentID,
+            isFormatted: isFormatted,
+            textUTF16Count: text.utf16.count,
             fileExtension: fileExtension,
             highlightLine: highlightLine,
             fontSize: fontSize,
             fontFamily: fontFamily,
             isDark: isDark
         )
-        guard key != lastRenderKey else { return }
+        if key == lastRenderKey {
+            if wordWrapChanged {
+                syncLayoutGeometry()
+            }
+            return
+        }
         lastRenderKey = key
 
         highlightTask?.cancel()
 
-        // Highlight files under 80 KB synchronously in <3ms for zero flash;
-        // larger files display plain text immediately and swap in syntax highlighting off-main-thread.
-        if text.utf8.count < 80_000 {
+        // Highlight files under 80 KB synchronously in <3 ms for zero flash;
+        // larger files display plain text immediately (using the exact same non-ligature preview font)
+        // and swap in syntax highlighting off-main-thread when tokenizable lines exist.
+        if text.utf8.count < CodePreviewThresholds.syncHighlightMaxUTF8 {
             let attr = SyntaxHighlighter.highlightDocument(
                 text,
                 fileExtension: fileExtension,
@@ -285,10 +511,9 @@ final class MacCodeEditorView: NSView {
                 fontSize: fontSize,
                 fontName: fontFamily
             )
-            applyAttributedText(attr, highlightLine: highlightLine, scrollToHighlight: true)
+            applyAttributedText(attr, expectedKey: key, highlightLine: highlightLine, scrollToHighlight: true, rebuildMetrics: true)
         } else {
-            let plainFont = fontFamily.flatMap { NSFont(name: $0, size: fontSize) }
-                ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+            let plainFont = SyntaxHighlighter.resolvePreviewFont(size: fontSize, name: fontFamily)
             let fg = isDark ? NSColor(white: 0.85, alpha: 1) : NSColor(white: 0.14, alpha: 1)
             let para = NSMutableParagraphStyle()
             para.lineHeightMultiple = 1.28
@@ -297,7 +522,11 @@ final class MacCodeEditorView: NSView {
                 .foregroundColor: fg,
                 .paragraphStyle: para,
             ])
-            applyAttributedText(plain, highlightLine: highlightLine, scrollToHighlight: true)
+            applyAttributedText(plain, expectedKey: key, highlightLine: highlightLine, scrollToHighlight: true, rebuildMetrics: true)
+
+            // If no line within `maxTokenizeUTF16` is short enough to tokenize (e.g. a 512 KB single-line
+            // minified file with or without trailing newline), skip the background pass & second layout.
+            guard currentHasTokenizableLine else { return }
 
             let textCopy = text
             let extCopy = fileExtension
@@ -316,7 +545,7 @@ final class MacCodeEditorView: NSView {
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
                     guard let self, self.lastRenderKey == key else { return }
-                    self.applyAttributedText(boxed.value, highlightLine: highlightLine, scrollToHighlight: false)
+                    self.applyAttributedText(boxed.value, expectedKey: key, highlightLine: highlightLine, scrollToHighlight: false, rebuildMetrics: false)
                 }
             }
         }
@@ -326,40 +555,74 @@ final class MacCodeEditorView: NSView {
         let viewport = scrollView.contentView.bounds.size
         let minW = max(viewport.width, 100)
         let minH = max(viewport.height, 100)
+        lastViewportSize = viewport
 
-        scrollView.hasHorizontalScroller = !currentWordWrap
+        let effectiveWrap = isEffectiveWordWrapActive
+        scrollView.hasHorizontalScroller = !effectiveWrap
         textView.minSize = NSSize(width: minW, height: minH)
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
 
         guard let container = textView.textContainer, let lm = textView.layoutManager else { return }
+        let inset = textView.textContainerInset
 
-        if currentWordWrap {
+        if effectiveWrap {
             textView.isHorizontallyResizable = false
             container.widthTracksTextView = true
-            let insetW = textView.textContainerInset.width * 2
-            container.containerSize = NSSize(
-                width: max(60, minW - insetW),
-                height: CGFloat.greatestFiniteMagnitude
-            )
+            let desiredContainerW = max(60, minW - inset.width * 2)
+            if abs(container.containerSize.width - desiredContainerW) >= 1 {
+                container.containerSize = NSSize(
+                    width: desiredContainerW,
+                    height: CGFloat.greatestFiniteMagnitude
+                )
+            }
             if abs(textView.frame.width - minW) >= 1 {
                 textView.setFrameSize(NSSize(width: minW, height: max(textView.frame.height, minH)))
             }
         } else {
-            textView.isHorizontallyResizable = true
+            // Keep `isHorizontallyResizable = false` while `widthTracksTextView = false` and
+            // `containerSize.width = .greatestFiniteMagnitude`: lines never wrap, and AppKit's
+            // non-contiguous layout auto-sizing won't clobber our explicit widest-line frame width on scroll.
+            textView.isHorizontallyResizable = false
             container.widthTracksTextView = false
-            container.containerSize = NSSize(
-                width: CGFloat.greatestFiniteMagnitude,
-                height: CGFloat.greatestFiniteMagnitude
-            )
+            if container.containerSize.width != CGFloat.greatestFiniteMagnitude {
+                container.containerSize = NSSize(
+                    width: CGFloat.greatestFiniteMagnitude,
+                    height: CGFloat.greatestFiniteMagnitude
+                )
+            }
         }
 
-        lm.ensureLayout(for: container)
-        let used = lm.usedRect(for: container)
-        let inset = textView.textContainerInset
-        let targetW = currentWordWrap
-            ? minW
-            : max(minW, ceil(used.width + inset.width * 2 + 16))
-        let targetH = max(minH, ceil(used.height + inset.height * 2 + 16))
+        let useExactFullLayout = currentTextUTF16Count <= CodePreviewThresholds.fullLayoutMaxUTF16
+            && currentMaxLineUTF16 <= CodePreviewThresholds.fullLayoutMaxLineUTF16
+
+        let targetW: CGFloat
+        let targetH: CGFloat
+
+        if useExactFullLayout {
+            lm.ensureLayout(for: container)
+            let used = lm.usedRect(for: container)
+            targetW = effectiveWrap
+                ? minW
+                : max(minW, ceil(used.width + inset.width * 2 + 16))
+            targetH = max(minH, ceil(used.height + inset.height * 2 + 16))
+        } else {
+            var visible = scrollView.documentVisibleRect
+            if visible.width <= 0 || visible.height <= 0 {
+                visible = NSRect(x: 0, y: 0, width: minW, height: minH)
+            }
+            let layoutRect = NSRect(
+                x: visible.origin.x,
+                y: max(0, visible.origin.y - 200),
+                width: max(visible.width, minW),
+                height: max(visible.height, minH) + 400
+            )
+            lm.ensureLayout(forBoundingRect: layoutRect, in: container)
+            let used = lm.usedRect(for: container)
+            targetW = effectiveWrap
+                ? minW
+                : max(minW, ceil(cachedMaxUnwrappedLineWidth + inset.width * 2 + 24))
+            targetH = max(minH, ceil(used.height + inset.height * 2 + 16))
+        }
 
         if abs(textView.frame.width - targetW) >= 1 || abs(textView.frame.height - targetH) >= 1 {
             textView.setFrameSize(NSSize(width: targetW, height: targetH))
@@ -368,20 +631,43 @@ final class MacCodeEditorView: NSView {
         gutter.needsDisplay = true
     }
 
-    private func applyAttributedText(_ attr: NSAttributedString, highlightLine: Int?, scrollToHighlight: Bool) {
+    private func applyAttributedText(
+        _ attr: NSAttributedString,
+        expectedKey: RenderKey,
+        highlightLine: Int?,
+        scrollToHighlight: Bool,
+        rebuildMetrics: Bool
+    ) {
         let savedScroll = scrollView.contentView.bounds.origin
         textView.textStorage?.setAttributedString(attr)
 
-        let neededGutterW = gutter.rebuildLineStarts(for: attr.string)
-        if abs(gutterWidth - neededGutterW) >= 1 {
-            gutterWidth = neededGutterW
-            layoutPanes()
+        if rebuildMetrics {
+            let str = attr.string
+            let metrics = gutter.rebuildLineStarts(for: str)
+            currentTextUTF16Count = (str as NSString).length
+            currentLineCount = metrics.lineCount
+            currentMaxLineUTF16 = metrics.maxLineUTF16
+            currentHasTokenizableLine = metrics.hasTokenizableLine
+            cachedMaxUnwrappedLineWidth = estimateMaxLineWidth(in: str, metrics: metrics)
+
+            if abs(gutterWidth - metrics.gutterWidth) >= 1 {
+                gutterWidth = metrics.gutterWidth
+                layoutPanes()
+            }
         }
+
+        // Reset scroll to top BEFORE viewport layout when switching documents/modes so
+        // `syncLayoutGeometry()` never forces deep layout at a stale scroll offset from the previous file.
+        if scrollToHighlight && (highlightLine ?? 0) <= 0 {
+            scrollView.contentView.scroll(to: .zero)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+
         syncLayoutGeometry()
 
         if scrollToHighlight, let targetLine = highlightLine, targetLine > 0 {
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.lastRenderKey == expectedKey else { return }
                 self.scrollToLine(targetLine)
             }
         } else if scrollToHighlight {
@@ -395,23 +681,74 @@ final class MacCodeEditorView: NSView {
         }
     }
 
+    private func estimateMaxLineWidth(in text: String, metrics: LineScanMetrics) -> CGFloat {
+        guard metrics.maxLineUTF16 > 0,
+              metrics.maxLineUTF16 <= CodePreviewThresholds.ultraLongLineAutoWrapUTF16
+        else { return 0 }
+
+        let font = SyntaxHighlighter.resolvePreviewFont(size: currentFontSize, name: currentFontFamily)
+        let ns = text as NSString
+        let boundsRange = NSRange(location: 0, length: ns.length)
+
+        func measure(_ candidate: NSRange) -> CGFloat {
+            let safe = NSIntersectionRange(candidate, boundsRange)
+            guard safe.length > 0 else { return 0 }
+            let sample = ns.substring(with: safe) as NSString
+            return ceil(sample.size(withAttributes: [.font: font]).width)
+        }
+
+        var maxWidth = measure(metrics.widestLineRange)
+        if metrics.longestUTF16LineRange != metrics.widestLineRange {
+            maxWidth = max(maxWidth, measure(metrics.longestUTF16LineRange))
+        }
+        return maxWidth
+    }
+
     private func scrollToLine(_ targetLine: Int) {
         guard let range = gutter.characterRange(forLine: targetLine) else { return }
-        textView.scrollRangeToVisible(range)
-        if let lm = textView.layoutManager, let tc = textView.textContainer {
-            lm.ensureLayout(for: tc)
-            let glyphRange = lm.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
-            let lineRect = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
-            let visibleH = scrollView.contentView.bounds.height
-            let centeredY = max(0, lineRect.midY + textView.textContainerInset.height - visibleH / 2)
-            scrollView.contentView.scroll(to: NSPoint(x: 0, y: centeredY))
-            scrollView.reflectScrolledClipView(scrollView.contentView)
-            gutter.needsDisplay = true
+        guard let lm = textView.layoutManager, let tc = textView.textContainer else {
+            textView.scrollRangeToVisible(range)
+            return
         }
+
+        let totalUTF16 = (textView.string as NSString).length
+        let lineRect: NSRect
+        if range.location < totalUTF16 {
+            // Lay out and center on the START fragment of the target line so ultra-long wrapped
+            // lines jump to the beginning of the line (y=0) without forcing full-line layout.
+            let anchorRange = NSRange(location: range.location, length: 1)
+            lm.ensureLayout(forCharacterRange: anchorRange)
+            let glyphIndex = lm.glyphIndexForCharacter(at: anchorRange.location)
+            guard glyphIndex < lm.numberOfGlyphs else { return }
+            lineRect = lm.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
+        } else {
+            lineRect = lm.extraLineFragmentRect
+        }
+
+        // Refresh textView height from non-contiguous layout's updated usedRect before scrolling
+        // so NSClipView doesn't clamp above a deep target line.
+        let inset = textView.textContainerInset
+        let used = lm.usedRect(for: tc)
+        let neededH = max(
+            textView.frame.height,
+            ceil(used.height + inset.height * 2 + 16),
+            ceil(lineRect.maxY + inset.height * 2 + 16)
+        )
+        if neededH - textView.frame.height >= 1 {
+            textView.setFrameSize(NSSize(width: textView.frame.width, height: neededH))
+        }
+
+        let visibleH = scrollView.contentView.bounds.height
+        let centeredY = max(0, lineRect.midY + inset.height - visibleH / 2)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: centeredY))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        gutter.needsDisplay = true
     }
 }
 
 private struct MacCodeTextView: NSViewRepresentable {
+    let contentID: UUID
+    let isFormatted: Bool
     let text: String
     let fileExtension: String
     let highlightLine: Int?
@@ -423,6 +760,8 @@ private struct MacCodeTextView: NSViewRepresentable {
     func makeNSView(context: Context) -> MacCodeEditorView {
         let editor = MacCodeEditorView()
         editor.apply(
+            contentID: contentID,
+            isFormatted: isFormatted,
             text: text,
             fileExtension: fileExtension,
             highlightLine: highlightLine,
@@ -436,6 +775,8 @@ private struct MacCodeTextView: NSViewRepresentable {
 
     func updateNSView(_ editor: MacCodeEditorView, context: Context) {
         editor.apply(
+            contentID: contentID,
+            isFormatted: isFormatted,
             text: text,
             fileExtension: fileExtension,
             highlightLine: highlightLine,
@@ -467,11 +808,28 @@ final class HighlightableCodeTextView: NSTextView {
               lm.numberOfGlyphs > 0
         else { return }
 
-        let glyphRange = lm.glyphRange(forCharacterRange: charRange, actualCharacterRange: nil)
+        // Normalize dirty rect to text-container coords starting at x=0 so horizontal scrolling past
+        // a short highlighted line keeps the full-width highlight bar visible, and intersect with
+        // `visChars` so ultra-long wrapped lines only measure visible fragments.
+        let insetY = textContainerInset.height
+        let containerQuery = NSRect(
+            x: 0,
+            y: max(0, rect.minY - insetY),
+            width: max(bounds.width, rect.maxX),
+            height: rect.height + insetY * 2
+        )
+        let visGlyphs = lm.glyphRange(forBoundingRect: containerQuery, in: tc)
+        guard visGlyphs.length > 0 else { return }
+        let visChars = lm.characterRange(forGlyphRange: visGlyphs, actualGlyphRange: nil)
+        let visibleTargetChars = NSIntersectionRange(charRange, visChars)
+        guard visibleTargetChars.length > 0 else { return }
+
+        let glyphRange = lm.glyphRange(forCharacterRange: visibleTargetChars, actualCharacterRange: nil)
+        guard glyphRange.length > 0 else { return }
         let lineRect = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
         let drawRect = NSRect(
             x: bounds.minX,
-            y: lineRect.minY + textContainerInset.height,
+            y: lineRect.minY + insetY,
             width: bounds.width,
             height: lineRect.height
         )
@@ -540,24 +898,11 @@ final class CodeLineGutterView: NSView {
     }
 
     @discardableResult
-    func rebuildLineStarts(for text: String) -> CGFloat {
-        let ns = text as NSString
-        var starts: [Int] = [0]
-        let len = ns.length
-        var pos = 0
-        while pos < len {
-            let nl = ns.range(of: "\n", options: [], range: NSRange(location: pos, length: len - pos))
-            if nl.location == NSNotFound { break }
-            let next = nl.location + 1
-            if next <= len {
-                starts.append(next)
-            }
-            pos = next
-        }
-        lineStarts = starts
+    fileprivate func rebuildLineStarts(for text: String) -> LineScanMetrics {
+        let metrics = CodeLineScanner.scan(text, gutterDigitWidth: 8.2, gutterPadding: 20)
+        lineStarts = metrics.lineStarts
         needsDisplay = true
-        let digits = max(3, String(starts.count).count)
-        return ceil(CGFloat(digits) * 8.2 + 20)
+        return metrics
     }
 
     func characterRange(forLine lineNumber: Int) -> NSRange? {
@@ -635,7 +980,16 @@ final class CodeLineGutterView: NSView {
         }
 
         let visibleRect = scrollView?.documentVisibleRect ?? textView.visibleRect
-        let glyphRange = lm.glyphRange(forBoundingRect: visibleRect, in: tc)
+        // Query from x=0 across the full text width in text-container coordinates so scrolling
+        // horizontally past short lines never hides their line numbers from the gutter.
+        let containerQuery = NSRect(
+            x: 0,
+            y: max(0, visibleRect.minY - insetY),
+            width: max(textView.bounds.width, visibleRect.maxX),
+            height: visibleRect.height + insetY * 2
+        )
+        let glyphRange = lm.glyphRange(forBoundingRect: containerQuery, in: tc)
+        guard glyphRange.length > 0 else { return }
         let charRange = lm.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
 
         let startLine = lineNumber(forCharIndex: charRange.location)
@@ -657,6 +1011,10 @@ final class CodeLineGutterView: NSView {
                 guard glyphIndex < lm.numberOfGlyphs else { break }
                 var effectiveRange = NSRange(location: 0, length: 0)
                 lineFragment = lm.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: &effectiveRange, withoutAdditionalLayout: true)
+                if lineFragment.height <= 0 {
+                    idx += 1
+                    continue
+                }
             }
 
             let y = lineFragment.minY + insetY - visibleRect.minY + findBarOffsetY
@@ -686,9 +1044,11 @@ private struct IOSUncheckedAttributedBox: @unchecked Sendable {
 }
 
 /// Native UIKit TextKit 1 code previewer with synced 120fps line-number gutter, live Word Wrap
-/// toggling, off-main-thread syntax highlighting, multi-line selection, target-line highlighting,
-/// and native iOS Find Navigator (`UIFindInteraction`).
+/// toggling, non-contiguous layout, off-main-thread syntax highlighting, multi-line selection,
+/// target-line highlighting, and native iOS Find Navigator (`UIFindInteraction`).
 private struct IOSCodeTextView: UIViewRepresentable {
+    let contentID: UUID
+    let isFormatted: Bool
     let text: String
     let fileExtension: String
     let highlightLine: Int?
@@ -701,6 +1061,8 @@ private struct IOSCodeTextView: UIViewRepresentable {
     func makeUIView(context: Context) -> IOSCodeEditorView {
         let editor = IOSCodeEditorView()
         editor.apply(
+            contentID: contentID,
+            isFormatted: isFormatted,
             text: text,
             fileExtension: fileExtension,
             highlightLine: highlightLine,
@@ -714,6 +1076,8 @@ private struct IOSCodeTextView: UIViewRepresentable {
 
     func updateUIView(_ editor: IOSCodeEditorView, context: Context) {
         editor.apply(
+            contentID: contentID,
+            isFormatted: isFormatted,
             text: text,
             fileExtension: fileExtension,
             highlightLine: highlightLine,
@@ -754,15 +1118,28 @@ private final class IOSCodeEditorView: UIView, UITextViewDelegate {
     private var highlightTask: Task<Void, Never>?
     private var lastRenderKey: RenderKey?
     private var currentWordWrap: Bool = true
+    private var currentFontSize: CGFloat = 13
+    private var currentFontFamily: String?
     private var currentHighlightLine: Int?
     private var pendingScrollToHighlightLine: Int?
     private var isDark: Bool = true
     private var gutterWidth: CGFloat = 40
     private var lastBoundsSize: CGSize = .zero
 
+    private var currentTextUTF16Count: Int = 0
+    private var currentLineCount: Int = 1
+    private var currentMaxLineUTF16: Int = 0
+    private var currentHasTokenizableLine: Bool = false
+    private var cachedMaxUnwrappedLineWidth: CGFloat = 0
+
+    private var isEffectiveWordWrapActive: Bool {
+        currentWordWrap || currentMaxLineUTF16 > CodePreviewThresholds.ultraLongLineAutoWrapUTF16
+    }
+
     private struct RenderKey: Equatable {
-        let textHash: Int
-        let textCount: Int
+        let contentID: UUID
+        let isFormatted: Bool
+        let textUTF16Count: Int
         let fileExtension: String
         let highlightLine: Int?
         let fontSize: CGFloat
@@ -771,6 +1148,7 @@ private final class IOSCodeEditorView: UIView, UITextViewDelegate {
     }
 
     override init(frame: CGRect) {
+        layoutManager.allowsNonContiguousLayout = true
         textStorage.addLayoutManager(layoutManager)
         textContainer = NSTextContainer(size: CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude))
         textContainer.lineFragmentPadding = 0
@@ -840,10 +1218,19 @@ private final class IOSCodeEditorView: UIView, UITextViewDelegate {
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        if !isEffectiveWordWrapActive {
+            let inset = textView.textContainerInset
+            let minUnwrappedW = max(textView.bounds.width, ceil(cachedMaxUnwrappedLineWidth + inset.left + inset.right + 24))
+            if textView.contentSize.width + 1 < minUnwrappedW {
+                textView.contentSize = CGSize(width: minUnwrappedW, height: textView.contentSize.height)
+            }
+        }
         gutter.setNeedsDisplay()
     }
 
     func apply(
+        contentID: UUID = UUID(),
+        isFormatted: Bool = false,
         text: String,
         fileExtension: String,
         highlightLine: Int?,
@@ -853,6 +1240,8 @@ private final class IOSCodeEditorView: UIView, UITextViewDelegate {
         isDark: Bool
     ) {
         self.isDark = isDark
+        self.currentFontSize = fontSize
+        self.currentFontFamily = fontFamily
         self.currentHighlightLine = highlightLine
 
         let bg = isDark
@@ -867,26 +1256,32 @@ private final class IOSCodeEditorView: UIView, UITextViewDelegate {
         gutter.highlightLine = highlightLine
         gutter.fontSize = fontSize
 
-        if currentWordWrap != wordWrap {
+        let wordWrapChanged = (currentWordWrap != wordWrap)
+        if wordWrapChanged {
             currentWordWrap = wordWrap
-            syncLayoutGeometry()
         }
 
         let key = RenderKey(
-            textHash: text.hashValue,
-            textCount: text.utf16.count,
+            contentID: contentID,
+            isFormatted: isFormatted,
+            textUTF16Count: text.utf16.count,
             fileExtension: fileExtension,
             highlightLine: highlightLine,
             fontSize: fontSize,
             fontFamily: fontFamily,
             isDark: isDark
         )
-        guard key != lastRenderKey else { return }
+        if key == lastRenderKey {
+            if wordWrapChanged {
+                syncLayoutGeometry()
+            }
+            return
+        }
         lastRenderKey = key
 
         highlightTask?.cancel()
 
-        if text.utf8.count < 80_000 {
+        if text.utf8.count < CodePreviewThresholds.syncHighlightMaxUTF8 {
             let attr = SyntaxHighlighter.highlightDocument(
                 text,
                 fileExtension: fileExtension,
@@ -894,10 +1289,9 @@ private final class IOSCodeEditorView: UIView, UITextViewDelegate {
                 fontSize: fontSize,
                 fontName: fontFamily
             )
-            applyAttributedText(attr, highlightLine: highlightLine, scrollToHighlight: true)
+            applyAttributedText(attr, expectedKey: key, highlightLine: highlightLine, scrollToHighlight: true, rebuildMetrics: true)
         } else {
-            let plainFont = fontFamily.flatMap { UIFont(name: $0, size: fontSize) }
-                ?? UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+            let plainFont = SyntaxHighlighter.resolvePreviewFont(size: fontSize, name: fontFamily)
             let fg = isDark ? UIColor(white: 0.85, alpha: 1) : UIColor(white: 0.14, alpha: 1)
             let para = NSMutableParagraphStyle()
             para.lineHeightMultiple = 1.28
@@ -906,7 +1300,9 @@ private final class IOSCodeEditorView: UIView, UITextViewDelegate {
                 .foregroundColor: fg,
                 .paragraphStyle: para,
             ])
-            applyAttributedText(plain, highlightLine: highlightLine, scrollToHighlight: true)
+            applyAttributedText(plain, expectedKey: key, highlightLine: highlightLine, scrollToHighlight: true, rebuildMetrics: true)
+
+            guard currentHasTokenizableLine else { return }
 
             let textCopy = text
             let extCopy = fileExtension
@@ -925,28 +1321,49 @@ private final class IOSCodeEditorView: UIView, UITextViewDelegate {
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
                     guard let self, self.lastRenderKey == key else { return }
-                    self.applyAttributedText(boxed.value, highlightLine: highlightLine, scrollToHighlight: false)
+                    self.applyAttributedText(boxed.value, expectedKey: key, highlightLine: highlightLine, scrollToHighlight: false, rebuildMetrics: false)
                 }
             }
         }
     }
 
-    private func applyAttributedText(_ attr: NSAttributedString, highlightLine: Int?, scrollToHighlight: Bool) {
+    private func applyAttributedText(
+        _ attr: NSAttributedString,
+        expectedKey: RenderKey,
+        highlightLine: Int?,
+        scrollToHighlight: Bool,
+        rebuildMetrics: Bool
+    ) {
         let savedOffset = textView.contentOffset
         textStorage.setAttributedString(attr)
 
-        let neededGutterW = gutter.rebuildLineStarts(for: attr.string)
-        if abs(gutterWidth - neededGutterW) >= 1 {
-            gutterWidth = neededGutterW
-            layoutPanes()
+        if rebuildMetrics {
+            let str = attr.string
+            let metrics = gutter.rebuildLineStarts(for: str)
+            currentTextUTF16Count = (str as NSString).length
+            currentLineCount = metrics.lineCount
+            currentMaxLineUTF16 = metrics.maxLineUTF16
+            currentHasTokenizableLine = metrics.hasTokenizableLine
+            cachedMaxUnwrappedLineWidth = estimateMaxLineWidth(in: str, metrics: metrics)
+
+            if abs(gutterWidth - metrics.gutterWidth) >= 1 {
+                gutterWidth = metrics.gutterWidth
+                layoutPanes()
+            }
         }
+
+        if scrollToHighlight && (highlightLine ?? 0) <= 0 {
+            pendingScrollToHighlightLine = nil
+            textView.setContentOffset(.zero, animated: false)
+        }
+
         syncLayoutGeometry()
 
         if scrollToHighlight, let targetLine = highlightLine, targetLine > 0 {
             pendingScrollToHighlightLine = targetLine
             if textView.bounds.width > 10 && textView.bounds.height > 10 {
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, let pending = self.pendingScrollToHighlightLine else { return }
+                    guard let self, self.lastRenderKey == expectedKey, let pending = self.pendingScrollToHighlightLine else { return }
                     self.pendingScrollToHighlightLine = nil
                     self.scrollToLine(pending)
                 }
@@ -961,35 +1378,86 @@ private final class IOSCodeEditorView: UIView, UITextViewDelegate {
         }
     }
 
+    private func estimateMaxLineWidth(in text: String, metrics: LineScanMetrics) -> CGFloat {
+        guard metrics.maxLineUTF16 > 0,
+              metrics.maxLineUTF16 <= CodePreviewThresholds.ultraLongLineAutoWrapUTF16
+        else { return 0 }
+
+        let font = SyntaxHighlighter.resolvePreviewFont(size: currentFontSize, name: currentFontFamily)
+        let ns = text as NSString
+        let boundsRange = NSRange(location: 0, length: ns.length)
+
+        func measure(_ candidate: NSRange) -> CGFloat {
+            let safe = NSIntersectionRange(candidate, boundsRange)
+            guard safe.length > 0 else { return 0 }
+            let sample = ns.substring(with: safe) as NSString
+            return ceil(sample.size(withAttributes: [.font: font]).width)
+        }
+
+        var maxWidth = measure(metrics.widestLineRange)
+        if metrics.longestUTF16LineRange != metrics.widestLineRange {
+            maxWidth = max(maxWidth, measure(metrics.longestUTF16LineRange))
+        }
+        return maxWidth
+    }
+
     private func syncLayoutGeometry() {
         let tvSize = textView.bounds.size
         guard tvSize.width > 10 else { return }
         let inset = textView.textContainerInset
+        let effectiveWrap = isEffectiveWordWrapActive
 
-        if currentWordWrap {
+        if effectiveWrap {
             textView.showsHorizontalScrollIndicator = false
             textView.alwaysBounceHorizontal = false
-            textContainer.size = CGSize(
-                width: max(60, tvSize.width - inset.left - inset.right),
-                height: CGFloat.greatestFiniteMagnitude
-            )
+            let desiredW = max(60, tvSize.width - inset.left - inset.right)
+            if abs(textContainer.size.width - desiredW) >= 1 {
+                textContainer.size = CGSize(
+                    width: desiredW,
+                    height: CGFloat.greatestFiniteMagnitude
+                )
+            }
         } else {
             textView.showsHorizontalScrollIndicator = true
             textView.alwaysBounceHorizontal = true
-            textContainer.size = CGSize(
-                width: CGFloat.greatestFiniteMagnitude,
-                height: CGFloat.greatestFiniteMagnitude
-            )
+            if textContainer.size.width != CGFloat.greatestFiniteMagnitude {
+                textContainer.size = CGSize(
+                    width: CGFloat.greatestFiniteMagnitude,
+                    height: CGFloat.greatestFiniteMagnitude
+                )
+            }
         }
 
-        layoutManager.ensureLayout(for: textContainer)
-        let used = layoutManager.usedRect(for: textContainer)
-        let contentW = currentWordWrap
-            ? tvSize.width
-            : max(tvSize.width, ceil(used.width + inset.left + inset.right + 16))
-        let contentH = max(tvSize.height, ceil(used.height + inset.top + inset.bottom + 16))
+        let useExactFullLayout = currentTextUTF16Count <= CodePreviewThresholds.fullLayoutMaxUTF16
+            && currentMaxLineUTF16 <= CodePreviewThresholds.fullLayoutMaxLineUTF16
+
+        let contentW: CGFloat
+        let contentH: CGFloat
+
+        if useExactFullLayout {
+            layoutManager.ensureLayout(for: textContainer)
+            let used = layoutManager.usedRect(for: textContainer)
+            contentW = effectiveWrap
+                ? tvSize.width
+                : max(tvSize.width, ceil(used.width + inset.left + inset.right + 16))
+            contentH = max(tvSize.height, ceil(used.height + inset.top + inset.bottom + 16))
+        } else {
+            let layoutRect = CGRect(
+                x: max(0, textView.contentOffset.x),
+                y: max(0, textView.contentOffset.y - 200),
+                width: max(tvSize.width, 100),
+                height: max(tvSize.height, 100) + 400
+            )
+            layoutManager.ensureLayout(forBoundingRect: layoutRect, in: textContainer)
+            let used = layoutManager.usedRect(for: textContainer)
+            contentW = effectiveWrap
+                ? tvSize.width
+                : max(tvSize.width, ceil(cachedMaxUnwrappedLineWidth + inset.left + inset.right + 24))
+            contentH = max(tvSize.height, ceil(used.height + inset.top + inset.bottom + 16))
+        }
+
         textView.contentSize = CGSize(width: contentW, height: contentH)
-        if currentWordWrap && textView.contentOffset.x != 0 {
+        if effectiveWrap && textView.contentOffset.x != 0 {
             textView.contentOffset.x = 0
         }
         updateHighlightStrip(contentWidth: contentW)
@@ -1008,8 +1476,27 @@ private final class IOSCodeEditorView: UIView, UITextViewDelegate {
             highlightStrip.isHidden = true
             return
         }
-        let glyphRange = layoutManager.glyphRange(forCharacterRange: charRange, actualCharacterRange: nil)
-        let rect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+        let totalUTF16 = (textView.text as NSString).length
+        let rect: CGRect
+        if charRange.length > CodePreviewThresholds.ultraLongLineAutoWrapUTF16, charRange.location < totalUTF16 {
+            // Avoid forcing layout across hundreds of KB for an ultra-long wrapped line; highlight its opening fragment.
+            let anchor = NSRange(location: charRange.location, length: 1)
+            layoutManager.ensureLayout(forCharacterRange: anchor)
+            let glyphIdx = layoutManager.glyphIndexForCharacter(at: anchor.location)
+            guard glyphIdx < layoutManager.numberOfGlyphs else {
+                highlightStrip.isHidden = true
+                return
+            }
+            rect = layoutManager.lineFragmentRect(forGlyphAt: glyphIdx, effectiveRange: nil)
+        } else {
+            layoutManager.ensureLayout(forCharacterRange: charRange)
+            let glyphRange = layoutManager.glyphRange(forCharacterRange: charRange, actualCharacterRange: nil)
+            guard glyphRange.length > 0 else {
+                highlightStrip.isHidden = true
+                return
+            }
+            rect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+        }
         highlightStrip.frame = CGRect(
             x: 0,
             y: rect.minY + textView.textContainerInset.top,
@@ -1023,12 +1510,32 @@ private final class IOSCodeEditorView: UIView, UITextViewDelegate {
         guard let range = gutter.characterRange(forLine: targetLine),
               layoutManager.numberOfGlyphs > 0
         else { return }
-        layoutManager.ensureLayout(for: textContainer)
-        let glyphRange = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
-        let lineRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+        let totalUTF16 = (textView.text as NSString).length
+        let lineRect: CGRect
+        if range.location < totalUTF16 {
+            let anchor = NSRange(location: range.location, length: 1)
+            layoutManager.ensureLayout(forCharacterRange: anchor)
+            let glyphIdx = layoutManager.glyphIndexForCharacter(at: anchor.location)
+            guard glyphIdx < layoutManager.numberOfGlyphs else { return }
+            lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIdx, effectiveRange: nil)
+        } else {
+            lineRect = layoutManager.extraLineFragmentRect
+        }
+
+        let inset = textView.textContainerInset
+        let used = layoutManager.usedRect(for: textContainer)
+        let neededH = max(
+            textView.contentSize.height,
+            ceil(used.height + inset.top + inset.bottom + 16),
+            ceil(lineRect.maxY + inset.top + inset.bottom + 16)
+        )
+        if neededH - textView.contentSize.height >= 1 {
+            textView.contentSize = CGSize(width: textView.contentSize.width, height: neededH)
+        }
+
         let visibleH = textView.bounds.height
         let maxOffsetY = max(0, textView.contentSize.height - visibleH)
-        let centeredY = min(maxOffsetY, max(0, lineRect.midY + textView.textContainerInset.top - visibleH / 2))
+        let centeredY = min(maxOffsetY, max(0, lineRect.midY + inset.top - visibleH / 2))
         textView.setContentOffset(CGPoint(x: 0, y: centeredY), animated: false)
         gutter.setNeedsDisplay()
     }
@@ -1060,24 +1567,11 @@ private final class IOSCodeLineGutterView: UIView {
     required init?(coder: NSCoder) { fatalError() }
 
     @discardableResult
-    func rebuildLineStarts(for text: String) -> CGFloat {
-        let ns = text as NSString
-        var starts: [Int] = [0]
-        let len = ns.length
-        var pos = 0
-        while pos < len {
-            let nl = ns.range(of: "\n", options: [], range: NSRange(location: pos, length: len - pos))
-            if nl.location == NSNotFound { break }
-            let next = nl.location + 1
-            if next <= len {
-                starts.append(next)
-            }
-            pos = next
-        }
-        lineStarts = starts
+    fileprivate func rebuildLineStarts(for text: String) -> LineScanMetrics {
+        let metrics = CodeLineScanner.scan(text, gutterDigitWidth: 7.6, gutterPadding: 14)
+        lineStarts = metrics.lineStarts
         setNeedsDisplay()
-        let digits = max(3, String(starts.count).count)
-        return ceil(CGFloat(digits) * 7.6 + 14)
+        return metrics
     }
 
     func characterRange(forLine lineNumber: Int) -> NSRange? {
@@ -1151,6 +1645,7 @@ private final class IOSCodeLineGutterView: UIView {
             height: tv.bounds.height + 40
         )
         let glyphRange = lm.glyphRange(forBoundingRect: visibleInText, in: tc)
+        guard glyphRange.length > 0 else { return }
         let charRange = lm.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
 
         let startLine = lineNumber(forCharIndex: charRange.location)
@@ -1175,6 +1670,10 @@ private final class IOSCodeLineGutterView: UIView {
                     effectiveRange: &effectiveRange,
                     withoutAdditionalLayout: true
                 )
+                if lineFragment.height <= 0 {
+                    idx += 1
+                    continue
+                }
             }
 
             let y = lineFragment.minY + insetTop - offsetY

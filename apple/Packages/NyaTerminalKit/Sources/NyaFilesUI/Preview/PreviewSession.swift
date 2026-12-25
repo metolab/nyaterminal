@@ -41,6 +41,7 @@ public final class PreviewSession {
         set { documentMode = newValue }
     }
     public var htmlJavaScriptEnabled: Bool = true
+    public var formatJSON: Bool = false
     #if os(iOS)
     public var wordWrap: Bool = true
     #else
@@ -356,10 +357,16 @@ public final class PreviewSession {
         contentState = .image(ImagePreviewContent(localURL: url, isSVG: isSVG, metadata: metadata))
     }
 
-    private nonisolated static func decodeTextAndCount(_ data: Data) -> (text: String, lineCount: Int, characterCount: Int) {
+    private nonisolated static func decodeTextAndCount(
+        _ data: Data,
+        trimIncompleteTrailingUTF8: Bool = false
+    ) -> (text: String, lineCount: Int, characterCount: Int) {
         let decoded: String
         if let utf8 = String(data: data, encoding: .utf8) {
             decoded = utf8
+        } else if trimIncompleteTrailingUTF8,
+                  let trimmedUTF8 = decodeTruncatedUTF8(data) {
+            decoded = trimmedUTF8
         } else if let latin1 = String(data: data, encoding: .isoLatin1) {
             decoded = latin1
         } else {
@@ -367,6 +374,32 @@ public final class PreviewSession {
         }
         let lineCount = data.isEmpty ? 0 : data.reduce(1) { $0 + ($1 == 0x0A ? 1 : 0) }
         return (decoded, lineCount, decoded.count)
+    }
+
+    internal nonisolated static func decodeTruncatedUTF8(_ data: Data) -> String? {
+        guard data.count > 1 else { return nil }
+        let maxTrim = min(3, data.count - 1)
+        for trim in 1...maxTrim {
+            let tailStart = data.index(data.endIndex, offsetBy: -trim)
+            let lead = data[tailStart]
+            // Only trim a genuine incomplete UTF-8 multi-byte tail (lead byte >= 0xC0 followed by
+            // 0..2 continuation bytes 0x80...0xBF) so non-UTF-8 Latin-1 chunks aren't truncated.
+            guard lead >= 0xC0 else { continue }
+            var allContinuations = true
+            var idx = data.index(after: tailStart)
+            while idx < data.endIndex {
+                if (data[idx] & 0xC0) != 0x80 {
+                    allContinuations = false
+                    break
+                }
+                idx = data.index(after: idx)
+            }
+            guard allContinuations else { continue }
+            if let valid = String(data: data[..<tailStart], encoding: .utf8) {
+                return valid
+            }
+        }
+        return nil
     }
 
     private func loadText(item: PreviewItem, highlightLine: Int?, forceAsText: Bool, gen: UInt64) async throws {
@@ -379,13 +412,21 @@ public final class PreviewSession {
         try Task.checkCancellation()
 
         let rawData = res.data
-        let (decoded, lineCount, charCount): (String, Int, Int)
-        if rawData.count > 65_536 {
-            (decoded, lineCount, charCount) = await Task.detached(priority: .userInitiated) {
-                Self.decodeTextAndCount(rawData)
+        let isTruncated = !res.eof
+        let fileExt = item.fileExtension
+        let (decoded, lineCount, charCount, formatted): (String, Int, Int, JSONPrettyFormatter.Result?)
+        if rawData.count > 16_384 || fileExt == "json" {
+            (decoded, lineCount, charCount, formatted) = await Task.detached(priority: .userInitiated) {
+                let parsed = Self.decodeTextAndCount(rawData, trimIncompleteTrailingUTF8: isTruncated)
+                let pretty = JSONPrettyFormatter.formatIfBeneficial(parsed.text, fileExtension: fileExt)
+                return (parsed.text, parsed.lineCount, parsed.characterCount, pretty)
             }.value
         } else {
-            (decoded, lineCount, charCount) = Self.decodeTextAndCount(rawData)
+            let parsed = Self.decodeTextAndCount(rawData, trimIncompleteTrailingUTF8: isTruncated)
+            decoded = parsed.text
+            lineCount = parsed.lineCount
+            charCount = parsed.characterCount
+            formatted = nil
         }
         try Task.checkCancellation()
 
@@ -400,16 +441,20 @@ public final class PreviewSession {
             renderKind = .plain
         }
 
+        let defaultToFormatted = (formatted?.isMinified == true) && (highlightLine == nil)
         let content = TextPreviewContent(
             text: decoded,
-            fileExtension: item.fileExtension,
+            fileExtension: fileExt,
             language: FileClassification.languageDisplayName(for: item.name),
             lineCount: lineCount,
             characterCount: charCount,
             totalSize: res.totalSize,
-            isTruncated: !res.eof,
+            isTruncated: isTruncated,
             renderKind: renderKind,
-            highlightLine: highlightLine
+            highlightLine: highlightLine,
+            formattedText: formatted?.formattedText,
+            formattedLineCount: formatted?.lineCount,
+            defaultToFormatted: defaultToFormatted
         )
 
         guard loadGeneration == gen else { return }
@@ -418,6 +463,7 @@ public final class PreviewSession {
         if highlightLine != nil && content.supportsRenderedMode {
             documentMode = .source
         }
+        formatJSON = content.defaultToFormatted
         contentState = .text(content)
     }
 
@@ -431,19 +477,28 @@ public final class PreviewSession {
 
         let gen = loadGeneration
         let highlight = current.highlightLine
+        let fileExt = current.fileExtension
+        let hadFormatterBefore = current.canFormatJSON
         loadTask?.cancel()
         loadTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let localURL = try await self.materializer.materialize(item.transferRef, trackTransfer: false)
                 try Task.checkCancellation()
-                let (decoded, lineCount, charCount, byteCount) = try await Task.detached(priority: .userInitiated) {
+                let (decoded, lineCount, charCount, byteCount, formatted) = try await Task.detached(priority: .userInitiated) {
                     let data = try Data(contentsOf: localURL)
-                    let parsed = Self.decodeTextAndCount(data)
-                    return (parsed.text, parsed.lineCount, parsed.characterCount, UInt64(data.count))
+                    let parsed = Self.decodeTextAndCount(data, trimIncompleteTrailingUTF8: false)
+                    let pretty = JSONPrettyFormatter.formatIfBeneficial(parsed.text, fileExtension: fileExt)
+                    return (parsed.text, parsed.lineCount, parsed.characterCount, UInt64(data.count), pretty)
                 }.value
                 try Task.checkCancellation()
                 guard self.loadGeneration == gen else { return }
+                let defaultToFormatted = (formatted?.isMinified == true) && (highlight == nil)
+                // Preserve user's explicit Raw/Formatted toggle (including toggles made during download)
+                // when formatting was already available; only auto-enable if formatting newly became available.
+                self.formatJSON = formatted != nil
+                    ? (hadFormatterBefore ? self.formatJSON : defaultToFormatted)
+                    : false
                 self.contentState = .text(TextPreviewContent(
                     text: decoded,
                     fileExtension: current.fileExtension,
@@ -453,7 +508,10 @@ public final class PreviewSession {
                     totalSize: byteCount,
                     isTruncated: false,
                     renderKind: current.renderKind,
-                    highlightLine: highlight
+                    highlightLine: highlight,
+                    formattedText: formatted?.formattedText,
+                    formattedLineCount: formatted?.lineCount,
+                    defaultToFormatted: defaultToFormatted
                 ))
             } catch is CancellationError {
                 return
@@ -537,6 +595,7 @@ public final class PreviewSession {
                 let decoded = String(data: probe.data, encoding: .utf8) ?? String(decoding: probe.data, as: UTF8.self)
                 let lineCount = decoded.isEmpty ? 0 : decoded.reduce(1) { $0 + ($1 == "\n" ? 1 : 0) }
                 guard loadGeneration == gen else { return }
+                formatJSON = false
                 contentState = .text(TextPreviewContent(
                     text: decoded,
                     fileExtension: item.fileExtension,
@@ -718,7 +777,7 @@ public final class PreviewSession {
             }
             copyCurrentPath()
         case .text(let txt):
-            clipboardService.copyText(txt.text)
+            clipboardService.copyText(txt.displayedText(formatted: formatJSON))
             showToast("Copied text")
         default:
             copyCurrentPath()
@@ -736,7 +795,7 @@ public final class PreviewSession {
 
     public func copyCurrentTextContent() {
         if case .text(let content) = contentState {
-            clipboardService.copyText(content.text)
+            clipboardService.copyText(content.displayedText(formatted: formatJSON))
             showToast("Copied text")
         }
     }
