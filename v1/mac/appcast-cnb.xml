@@ -4,6 +4,15 @@
     <title>NyaTerminal Next Updates</title>
     <language>en</language>
     <item>
+      <title>NyaTerminal Next 0.4.0</title>
+      <pubDate>Sat, 26 Dec 2026 13:47:36 +0000</pubDate>
+      <sparkle:version>20</sparkle:version>
+      <sparkle:shortVersionString>0.4.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[<ul><li>Protocol v4 dual-stack E2EE with authenticated chunk framing, per-priority nonce partitioning, and seamless live Rekey (zero-downtime compatible with v0.3.x nodes)</li><li>Hardened offline Markdown/SVG/HTML preview sandboxes (Mermaid htmlLabels=false + DOMPurify, JS-disabled SVG sandbox, HTML JS opt-in, confined_root anti-symlink protection)</li><li>Faster terminal scrollback, non-blocking Ghostty snapshot scroll restore, FIFO C-ABI resize, and diagnostic log export</li><li>Improved Sparkle 2 dual-mirror auto-update fallback (GitHub / CNB) and TLS certificate pinning support</li></ul>]]></description>
+      <enclosure url="https://cnb.cool/lynmoe/nyaterminal/-/releases/download/mac-v0.4.0/NyaTerminalNext-0.4.0-arm64.zip" length="14465401" type="application/octet-stream" sparkle:edSignature="3wmq1/rWUMEKlnrOzoEhCzaC0bemXjtU6iDNWRSnBGroqgkRm6aGTeeTXeEIL2inOHpby/RVBu86UtDH97hGDg==" />
+    </item>
+    <item>
       <title>NyaTerminal Next 0.3.6</title>
       <pubDate>Fri, 25 Dec 2026 05:21:30 +0000</pubDate>
       <sparkle:version>19</sparkle:version>
