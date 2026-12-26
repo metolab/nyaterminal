@@ -653,3 +653,43 @@ fn test_perf_hot_path_osc_scanner_ring_buffer_and_noise_v4() {
         noise_budget
     );
 }
+
+#[test]
+fn test_resolve_profile_dir_classic_and_build_dir_layouts() {
+    use std::path::{Path, PathBuf};
+
+    assert_eq!(
+        common::resolve_profile_dir(Path::new("/repo/target/debug/deps/e2e_agent_osc-deadbeef")),
+        Some(PathBuf::from("/repo/target/debug"))
+    );
+    assert_eq!(
+        common::resolve_profile_dir(Path::new(
+            "/repo/target/debug/build/nyaterminal-e2e/0bce753ab8212ac0/out/e2e_agent_osc-0bce753ab8212ac0"
+        )),
+        Some(PathBuf::from("/repo/target/debug"))
+    );
+    assert_eq!(
+        common::resolve_profile_dir(Path::new(
+            "/repo/target/x86_64-unknown-linux-gnu/release/build/nyaterminal-e2e/abc123/out/e2e_agent_osc-abc123"
+        )),
+        Some(PathBuf::from(
+            "/repo/target/x86_64-unknown-linux-gnu/release"
+        ))
+    );
+    assert_eq!(
+        common::resolve_profile_dir(Path::new("/repo/target/release/e2e_bin")),
+        Some(PathBuf::from("/repo/target/release"))
+    );
+    assert_eq!(
+        common::resolve_profile_dir(Path::new("/repo/target/out/e2e_bin")),
+        Some(PathBuf::from("/repo/target/out"))
+    );
+    assert_eq!(
+        common::resolve_profile_dir(Path::new(
+            "/repo/target/x86_64-unknown-linux-gnu/release/deps/e2e_agent_osc-deadbeef"
+        )),
+        Some(PathBuf::from(
+            "/repo/target/x86_64-unknown-linux-gnu/release"
+        ))
+    );
+}

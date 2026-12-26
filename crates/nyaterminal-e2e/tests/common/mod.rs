@@ -105,6 +105,28 @@ fn is_cargo_target_root(dir: &Path) -> bool {
     dir.join(".rustc_info.json").is_file() || dir.join("CACHEDIR.TAG").is_file()
 }
 
+/// Resolves `<target-dir>[/<triple>]/<profile>` from a compiled test executable path across both
+/// classic Cargo layouts (`.../<profile>/deps/<bin>`) and Cargo >= 1.100 `build-dir` layouts
+/// (`.../<profile>/build/<pkg>/<hash>/out/<bin>`).
+pub fn resolve_profile_dir(exe_path: &Path) -> Option<PathBuf> {
+    let exe_dir = exe_path.parent()?;
+    match exe_dir.file_name().and_then(|s| s.to_str()) {
+        Some("deps") => exe_dir.parent().map(Path::to_path_buf),
+        Some("out") => {
+            if let Some(build_dir) = exe_dir
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                && build_dir.file_name().and_then(|s| s.to_str()) == Some("build")
+            {
+                return build_dir.parent().map(Path::to_path_buf);
+            }
+            Some(exe_dir.to_path_buf())
+        }
+        _ => Some(exe_dir.to_path_buf()),
+    }
+}
+
 fn ensure_workspace_binaries() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
@@ -116,14 +138,7 @@ fn ensure_workspace_binaries() -> PathBuf {
     let current_exe = std::env::current_exe().ok();
     let profile_dir = current_exe
         .as_deref()
-        .and_then(Path::parent)
-        .and_then(|deps_dir| {
-            if deps_dir.file_name().and_then(|s| s.to_str()) == Some("deps") {
-                deps_dir.parent().map(Path::to_path_buf)
-            } else {
-                Some(deps_dir.to_path_buf())
-            }
-        })
+        .and_then(resolve_profile_dir)
         .unwrap_or_else(|| workspace_root.join("target/debug"));
 
     let profile_name = profile_dir
