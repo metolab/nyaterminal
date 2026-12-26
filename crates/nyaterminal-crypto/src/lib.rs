@@ -3,6 +3,7 @@ use nyaterminal_proto::{
     Capabilities, ChannelManifest, MANIFEST_SCHEMA_VERSION, NodeId, Platform, parse_semver,
 };
 use parking_lot::Mutex;
+use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use snow::StatelessTransportState;
@@ -92,14 +93,18 @@ impl std::fmt::Debug for NodeIdentity {
 
 impl NodeIdentity {
     pub fn generate() -> Self {
-        let signing = SigningKey::generate(&mut OsRng);
-        let x_secret = X25519Secret::random_from_rng(OsRng);
+        let mut ed_seed = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *ed_seed);
+        let signing = SigningKey::from_bytes(&ed_seed);
+        let mut x_seed = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *x_seed);
+        let x_secret = X25519Secret::from(*x_seed);
         let x_pub = X25519Public::from(&x_secret);
         let node_id = derive_node_id(signing.verifying_key().as_bytes());
         Self {
             inner: Arc::new(NodeIdentityInner {
                 signing,
-                x25519_secret: Zeroizing::new(x_secret.to_bytes()),
+                x25519_secret: x_seed,
                 x25519_public: x_pub.to_bytes(),
                 node_id,
             }),
@@ -643,8 +648,10 @@ pub fn verify_channel_manifest(
 
 /// Generates a fresh Ed25519 release signing keypair returning `(secret_seed_hex, pubkey_hex)`.
 pub fn generate_release_keypair() -> (String, String) {
-    let signing = SigningKey::generate(&mut OsRng);
-    let secret_hex = hex::encode(signing.to_bytes());
+    let mut seed = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *seed);
+    let signing = SigningKey::from_bytes(&seed);
+    let secret_hex = hex::encode(seed.as_slice());
     let pubkey_hex = hex::encode(signing.verifying_key().to_bytes());
     (secret_hex, pubkey_hex)
 }
@@ -871,13 +878,13 @@ impl ReplayWindow {
                 let word_shift = (shift / 64) as usize;
                 let bit_shift = (shift % 64) as u32;
                 let mut next = [0u64; 64];
-                for i in 0..64 {
+                for (i, &word) in self.bitmap.iter().enumerate() {
                     let dst = i + word_shift;
                     if dst < 64 {
-                        next[dst] |= self.bitmap[i] << bit_shift;
+                        next[dst] |= word << bit_shift;
                     }
                     if bit_shift != 0 && dst + 1 < 64 {
-                        next[dst + 1] |= self.bitmap[i] >> (64 - bit_shift);
+                        next[dst + 1] |= word >> (64 - bit_shift);
                     }
                 }
                 self.bitmap = next;
@@ -1450,8 +1457,8 @@ impl NoiseInitiator {
             .map_err(|e: snow::Error| CryptoError::Noise(e.to_string()))?;
         let mut hs = snow::Builder::new(params)
             .local_private_key(local.x25519_secret())
-            .remote_public_key(&remote_x25519)
-            .build_initiator()
+            .and_then(|b| b.remote_public_key(&remote_x25519))
+            .and_then(|b| b.build_initiator())
             .map_err(|e| CryptoError::Noise(e.to_string()))?;
         let mut msg = vec![0u8; 256];
         let len = hs
@@ -1480,9 +1487,9 @@ impl NoiseInitiator {
             .map_err(|e: snow::Error| CryptoError::Noise(e.to_string()))?;
         let mut hs = snow::Builder::new(params)
             .prologue(prologue)
-            .local_private_key(local.x25519_secret())
-            .remote_public_key(&remote_x25519)
-            .build_initiator()
+            .and_then(|b| b.local_private_key(local.x25519_secret()))
+            .and_then(|b| b.remote_public_key(&remote_x25519))
+            .and_then(|b| b.build_initiator())
             .map_err(|e| CryptoError::Noise(e.to_string()))?;
         let mut msg = vec![0u8; 256 + payload.len()];
         let len = hs
@@ -1542,7 +1549,7 @@ pub fn respond_noise_ik(
         .map_err(|e: snow::Error| CryptoError::Noise(e.to_string()))?;
     let mut hs = snow::Builder::new(params)
         .local_private_key(local.x25519_secret())
-        .build_responder()
+        .and_then(|b| b.build_responder())
         .map_err(|e| CryptoError::Noise(e.to_string()))?;
     let mut payload = vec![0u8; init_msg.len() + 64];
     hs.read_message(init_msg, &mut payload)
@@ -1606,8 +1613,8 @@ where
         .map_err(|e: snow::Error| CryptoError::Noise(e.to_string()))?;
     let mut hs = snow::Builder::new(params)
         .prologue(prologue)
-        .local_private_key(local.x25519_secret())
-        .build_responder()
+        .and_then(|b| b.local_private_key(local.x25519_secret()))
+        .and_then(|b| b.build_responder())
         .map_err(|e| CryptoError::Noise(e.to_string()))?;
     let mut init_payload = vec![0u8; init_msg.len() + 64];
     let plen = hs

@@ -2,7 +2,6 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ciborium::Value as CborValue;
 use ed25519_dalek::{Signature as EdSig, VerifyingKey as EdPub};
-use p256::EncodedPoint;
 use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{Signature as P256Sig, VerifyingKey as P256Pub};
 use serde::Deserialize;
@@ -344,14 +343,13 @@ fn parse_cose_key(val: &CborValue) -> Result<(i64, Vec<u8>), String> {
             if x.len() != 32 || y.len() != 32 {
                 return Err("invalid P-256 coordinate length".into());
             }
-            let pt = EncodedPoint::from_affine_coordinates(
-                x.as_slice().into(),
-                y.as_slice().into(),
-                false,
-            );
-            P256Pub::from_encoded_point(&pt)
+            let mut sec1 = [0u8; 65];
+            sec1[0] = 0x04;
+            sec1[1..33].copy_from_slice(&x);
+            sec1[33..65].copy_from_slice(&y);
+            P256Pub::from_sec1_bytes(&sec1)
                 .map_err(|e| format!("invalid P-256 curve point: {e}"))?;
-            Ok((-7, pt.as_bytes().to_vec()))
+            Ok((-7, sec1.to_vec()))
         }
         (1, -8) => {
             // OKP / Ed25519 (crv = 6)
@@ -378,6 +376,7 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer as _, SigningKey as EdSigningKey};
     use p256::ecdsa::SigningKey;
+    use rand::RngCore;
     use rand::rngs::OsRng;
 
     fn build_attestation(
@@ -416,9 +415,15 @@ mod tests {
 
     #[test]
     fn webauthn_es256_register_login_and_negative_checks() {
-        let sk = SigningKey::random(&mut OsRng);
+        let sk = loop {
+            let mut sk_bytes = [0u8; 32];
+            OsRng.fill_bytes(&mut sk_bytes);
+            if let Ok(sk) = SigningKey::from_slice(&sk_bytes) {
+                break sk;
+            }
+        };
         let vk = sk.verifying_key();
-        let point = vk.to_encoded_point(false);
+        let point = vk.to_sec1_point(false);
         let cose = CborValue::Map(vec![
             (CborValue::Integer(1.into()), CborValue::Integer(2.into())),
             (
@@ -575,7 +580,9 @@ mod tests {
 
     #[test]
     fn webauthn_eddsa_synced_passkey_and_duplicate_cbor_rejection() {
-        let sk = EdSigningKey::generate(&mut OsRng);
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let sk = EdSigningKey::from_bytes(&seed);
         let vk = sk.verifying_key();
         let cose = CborValue::Map(vec![
             (CborValue::Integer(1.into()), CborValue::Integer(1.into())),
