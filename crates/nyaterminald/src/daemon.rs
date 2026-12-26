@@ -1,11 +1,15 @@
 use crate::manager::HostManager;
 use crate::self_update::{SelfUpdateRuntimeConfig, UpgradeController};
+use crate::session_store::{
+    CRASH_LOOP_WINDOW_SECS, SessionStore, default_sessions_path, evaluate_crash_loop,
+};
 use crate::upgrade::{
     ENV_NO_TRAMPOLINE, ENV_ROLLBACK_BINARY, ENV_ROLLBACK_RESTORE_DEST, ENV_ROLLED_BACK_FROM,
     ENV_ROLLED_BACK_REASON, UpgradeHandoffState, acquire_socket_lock, exec_replace_with_env,
     resolve_stable_exe_path, validate_exec_binary,
 };
 use anyhow::Result;
+use chrono::Utc;
 use nyaterminal_crypto::{
     HandshakeReplayCache, NodeIdentity, decode_32, verify_identity_binding_sig,
 };
@@ -25,6 +29,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
@@ -50,7 +55,7 @@ impl std::fmt::Display for AlreadyRunningError {
 
 impl std::error::Error for AlreadyRunningError {}
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DaemonStoredConfig {
     pub relay_url: Option<String>,
@@ -66,6 +71,32 @@ pub struct DaemonStoredConfig {
     pub auto_upgrade_interval_secs: Option<u64>,
     /// Explicitly opt in to permitting unsigned dev binary pushes over E2EE (default: false).
     pub allow_unsigned_push: bool,
+    /// Restore previously persisted sessions from `<config_dir>/sessions.json` on cold startup (default: true).
+    pub restore_sessions_on_start: bool,
+    /// Automatically execute verified OSC 7577 resume commands during cold restore (default: true).
+    /// When `false`, cold restore still reopens every window in its last known working directory.
+    pub restore_osc7577_programs: bool,
+}
+
+impl Default for DaemonStoredConfig {
+    fn default() -> Self {
+        Self {
+            relay_url: None,
+            insecure_skip_tls_verify: false,
+            tls_pinned_cert_sha256: None,
+            tls_custom_ca_pem: None,
+            display_name: None,
+            listen_port: None,
+            update_channel: UpdateChannel::default(),
+            update_source: UpdateSource::default(),
+            trusted_release_pubkeys: Vec::new(),
+            auto_upgrade: AutoUpgradePolicy::default(),
+            auto_upgrade_interval_secs: None,
+            allow_unsigned_push: false,
+            restore_sessions_on_start: true,
+            restore_osc7577_programs: true,
+        }
+    }
 }
 
 impl DaemonStoredConfig {
@@ -155,6 +186,8 @@ pub struct DaemonOptions {
     pub insecure_skip_tls_verify: bool,
     pub generation: u64,
     pub restore_state: Option<UpgradeHandoffState>,
+    /// Whether cold startup (when `restore_state` is `None`) may restore persisted sessions from `sessions.json`.
+    pub restore_sessions: bool,
     /// Optional rollback notice when this process came back via emergency startup rollback.
     pub last_rollback: Option<RollbackNotice>,
     /// Optional extra trusted peers (e.g. for direct LAN tests without relay).
@@ -184,12 +217,18 @@ pub struct RunningDaemon {
     pub manager: HostManager,
     pub upgrade_rx: mpsc::Receiver<UpgradeRequest>,
     pub shutdown_rx: mpsc::Receiver<()>,
+    shutdown_clear_sessions: Arc<AtomicBool>,
+    session_store: Arc<SessionStore>,
     _socket_lock: std::fs::File,
     acceptors_cancel: CancellationToken,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl RunningDaemon {
+    pub fn should_clear_sessions_on_shutdown(&self) -> bool {
+        self.shutdown_clear_sessions.load(Ordering::Acquire)
+    }
+
     /// Performs a zero-downtime `execve` hot upgrade, keeping all live PTYs and child shells alive!
     pub async fn execute_hot_upgrade(self, binary_override: Option<PathBuf>) -> Result<()> {
         self.execute_hot_upgrade_with_plan(UpgradeRequest {
@@ -222,6 +261,15 @@ impl RunningDaemon {
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let handoff_windows = self.manager.freeze_all_for_upgrade().await?;
+        // Flush `sessions.json` AFTER freezing windows (so final `tail_batch` bytes are included)
+        // and freeze the store so aborting tasks cannot overwrite it before `execve`.
+        if let Err(e) = self
+            .session_store
+            .flush_and_freeze(self.manager.snapshot_persisted_windows(false))
+            .await
+        {
+            warn!("failed flushing sessions.json before hot upgrade: {e}");
+        }
         let state = UpgradeHandoffState {
             generation: self.generation + 1,
             listen_addr: self.direct_addr.to_string(),
@@ -273,12 +321,41 @@ impl RunningDaemon {
         res
     }
 
+    /// Synchronous shutdown preserved for legacy callers/tests: freezes session persistence,
+    /// cancels acceptors & live window actors, aborts daemon tasks, and unlinks the Unix socket.
     pub fn shutdown(self) {
+        self.session_store.freeze_sync();
         self.acceptors_cancel.cancel();
+        self.manager.cancel_window_actors();
         for t in self.tasks {
             t.abort();
         }
         let _ = std::fs::remove_file(&self.socket_path);
+    }
+
+    /// Graceful async shutdown that stops accepting new client requests, atomically flushes (or
+    /// clears) `sessions.json` BEFORE cancelling window actors, unlinking the Unix socket, or
+    /// releasing the flock.
+    pub async fn shutdown_gracefully(self, clear_sessions: bool) {
+        self.acceptors_cancel.cancel();
+        if clear_sessions {
+            if let Err(e) = self.session_store.clear_and_freeze().await {
+                warn!("failed clearing persisted sessions on shutdown: {e}");
+            }
+        } else if let Err(e) = self
+            .session_store
+            .flush_and_freeze(self.manager.snapshot_persisted_windows(true))
+            .await
+        {
+            warn!("failed persisting sessions on shutdown: {e}");
+        }
+        self.manager.cancel_window_actors();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        for t in self.tasks {
+            t.abort();
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+        drop(self._socket_lock);
     }
 }
 
@@ -299,8 +376,13 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
     #[cfg(not(target_os = "linux"))]
     let browser_helper = None;
 
+    let stored_cfg = DaemonStoredConfig::load(&opts.config_dir.join("nyaterminald.json"));
+    let tls_trust = stored_cfg.resolve_tls_trust(opts.insecure_skip_tls_verify);
+    let session_store = SessionStore::new(default_sessions_path(&opts.config_dir));
+
     let manager = HostManager::new(node_id.clone(), opts.socket_path.clone())
-        .with_browser_helper(browser_helper);
+        .with_browser_helper(browser_helper)
+        .with_session_store(session_store.clone());
 
     let is_restoring = opts.restore_state.is_some();
 
@@ -380,8 +462,9 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         }
     };
 
-    // Restore inherited live PTYs BEFORE spawning network/Unix acceptors so reconnecting clients
-    // immediately observe every surviving window!
+    // Restore inherited live PTYs (hot upgrade) OR persisted sessions (cold restart) BEFORE
+    // spawning network/Unix acceptors so reconnecting clients immediately observe every window!
+    let mut spawn_crash_loop_health_timer = false;
     if let Some(state) = opts.restore_state {
         let count = manager.restore_handoff_windows(state.windows).await?;
         info!(
@@ -390,6 +473,50 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
             generation,
             count
         );
+    } else if opts.restore_sessions && stored_cfg.restore_sessions_on_start {
+        match SessionStore::load(session_store.path()) {
+            Ok(Some(persisted)) => {
+                let now_unix = Utc::now().timestamp();
+                let has_windows = !persisted.windows.is_empty();
+                let (rapid_count, started_at, allow_osc7577_exec) = evaluate_crash_loop(
+                    persisted.consecutive_rapid_restores,
+                    persisted.last_restore_started_at,
+                    now_unix,
+                    has_windows,
+                    stored_cfg.restore_osc7577_programs,
+                );
+                session_store.set_crash_loop_state(rapid_count, started_at);
+                if has_windows {
+                    if stored_cfg.restore_osc7577_programs && !allow_osc7577_exec {
+                        warn!(
+                            rapid_count,
+                            "rapid cold-restart crash loop detected; degrading OSC 7577 restores to directory-only shells"
+                        );
+                    }
+                    let pre_state = session_store.build_state(persisted.windows.clone());
+                    if let Err(e) = session_store.write_state_locked(pre_state).await {
+                        warn!("failed updating pre-restore crash-loop metadata: {e}");
+                    }
+                    let count = manager
+                        .restore_persisted_sessions(persisted.windows, allow_osc7577_exec)
+                        .await;
+                    info!(
+                        "cold restore complete (pid={}, restored_windows={}, osc7577_exec={})",
+                        std::process::id(),
+                        count,
+                        allow_osc7577_exec
+                    );
+                    spawn_crash_loop_health_timer = true;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(
+                    "failed loading persisted sessions from '{}': {e}; starting cleanly",
+                    session_store.path().display()
+                );
+            }
+        }
     }
 
     let direct_addr = direct_server.local_addr();
@@ -423,10 +550,8 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
     }));
     let (upgrade_tx, upgrade_rx) = mpsc::channel::<UpgradeRequest>(4);
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(4);
+    let shutdown_clear_sessions = Arc::new(AtomicBool::new(false));
     let acceptors_cancel = CancellationToken::new();
-
-    let stored_cfg = DaemonStoredConfig::load(&opts.config_dir.join("nyaterminald.json"));
-    let tls_trust = stored_cfg.resolve_tls_trust(opts.insecure_skip_tls_verify);
 
     let upgrade_ctrl = UpgradeController::new(
         SelfUpdateRuntimeConfig {
@@ -448,6 +573,29 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
     manager.set_upgrade_controller(upgrade_ctrl.clone()).await;
 
     let mut tasks = Vec::new();
+    // Arm the session debouncer ONLY after initial restore completes so partial restore state can
+    // never overwrite `sessions.json`.
+    {
+        let mgr = manager.clone();
+        tasks.push(
+            session_store.arm_and_spawn_debouncer(acceptors_cancel.clone(), move || {
+                let mgr = mgr.clone();
+                async move { mgr.snapshot_persisted_windows(false).await }
+            }),
+        );
+    }
+    if spawn_crash_loop_health_timer {
+        let store = session_store.clone();
+        let cancel = acceptors_cancel.clone();
+        tasks.push(tokio::spawn(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = tokio::time::sleep(Duration::from_secs(CRASH_LOOP_WINDOW_SECS as u64)) => {
+                    store.reset_crash_loop_counter();
+                }
+            }
+        }));
+    }
     if let Some(auto_task) = upgrade_ctrl.spawn_auto_upgrade_loop() {
         tasks.push(auto_task);
     }
@@ -478,6 +626,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         let rstat = relay_status.clone();
         let upg_tx = upgrade_tx.clone();
         let sht_tx = shutdown_tx.clone();
+        let sht_clear = shutdown_clear_sessions.clone();
         let upg_ctrl = upgrade_ctrl.clone();
         let cancel = acceptors_cancel.clone();
         tasks.push(tokio::spawn(async move {
@@ -494,6 +643,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
                         let rstat = rstat.clone();
                         let upg_tx = upg_tx.clone();
                         let sht_tx = sht_tx.clone();
+                        let sht_clear = sht_clear.clone();
                         let upg_ctrl = upg_ctrl.clone();
                         let conn_cancel = cancel.clone();
                         tokio::spawn(async move {
@@ -506,6 +656,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
                                 rstat,
                                 upg_tx,
                                 sht_tx,
+                                sht_clear,
                                 upg_ctrl,
                                 conn_cancel,
                             )
@@ -594,6 +745,8 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         manager,
         upgrade_rx,
         shutdown_rx,
+        shutdown_clear_sessions,
+        session_store,
         _socket_lock: socket_lock,
         acceptors_cancel,
         tasks,
@@ -610,6 +763,7 @@ async fn handle_unix_conn(
     relay_status: Arc<RwLock<RelayRuntimeStatus>>,
     upgrade_tx: mpsc::Sender<UpgradeRequest>,
     shutdown_tx: mpsc::Sender<()>,
+    shutdown_clear_sessions: Arc<AtomicBool>,
     upgrade_ctrl: UpgradeController,
     cancel: CancellationToken,
 ) {
@@ -754,6 +908,11 @@ async fn handle_unix_conn(
                     LocalIpcResponse::UpgradeStatus(upgrade_ctrl.upgrade_status().await)
                 }
                 Ok(LocalIpcRequest::Shutdown) => {
+                    trigger_shutdown = true;
+                    LocalIpcResponse::Ok
+                }
+                Ok(LocalIpcRequest::ShutdownAndClear) => {
+                    shutdown_clear_sessions.store(true, Ordering::Release);
                     trigger_shutdown = true;
                     LocalIpcResponse::Ok
                 }

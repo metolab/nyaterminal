@@ -2,6 +2,7 @@
 //! versioned CBOR handoff serialization, pre-flight validation,
 //! atomic binary replacement with `.prev` backup, managed-version trampoline, and startup rollback.
 
+use crate::resume::HandoffResumeState;
 use anyhow::{Result, anyhow};
 use nyaterminal_proto::{AgentInfo, AgentStatus, BlockedKind, NodeId, WindowId};
 pub use nyaterminal_proto::{
@@ -183,6 +184,12 @@ pub struct HandoffWindow {
     pub ring_start_seq: u64,
     #[serde(with = "serde_cbor_bytes")]
     pub ring_bytes: Vec<u8>,
+    /// Per-window OSC 7577 secret token preserved across hot upgrade (`None` for pre-v0.4.1 windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub osc7577_token: Option<String>,
+    /// Active OSC 7577 `ResumeTracker` state preserved across hot upgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_handoff: Option<HandoffResumeState>,
 }
 
 impl Default for HandoffWindow {
@@ -208,6 +215,8 @@ impl Default for HandoffWindow {
             snapshot_vt: Vec::new(),
             ring_start_seq: 0,
             ring_bytes: Vec::new(),
+            osc7577_token: None,
+            resume_handoff: None,
         }
     }
 }
@@ -1037,6 +1046,21 @@ mod tests {
                 snapshot_vt: b"\x1b[2Jhello world".to_vec(),
                 ring_start_seq: 980,
                 ring_bytes: vec![0, 1, 2, 3, 255],
+                osc7577_token: Some("tok-123".into()),
+                resume_handoff: Some(HandoffResumeState {
+                    entries: vec![crate::resume::HandoffResumeEntry {
+                        pid: 4242,
+                        start_token: Some(99999),
+                        argv: vec!["claude".into(), "--resume".into(), "s1".into()],
+                        cwd: Some("/home/user".into()),
+                        reported_at: 1700000123,
+                        seq: 2,
+                    }],
+                    next_seq: 2,
+                    last_accepted_time: vec![(4242, 1700000123)],
+                    grace_resume: None,
+                    grace_remaining_ms: 0,
+                }),
             }],
         };
 
@@ -1048,6 +1072,28 @@ mod tests {
         assert_eq!(decoded.windows[0].pty_fd, 17);
         assert_eq!(decoded.windows[0].snapshot_vt, b"\x1b[2Jhello world");
         assert_eq!(decoded.windows[0].ring_bytes, vec![0, 1, 2, 3, 255]);
+        assert_eq!(decoded.windows[0].osc7577_token.as_deref(), Some("tok-123"));
+        assert_eq!(
+            decoded.windows[0].resume_handoff.as_ref().unwrap().entries[0].argv[0],
+            "claude"
+        );
+
+        // Verify v0.4.0 backward compatibility: omitted optional fields decode to None and
+        // serializing `None` omits the new map keys completely.
+        let legacy_state = UpgradeHandoffState {
+            generation: 2,
+            windows: vec![HandoffWindow {
+                pty_fd: 9,
+                ..HandoffWindow::default()
+            }],
+            ..UpgradeHandoffState::default()
+        };
+        let legacy_encoded = legacy_state.encode_versioned().unwrap();
+        assert!(!legacy_encoded.windows(13).any(|w| w == b"osc7577_token"));
+        assert!(!legacy_encoded.windows(14).any(|w| w == b"resume_handoff"));
+        let legacy_decoded = UpgradeHandoffState::decode(&legacy_encoded).unwrap();
+        assert!(legacy_decoded.windows[0].osc7577_token.is_none());
+        assert!(legacy_decoded.windows[0].resume_handoff.is_none());
     }
 
     #[test]

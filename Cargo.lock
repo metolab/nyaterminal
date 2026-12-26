@@ -1987,7 +1987,7 @@ dependencies = [
 
 [[package]]
 name = "nyaterminald"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2004,9 +2004,12 @@ dependencies = [
  "nyaterminal-transport",
  "parking_lot",
  "portable-pty",
+ "rand 0.8.8",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "subtle",
  "tar",
  "tokio",
  "tokio-util",

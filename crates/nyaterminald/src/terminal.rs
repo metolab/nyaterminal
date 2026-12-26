@@ -703,6 +703,10 @@ pub struct DualTrackTerminal {
 
 impl DualTrackTerminal {
     pub fn new(cols: u16, rows: u16, ring_cap: usize) -> Self {
+        Self::new_with_epoch(cols, rows, 1, ring_cap)
+    }
+
+    pub fn new_with_epoch(cols: u16, rows: u16, epoch: u64, ring_cap: usize) -> Self {
         let (cols, rows) = clamp_terminal_size(cols, rows);
         Self {
             parser: vt100::Parser::new_with_callbacks(
@@ -716,7 +720,7 @@ impl DualTrackTerminal {
             ring: RawRingBuffer::new(ring_cap),
             cols,
             rows,
-            epoch: 1,
+            epoch: epoch.max(1),
             resize_gen: 1,
             last_resize_seq: 0,
             evicted_resize_gen: 0,

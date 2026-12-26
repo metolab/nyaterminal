@@ -10,6 +10,7 @@
 //! - OSC 133: Shell integration (`A`/`B`/`C`/`D;<exit_code>`, exact marker match)
 //! - OSC 777: rxvt / Ghostty notifications (`notify;title;body`)
 //! - OSC 7501: Program Status Protocol (capability probe `?`, full structured state reports)
+//! - OSC 7577: Program Resume Protocol (direct PTY stream only; ignored inside `tmux` DCS passthrough)
 //! - `tmux` DCS passthrough (`ESC P tmux; ... ESC \`) unwrapping without locking on non-tmux DCS
 //! - Full ECMA-48 control-string states (`APC`, `SOS`, `PM`, `CAN`/`SUB` abort)
 //! - CSI compound DECSET/DECRST (`?1004`, `?2026`, `?1049`/`?1047`/`?47`), dual primary/alt Kitty keyboard stacks, CPR query (`6n`)
@@ -22,7 +23,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-const MAX_OSC_BYTES: usize = 16 * 1024;
+const MAX_OSC_BYTES: usize = 32 * 1024;
 const MAX_DCS_BYTES: usize = 16 * 1024;
 const MAX_CSI_BYTES: usize = 128;
 const MAX_KITTY_PENDING: usize = 16;
@@ -137,6 +138,8 @@ pub enum OscEvent {
     ShellIntegration(ShellMarker),
     ProgramStatus(ProgramStatusReport),
     ProgramStatusQuery(OscTerminator),
+    /// Raw OSC 7577 body (cryptographically verified in `resume.rs` against per-window `OSC7577_TOKEN`).
+    ProgramResume(String),
     ColorQuery {
         code: ColorQueryCode,
         terminator: OscTerminator,
@@ -314,7 +317,7 @@ impl StreamScanner {
                     if b == 0x07 {
                         if !self.overflow {
                             let raw = std::mem::take(&mut self.buf);
-                            self.handle_osc(&raw, OscTerminator::Bel, events);
+                            self.handle_osc(&raw, OscTerminator::Bel, allow_dcs_unwrap, events);
                             self.buf = raw;
                         }
                         self.abort_sequence();
@@ -332,7 +335,7 @@ impl StreamScanner {
                     if b == b'\\' {
                         if !self.overflow {
                             let raw = std::mem::take(&mut self.buf);
-                            self.handle_osc(&raw, OscTerminator::St, events);
+                            self.handle_osc(&raw, OscTerminator::St, allow_dcs_unwrap, events);
                             self.buf = raw;
                         }
                         self.abort_sequence();
@@ -425,7 +428,13 @@ impl StreamScanner {
         }
     }
 
-    fn handle_osc(&mut self, raw: &[u8], terminator: OscTerminator, events: &mut Vec<OscEvent>) {
+    fn handle_osc(
+        &mut self,
+        raw: &[u8],
+        terminator: OscTerminator,
+        allow_dcs_unwrap: bool,
+        events: &mut Vec<OscEvent>,
+    ) {
         let Ok(text) = std::str::from_utf8(raw) else {
             return;
         };
@@ -523,6 +532,9 @@ impl StreamScanner {
                 } else if let Some(report) = parse_osc7501(trimmed) {
                     events.push(OscEvent::ProgramStatus(report));
                 }
+            }
+            "7577" if allow_dcs_unwrap => {
+                events.push(OscEvent::ProgramResume(body.to_string()));
             }
             _ => {}
         }
@@ -1606,5 +1618,21 @@ mod tests {
         );
         let evs3 = s.feed("\x1b]0;✳ Working on 中文\x07".as_bytes());
         assert_eq!(evs3, vec![OscEvent::Title("✳ Working on 中文".into())]);
+    }
+
+    #[test]
+    fn osc7577_direct_accepted_and_tmux_passthrough_ignored() {
+        let mut s = StreamScanner::new();
+        let evs = s.feed(b"\x1b]7577;pid=42:time=100:clear=1:mac=abcd\x1b\\");
+        assert_eq!(
+            evs,
+            vec![OscEvent::ProgramResume(
+                "pid=42:time=100:clear=1:mac=abcd".into()
+            )]
+        );
+        // Inner `tmux;` DCS passthrough MUST NOT emit ProgramResume for the outer window.
+        let evs_tmux =
+            s.feed(b"\x1bPtmux;\x1b\x1b]7577;pid=42:time=100:clear=1:mac=abcd\x1b\x1b\\\x1b\\");
+        assert!(evs_tmux.is_empty());
     }
 }

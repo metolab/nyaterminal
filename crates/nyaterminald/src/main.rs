@@ -15,6 +15,7 @@ use nyaterminald::daemon::{
     default_config_dir, default_listen_addr, default_port, default_socket_path, start_daemon,
 };
 use nyaterminald::self_update::{DAEMON_VERSION, download_and_install_local_self_update};
+use nyaterminald::session_store::{default_sessions_path, remove_session_file};
 use nyaterminald::upgrade::{
     ENV_NO_TRAMPOLINE, ENV_ROLLBACK_BINARY, ENV_ROLLBACK_RESTORE_DEST, ENV_ROLLED_BACK_FROM,
     ENV_ROLLED_BACK_REASON, SelfCheckReport, exec_replace_with_env, resolve_active_managed_binary,
@@ -68,6 +69,9 @@ enum Command {
         /// Log file path used with `--daemon` / `--supervise` (defaults to `<config_dir>/nyaterminald.log`).
         #[arg(long)]
         log_file: Option<PathBuf>,
+        /// Skip restoring persisted cold-restart sessions from `<config_dir>/sessions.json` on this startup.
+        #[arg(long, default_value_t = false)]
+        no_restore: bool,
         /// Internal flag used during zero-downtime `execv` hot upgrade handoff.
         #[arg(long, hide = true)]
         restore_state: Option<PathBuf>,
@@ -76,6 +80,9 @@ enum Command {
     Stop {
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Also delete `<config_dir>/sessions.json` so the next cold start begins with 0 windows.
+        #[arg(long, default_value_t = false)]
+        clear_sessions: bool,
     },
     /// Authorize this host into a `nyaterminal-relay` trust mesh using a server-issued join token.
     Join {
@@ -174,6 +181,7 @@ async fn main() -> Result<()> {
             daemon,
             supervise,
             log_file,
+            no_restore,
             restore_state,
         } => {
             if daemon {
@@ -192,6 +200,7 @@ async fn main() -> Result<()> {
                     relay.as_deref(),
                     insecure,
                     supervise,
+                    no_restore,
                 )
                 .await;
             }
@@ -208,6 +217,7 @@ async fn main() -> Result<()> {
                     socket.as_ref(),
                     relay.as_deref(),
                     insecure,
+                    no_restore,
                 )
                 .await;
             }
@@ -246,7 +256,15 @@ async fn main() -> Result<()> {
                 );
             }
 
-            let identity = NodeIdentity::load_or_create(&identity_path)?;
+            let identity = match NodeIdentity::load_or_create(&identity_path) {
+                Ok(id) => id,
+                Err(e) => {
+                    if let Some(path) = &restore_state {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    return Err(e.into());
+                }
+            };
             let stored = DaemonStoredConfig::load(&config_path);
 
             let rollback_binary = std::env::var_os(ENV_ROLLBACK_BINARY).map(PathBuf::from);
@@ -275,6 +293,9 @@ async fn main() -> Result<()> {
                                 &reason,
                             );
                         }
+                        // Only reached if rollback wasn't configured or `try_rollback_exec` failed:
+                        // unlink handoff file so per-window OSC 7577 tokens do not linger on disk.
+                        let _ = std::fs::remove_file(path);
                         return Err(e);
                     }
                 },
@@ -312,6 +333,7 @@ async fn main() -> Result<()> {
                 insecure_skip_tls_verify: insecure_tls,
                 generation,
                 restore_state: restored,
+                restore_sessions: !no_restore,
                 last_rollback,
                 extra_trusted_peers: Vec::new(),
             })
@@ -346,6 +368,11 @@ async fn main() -> Result<()> {
                             DAEMON_VERSION,
                             &reason,
                         );
+                    }
+                    // Unconditionally clean up handoff file (may contain OSC 7577 tokens) whenever
+                    // we are returning an error rather than replacing the process via rollback.
+                    if let Some(path) = &restore_state_path {
+                        let _ = std::fs::remove_file(path);
                     }
                     return Err(e);
                 }
@@ -390,30 +417,71 @@ async fn main() -> Result<()> {
 
             match reason {
                 ExitReason::Shutdown => {
-                    info!("shutting down nyaterminald");
-                    running.shutdown();
+                    let clear = running.should_clear_sessions_on_shutdown();
+                    info!("shutting down nyaterminald (clear_sessions={clear})");
+                    running.shutdown_gracefully(clear).await;
                 }
                 ExitReason::Upgrade(req) => {
                     running.execute_hot_upgrade_with_plan(req).await?;
                 }
             }
         }
-        Command::Stop { socket } => {
+        Command::Stop {
+            socket,
+            clear_sessions,
+        } => {
             let sock = socket.unwrap_or_else(|| default_socket_path(&cfg_dir));
-            match send_ipc(&sock, &LocalIpcRequest::Shutdown).await {
+            let sessions_path = default_sessions_path(&cfg_dir);
+
+            let mut used_legacy_shutdown = false;
+            let stop_resp = if clear_sessions {
+                match send_ipc(&sock, &LocalIpcRequest::ShutdownAndClear).await {
+                    Ok(LocalIpcResponse::Error(e)) if is_ipc_codec_compat_error(&e) => {
+                        used_legacy_shutdown = true;
+                        send_ipc(&sock, &LocalIpcRequest::Shutdown).await
+                    }
+                    other => other,
+                }
+            } else {
+                send_ipc(&sock, &LocalIpcRequest::Shutdown).await
+            };
+
+            match stop_resp {
                 Ok(LocalIpcResponse::Ok) => {
-                    for _ in 0..30 {
+                    for _ in 0..50 {
                         tokio::time::sleep(Duration::from_millis(100)).await;
-                        if send_ipc(&sock, &LocalIpcRequest::Status).await.is_err() {
-                            println!("nyaterminald stopped.");
+                        let ipc_down = send_ipc(&sock, &LocalIpcRequest::Status).await.is_err();
+                        let sock_gone = !sock.exists();
+                        let lock_free = is_socket_lock_free(&sock);
+                        if ipc_down && sock_gone && lock_free {
+                            if clear_sessions && used_legacy_shutdown {
+                                let _ = remove_session_file(&sessions_path);
+                            }
+                            if clear_sessions {
+                                println!("nyaterminald stopped (persisted sessions cleared).");
+                            } else {
+                                println!("nyaterminald stopped.");
+                            }
                             return Ok(());
                         }
                     }
                     anyhow::bail!("timed out waiting for nyaterminald to shut down");
                 }
                 Ok(LocalIpcResponse::Error(e)) => anyhow::bail!(e),
-                Ok(_) => println!("nyaterminald stopped."),
-                Err(_) => println!("nyaterminald is not running."),
+                Ok(_) => {
+                    if clear_sessions {
+                        let _ = remove_session_file(&sessions_path);
+                    }
+                    println!("nyaterminald stopped.");
+                }
+                Err(_) => {
+                    if clear_sessions {
+                        remove_session_file(&sessions_path)?;
+                        println!("nyaterminald is not running (persisted sessions cleared).");
+                    } else {
+                        println!("nyaterminald is not running.");
+                    }
+                }
             }
         }
         Command::Upgrade { binary, socket } => {
@@ -967,6 +1035,43 @@ async fn send_ipc(sock: &PathBuf, req: &LocalIpcRequest) -> Result<LocalIpcRespo
     .map_err(|_| anyhow::anyhow!("IPC request timed out on '{}'", sock.display()))?
 }
 
+fn is_ipc_codec_compat_error(msg: &str) -> bool {
+    let lc = msg.to_ascii_lowercase();
+    lc.contains("codec error")
+        || lc.contains("deserial")
+        || lc.contains("variant")
+        || lc.contains("hit the end")
+}
+
+/// Checks non-destructively whether the daemon's exclusive socket flock has been released
+/// (guaranteeing `sessions.json` flush & teardown completed, even if the exited daemon is a zombie).
+fn is_socket_lock_free(socket_path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let lock_path = socket_path.with_extension("lock");
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        };
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        rc == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = socket_path;
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_serve_child_args(
     cfg_dir: &Path,
     listen: Option<SocketAddr>,
@@ -975,6 +1080,7 @@ fn build_serve_child_args(
     insecure: bool,
     supervise: bool,
     log_file: Option<&Path>,
+    no_restore: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "--config-dir".to_string(),
@@ -995,6 +1101,9 @@ fn build_serve_child_args(
     }
     if insecure {
         args.push("--insecure".into());
+    }
+    if no_restore {
+        args.push("--no-restore".into());
     }
     if supervise {
         args.push("--supervise".into());
@@ -1110,6 +1219,7 @@ async fn spawn_detached_daemon(
     relay: Option<&str>,
     insecure: bool,
     supervise: bool,
+    no_restore: bool,
 ) -> Result<()> {
     // Idempotent check: if already running on target socket, report status and exit 0.
     if let Ok(LocalIpcResponse::Status {
@@ -1138,6 +1248,7 @@ async fn spawn_detached_daemon(
         insecure,
         supervise,
         Some(log_path),
+        no_restore,
     );
     let mut cmd = std::process::Command::new(&exe);
     cmd.args(&args)
@@ -1258,6 +1369,7 @@ async fn run_supervisor(
     socket: Option<&PathBuf>,
     relay: Option<&str>,
     insecure: bool,
+    initial_no_restore: bool,
 ) -> Result<()> {
     let Some(_sup_lock) = acquire_supervisor_lock(cfg_dir)? else {
         info!(
@@ -1279,7 +1391,19 @@ async fn run_supervisor(
     }
 
     let exec_path = resolve_stable_exe_path()?;
-    let args = build_serve_child_args(cfg_dir, listen, socket, relay, insecure, false, None);
+    let first_args = build_serve_child_args(
+        cfg_dir,
+        listen,
+        socket,
+        relay,
+        insecure,
+        false,
+        None,
+        initial_no_restore,
+    );
+    let restart_args =
+        build_serve_child_args(cfg_dir, listen, socket, relay, insecure, false, None, false);
+    let mut first_launch = true;
     let mut backoff_secs: u64 = 2;
 
     #[cfg(unix)]
@@ -1293,7 +1417,13 @@ async fn run_supervisor(
             .unwrap_or_else(|| exec_path.clone());
         let started_at = Instant::now();
         let mut cmd = tokio::process::Command::new(&active_bin);
-        cmd.args(&args).stdin(Stdio::null());
+        let child_args = if first_launch {
+            first_launch = false;
+            &first_args
+        } else {
+            &restart_args
+        };
+        cmd.args(child_args).stdin(Stdio::null());
         let use_rotating_pipe = log_file.is_some();
         if use_rotating_pipe {
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());

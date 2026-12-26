@@ -371,6 +371,9 @@ pub enum LocalIpcRequest {
         insecure: Option<bool>,
     },
     StatusV2,
+    // --- v0.4.1 IPC additions ---
+    /// Gracefully shut down the daemon and clear persisted cold-restart session metadata.
+    ShutdownAndClear,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

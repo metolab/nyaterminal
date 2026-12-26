@@ -1416,6 +1416,255 @@ fn macos_pid_cwd(pid: u32) -> Option<String> {
     }
 }
 
+/// Verified OS identity of a live, non-zombie process belonging to a PTY window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    /// Monotonic OS process start timestamp used to detect PID reuse.
+    pub start_token: Option<u64>,
+}
+
+/// Reads the live current working directory of `pid` directly from the OS (without spawning `lsof`/`pwdx`).
+pub fn read_process_cwd(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/{pid}/cwd"))
+            .ok()
+            .map(|p| crate::upgrade::strip_deleted_suffix(&p))
+            .map(|p| p.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_pid_cwd(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// Verifies that `target_pid` is currently alive (non-zombie), owned by our effective UID, and
+/// belongs to `root_pid`'s PTY session or descendant tree (up to 32 hops).
+pub fn inspect_process_in_subtree(root_pid: u32, target_pid: u32) -> Option<ProcessIdentity> {
+    if root_pid == 0 || target_pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_inspect_process_in_subtree(root_pid, target_pid)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_inspect_process_in_subtree(root_pid, target_pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (root_pid, target_pid);
+        None
+    }
+}
+
+/// Returns `true` iff `pid` is still alive (non-zombie), owned by our effective UID, and
+/// matches `expected_start_token` when known (defeating PID reuse).
+pub fn is_process_alive_with_start_token(pid: u32, expected_start_token: Option<u64>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_is_process_alive(pid, expected_start_token)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_is_process_alive(pid, expected_start_token)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (pid, expected_start_token);
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxProcStat {
+    state: char,
+    ppid: u32,
+    sid: u32,
+    start_time: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_read_proc_stat(pid: u32) -> Option<LinuxProcStat> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = stat.rfind(')')?;
+    let tail = stat.get(rparen + 2..)?;
+    let mut fields = tail.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse::<u32>().ok()?;
+    let _pgrp = fields.next()?;
+    let sid = fields.next()?.parse::<u32>().ok()?;
+    // Fields after `) `: index 0=state(3), 1=ppid(4), 2=pgrp(5), 3=session(6), ..., 19=starttime(22).
+    // We have already consumed 4 fields (indices 0..=3), so skip 15 to land on index 19.
+    let start_time = fields.nth(15)?.parse::<u64>().ok()?;
+    Some(LinuxProcStat {
+        state,
+        ppid,
+        sid,
+        start_time,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pid_owned_by_euid(pid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let euid = unsafe { libc::geteuid() };
+    std::fs::metadata(format!("/proc/{pid}"))
+        .map(|m| m.uid() == euid)
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_is_dead_state(state: char) -> bool {
+    matches!(state, 'Z' | 'X' | 'x')
+}
+
+#[cfg(target_os = "linux")]
+fn linux_inspect_process_in_subtree(root_pid: u32, target_pid: u32) -> Option<ProcessIdentity> {
+    if !linux_pid_owned_by_euid(target_pid) {
+        return None;
+    }
+    let st = linux_read_proc_stat(target_pid)?;
+    if linux_is_dead_state(st.state) {
+        return None;
+    }
+
+    let in_subtree = if target_pid == root_pid || st.sid == root_pid {
+        true
+    } else {
+        let mut cur = st.ppid;
+        let mut matched = false;
+        for _ in 0..32 {
+            if cur == root_pid {
+                matched = true;
+                break;
+            }
+            if cur <= 1 {
+                break;
+            }
+            let Some(parent) = linux_read_proc_stat(cur) else {
+                break;
+            };
+            if parent.sid == root_pid {
+                matched = true;
+                break;
+            }
+            if parent.ppid == cur {
+                break;
+            }
+            cur = parent.ppid;
+        }
+        matched
+    };
+
+    in_subtree.then_some(ProcessIdentity {
+        pid: target_pid,
+        start_token: Some(st.start_time),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_is_process_alive(pid: u32, expected_start_token: Option<u64>) -> bool {
+    if !linux_pid_owned_by_euid(pid) {
+        return false;
+    }
+    let Some(st) = linux_read_proc_stat(pid) else {
+        return false;
+    };
+    if linux_is_dead_state(st.state) {
+        return false;
+    }
+    if let Some(expected) = expected_start_token
+        && st.start_time != expected
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_SZOMB: u32 = 5;
+
+#[cfg(target_os = "macos")]
+fn macos_start_token(info: &libc::proc_bsdinfo) -> u64 {
+    info.pbi_start_tvsec
+        .saturating_mul(1_000_000)
+        .saturating_add(info.pbi_start_tvusec)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_inspect_process_in_subtree(root_pid: u32, target_pid: u32) -> Option<ProcessIdentity> {
+    let euid = unsafe { libc::geteuid() };
+    let info = macos_bsdinfo(target_pid)?;
+    if info.pbi_status == MACOS_SZOMB || info.pbi_uid != euid {
+        return None;
+    }
+    let sid = unsafe { libc::getsid(target_pid as libc::pid_t) };
+    let in_subtree = if target_pid == root_pid || (sid > 0 && sid as u32 == root_pid) {
+        true
+    } else {
+        let mut cur = info.pbi_ppid;
+        let mut matched = false;
+        for _ in 0..32 {
+            if cur == root_pid {
+                matched = true;
+                break;
+            }
+            if cur <= 1 {
+                break;
+            }
+            let cur_sid = unsafe { libc::getsid(cur as libc::pid_t) };
+            if cur_sid > 0 && cur_sid as u32 == root_pid {
+                matched = true;
+                break;
+            }
+            let Some(parent) = macos_bsdinfo(cur) else {
+                break;
+            };
+            if parent.pbi_ppid == cur {
+                break;
+            }
+            cur = parent.pbi_ppid;
+        }
+        matched
+    };
+
+    in_subtree.then_some(ProcessIdentity {
+        pid: target_pid,
+        start_token: Some(macos_start_token(&info)),
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_is_process_alive(pid: u32, expected_start_token: Option<u64>) -> bool {
+    let euid = unsafe { libc::geteuid() };
+    let Some(info) = macos_bsdinfo(pid) else {
+        return false;
+    };
+    if info.pbi_status == MACOS_SZOMB || info.pbi_uid != euid {
+        return false;
+    }
+    if let Some(expected) = expected_start_token
+        && macos_start_token(&info) != expected
+    {
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

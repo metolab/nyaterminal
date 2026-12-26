@@ -5,8 +5,13 @@ pub mod window_actor;
 
 pub use pty_spawn::ensure_browser_helper;
 
-use crate::agent::{AgentDetector, detect_git_branch};
+use crate::agent::{AgentDetector, detect_git_branch, read_process_cwd};
+use crate::resume::{RESTORED_RESUME_GRACE, ResumeTracker};
 use crate::self_update::UpgradeController;
+use crate::session_store::{
+    PersistedWindow, SessionStore, WindowPersistMeta, next_cold_restore_epoch,
+    sanitize_persisted_labels,
+};
 use crate::terminal::{DEFAULT_RING_CAPACITY, DualTrackTerminal};
 use crate::upgrade::{HandoffWindow, adopt_inherited_pty_fds};
 use anyhow::{Result, anyhow};
@@ -15,13 +20,14 @@ use nyaterminal_proto::{
     AgentInfo, AgentStatus, AppMessage, HostEvent, LABEL_AGENT_TITLE, LABEL_GIT_BRANCH, LabelPatch,
     LaneId, NodeId, ProtoError, TerminalSize, WindowId, WindowInfo, validate_external_http_url,
 };
-use parking_lot::Mutex as SyncMutex;
-use pty_spawn::spawn_pty_window_sync;
+use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
+use pty_spawn::{SpawnPtyOptions, spawn_pty_window_sync, spawn_pty_window_with_opts};
 use std::collections::{BTreeMap, HashMap};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{RwLock, Semaphore, broadcast, mpsc, oneshot};
@@ -112,6 +118,9 @@ pub(crate) enum WindowCommand {
 pub(crate) struct WindowHandle {
     pub tx: mpsc::Sender<WindowCommand>,
     pub info: Arc<RwLock<WindowInfo>>,
+    pub child_pid: Option<u32>,
+    pub has_osc7_cwd: Arc<AtomicBool>,
+    pub persist_meta: Arc<SyncRwLock<WindowPersistMeta>>,
 }
 
 /// Manages all persistent PTY windows, file transfers, hot upgrades, and event subscribers.
@@ -120,6 +129,8 @@ pub struct HostManager {
     node_id: NodeId,
     local_sock_path: PathBuf,
     browser_helper: Option<PathBuf>,
+    session_store: Option<Arc<SessionStore>>,
+    window_shutdown_cancel: CancellationToken,
     windows: Arc<RwLock<HashMap<WindowId, WindowHandle>>>,
     events_tx: broadcast::Sender<HostEvent>,
     pub(crate) transfers: TransferRegistry,
@@ -137,6 +148,8 @@ impl HostManager {
             node_id,
             local_sock_path,
             browser_helper: None,
+            session_store: None,
+            window_shutdown_cancel: CancellationToken::new(),
             windows: Arc::new(RwLock::new(HashMap::new())),
             events_tx,
             transfers: TransferRegistry::new(),
@@ -151,6 +164,21 @@ impl HostManager {
     pub fn with_browser_helper(mut self, helper: Option<PathBuf>) -> Self {
         self.browser_helper = helper;
         self
+    }
+
+    pub fn with_session_store(mut self, store: Arc<SessionStore>) -> Self {
+        self.session_store = Some(store);
+        self
+    }
+
+    pub fn session_store(&self) -> Option<&Arc<SessionStore>> {
+        self.session_store.as_ref()
+    }
+
+    /// Signals all live window actors to stop cleanly (SIGHUPing child process groups without
+    /// modifying persisted `sessions.json`).
+    pub fn cancel_window_actors(&self) {
+        self.window_shutdown_cancel.cancel();
     }
 
     pub fn events_sender(&self) -> broadcast::Sender<HostEvent> {
@@ -204,6 +232,267 @@ impl HostManager {
         }
         out.sort_by_key(|w| w.created_at);
         out
+    }
+
+    /// Snapshots all live non-exited windows into `PersistedWindow` records for `<config_dir>/sessions.json`.
+    /// When `refresh_os_cwd` is `true` (used during graceful shutdown), performs a bounded (500ms)
+    /// OS `cwd` refresh for non-OSC-7 shells so recent `cd` commands are not lost.
+    pub async fn snapshot_persisted_windows(&self, refresh_os_cwd: bool) -> Vec<PersistedWindow> {
+        struct PersistHandle {
+            info: Arc<RwLock<WindowInfo>>,
+            child_pid: Option<u32>,
+            has_osc7_cwd: Arc<AtomicBool>,
+            persist_meta: Arc<SyncRwLock<WindowPersistMeta>>,
+        }
+
+        let handles: Vec<PersistHandle> = {
+            let map = self.windows.read().await;
+            map.values()
+                .map(|h| PersistHandle {
+                    info: h.info.clone(),
+                    child_pid: h.child_pid,
+                    has_osc7_cwd: h.has_osc7_cwd.clone(),
+                    persist_meta: h.persist_meta.clone(),
+                })
+                .collect()
+        };
+
+        let now = Instant::now();
+        let mut pending_refresh: Vec<(usize, u32)> = Vec::new();
+        let mut out = Vec::with_capacity(handles.len());
+
+        for PersistHandle {
+            info: info_lock,
+            child_pid,
+            has_osc7_cwd: has_osc7,
+            persist_meta,
+        } in handles
+        {
+            let info = info_lock.read().await.clone();
+            if info.exited {
+                continue;
+            }
+            let (epoch, resume) = {
+                let pm = persist_meta.read();
+                (pm.epoch, pm.effective_resume(now))
+            };
+            if refresh_os_cwd
+                && !has_osc7.load(Ordering::Acquire)
+                && let Some(pid) = child_pid
+            {
+                pending_refresh.push((out.len(), pid));
+            }
+            out.push(PersistedWindow {
+                window_id: info.window_id,
+                title: info.title,
+                cwd: info.cwd,
+                cols: info.size.cols,
+                rows: info.size.rows,
+                epoch,
+                created_at: info.created_at,
+                last_activity_at: info.last_activity_at,
+                labels: sanitize_persisted_labels(info.labels),
+                resume,
+            });
+        }
+
+        if refresh_os_cwd && !pending_refresh.is_empty() {
+            let refreshed = tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::task::spawn_blocking(move || {
+                    pending_refresh
+                        .into_iter()
+                        .filter_map(|(idx, pid)| read_process_cwd(pid).map(|cwd| (idx, cwd)))
+                        .collect::<Vec<(usize, String)>>()
+                }),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
+
+            for (idx, cwd) in refreshed {
+                if let Some(w) = out.get_mut(idx) {
+                    w.cwd = Some(cwd);
+                }
+            }
+        }
+
+        out.sort_by_key(|w| w.created_at);
+        out
+    }
+
+    /// Cold-restores persisted windows from `sessions.json` with bounded concurrency (`Semaphore(8)`),
+    /// preserving original `window_id`, `created_at`, user `labels`, `title`, and bumping `epoch`.
+    pub async fn restore_persisted_sessions(
+        &self,
+        windows: Vec<PersistedWindow>,
+        allow_osc7577_exec: bool,
+    ) -> usize {
+        if windows.is_empty() {
+            return 0;
+        }
+        let sem = Arc::new(Semaphore::new(8));
+        let mut join_set = tokio::task::JoinSet::new();
+        let sock_path = self.local_sock_path.clone();
+        let helper = self.browser_helper.clone();
+
+        for (order_idx, persisted) in windows.into_iter().take(MAX_WINDOWS).enumerate() {
+            let sem = sem.clone();
+            let sock = sock_path.clone();
+            let helper = helper.clone();
+            join_set.spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return None;
+                };
+                let (primary_cwd, secondary_cwd, resume_argv, resume_for_grace) =
+                    if allow_osc7577_exec && let Some(ref res) = persisted.resume {
+                        (
+                            res.cwd.clone().or_else(|| persisted.cwd.clone()),
+                            persisted.cwd.clone(),
+                            Some(res.argv.clone()),
+                            Some(res.clone()),
+                        )
+                    } else {
+                        (persisted.cwd.clone(), None, None, None)
+                    };
+
+                let wid_str = persisted.window_id.0.clone();
+                let cols = persisted.cols;
+                let rows = persisted.rows;
+                let labels = persisted.labels.clone();
+
+                let spawned = tokio::task::spawn_blocking(move || {
+                    spawn_pty_window_with_opts(SpawnPtyOptions {
+                        window_id_str: wid_str,
+                        cols,
+                        rows,
+                        cwd: primary_cwd,
+                        secondary_cwd,
+                        ancestor_cwd_fallback: true,
+                        command: None,
+                        resume_argv,
+                        labels,
+                        local_sock_path: sock,
+                        browser_helper: helper,
+                        skip_git_detect: true,
+                    })
+                })
+                .await
+                .ok()
+                .and_then(|r| match r {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        warn!(
+                            window_id = %persisted.window_id,
+                            "failed cold-restoring window: {e}"
+                        );
+                        None
+                    }
+                })?;
+
+                Some((order_idx, persisted, spawned, resume_for_grace))
+            });
+        }
+
+        let mut ready = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Some(item)) = res {
+                ready.push(item);
+            }
+        }
+        ready.sort_by_key(|(idx, _, _, _)| *idx);
+
+        let mut restored = 0usize;
+        let now_ts = Utc::now().timestamp();
+        for (_, persisted, spawned, resume_for_grace) in ready {
+            let epoch = next_cold_restore_epoch(persisted.epoch);
+            let title = if persisted.title.trim().is_empty() {
+                spawned.initial_title
+            } else {
+                persisted.title
+            };
+            let created_at = if persisted.created_at > 0 {
+                persisted.created_at
+            } else {
+                now_ts
+            };
+            let last_activity_at = if persisted.last_activity_at > 0 {
+                persisted.last_activity_at
+            } else {
+                now_ts
+            };
+
+            let info = WindowInfo {
+                window_id: persisted.window_id.clone(),
+                node_id: self.node_id.clone(),
+                title,
+                cwd: spawned.cwd_str,
+                foreground_process: None,
+                size: TerminalSize {
+                    cols: spawned.cols,
+                    rows: spawned.rows,
+                },
+                active_controller: None,
+                agent: AgentInfo::default(),
+                progress: None,
+                last_command_exit_code: None,
+                exited: false,
+                exit_code: None,
+                created_at,
+                last_activity_at,
+                labels: spawned.labels,
+            };
+
+            let term = DualTrackTerminal::new_with_epoch(
+                spawned.cols,
+                spawned.rows,
+                epoch,
+                DEFAULT_RING_CAPACITY,
+            );
+            let agent = AgentDetector::new();
+            let resume_tracker = match (spawned.used_resume_command, resume_for_grace) {
+                (true, Some(res)) => ResumeTracker::with_restored_grace(res, RESTORED_RESUME_GRACE),
+                _ => ResumeTracker::new(),
+            };
+
+            if let Err(e) = self
+                .spawn_actor_for_fd(
+                    persisted.window_id.clone(),
+                    spawned.owned_fd,
+                    spawned.child_pid,
+                    term,
+                    agent,
+                    Some(spawned.osc7577_token),
+                    resume_tracker,
+                    false,
+                    info,
+                    true,
+                    false,
+                )
+                .await
+            {
+                if let Some(pid) = spawned.child_pid {
+                    if pid > 1 {
+                        unsafe {
+                            libc::kill(-(pid as libc::pid_t), libc::SIGHUP);
+                        }
+                    }
+                    crate::upgrade::register_orphan_pid(pid);
+                }
+                warn!(
+                    window_id = %persisted.window_id,
+                    "failed starting actor for cold-restored window: {e}"
+                );
+                continue;
+            }
+            info!(
+                "cold-restored window {} (epoch={}, resume_cmd={})",
+                persisted.window_id, epoch, spawned.used_resume_command
+            );
+            restored += 1;
+        }
+        restored
     }
 
     /// Freezes every live window atomically and prepares its PTY FD + state for `execve` handoff.
@@ -320,6 +609,12 @@ impl HostManager {
                 DEFAULT_RING_CAPACITY,
             );
 
+            let has_osc7_cwd = term.cwd().is_some();
+            let resume_tracker = hw
+                .resume_handoff
+                .map(|rh| ResumeTracker::from_handoff(rh, Instant::now()))
+                .unwrap_or_default();
+
             let info = WindowInfo {
                 window_id: hw.window_id.clone(),
                 node_id: self.node_id.clone(),
@@ -348,6 +643,9 @@ impl HostManager {
                     hw.child_pid,
                     term,
                     agent,
+                    hw.osc7577_token,
+                    resume_tracker,
+                    has_osc7_cwd,
                     info,
                     false,
                     false,
@@ -426,6 +724,9 @@ impl HostManager {
                 spawned.child_pid,
                 term,
                 agent,
+                Some(spawned.osc7577_token),
+                ResumeTracker::new(),
+                false,
                 initial_info.clone(),
                 true,
                 true,
@@ -443,6 +744,9 @@ impl HostManager {
             return Err(ProtoError::Internal(e.to_string()));
         }
 
+        if let Some(ref store) = self.session_store {
+            store.mark_dirty();
+        }
         info!(
             "created persistent window {} (pid={:?})",
             window_id, spawned.child_pid
@@ -458,6 +762,9 @@ impl HostManager {
         child_pid: Option<u32>,
         term: DualTrackTerminal,
         agent: AgentDetector,
+        osc7577_token: Option<String>,
+        resume_tracker: ResumeTracker,
+        has_osc7_cwd_initial: bool,
         initial_info: WindowInfo,
         enforce_quota: bool,
         emit_upserted: bool,
@@ -468,6 +775,11 @@ impl HostManager {
             AsyncFd::register_with_interest(owned_fd, Interest::READABLE | Interest::WRITABLE)?
         };
         let info_shared = Arc::new(RwLock::new(initial_info.clone()));
+        let has_osc7_cwd = Arc::new(AtomicBool::new(has_osc7_cwd_initial));
+        let mut init_meta = WindowPersistMeta::new(term.epoch());
+        init_meta.live_resume = resume_tracker.live_resume();
+        init_meta.grace_resume = resume_tracker.grace_pair();
+        let persist_meta = Arc::new(SyncRwLock::new(init_meta));
         let (cmd_tx, cmd_rx) = mpsc::channel::<WindowCommand>(256);
 
         // Insert into `self.windows` (atomically enforcing `MAX_WINDOWS`) and emit initial
@@ -483,6 +795,9 @@ impl HostManager {
                 WindowHandle {
                     tx: cmd_tx,
                     info: info_shared.clone(),
+                    child_pid,
+                    has_osc7_cwd: has_osc7_cwd.clone(),
+                    persist_meta: persist_meta.clone(),
                 },
             );
         }
@@ -492,6 +807,8 @@ impl HostManager {
 
         let windows_map = self.windows.clone();
         let events_tx = self.events_tx.clone();
+        let session_store = self.session_store.clone();
+        let shutdown_cancel = self.window_shutdown_cancel.child_token();
         tokio::spawn(async move {
             run_window_actor(
                 window_id,
@@ -499,6 +816,12 @@ impl HostManager {
                 child_pid,
                 term,
                 agent,
+                osc7577_token,
+                resume_tracker,
+                persist_meta,
+                has_osc7_cwd,
+                session_store,
+                shutdown_cancel,
                 cmd_rx,
                 info_shared,
                 events_tx,

@@ -1,12 +1,14 @@
 use crate::agent::{
     AgentDetector, ForegroundProcessInfo, detect_git_branch, inspect_foreground_process_pty,
-    is_interactive_shell,
+    inspect_process_in_subtree, is_interactive_shell, is_process_alive_with_start_token,
 };
 use crate::manager::{ClientSink, WindowCommand, WindowHandle};
 use crate::osc::{
     ColorQueryCache, OscEvent, ShellMarker, format_osc7501_probe_reply,
     is_genuine_user_input_with_context, strip_client_osc7501_replies,
 };
+use crate::resume::{Osc7577Report, ResumeTracker, verify_osc7577_report};
+use crate::session_store::{SessionStore, WindowPersistMeta};
 use crate::terminal::{DualTrackTerminal, clamp_terminal_size};
 use crate::upgrade::{
     HandoffWindow, ReapOutcome, dup_cloexec_nonblock, dup_for_exec_handoff, reap_orphan_pids,
@@ -17,12 +19,15 @@ use nyaterminal_proto::{
     AgentInfo, AppMessage, HostEvent, LABEL_AGENT_TITLE, LABEL_GIT_BRANCH, LaneId, NodeId,
     ProtoError, TerminalSize, WindowId, WindowInfo, is_runtime_label,
 };
+use parking_lot::RwLock as SyncRwLock;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{RwLock, broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 const INITIAL_SUBSCRIBER_CREDITS: u32 = 128;
@@ -32,6 +37,13 @@ const MAX_SUBSCRIBERS_PER_WINDOW: usize = 64;
 const TITLE_SETTLE_DELAY: Duration = Duration::from_millis(500);
 const CPR_EXPECT_WINDOW: Duration = Duration::from_secs(2);
 const ACTOR_CONTROL_SEND_TIMEOUT: Duration = Duration::from_millis(80);
+
+#[derive(Default)]
+struct WindowPollResult {
+    fg_info: ForegroundProcessInfo,
+    git_branch: Option<String>,
+    dead_pids: Vec<(u32, Option<u64>)>,
+}
 
 struct Subscriber {
     sink: ClientSink,
@@ -53,6 +65,12 @@ pub(crate) async fn run_window_actor(
     child_pid: Option<u32>,
     mut term: DualTrackTerminal,
     mut agent: AgentDetector,
+    osc7577_token: Option<String>,
+    mut resume_tracker: ResumeTracker,
+    persist_meta: Arc<SyncRwLock<WindowPersistMeta>>,
+    has_osc7_cwd: Arc<AtomicBool>,
+    session_store: Option<Arc<SessionStore>>,
+    shutdown_cancel: CancellationToken,
     mut cmd_rx: mpsc::Receiver<WindowCommand>,
     info_shared: Arc<RwLock<WindowInfo>>,
     events_tx: broadcast::Sender<HostEvent>,
@@ -71,11 +89,14 @@ pub(crate) async fn run_window_actor(
     let mut pending_cpr_until: Option<Instant> = None;
     let mut color_cache = ColorQueryCache::new();
     let mut frozen_for_upgrade = false;
+    let mut shutting_down = false;
+    let mut saw_non_shell_after_restore = false;
     // Non-blocking channels carrying async `detect_git_branch` & foreground poll results
     // from detached `spawn_blocking` tasks so slow/hung NFS mounts NEVER freeze `WindowActor`!
     let (git_tx, mut git_rx) = mpsc::channel::<(String, Option<String>)>(4);
-    let (poll_tx, mut poll_rx) = mpsc::channel::<(ForegroundProcessInfo, Option<String>)>(2);
+    let (poll_tx, mut poll_rx) = mpsc::channel::<WindowPollResult>(2);
     let mut poll_in_flight = false;
+    let mut poll_requested_early = false;
 
     loop {
         let has_pending_input = !input_queue.is_empty();
@@ -87,6 +108,19 @@ pub(crate) async fn run_window_actor(
 
         tokio::select! {
             biased;
+
+            _ = shutdown_cancel.cancelled() => {
+                shutting_down = true;
+                if let Some(pid) = child_pid
+                    && pid > 1
+                {
+                    unsafe {
+                        libc::kill(-(pid as libc::pid_t), libc::SIGHUP);
+                    }
+                    register_orphan_pid(pid);
+                }
+                break;
+            }
 
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
@@ -126,10 +160,21 @@ pub(crate) async fn run_window_actor(
                                             info.title = clean;
                                         }
                                     }
-                                    OscEvent::Cwd(c) => info.cwd = Some(c),
+                                    OscEvent::Cwd(c) => {
+                                        has_osc7_cwd.store(true, Ordering::Release);
+                                        info.cwd = Some(c);
+                                    }
                                     OscEvent::Progress(p) => info.progress = p,
                                     OscEvent::ProgramStatus(r) => {
                                         agent.on_program_status(r);
+                                    }
+                                    OscEvent::ProgramResume(raw_body) => {
+                                        process_osc7577_event(
+                                            &raw_body,
+                                            osc7577_token.as_deref(),
+                                            child_pid,
+                                            &mut resume_tracker,
+                                        );
                                     }
                                     OscEvent::Notification(n) => {
                                         agent.on_osc_notification(n);
@@ -146,6 +191,7 @@ pub(crate) async fn run_window_actor(
                             info.agent = agent.info().clone();
                             sync_opt_label(&mut info.labels, LABEL_AGENT_TITLE, agent.title());
                         }
+                        sync_persist_meta(&persist_meta, &resume_tracker);
 
                         let info = info_shared.read().await.clone();
                         let res = dup_for_exec_handoff(raw_fd).map(|handoff_fd| {
@@ -173,6 +219,8 @@ pub(crate) async fn run_window_actor(
                                 snapshot_vt,
                                 ring_start_seq,
                                 ring_bytes,
+                                osc7577_token: osc7577_token.clone(),
+                                resume_handoff: Some(resume_tracker.export_handoff(Instant::now())),
                             }
                         });
                         if res.is_ok() {
@@ -241,6 +289,7 @@ pub(crate) async fn run_window_actor(
                                     &mut subs,
                                     &mut active_sub_id,
                                     &events_tx,
+                                    &session_store,
                                 )
                                 .await;
                             } else {
@@ -387,6 +436,7 @@ pub(crate) async fn run_window_actor(
                                         &mut subs,
                                         &mut active_sub_id,
                                         &events_tx,
+                                        &session_store,
                                     )
                                     .await;
                                 } else {
@@ -472,6 +522,7 @@ pub(crate) async fn run_window_actor(
                                     &mut subs,
                                     &mut active_sub_id,
                                     &events_tx,
+                                    &session_store,
                                 )
                                 .await;
                             } else if take_control {
@@ -507,18 +558,23 @@ pub(crate) async fn run_window_actor(
                     WindowCommand::PatchLabels { mut patch, reply } => {
                         patch.set.retain(|k, _| !is_runtime_label(k));
                         patch.remove.retain(|k| !is_runtime_label(k));
-                        let res = {
+                        let (res, labels_changed) = {
                             let mut info = info_shared.write().await;
                             match patch.validate_for(&info.labels) {
                                 Ok(()) => {
+                                    let prev = info.labels.clone();
                                     patch.apply(&mut info.labels);
-                                    Ok(info.clone())
+                                    let changed = info.labels != prev;
+                                    (Ok(info.clone()), changed)
                                 }
-                                Err(e) => Err(e),
+                                Err(e) => (Err(e), false),
                             }
                         };
                         if let Ok(ref updated) = res {
                             let _ = events_tx.send(HostEvent::WindowUpserted(updated.clone()));
+                            if labels_changed {
+                                mark_session_dirty(&session_store);
+                            }
                         }
                         let _ = reply.send(res);
                     }
@@ -590,6 +646,10 @@ pub(crate) async fn run_window_actor(
 
                     WindowCommand::Close => {
                         debug!("closing window {}", window_id);
+                        {
+                            let mut info = info_shared.write().await;
+                            info.exited = true;
+                        }
                         if let Some(pid) = child_pid
                             && pid > 1
                         {
@@ -685,6 +745,9 @@ pub(crate) async fn run_window_actor(
                     let (_range, signals) = term.process_pty_bytes(&batch);
                     let now = Utc::now().timestamp();
                     let mut meta_changed = false;
+                    let mut cwd_changed = false;
+                    let mut resume_changed = false;
+                    let mut saw_prompt_start = false;
                     let mut pty_replies: Vec<Vec<u8>> = Vec::new();
                     let mut new_cwd_for_git: Option<String> = None;
                     {
@@ -701,9 +764,11 @@ pub(crate) async fn run_window_actor(
                                     );
                                 }
                                 OscEvent::Cwd(c) => {
+                                    has_osc7_cwd.store(true, Ordering::Release);
                                     if info.cwd.as_deref() != Some(c.as_str()) {
                                         info.cwd = Some(c.clone());
                                         meta_changed = true;
+                                        cwd_changed = true;
                                     }
                                     // Defer `detect_git_branch` outside `info_shared` write lock
                                     // via `spawn_blocking` so slow NFS never blocks `list_windows`!
@@ -725,10 +790,11 @@ pub(crate) async fn run_window_actor(
                                             meta_changed = true;
                                         }
                                     }
-                                    ShellMarker::PromptStart
-                                        if info.progress.take().is_some() =>
-                                    {
-                                        meta_changed = true;
+                                    ShellMarker::PromptStart => {
+                                        saw_prompt_start = true;
+                                        if info.progress.take().is_some() {
+                                            meta_changed = true;
+                                        }
                                     }
                                     _ => {}
                                 },
@@ -769,6 +835,43 @@ pub(crate) async fn run_window_actor(
                             }
                         }
                         drain_pty_input_nonblocking(raw_fd, &mut input_queue);
+                    }
+                    // Process OSC 7577 outside `info_shared.write()` so SHA-256 + kernel subtree
+                    // verification never contend with concurrent `list_windows` snapshots.
+                    for sig in &signals {
+                        if let OscEvent::ProgramResume(raw_body) = sig {
+                            resume_changed |= process_osc7577_event(
+                                raw_body,
+                                osc7577_token.as_deref(),
+                                child_pid,
+                                &mut resume_tracker,
+                            );
+                        }
+                    }
+
+                    if resume_changed {
+                        sync_persist_meta(&persist_meta, &resume_tracker);
+                        mark_session_dirty(&session_store);
+                    } else if cwd_changed {
+                        mark_session_dirty(&session_store);
+                    }
+                    if saw_prompt_start
+                        && resume_tracker.has_entries()
+                        && let Some(pid) = child_pid
+                    {
+                        if poll_in_flight {
+                            poll_requested_early = true;
+                        } else {
+                            poll_in_flight = true;
+                            spawn_window_poll(
+                                pid,
+                                raw_fd,
+                                term.cwd().map(str::to_string),
+                                info_shared.read().await.cwd.clone(),
+                                resume_tracker.tracked_pids(),
+                                poll_tx.clone(),
+                            );
+                        }
                     }
                     if meta_changed {
                         let snapshot = info_shared.read().await.clone();
@@ -862,6 +965,7 @@ pub(crate) async fn run_window_actor(
                     };
                     if let Some(snapshot) = updated {
                         let _ = events_tx.send(HostEvent::WindowUpserted(snapshot));
+                        mark_session_dirty(&session_store);
                     }
                 }
             }
@@ -892,8 +996,31 @@ pub(crate) async fn run_window_actor(
                 }
             }
 
-            Some((fg_info, git_branch)) = poll_rx.recv() => {
+            Some(WindowPollResult {
+                fg_info,
+                git_branch,
+                dead_pids,
+            }) = poll_rx.recv() => {
                 poll_in_flight = false;
+                if fg_info
+                    .cmdline
+                    .as_deref()
+                    .is_some_and(|c| !is_interactive_shell(c))
+                {
+                    saw_non_shell_after_restore = true;
+                }
+                let mut resume_changed = resume_tracker.prune_dead(&dead_pids);
+                if resume_tracker.has_grace()
+                    && saw_non_shell_after_restore
+                    && fg_info.cmdline.as_deref().is_some_and(is_interactive_shell)
+                {
+                    resume_changed |= resume_tracker.clear_grace();
+                }
+                if resume_changed {
+                    sync_persist_meta(&persist_meta, &resume_tracker);
+                    mark_session_dirty(&session_store);
+                }
+
                 let bottom = term.bottom_text(5);
                 if agent.on_poll_tick_with_agent(
                     fg_info.cmdline.as_deref(),
@@ -910,6 +1037,7 @@ pub(crate) async fn run_window_actor(
                     .await;
                 }
                 let mut changed = false;
+                let mut cwd_changed = false;
                 {
                     let mut info = info_shared.write().await;
                     let prev_was_non_shell = info
@@ -940,6 +1068,7 @@ pub(crate) async fn run_window_actor(
                     {
                         info.cwd = fg_info.cwd;
                         changed = true;
+                        cwd_changed = true;
                     }
                     changed |= sync_opt_label(
                         &mut info.labels,
@@ -951,10 +1080,33 @@ pub(crate) async fn run_window_actor(
                     let snap = info_shared.read().await.clone();
                     let _ = events_tx.send(HostEvent::WindowUpserted(snap));
                 }
+                if cwd_changed {
+                    mark_session_dirty(&session_store);
+                }
+                if poll_requested_early {
+                    poll_requested_early = false;
+                    if let Some(pid) = child_pid
+                        && resume_tracker.has_entries()
+                    {
+                        poll_in_flight = true;
+                        spawn_window_poll(
+                            pid,
+                            raw_fd,
+                            term.cwd().map(str::to_string),
+                            info_shared.read().await.cwd.clone(),
+                            resume_tracker.tracked_pids(),
+                            poll_tx.clone(),
+                        );
+                    }
+                }
             }
 
             _ = poll_interval.tick() => {
                 reap_orphan_pids();
+                if resume_tracker.expire_grace_if_needed(Instant::now()) {
+                    sync_persist_meta(&persist_meta, &resume_tracker);
+                    mark_session_dirty(&session_store);
+                }
                 if let Some(pid) = child_pid {
                     if let ReapOutcome::Exited(code) = try_reap_child_status(pid) {
                         {
@@ -966,33 +1118,21 @@ pub(crate) async fn run_window_actor(
                     }
                     if !poll_in_flight {
                         poll_in_flight = true;
-                        let osc_cwd = term.cwd().map(str::to_string);
-                        let known_cwd = info_shared.read().await.cwd.clone();
-                        let dup_pty = dup_cloexec_nonblock(raw_fd).ok();
-                        let tx = poll_tx.clone();
-                        tokio::spawn(async move {
-                            let res = tokio::task::spawn_blocking(move || {
-                                let fd_opt = dup_pty.as_ref().map(|f| f.as_raw_fd());
-                                let fg_info = inspect_foreground_process_pty(pid, fd_opt);
-                                drop(dup_pty);
-                                let eff_cwd = osc_cwd
-                                    .as_deref()
-                                    .or(fg_info.cwd.as_deref())
-                                    .or(known_cwd.as_deref());
-                                let branch = eff_cwd.and_then(detect_git_branch);
-                                (fg_info, branch)
-                            })
-                            .await
-                            .unwrap_or_default();
-                            let _ = tx.try_send(res);
-                        });
+                        spawn_window_poll(
+                            pid,
+                            raw_fd,
+                            term.cwd().map(str::to_string),
+                            info_shared.read().await.cwd.clone(),
+                            resume_tracker.tracked_pids(),
+                            poll_tx.clone(),
+                        );
                     }
                 }
             }
         }
     }
 
-    if frozen_for_upgrade {
+    if frozen_for_upgrade || shutting_down {
         return;
     }
 
@@ -1000,6 +1140,7 @@ pub(crate) async fn run_window_actor(
         let mut map = windows_map.write().await;
         map.remove(&window_id);
     }
+    mark_session_dirty(&session_store);
     let _ = events_tx.send(HostEvent::WindowRemoved {
         window_id: window_id.clone(),
     });
@@ -1018,6 +1159,93 @@ pub(crate) async fn run_window_actor(
         .await;
     }
     info!("window {} terminated (exit={:?})", window_id, exit_code);
+}
+
+fn mark_session_dirty(session_store: &Option<Arc<SessionStore>>) {
+    if let Some(store) = session_store {
+        store.mark_dirty();
+    }
+}
+
+fn sync_persist_meta(persist_meta: &Arc<SyncRwLock<WindowPersistMeta>>, tracker: &ResumeTracker) {
+    let mut guard = persist_meta.write();
+    guard.live_resume = tracker.live_resume();
+    guard.grace_resume = tracker.grace_pair();
+}
+
+/// Cryptographically verifies an incoming OSC 7577 payload and updates `resume_tracker`.
+/// For `Set`, runs synchronous kernel process-subtree inspection strictly AFTER MAC passes.
+/// For `Clear`, skips OS liveness checks so clean exits emitting `clear=1` before `exit(0)` succeed.
+fn process_osc7577_event(
+    raw_body: &str,
+    osc7577_token: Option<&str>,
+    child_pid: Option<u32>,
+    resume_tracker: &mut ResumeTracker,
+) -> bool {
+    let Some(token) = osc7577_token else {
+        return false;
+    };
+    let now_unix = Utc::now().timestamp();
+    let Some(report) = verify_osc7577_report(raw_body, token, now_unix) else {
+        debug!("rejected invalid or unauthenticated OSC 7577 report");
+        return false;
+    };
+    match report {
+        Osc7577Report::Clear { pid, time } => resume_tracker.apply_clear(pid, time),
+        Osc7577Report::Set {
+            pid,
+            time,
+            argv,
+            cwd,
+        } => {
+            let Some(root_pid) = child_pid else {
+                return false;
+            };
+            let Some(proc_id) = inspect_process_in_subtree(root_pid, pid) else {
+                debug!(
+                    pid,
+                    root_pid, "rejected OSC 7577 Set from PID outside window process tree"
+                );
+                return false;
+            };
+            resume_tracker.apply_set(pid, time, proc_id.start_token, argv, cwd)
+        }
+    }
+}
+
+fn spawn_window_poll(
+    pid: u32,
+    raw_fd: i32,
+    osc_cwd: Option<String>,
+    known_cwd: Option<String>,
+    tracked_pids: Vec<(u32, Option<u64>)>,
+    tx: mpsc::Sender<WindowPollResult>,
+) {
+    let dup_pty = dup_cloexec_nonblock(raw_fd).ok();
+    tokio::spawn(async move {
+        let res = tokio::task::spawn_blocking(move || {
+            let fd_opt = dup_pty.as_ref().map(|f| f.as_raw_fd());
+            let fg_info = inspect_foreground_process_pty(pid, fd_opt);
+            drop(dup_pty);
+            let eff_cwd = osc_cwd
+                .as_deref()
+                .or(fg_info.cwd.as_deref())
+                .or(known_cwd.as_deref());
+            let branch = eff_cwd.and_then(detect_git_branch);
+            let dead_pids: Vec<(u32, Option<u64>)> = tracked_pids
+                .into_iter()
+                .filter(|&(tp, st)| !is_process_alive_with_start_token(tp, st))
+                .collect();
+            WindowPollResult {
+                fg_info,
+                git_branch: branch,
+                dead_pids,
+            }
+        })
+        .await
+        .unwrap_or_default();
+        let _ = tx.try_send(res);
+    });
 }
 
 fn remove_subscriber(
@@ -1105,6 +1333,7 @@ async fn apply_resize(
     subs: &mut HashMap<u64, Subscriber>,
     active_sub_id: &mut Option<u64>,
     events_tx: &broadcast::Sender<HostEvent>,
+    session_store: &Option<Arc<SessionStore>>,
 ) {
     let resize_gen = term.resize(cols, rows);
     let seq = term.seq();
@@ -1115,6 +1344,7 @@ async fn apply_resize(
         info.clone()
     };
     let _ = events_tx.send(HostEvent::WindowUpserted(updated));
+    mark_session_dirty(session_store);
 
     // Only immediately push the ResizeMarker to subscribers already caught up to `seq`;
     // behind subscribers will receive it strictly interleaved at `seq` via `flush_subscriber`!

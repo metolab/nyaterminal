@@ -273,6 +273,7 @@ pub fn default_daemon_options(
         insecure_skip_tls_verify,
         generation: 1,
         restore_state: None,
+        restore_sessions: true,
         last_rollback: None,
         extra_trusted_peers: vec![],
     }

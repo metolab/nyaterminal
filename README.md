@@ -60,10 +60,12 @@ nyaterminal-cli --relay https://relay.lan:8443 --ca-cert /path/to/ca.pem nodes
 
 # In containers / environments without systemd, install.sh automatically starts a detached
 # supervised background daemon (and appends an idempotent hook to ~/init.sh if present).
-# Manual background control:
+# Manual background control (cold restarts restore session directories & verified OSC 7577 programs automatically):
 nyaterminald serve --daemon --supervise
+nyaterminald serve --no-restore
 nyaterminald status
 nyaterminald stop
+nyaterminald stop --clear-sessions
 ```
 
 ### 4. Report Explicit AI Agent States Inside Managed PTYs (L1 Hook)
