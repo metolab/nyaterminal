@@ -546,7 +546,7 @@ async fn main() -> Result<()> {
                 let mut saw_handoff = false;
                 let deadline = Instant::now() + Duration::from_secs(240);
                 while Instant::now() < deadline {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
                     match send_ipc(&sock, &LocalIpcRequest::UpgradeStatus).await {
                         Ok(LocalIpcResponse::UpgradeStatus(Some(prog)))
                             if prog.job_id == started.job_id =>
@@ -596,6 +596,38 @@ async fn main() -> Result<()> {
                                 }
                             }
                         }
+                        Ok(LocalIpcResponse::UpgradeStatus(None)) => {
+                            // `UpgradeStatus` is populated synchronously before `StartSelfUpdate`
+                            // / `StartSelfUpdateV2` returns and never cleared within the same
+                            // daemon process. Seeing `None` therefore means the daemon already
+                            // execve'd / restarted between poll ticks.
+                            saw_handoff = true;
+                            break;
+                        }
+                        Ok(LocalIpcResponse::UpgradeStatus(Some(other))) => {
+                            if let Ok(
+                                LocalIpcResponse::StatusV2 {
+                                    generation,
+                                    version: live_ver,
+                                    ..
+                                }
+                                | LocalIpcResponse::Status {
+                                    generation,
+                                    version: live_ver,
+                                    ..
+                                },
+                            ) = query_status_prefer_v2(&sock).await
+                                && (generation > before_gen || live_ver != before_ver)
+                            {
+                                saw_handoff = true;
+                                break;
+                            }
+                            anyhow::bail!(
+                                "self-update job {} was superseded by job {}",
+                                started.job_id,
+                                other.job_id
+                            );
+                        }
                         Err(_) => {
                             saw_handoff = true;
                             break;
@@ -608,8 +640,10 @@ async fn main() -> Result<()> {
                     anyhow::bail!("timed out waiting for daemon self-update handoff");
                 }
 
-                for _ in 0..80 {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                for attempt in 0..80 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
                     if let Ok(resp) = query_status_prefer_v2(&sock).await {
                         match resp {
                             LocalIpcResponse::StatusV2 {
