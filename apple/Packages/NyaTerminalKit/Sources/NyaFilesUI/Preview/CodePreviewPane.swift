@@ -85,7 +85,8 @@ struct CodePreviewPane: View {
                 fontSize: fontSize,
                 wordWrap: wordWrap,
                 fontFamily: fontFamily,
-                isDark: colorScheme == .dark
+                isDark: colorScheme == .dark,
+                findTriggerToken: findTriggerToken
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             #else
@@ -311,7 +312,7 @@ final class MacCodeEditorView: NSView {
     private struct RenderKey: Equatable {
         let contentID: UUID
         let isFormatted: Bool
-        let textUTF16Count: Int
+        let textUTF8Count: Int
         let fileExtension: String
         let highlightLine: Int?
         let fontSize: CGFloat
@@ -483,7 +484,7 @@ final class MacCodeEditorView: NSView {
         let key = RenderKey(
             contentID: contentID,
             isFormatted: isFormatted,
-            textUTF16Count: text.utf16.count,
+            textUTF8Count: text.utf8.count,
             fileExtension: fileExtension,
             highlightLine: highlightLine,
             fontSize: fontSize,
@@ -530,22 +531,16 @@ final class MacCodeEditorView: NSView {
 
             let textCopy = text
             let extCopy = fileExtension
+            let darkCopy = isDark
             highlightTask = Task { [weak self] in
-                let boxed = await Task.detached(priority: .userInitiated) {
-                    UncheckedAttributedBox(
-                        value: SyntaxHighlighter.highlightDocument(
-                            textCopy,
-                            fileExtension: extCopy,
-                            isDark: isDark,
-                            fontSize: fontSize,
-                            fontName: fontFamily
-                        )
-                    )
+                let runs = await Task.detached(priority: .userInitiated) {
+                    SyntaxHighlighter.computeHighlightRuns(textCopy, fileExtension: extCopy)
                 }.value
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
-                    guard let self, self.lastRenderKey == key else { return }
-                    self.applyAttributedText(boxed.value, expectedKey: key, highlightLine: highlightLine, scrollToHighlight: false, rebuildMetrics: false)
+                    guard let self, self.lastRenderKey == key, let storage = self.textView.textStorage else { return }
+                    SyntaxHighlighter.applyHighlightRuns(runs, isDark: darkCopy, to: storage)
+                    self.textView.needsDisplay = true
                 }
             }
         }
@@ -711,7 +706,7 @@ final class MacCodeEditorView: NSView {
             return
         }
 
-        let totalUTF16 = (textView.string as NSString).length
+        let totalUTF16 = textView.textStorage?.length ?? 0
         let lineRect: NSRect
         if range.location < totalUTF16 {
             // Lay out and center on the START fragment of the target line so ultra-long wrapped
@@ -756,6 +751,11 @@ private struct MacCodeTextView: NSViewRepresentable {
     let wordWrap: Bool
     let fontFamily: String?
     let isDark: Bool
+    let findTriggerToken: UInt64
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(initialFindToken: findTriggerToken)
+    }
 
     func makeNSView(context: Context) -> MacCodeEditorView {
         let editor = MacCodeEditorView()
@@ -785,11 +785,20 @@ private struct MacCodeTextView: NSViewRepresentable {
             fontFamily: fontFamily,
             isDark: isDark
         )
+        if context.coordinator.lastFindToken != findTriggerToken {
+            context.coordinator.lastFindToken = findTriggerToken
+            if findTriggerToken > 0 {
+                editor.openFindBar()
+            }
+        }
     }
-}
 
-private struct UncheckedAttributedBox: @unchecked Sendable {
-    let value: NSAttributedString
+    final class Coordinator {
+        var lastFindToken: UInt64
+        init(initialFindToken: UInt64) {
+            self.lastFindToken = initialFindToken
+        }
+    }
 }
 
 final class HighlightableCodeTextView: NSTextView {
@@ -909,7 +918,7 @@ final class CodeLineGutterView: NSView {
         let idx = lineNumber - 1
         guard lineStarts.indices.contains(idx), let tv = textView else { return nil }
         let start = lineStarts[idx]
-        let end = (idx + 1 < lineStarts.count) ? lineStarts[idx + 1] : (tv.string as NSString).length
+        let end = (idx + 1 < lineStarts.count) ? lineStarts[idx + 1] : (tv.textStorage?.length ?? 0)
         return NSRange(location: start, length: max(0, end - start))
     }
 
@@ -994,7 +1003,7 @@ final class CodeLineGutterView: NSView {
 
         let startLine = lineNumber(forCharIndex: charRange.location)
         let endChar = NSMaxRange(charRange)
-        let totalUTF16 = (textView.string as NSString).length
+        let totalUTF16 = textView.textStorage?.length ?? 0
 
         var idx = startLine - 1
         while idx < lineStarts.count {
@@ -1039,10 +1048,6 @@ final class CodeLineGutterView: NSView {
     }
 }
 #else
-private struct IOSUncheckedAttributedBox: @unchecked Sendable {
-    let value: NSAttributedString
-}
-
 /// Native UIKit TextKit 1 code previewer with synced 120fps line-number gutter, live Word Wrap
 /// toggling, non-contiguous layout, off-main-thread syntax highlighting, multi-line selection,
 /// target-line highlighting, and native iOS Find Navigator (`UIFindInteraction`).
@@ -1139,7 +1144,7 @@ private final class IOSCodeEditorView: UIView, UITextViewDelegate {
     private struct RenderKey: Equatable {
         let contentID: UUID
         let isFormatted: Bool
-        let textUTF16Count: Int
+        let textUTF8Count: Int
         let fileExtension: String
         let highlightLine: Int?
         let fontSize: CGFloat
@@ -1264,7 +1269,7 @@ private final class IOSCodeEditorView: UIView, UITextViewDelegate {
         let key = RenderKey(
             contentID: contentID,
             isFormatted: isFormatted,
-            textUTF16Count: text.utf16.count,
+            textUTF8Count: text.utf8.count,
             fileExtension: fileExtension,
             highlightLine: highlightLine,
             fontSize: fontSize,
@@ -1306,22 +1311,16 @@ private final class IOSCodeEditorView: UIView, UITextViewDelegate {
 
             let textCopy = text
             let extCopy = fileExtension
+            let darkCopy = isDark
             highlightTask = Task { [weak self] in
-                let boxed = await Task.detached(priority: .userInitiated) {
-                    IOSUncheckedAttributedBox(
-                        value: SyntaxHighlighter.highlightDocument(
-                            textCopy,
-                            fileExtension: extCopy,
-                            isDark: isDark,
-                            fontSize: fontSize,
-                            fontName: fontFamily
-                        )
-                    )
+                let runs = await Task.detached(priority: .userInitiated) {
+                    SyntaxHighlighter.computeHighlightRuns(textCopy, fileExtension: extCopy)
                 }.value
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
                     guard let self, self.lastRenderKey == key else { return }
-                    self.applyAttributedText(boxed.value, expectedKey: key, highlightLine: highlightLine, scrollToHighlight: false, rebuildMetrics: false)
+                    SyntaxHighlighter.applyHighlightRuns(runs, isDark: darkCopy, to: self.textStorage)
+                    self.textView.setNeedsDisplay()
                 }
             }
         }
@@ -1476,7 +1475,7 @@ private final class IOSCodeEditorView: UIView, UITextViewDelegate {
             highlightStrip.isHidden = true
             return
         }
-        let totalUTF16 = (textView.text as NSString).length
+        let totalUTF16 = textStorage.length
         let rect: CGRect
         if charRange.length > CodePreviewThresholds.ultraLongLineAutoWrapUTF16, charRange.location < totalUTF16 {
             // Avoid forcing layout across hundreds of KB for an ultra-long wrapped line; highlight its opening fragment.
@@ -1510,7 +1509,7 @@ private final class IOSCodeEditorView: UIView, UITextViewDelegate {
         guard let range = gutter.characterRange(forLine: targetLine),
               layoutManager.numberOfGlyphs > 0
         else { return }
-        let totalUTF16 = (textView.text as NSString).length
+        let totalUTF16 = textStorage.length
         let lineRect: CGRect
         if range.location < totalUTF16 {
             let anchor = NSRange(location: range.location, length: 1)
@@ -1578,7 +1577,7 @@ private final class IOSCodeLineGutterView: UIView {
         let idx = lineNumber - 1
         guard lineStarts.indices.contains(idx), let tv = textView else { return nil }
         let start = lineStarts[idx]
-        let end = (idx + 1 < lineStarts.count) ? lineStarts[idx + 1] : (tv.text as NSString).length
+        let end = (idx + 1 < lineStarts.count) ? lineStarts[idx + 1] : tv.textStorage.length
         return NSRange(location: start, length: max(0, end - start))
     }
 
@@ -1650,7 +1649,7 @@ private final class IOSCodeLineGutterView: UIView {
 
         let startLine = lineNumber(forCharIndex: charRange.location)
         let endChar = NSMaxRange(charRange)
-        let totalUTF16 = (tv.text as NSString).length
+        let totalUTF16 = tv.textStorage.length
 
         var idx = startLine - 1
         while idx < lineStarts.count {

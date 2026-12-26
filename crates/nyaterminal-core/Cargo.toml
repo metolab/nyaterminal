@@ -10,16 +10,19 @@ crate-type = ["lib", "staticlib"]
 [dependencies]
 nyaterminal-proto.workspace = true
 nyaterminal-crypto.workspace = true
-nyaterminal-transport.workspace = true
+nyaterminal-transport = { path = "../nyaterminal-transport", default-features = false, features = ["updates"] }
 tokio.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+tokio-util.workspace = true
+parking_lot.workspace = true
 reqwest.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 chrono.workspace = true
 hex.workspace = true
 sha2.workspace = true
+ulid.workspace = true
+rand.workspace = true
 dirs.workspace = true
 uniffi.workspace = true

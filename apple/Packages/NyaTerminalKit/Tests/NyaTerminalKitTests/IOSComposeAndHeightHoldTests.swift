@@ -49,6 +49,35 @@ final class IOSComposeAndHeightHoldTests: XCTestCase {
         XCTAssertEqual(steady.frame(in: rest, holding: false), rest)
     }
 
+    func testSteadyHeightCursorAwareMinimumShiftKeepsTopCursorVisible() {
+        var steady = SteadyHeight()
+        let rest = CGRect(x: 0, y: 0, width: 390, height: 650)
+        XCTAssertEqual(steady.frame(in: rest, holding: false), rest)
+
+        let withKeyboard = CGRect(x: 0, y: 0, width: 390, height: 310)
+
+        // 1. Cursor near top (row 0, bottomY = 20) -> needs 0 shift so prompt stays visible!
+        let topCursor = steady.frame(in: withKeyboard, holding: true, cursorBottomY: 20)
+        XCTAssertEqual(topCursor.size, rest.size)
+        XCTAssertEqual(topCursor.minY, 0, "Top prompt must remain visible at top when cursor fits above keyboard")
+
+        // 2. Cursor in middle (bottomY = 400) -> minimal shift of 90pt keeps cursor right above keyboard.
+        let midCursor = steady.frame(in: withKeyboard, holding: true, cursorBottomY: 400)
+        XCTAssertEqual(midCursor.size, rest.size)
+        XCTAssertEqual(midCursor.minY, -90)
+
+        // 3. Cursor past resting height (bottomY = 700) -> clamped to maxShift (340pt, flush bottom).
+        let bottomCursor = steady.frame(in: withKeyboard, holding: true, cursorBottomY: 700)
+        XCTAssertEqual(bottomCursor.size, rest.size)
+        XCTAssertEqual(bottomCursor.minY, -340)
+        XCTAssertEqual(bottomCursor.maxY, withKeyboard.maxY)
+
+        // 4. Nil cursorBottomY keeps default bottom-anchored behavior.
+        let nilCursor = steady.frame(in: withKeyboard, holding: true, cursorBottomY: nil)
+        XCTAssertEqual(nilCursor.size, rest.size)
+        XCTAssertEqual(nilCursor.maxY, withKeyboard.maxY)
+    }
+
     func testSteadyHeightHandlesRotationMoreRoomAndZeroInitialBounds() {
         var steady = SteadyHeight()
 
@@ -219,8 +248,9 @@ final class IOSComposeAndHeightHoldTests: XCTestCase {
         XCTAssertTrue(composeView.becomeFirstResponder())
         XCTAssertTrue(hold.isOn)
 
-        // Simulate keyboard opening + compose key row + 5 newlines shrinking the container above it.
-        for height in [320.0, 298.0, 276.0, 254.0, 232.0, 210.0, 0.0] {
+        // Case 1: Fresh terminal with cursor at row 0 -> shrinking container keeps full resting size
+        // AND keeps top prompt visible (minY == 0 while container is taller than cursorBottomY).
+        for height in [320.0, 298.0, 276.0, 254.0, 232.0, 210.0] {
             container.frame = CGRect(x: 0, y: 0, width: 390, height: height)
             container.layoutIfNeeded()
             XCTAssertEqual(
@@ -229,16 +259,32 @@ final class IOSComposeAndHeightHoldTests: XCTestCase {
                 "Terminal surface size MUST NOT change at container height \(height)"
             )
             XCTAssertEqual(
-                terminalView.frame.maxY,
-                height,
-                accuracy: 0.5,
-                "Terminal bottom edge must stay flush with container bottom"
-            )
-            XCTAssertEqual(
                 terminalView.frame.minY,
-                height - 650,
+                0,
                 accuracy: 0.5,
-                "Terminal must translate upward out of container top"
+                "Top cursor prompt must stay visible instead of scrolling off-screen"
+            )
+            XCTAssertTrue(container.clipsToBounds, "Container must clip bottom overflow")
+        }
+
+        // Case 2: Move cursor to the bottom row of the terminal -> shrinking container shifts upward
+        // so the bottom cursor row stays visible right above the compose bar / keyboard.
+        memSession.receive(Data(String(repeating: "line\r\n", count: 80).utf8))
+        _ = memSession.waitForPendingOutput()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        for height in [320.0, 254.0, 210.0, 0.0] {
+            container.frame = CGRect(x: 0, y: 0, width: 390, height: height)
+            container.layoutIfNeeded()
+            XCTAssertEqual(
+                terminalView.frame.size,
+                CGSize(width: 390, height: 650),
+                "Terminal surface size MUST NOT change at container height \(height)"
+            )
+            XCTAssertLessThan(
+                terminalView.frame.minY,
+                0,
+                "Bottom cursor must translate upward when container shrinks to \(height)"
             )
             XCTAssertTrue(container.clipsToBounds, "Container must clip translated top portion")
         }

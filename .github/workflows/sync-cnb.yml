@@ -1,6 +1,8 @@
 name: Sync Mirror to cnb.cool
 
 on:
+  schedule:
+    - cron: '17 3 * * *'
   workflow_dispatch:
     inputs:
       tag:
@@ -18,18 +20,27 @@ jobs:
       group: cnb-mirror-sync
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: main
           fetch-depth: 0
 
       - name: Checkout channels branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          git clone --branch channels "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" channels-work
+          BASIC_AUTH="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${BASIC_AUTH}"
+          git clone --branch channels "https://github.com/${GH_REPO}.git" channels-work
 
       - name: Reconcile all referenced GitHub Releases & channels branch to cnb.cool
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
           CNB_REPO: ${{ vars.CNB_REPO || github.repository }}
           EXTRA_TAG: ${{ github.event.inputs.tag }}
@@ -37,11 +48,16 @@ jobs:
           set -euo pipefail
           EXTRA_ARGS=()
           if [ -n "$EXTRA_TAG" ]; then
+            if [[ ! "$EXTRA_TAG" =~ ^(host|relay|mac|ios)-v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "ERROR: Invalid extra tag '${EXTRA_TAG}'." >&2
+              exit 1
+            fi
             EXTRA_ARGS=(--tag "$EXTRA_TAG")
           fi
           python3 scripts/sync-cnb-release.py \
             --repo-dir . \
             --channels-dir channels-work \
-            --github-repo "${{ github.repository }}" \
+            --github-repo "$GH_REPO" \
             --cnb-repo "$CNB_REPO" \
+            --require-token \
             "${EXTRA_ARGS[@]}"

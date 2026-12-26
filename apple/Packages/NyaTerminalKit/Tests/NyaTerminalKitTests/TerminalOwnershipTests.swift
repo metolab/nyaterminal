@@ -391,6 +391,42 @@ final class TerminalOwnershipTests: XCTestCase {
     @MainActor
     func testFleetStoreSuspendDefersReconnectCallbacksUntilResume() {
         let store = FleetStore()
+        store.setNodesForTesting([
+            CoreNodeInfo(
+                nodeId: "host-mbp",
+                displayName: "MBP",
+                platform: "macos",
+                isHost: true,
+                isClient: false,
+                online: true,
+                connected: true,
+                activeCarrier: "direct-tcp",
+                lastSeenUnix: 100,
+                lanEndpoints: [],
+                publicEndpoints: [],
+                labels: [:],
+                version: "0.4.0",
+                upgrade: nil,
+                windows: []
+            ),
+            CoreNodeInfo(
+                nodeId: "host-offline",
+                displayName: "Offline",
+                platform: "linux",
+                isHost: true,
+                isClient: false,
+                online: false,
+                connected: false,
+                activeCarrier: nil,
+                lastSeenUnix: 100,
+                lanEndpoints: [],
+                publicEndpoints: [],
+                labels: [:],
+                version: "0.4.0",
+                upgrade: nil,
+                windows: []
+            ),
+        ])
         var reconnectedNodes: [String] = []
         store.onNodeReconnected = { reconnectedNodes.append($0) }
 
@@ -399,10 +435,12 @@ final class TerminalOwnershipTests: XCTestCase {
         XCTAssertTrue(store.isAppSuspended)
 
         store.deferReattach(nodeId: "host-mbp")
+        store.deferReattach(nodeId: "host-offline")
         XCTAssertTrue(reconnectedNodes.isEmpty, "deferred reattach must wait while suspended")
 
         store.setAppSuspended(false)
         XCTAssertFalse(store.isAppSuspended)
+        // Only already-connected hosts fire immediately; disconnected hosts wait for transport reconnect.
         XCTAssertEqual(reconnectedNodes, ["host-mbp"])
 
         // Calling resume again is idempotent and must not re-fire drained reattach callbacks.

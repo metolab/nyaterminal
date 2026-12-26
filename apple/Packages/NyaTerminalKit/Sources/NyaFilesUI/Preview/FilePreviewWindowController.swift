@@ -21,6 +21,8 @@ public final class FilePreviewCoordinator {
 
     /// Called when a terminal path click resolves to a directory rather than a previewable file.
     @ObservationIgnored public var onOpenDirectory: ((String, String) -> Void)?
+    @ObservationIgnored private var terminalLinkProbeTask: Task<Void, Never>?
+    @ObservationIgnored private var openGeneration: UInt64 = 0
 
     #if canImport(AppKit)
     @ObservationIgnored private var windowController: MacPreviewWindowController?
@@ -44,6 +46,9 @@ public final class FilePreviewCoordinator {
 
     /// Opens a file selected inside `FileBrowserModel` alongside its directory siblings.
     public func open(nodeId: String, siblings: [FileRowItem], selected: FileRowItem) {
+        terminalLinkProbeTask?.cancel()
+        terminalLinkProbeTask = nil
+        openGeneration &+= 1
         let items = siblings.map { PreviewItem(nodeId: nodeId, row: $0) }
         let target = PreviewItem(nodeId: nodeId, row: selected)
         session.open(items: items, selected: target, highlightLine: nil)
@@ -72,30 +77,41 @@ public final class FilePreviewCoordinator {
     /// Opens files directly in the Unified Floating Preview (at the exact line if provided);
     /// if the clicked path is actually a directory, redirects cleanly to the Files panel.
     public func openFromTerminalLink(nodeId: String, path: String, line: Int?) {
+        terminalLinkProbeTask?.cancel()
+        terminalLinkProbeTask = nil
+        openGeneration &+= 1
+        let gen = openGeneration
+
         if line != nil {
             session.openPath(nodeId: nodeId, path: path, highlightLine: line)
             presentWindow(makeKey: true)
             return
         }
 
-        // Check quickly if path is a directory when no line number was given.
+        // Check quickly if path is a directory when no line number was given; cancel cleanly on close/new open.
         let backend = session.backend
-        Task { @MainActor [weak self] in
+        terminalLinkProbeTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            // Probe readFileRange(length: 1); if that fails (e.g. EISDIR),
-            // check listDir even if the folder name contains dots (like `.git` or `foo.d`).
-            if (try? await backend.readFileRange(nodeId: nodeId, path: path, offset: 0, length: 1)) == nil,
+            let fileRead = try? await backend.readFileRange(nodeId: nodeId, path: path, offset: 0, length: 1)
+            guard !Task.isCancelled, self.openGeneration == gen else { return }
+            if fileRead == nil,
                let dirRes = try? await backend.listDir(nodeId: nodeId, path: path),
+               !Task.isCancelled,
+               self.openGeneration == gen,
                dirRes.exists {
                 self.onOpenDirectory?(nodeId, dirRes.resolvedPath)
                 return
             }
+            guard !Task.isCancelled, self.openGeneration == gen else { return }
             self.session.openPath(nodeId: nodeId, path: path, highlightLine: nil)
             self.presentWindow(makeKey: true)
         }
     }
 
     public func close() {
+        terminalLinkProbeTask?.cancel()
+        terminalLinkProbeTask = nil
+        openGeneration &+= 1
         session.cancelAll()
         isPresented = false
         #if canImport(AppKit)
@@ -439,6 +455,10 @@ private final class PreviewFloatingPanel: NSPanel {
             case "f":
                 if session.isShowingRenderedWebDocument {
                     session.webController.openFind()
+                    return true
+                }
+                if case .pdf = session.contentState {
+                    session.triggerFind()
                     return true
                 }
                 if let editor = findFirstDescendant(ofType: MacCodeEditorView.self) {

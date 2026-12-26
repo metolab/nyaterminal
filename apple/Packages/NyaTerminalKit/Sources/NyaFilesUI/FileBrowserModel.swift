@@ -103,8 +103,26 @@ public final class FileDirectoryCache: @unchecked Sendable {
     public struct CachedListing: Sendable {
         public let resolvedPath: String
         public let exists: Bool
+        public let truncated: Bool
         public let entries: [FileRowItem]
+        public let sortedBy: FileSort?
         public let fetchedAt: Date
+
+        public init(
+            resolvedPath: String,
+            exists: Bool,
+            truncated: Bool = false,
+            entries: [FileRowItem],
+            sortedBy: FileSort? = nil,
+            fetchedAt: Date
+        ) {
+            self.resolvedPath = resolvedPath
+            self.exists = exists
+            self.truncated = truncated
+            self.entries = entries
+            self.sortedBy = sortedBy
+            self.fetchedAt = fetchedAt
+        }
     }
 
     private struct Key: Hashable {
@@ -115,13 +133,16 @@ public final class FileDirectoryCache: @unchecked Sendable {
     private struct Storage {
         var map: [Key: CachedListing] = [:]
         var order: [Key] = []
+        var totalRowCount: Int = 0
     }
 
     private let maxEntries: Int
+    private let maxTotalRows: Int
     private let lock = OSAllocatedUnfairLock<Storage>(initialState: Storage())
 
-    public init(maxEntries: Int = 64) {
+    public init(maxEntries: Int = 64, maxTotalRows: Int = 100_000) {
         self.maxEntries = max(8, maxEntries)
+        self.maxTotalRows = max(10_000, maxTotalRows)
     }
 
     public func get(nodeId: String, path: String) -> CachedListing? {
@@ -143,15 +164,21 @@ public final class FileDirectoryCache: @unchecked Sendable {
         ])
         lock.withLock { st in
             for key in keys {
+                if let prev = st.map[key] {
+                    st.totalRowCount = max(0, st.totalRowCount - prev.entries.count)
+                }
                 st.map[key] = listing
+                st.totalRowCount += listing.entries.count
                 if let idx = st.order.firstIndex(of: key) {
                     st.order.remove(at: idx)
                 }
                 st.order.append(key)
             }
-            while st.order.count > maxEntries {
+            while st.order.count > maxEntries || (st.order.count > 1 && st.totalRowCount > maxTotalRows) {
                 let oldest = st.order.removeFirst()
-                st.map.removeValue(forKey: oldest)
+                if let removed = st.map.removeValue(forKey: oldest) {
+                    st.totalRowCount = max(0, st.totalRowCount - removed.entries.count)
+                }
             }
         }
     }
@@ -161,11 +188,14 @@ public final class FileDirectoryCache: @unchecked Sendable {
             if let path {
                 let target = normalize(path)
                 let key = Key(nodeId: nodeId, path: target)
-                st.map.removeValue(forKey: key)
+                if let removed = st.map.removeValue(forKey: key) {
+                    st.totalRowCount = max(0, st.totalRowCount - removed.entries.count)
+                }
                 st.order.removeAll { $0 == key }
             } else {
                 st.order.removeAll { $0.nodeId == nodeId }
                 st.map = st.map.filter { $0.key.nodeId != nodeId }
+                st.totalRowCount = st.map.values.reduce(0) { $0 + $1.entries.count }
             }
         }
     }
@@ -199,6 +229,7 @@ public final class FileBrowserModel {
     public var currentPath: String
     public private(set) var resolvedPath: String
     public private(set) var exists: Bool = true
+    public private(set) var isTruncated: Bool = false
     public private(set) var rawEntries: [FileRowItem] = []
     public private(set) var rows: [FileRowItem] = []
     public private(set) var rowsVersion: UInt64 = 0
@@ -210,14 +241,14 @@ public final class FileBrowserModel {
     public var sort = FileSort() {
         didSet {
             if sort != oldValue {
-                scheduleRecomputeRows()
+                scheduleRecomputeRows(sortChanged: true)
             }
         }
     }
     public var filterQuery: String = "" {
         didSet {
             if filterQuery != oldValue {
-                scheduleRecomputeRows()
+                scheduleRecomputeRows(sortChanged: false, debounceFilter: true)
             }
         }
     }
@@ -251,6 +282,13 @@ public final class FileBrowserModel {
     @ObservationIgnored private var sortGeneration: UInt64 = 0
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var lastShowHidden: Bool
+    /// Cached sorted array matching `cachedSortKey`, decoupling fast O(N) filter typing from O(N log N) ICU sorting.
+    @ObservationIgnored private var cachedSortedEntries: [FileRowItem] = []
+    @ObservationIgnored private var cachedSortKey: FileSort?
+    /// O(1) lookup table for `singleSelection` / `selectedRows` (avoids scanning thousands of rows on arrow keys).
+    @ObservationIgnored private var rowById: [String: FileRowItem] = [:]
+    /// Pre-filtered non-directory siblings updated only when `rows` changes (avoids full-array copy on every arrow keypress).
+    @ObservationIgnored private var cachedPreviewableRows: [FileRowItem] = []
 
     public convenience init(
         store: FleetStore,
@@ -331,6 +369,7 @@ public final class FileBrowserModel {
             return
         }
 
+        let nodeChanged = (self.nodeId != nextNodeId)
         self.nodeId = nextNodeId
         self.selection = saved?.selection ?? []
         self.filterQuery = saved?.filterQuery ?? ""
@@ -338,6 +377,29 @@ public final class FileBrowserModel {
         self.backStack = saved?.backStack ?? []
         self.forwardStack = saved?.forwardStack ?? []
         self.errorMessage = nil
+
+        // On node switch without an immediately renderable cache hit, immediately clear stale rows
+        // from the prior node (including when a large cached directory requires an async re-sort)
+        // so users can never see or act on node A's paths under node B's context.
+        if nodeChanged {
+            var needsAsyncOrFetch = true
+            if let cached = directoryCache.get(nodeId: nextNodeId, path: targetPath),
+               cached.sortedBy == sort || cached.entries.count < 400 {
+                needsAsyncOrFetch = false
+            }
+            if needsAsyncOrFetch {
+                sortTask?.cancel()
+                sortGeneration &+= 1
+                self.resolvedPath = targetPath
+                self.currentPath = targetPath
+                self.exists = true
+                self.isTruncated = false
+                self.rawEntries = []
+                self.cachedSortedEntries = []
+                self.cachedSortKey = nil
+                self.applyComputedRowsSync([])
+            }
+        }
 
         load(path: targetPath, recordHistory: false, preferCache: true, silentRefresh: false)
     }
@@ -352,7 +414,7 @@ public final class FileBrowserModel {
             }
             if lastShowHidden != newValue {
                 lastShowHidden = newValue
-                scheduleRecomputeRows()
+                scheduleRecomputeRows(sortChanged: false)
             }
         }
     }
@@ -361,7 +423,7 @@ public final class FileBrowserModel {
         let hidden = preferences.showHiddenFiles
         if hidden != lastShowHidden {
             lastShowHidden = hidden
-            scheduleRecomputeRows()
+            scheduleRecomputeRows(sortChanged: false)
         }
     }
 
@@ -371,12 +433,15 @@ public final class FileBrowserModel {
 
     public var selectedRows: [FileRowItem] {
         guard !selection.isEmpty else { return [] }
+        if selection.count == 1, let id = selection.first, let item = rowById[id] {
+            return [item]
+        }
         return rows.filter { selection.contains($0.id) }
     }
 
     public var singleSelection: FileRowItem? {
         guard selection.count == 1, let firstId = selection.first else { return nil }
-        return rows.first { $0.id == firstId }
+        return rowById[firstId]
     }
 
     public var statusSummary: String {
@@ -431,25 +496,45 @@ public final class FileBrowserModel {
         loadGeneration &+= 1
         let gen = loadGeneration
         loadTask?.cancel()
+        sortTask?.cancel()
+        sortGeneration &+= 1
         errorMessage = nil
 
         let nid = nodeId
         let target = path
 
-        // 1. Instant cache hit (0ms first-frame render!)
+        // 1. Instant cache hit (0ms first-frame render; reuses pre-sorted array when sort matches!)
         var usedCache = false
         if preferCache, let cached = directoryCache.get(nodeId: nid, path: target) {
             usedCache = true
             self.resolvedPath = cached.resolvedPath
             self.currentPath = cached.resolvedPath
             self.exists = cached.exists
+            self.isTruncated = cached.truncated
             self.rawEntries = cached.entries
-            self.applyComputedRowsSync(Self.filterAndSort(
-                entries: cached.entries,
-                showHidden: preferences.showHiddenFiles,
-                filterQuery: filterQuery,
-                sort: sort
-            ))
+            if cached.sortedBy == sort {
+                self.cachedSortedEntries = cached.entries
+                self.cachedSortKey = sort
+                self.applyComputedRowsSync(Self.filterOnly(
+                    sortedEntries: cached.entries,
+                    showHidden: preferences.showHiddenFiles,
+                    filterQuery: filterQuery
+                ))
+            } else if cached.entries.count < 400 {
+                let sortedAll = Self.sortOnly(entries: cached.entries, sort: sort)
+                self.cachedSortedEntries = sortedAll
+                self.cachedSortKey = sort
+                self.applyComputedRowsSync(Self.filterOnly(
+                    sortedEntries: sortedAll,
+                    showHidden: preferences.showHiddenFiles,
+                    filterQuery: filterQuery
+                ))
+            } else {
+                // Large cached directory with a different sort: sort off-main-thread.
+                self.cachedSortedEntries = []
+                self.cachedSortKey = nil
+                self.scheduleRecomputeRows(sortChanged: true)
+            }
             self.loading = false
         } else if !silentRefresh {
             self.loading = true
@@ -467,17 +552,17 @@ public final class FileBrowserModel {
                 let res = try await backendRef.listDir(nodeId: nid, path: target)
                 try Task.checkCancellation()
 
-                // Process metadata & sort off the main thread so 5,000+ entries never drop a frame.
-                let processed: (entries: [FileRowItem], sorted: [FileRowItem]) = await Task.detached(priority: .userInitiated) {
+                // Process metadata & sort off the main thread so 10,000+ entries never drop a frame.
+                let processed: (sortedAll: [FileRowItem], visible: [FileRowItem]) = await Task.detached(priority: .userInitiated) {
                     let now = Date()
                     let items = res.entries.map { FileRowItem(entry: $0, referenceNow: now) }
-                    let sorted = Self.filterAndSort(
-                        entries: items,
+                    let sortedAll = Self.sortOnly(entries: items, sort: sortSnap)
+                    let visible = Self.filterOnly(
+                        sortedEntries: sortedAll,
                         showHidden: showHiddenSnap,
-                        filterQuery: filterSnap,
-                        sort: sortSnap
+                        filterQuery: filterSnap
                     )
-                    return (items, sorted)
+                    return (sortedAll, visible)
                 }.value
 
                 try Task.checkCancellation()
@@ -485,7 +570,9 @@ public final class FileBrowserModel {
                 let listing = FileDirectoryCache.CachedListing(
                     resolvedPath: res.resolvedPath,
                     exists: res.exists,
-                    entries: processed.entries,
+                    truncated: res.truncated,
+                    entries: processed.sortedAll,
+                    sortedBy: sortSnap,
                     fetchedAt: Date()
                 )
                 cacheRef.put(nodeId: nid, requestedPath: target, listing: listing)
@@ -495,16 +582,19 @@ public final class FileBrowserModel {
                     self.resolvedPath = res.resolvedPath
                     self.currentPath = res.resolvedPath
                     self.exists = res.exists
-                    self.rawEntries = processed.entries
+                    self.isTruncated = listing.truncated
+                    self.rawEntries = processed.sortedAll
+                    self.cachedSortedEntries = processed.sortedAll
+                    self.cachedSortKey = sortSnap
                     // Re-apply with current filter/sort if user changed them while fetch was in flight.
                     if self.preferences.showHiddenFiles == showHiddenSnap
                         && self.filterQuery == filterSnap
                         && self.sort == sortSnap {
-                        self.applyComputedRowsSync(processed.sorted)
+                        self.applyComputedRowsSync(processed.visible)
                     } else {
-                        self.scheduleRecomputeRows()
+                        self.scheduleRecomputeRows(sortChanged: self.sort != sortSnap)
                     }
-                    let validIds = Set(processed.entries.map(\.id))
+                    let validIds = Set(processed.sortedAll.map(\.id))
                     let prunedSelection = self.selection.intersection(validIds)
                     if prunedSelection != self.selection {
                         self.selection = prunedSelection
@@ -525,22 +615,48 @@ public final class FileBrowserModel {
         }
     }
 
-    private func scheduleRecomputeRows() {
+    private func scheduleRecomputeRows(sortChanged: Bool = true, debounceFilter: Bool = false) {
         lastShowHidden = preferences.showHiddenFiles
-        let entries = rawEntries
         let showDots = preferences.showHiddenFiles
         let query = filterQuery
         let sortSpec = sort
 
+        // Fast path when sort hasn't changed and we already have `cachedSortedEntries`: O(N) filter only!
+        if !sortChanged, cachedSortKey == sortSpec {
+            let sortedBase = cachedSortedEntries
+            if sortedBase.count < 400 {
+                sortTask?.cancel()
+                applyComputedRowsSync(Self.filterOnly(sortedEntries: sortedBase, showHidden: showDots, filterQuery: query))
+                return
+            }
+            sortGeneration &+= 1
+            let gen = sortGeneration
+            sortTask?.cancel()
+            sortTask = Task { [weak self] in
+                if debounceFilter {
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    guard !Task.isCancelled else { return }
+                }
+                let filtered = await Task.detached(priority: .userInitiated) {
+                    Self.filterOnly(sortedEntries: sortedBase, showHidden: showDots, filterQuery: query)
+                }.value
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, self.sortGeneration == gen else { return }
+                    self.applyComputedRowsSync(filtered)
+                }
+            }
+            return
+        }
+
+        let entries = rawEntries
         // Fast synchronous path for normal directories (< 400 entries) so UI feels instant with zero async hop.
         if entries.count < 400 {
             sortTask?.cancel()
-            let computed = Self.filterAndSort(
-                entries: entries,
-                showHidden: showDots,
-                filterQuery: query,
-                sort: sortSpec
-            )
+            let sortedAll = Self.sortOnly(entries: entries, sort: sortSpec)
+            cachedSortedEntries = sortedAll
+            cachedSortKey = sortSpec
+            let computed = Self.filterOnly(sortedEntries: sortedAll, showHidden: showDots, filterQuery: query)
             applyComputedRowsSync(computed)
             return
         }
@@ -549,48 +665,33 @@ public final class FileBrowserModel {
         let gen = sortGeneration
         sortTask?.cancel()
         sortTask = Task { [weak self] in
-            let computed = await Task.detached(priority: .userInitiated) {
-                Self.filterAndSort(
-                    entries: entries,
-                    showHidden: showDots,
-                    filterQuery: query,
-                    sort: sortSpec
-                )
+            let (sortedAll, visible) = await Task.detached(priority: .userInitiated) {
+                let sorted = Self.sortOnly(entries: entries, sort: sortSpec)
+                let filtered = Self.filterOnly(sortedEntries: sorted, showHidden: showDots, filterQuery: query)
+                return (sorted, filtered)
             }.value
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self, self.sortGeneration == gen else { return }
-                self.applyComputedRowsSync(computed)
+                self.cachedSortedEntries = sortedAll
+                self.cachedSortKey = sortSpec
+                self.applyComputedRowsSync(visible)
             }
         }
     }
 
     private func applyComputedRowsSync(_ nextRows: [FileRowItem]) {
-        if nextRows != rows {
-            rows = nextRows
-            rowsVersion &+= 1
-        }
+        rows = nextRows
+        rowById = Dictionary(nextRows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        cachedPreviewableRows = nextRows.filter { !$0.isDirectory }
+        rowsVersion &+= 1
     }
 
-    nonisolated static func filterAndSort(
+    nonisolated static func sortOnly(
         entries: [FileRowItem],
-        showHidden: Bool,
-        filterQuery: String,
         sort: FileSort
     ) -> [FileRowItem] {
-        let trimmedQuery = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let filtered: [FileRowItem]
-        if showHidden && trimmedQuery.isEmpty {
-            filtered = entries
-        } else {
-            filtered = entries.filter { item in
-                if !showHidden && item.name.hasPrefix(".") { return false }
-                if !trimmedQuery.isEmpty && !item.lowercaseName.contains(trimmedQuery) { return false }
-                return true
-            }
-        }
-
-        return filtered.sorted { lhs, rhs in
+        entries.sorted { lhs, rhs in
             if lhs.isDirectory != rhs.isDirectory {
                 return lhs.isDirectory
             }
@@ -615,11 +716,45 @@ public final class FileBrowserModel {
         }
     }
 
+    nonisolated static func filterOnly(
+        sortedEntries: [FileRowItem],
+        showHidden: Bool,
+        filterQuery: String
+    ) -> [FileRowItem] {
+        let trimmedQuery = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if showHidden && trimmedQuery.isEmpty {
+            return sortedEntries
+        }
+        return sortedEntries.filter { item in
+            if !showHidden && item.name.hasPrefix(".") { return false }
+            if !trimmedQuery.isEmpty && !item.lowercaseName.contains(trimmedQuery) { return false }
+            return true
+        }
+    }
+
+    nonisolated static func filterAndSort(
+        entries: [FileRowItem],
+        showHidden: Bool,
+        filterQuery: String,
+        sort: FileSort
+    ) -> [FileRowItem] {
+        let sorted = sortOnly(entries: entries, sort: sort)
+        return filterOnly(sortedEntries: sorted, showHidden: showHidden, filterQuery: filterQuery)
+    }
+
     // MARK: - Navigation
 
     public func refresh() {
         directoryCache.invalidate(nodeId: nodeId, path: resolvedPath)
         load(path: resolvedPath, recordHistory: false, preferCache: false, silentRefresh: false)
+    }
+
+    /// Async refresh for iOS `.refreshable` so the pull-to-refresh spinner stays active until load completes.
+    public func refreshAndWait() async {
+        refresh()
+        if let task = loadTask {
+            await task.value
+        }
     }
 
     public func goHome() {
@@ -628,7 +763,7 @@ public final class FileBrowserModel {
 
     public func goUp() {
         guard !isAtRoot else { return }
-        let parent = URL(fileURLWithPath: resolvedPath).deletingLastPathComponent().path
+        let parent = PreviewItem.lexicalParentDirectory(of: resolvedPath)
         load(path: parent.isEmpty ? "/" : parent, recordHistory: true)
     }
 
@@ -667,8 +802,7 @@ public final class FileBrowserModel {
     }
 
     public func preview(_ row: FileRowItem) {
-        let previewableSiblings = rows.filter { !$0.isDirectory }
-        onRequestPreview?(nodeId, previewableSiblings, row)
+        onRequestPreview?(nodeId, cachedPreviewableRows, row)
     }
 
     public func previewSelection() {
@@ -682,8 +816,7 @@ public final class FileBrowserModel {
     }
 
     public func notifySelectionChangedForPreview() {
-        let previewableSiblings = rows.filter { !$0.isDirectory }
-        onSelectionChangedForPreview?(nodeId, previewableSiblings, singleSelection)
+        onSelectionChangedForPreview?(nodeId, cachedPreviewableRows, singleSelection)
     }
 
     // MARK: - Unified Clipboard (⌘C / ⌥⌘C / ⌘V) & Drag-and-Drop

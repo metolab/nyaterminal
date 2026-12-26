@@ -1,4 +1,5 @@
 import Foundation
+@testable import NyaApp
 @testable import NyaCore
 import UserNotifications
 import XCTest
@@ -152,6 +153,19 @@ final class AgentNotificationTests: XCTestCase {
             isScreenLocked: false
         ))
 
+        // Unknown / non-alertable statuses are strictly rejected by the allowlist.
+        for nonAlertable in ["idle", "working", "unknown_future_status", ""] {
+            XCTAssertFalse(
+                AgentNotificationPolicy.shouldPost(
+                    alert: makeAlert(status: nonAlertable),
+                    preferences: prefs,
+                    isTargetWindowActivelyFocused: false,
+                    isScreenLocked: false
+                ),
+                "Expected status '\(nonAlertable)' to be rejected by allowlist"
+            )
+        }
+
         // Master toggle off suppresses everything
         prefs.notifyOnDone = true
         prefs.notificationsEnabled = false
@@ -247,5 +261,79 @@ final class AgentNotificationTests: XCTestCase {
         XCTAssertEqual(cleared.count, 1)
         XCTAssertEqual(cleared.first?.0, "host-1")
         XCTAssertEqual(cleared.first?.1, "w-1")
+    }
+
+    @MainActor
+    func testDeepLinkRoutingDefersUnknownWindowUntilSnapshotAndNormalizesSemVer() {
+        let store = FleetStore()
+        store.autoSelectFirstWindow = false
+
+        // Deep-link for an unknown/cold-launch window must NOT pollute `store.selection` immediately.
+        let url = URL(string: "nyaterminal-v2://window/host-1/w-target")!
+        XCTAssertTrue(AgentNotificationCoordinator.handleDeepLink(url, store: store))
+        XCTAssertNil(store.selection)
+
+        // When snapshot arrives containing the target window, deferred selection applies automatically!
+        let win = CoreWindowInfo(
+            windowId: "w-target",
+            nodeId: "host-1",
+            title: "zsh",
+            cwd: "/tmp",
+            gitBranch: nil,
+            foregroundProcess: nil,
+            cols: 80,
+            rows: 24,
+            activeController: nil,
+            agent: CoreAgentInfo(
+                status: "idle",
+                agentName: nil,
+                title: nil,
+                summary: nil,
+                updatedAt: 1,
+                unread: false,
+                blockedKind: nil,
+                progress: nil
+            ),
+            progressState: nil,
+            progressPercent: nil,
+            lastCommandExitCode: nil,
+            exited: false,
+            createdAt: 1,
+            lastActivityAt: 1,
+            labels: [:]
+        )
+        let node = CoreNodeInfo(
+            nodeId: "host-1",
+            displayName: "Host",
+            platform: "linux",
+            isHost: true,
+            isClient: false,
+            online: true,
+            connected: true,
+            activeCarrier: "direct-tcp",
+            lastSeenUnix: 1,
+            lanEndpoints: [],
+            publicEndpoints: [],
+            labels: [:],
+            version: "0.4.0",
+            upgrade: nil,
+            windows: [win]
+        )
+        store.applySnapshot(CoreFleetSnapshot(
+            snapshotVersion: 1,
+            localNodeId: "client-1",
+            relayConnected: true,
+            relayCarrier: "relay-wss",
+            nodes: [node]
+        ))
+        XCTAssertEqual(store.selection, WindowSelection(nodeId: "host-1", windowId: "w-target"))
+
+        // SemVer normalization must never strip trailing `v` in prereleases (e.g. `0.4.0-dev`),
+        // and malformed versions must be rejected cleanly.
+        XCTAssertEqual(FleetStore.normalizeVersion("host-v0.4.0-dev"), "0.4.0-dev")
+        XCTAssertEqual(FleetStore.compareSemVer("0.4.0-dev", "0.4.0-de"), .orderedDescending)
+        XCTAssertEqual(FleetStore.compareSemVer("0.4.0-rc.2", "0.4.0-rc.10"), .orderedAscending)
+        XCTAssertNil(FleetStore.compareSemVer("1..2.3", "1.2.3"))
+        XCTAssertNil(FleetStore.compareSemVer("1.0.0-", "1.0.0"))
     }
 }

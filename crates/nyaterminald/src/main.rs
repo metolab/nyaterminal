@@ -1,24 +1,25 @@
 use anyhow::Result;
+use chrono::Utc;
 use clap::{Parser, Subcommand};
 use nyaterminal_crypto::NodeIdentity;
 use nyaterminal_proto::{
-    current_arch, current_os_name, decode_wire, encode_wire, validate_external_http_url,
-    AgentStatus, Capabilities, LocalIpcRequest, LocalIpcResponse, Platform, TokenEnrollRequest,
-    TokenEnrollResponse, UpdateChannel, UpdateSource, UpgradeStage, WindowId, ENV_LOCAL_SOCK,
-    ENV_WINDOW_ID, PROTOCOL_VERSION,
+    AgentStatus, Capabilities, ENV_LOCAL_SOCK, ENV_WINDOW_ID, LocalIpcRequest, LocalIpcResponse,
+    PROTOCOL_VERSION, Platform, RollbackNotice, TokenEnrollRequest, TokenEnrollResponse,
+    UpdateChannel, UpdateSource, UpgradeStage, WindowId, current_arch, current_os_name,
+    decode_wire, encode_wire, validate_external_http_url,
 };
-use nyaterminal_transport::{read_length_prefixed, write_length_prefixed};
-use nyaterminald::daemon::{
-    default_config_dir, default_listen_addr, default_port, default_socket_path, start_daemon,
-    DaemonOptions, DaemonStoredConfig, UpgradeRequest, UNIX_MAGIC_IPC,
-};
-use nyaterminald::self_update::{download_and_install_local_self_update, DAEMON_VERSION};
-use nyaterminald::upgrade::{
-    exec_replace_with_env, resolve_active_managed_binary, resolve_stable_exe_path,
-    try_rollback_exec, SelfCheckReport, ENV_NO_TRAMPOLINE, ENV_ROLLBACK_BINARY,
-    ENV_ROLLBACK_RESTORE_DEST,
-};
+use nyaterminal_transport::{read_length_prefixed, sha256_bytes, write_length_prefixed};
 use nyaterminald::UpgradeHandoffState;
+use nyaterminald::daemon::{
+    AlreadyRunningError, DaemonOptions, DaemonStoredConfig, UNIX_MAGIC_IPC, UpgradeRequest,
+    default_config_dir, default_listen_addr, default_port, default_socket_path, start_daemon,
+};
+use nyaterminald::self_update::{DAEMON_VERSION, download_and_install_local_self_update};
+use nyaterminald::upgrade::{
+    ENV_NO_TRAMPOLINE, ENV_ROLLBACK_BINARY, ENV_ROLLBACK_RESTORE_DEST, ENV_ROLLED_BACK_FROM,
+    ENV_ROLLED_BACK_REASON, SelfCheckReport, exec_replace_with_env, resolve_active_managed_binary,
+    resolve_stable_exe_path, try_rollback_exec,
+};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -26,6 +27,9 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tracing::{info, warn};
+
+const EXIT_ALREADY_RUNNING: i32 = 75;
+const IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Parser)]
 #[command(
@@ -61,7 +65,7 @@ enum Command {
         /// Compatible with zero-downtime `upgrade` (`execv`) and graceful `stop`.
         #[arg(long, default_value_t = false)]
         supervise: bool,
-        /// Log file path used with `--daemon` (defaults to `<config_dir>/nyaterminald.log`).
+        /// Log file path used with `--daemon` / `--supervise` (defaults to `<config_dir>/nyaterminald.log`).
         #[arg(long)]
         log_file: Option<PathBuf>,
         /// Internal flag used during zero-downtime `execv` hot upgrade handoff.
@@ -100,7 +104,7 @@ enum Command {
         /// Update source (`auto`, `github`, `cnb`, or custom `https://...` mirror URL).
         #[arg(long)]
         source: Option<String>,
-        /// Expected version guard (e.g. `0.3.1`); errors if the channel offers a different version.
+        /// Expected version guard (e.g. `0.4.0`); errors if the channel offers a different version.
         #[arg(long)]
         version: Option<String>,
         /// Skip TLS certificate verification (dev / self-signed mirror).
@@ -199,6 +203,7 @@ async fn main() -> Result<()> {
                 return run_supervisor(
                     &cfg_dir,
                     &effective_sock,
+                    log_file.as_deref(),
                     listen,
                     socket.as_ref(),
                     relay.as_deref(),
@@ -211,24 +216,34 @@ async fn main() -> Result<()> {
             // `<config_dir>/versions/current` (because system bin dir was read-only), exec into it.
             if restore_state.is_none()
                 && std::env::var(ENV_NO_TRAMPOLINE).as_deref() != Ok("1")
+                && let Ok(cur_exe) = resolve_stable_exe_path()
+                && let Some(managed_bin) =
+                    resolve_active_managed_binary(&cfg_dir, &cur_exe, DAEMON_VERSION).await
             {
-                if let Ok(cur_exe) = resolve_stable_exe_path() {
-                    if let Some(managed_bin) =
-                        resolve_active_managed_binary(&cfg_dir, &cur_exe, DAEMON_VERSION).await
-                    {
-                        info!(
-                            "trampoline: switching cold start -> newer managed binary {}",
-                            managed_bin.display()
-                        );
-                        let mut next_args = vec![managed_bin.to_string_lossy().to_string()];
-                        next_args.extend(std::env::args().skip(1));
-                        let _ = exec_replace_with_env(
-                            &managed_bin,
-                            &next_args,
-                            &[(ENV_NO_TRAMPOLINE, Some("1"))],
-                        );
-                    }
-                }
+                info!(
+                    "trampoline: switching cold start -> newer managed binary {}",
+                    managed_bin.display()
+                );
+                let mut next_args = vec![managed_bin.to_string_lossy().to_string()];
+                next_args.extend(std::env::args().skip(1));
+                let _ = exec_replace_with_env(
+                    &managed_bin,
+                    &next_args,
+                    &[
+                        (ENV_NO_TRAMPOLINE, Some("1")),
+                        (ENV_ROLLED_BACK_FROM, None),
+                        (ENV_ROLLED_BACK_REASON, None),
+                    ],
+                );
+            }
+
+            let last_rollback = read_rollback_notice_from_env();
+            if let Some(ref notice) = last_rollback {
+                warn!(
+                    failed_version = ?notice.failed_version,
+                    reason = %notice.reason,
+                    "nyaterminald recovered via automatic startup rollback"
+                );
             }
 
             let identity = NodeIdentity::load_or_create(&identity_path)?;
@@ -243,21 +258,21 @@ async fn main() -> Result<()> {
                 Some(path) => match UpgradeHandoffState::load(path) {
                     Ok(state) => Some(state),
                     Err(e) => {
+                        let reason = format!("handoff load failed: {e}");
                         warn!(
                             "failed to load upgrade handoff state '{}': {e}",
                             path.display()
                         );
                         if let Some(rb) = &rollback_binary {
-                            warn!(
-                                "rolling back failed upgrade handoff to '{}'",
-                                rb.display()
-                            );
+                            warn!("rolling back failed upgrade handoff to '{}'", rb.display());
                             let _ = try_rollback_exec(
                                 rb,
                                 rollback_restore_dest.as_deref(),
                                 &cfg_dir,
                                 path,
                                 None,
+                                DAEMON_VERSION,
+                                &reason,
                             );
                         }
                         return Err(e);
@@ -275,9 +290,11 @@ async fn main() -> Result<()> {
             let socket_path = socket
                 .or_else(|| restored.as_ref().map(|s| PathBuf::from(&s.socket_path)))
                 .unwrap_or_else(|| default_socket_path(&cfg_dir));
+            // On restore, preserve the live daemon's active `relay_url` before falling back to
+            // stored config (only explicit CLI `--relay` overrides it).
             let relay_url = relay
-                .or(stored.relay_url)
-                .or_else(|| restored.as_ref().and_then(|s| s.relay_url.clone()));
+                .or_else(|| restored.as_ref().and_then(|s| s.relay_url.clone()))
+                .or(stored.relay_url);
             let insecure_tls = insecure
                 || restored
                     .as_ref()
@@ -295,6 +312,7 @@ async fn main() -> Result<()> {
                 insecure_skip_tls_verify: insecure_tls,
                 generation,
                 restore_state: restored,
+                last_rollback,
                 extra_trusted_peers: Vec::new(),
             })
             .await
@@ -307,7 +325,14 @@ async fn main() -> Result<()> {
                     r
                 }
                 Err(e) => {
+                    if e.downcast_ref::<AlreadyRunningError>().is_some()
+                        && restore_state_path.is_none()
+                    {
+                        warn!("{e}");
+                        std::process::exit(EXIT_ALREADY_RUNNING);
+                    }
                     if let (Some(rb), Some(sp)) = (&rollback_binary, &restore_state_path) {
+                        let reason = format!("startup restore failed: {e}");
                         warn!(
                             "startup failed during hot upgrade restore ({e}); rolling back to '{}'",
                             rb.display()
@@ -318,6 +343,8 @@ async fn main() -> Result<()> {
                             &cfg_dir,
                             sp,
                             rollback_windows.as_deref(),
+                            DAEMON_VERSION,
+                            &reason,
                         );
                     }
                     return Err(e);
@@ -412,7 +439,6 @@ async fn main() -> Result<()> {
                 LocalIpcResponse::Error(e) => anyhow::bail!(e),
                 _ => {}
             }
-            // Wait for upgraded daemon to come back online on the same socket.
             for _ in 0..40 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 if let Ok(LocalIpcResponse::Status {
@@ -421,13 +447,12 @@ async fn main() -> Result<()> {
                     window_count,
                     ..
                 }) = send_ipc(&sock, &LocalIpcRequest::Status).await
+                    && generation > before_gen
                 {
-                    if generation > before_gen {
-                        println!(
-                            "Hot upgrade succeeded (pid={pid}, generation {before_gen} -> {generation}, live_windows={window_count})"
-                        );
-                        return Ok(());
-                    }
+                    println!(
+                        "Hot upgrade succeeded (pid={pid}, generation {before_gen} -> {generation}, live_windows={window_count})"
+                    );
+                    return Ok(());
                 }
             }
             anyhow::bail!("timed out waiting for upgraded nyaterminald to come back online");
@@ -446,10 +471,7 @@ async fn main() -> Result<()> {
                 .as_deref()
                 .map(UpdateChannel::parse_str)
                 .transpose()?;
-            let parsed_source = source
-                .as_deref()
-                .map(UpdateSource::parse_str)
-                .transpose()?;
+            let parsed_source = source.as_deref().map(UpdateSource::parse_str).transpose()?;
 
             let eff_channel = parsed_channel.unwrap_or(stored.update_channel);
             let eff_source = parsed_source
@@ -458,47 +480,81 @@ async fn main() -> Result<()> {
 
             let sock = resolve_ipc_socket(socket, explicit_config_dir, &cfg_dir);
 
-            // When daemon is running (and not --dry-run), delegate to the running daemon's unified
-            // UpgradeController so pre-flight, atomic replacement, and startup rollback stay in one path.
-            if !dry_run {
-                if let Ok(LocalIpcResponse::Status {
+            if !dry_run
+                && let Ok(LocalIpcResponse::Status {
                     generation: before_gen,
                     version: before_ver,
                     ..
                 }) = send_ipc(&sock, &LocalIpcRequest::Status).await
-                {
-                    let started = match send_ipc(
-                        &sock,
-                        &LocalIpcRequest::StartSelfUpdate {
-                            channel: Some(eff_channel),
-                            source: parsed_source,
-                            target_version: version.clone(),
-                            force,
-                        },
-                    )
-                    .await?
-                    {
-                        LocalIpcResponse::UpgradeStarted(s) => s,
-                        LocalIpcResponse::Error(e) => anyhow::bail!(e),
-                        _ => anyhow::bail!("unexpected IPC response starting self-update"),
-                    };
-                    println!(
-                        "Self-update job {} started on running daemon (current v{before_ver}, gen {before_gen})...",
-                        started.job_id
-                    );
-
-                    let mut last_line = String::new();
-                    let mut saw_handoff = false;
-                    let deadline = Instant::now() + Duration::from_secs(240);
-                    while Instant::now() < deadline {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                        match send_ipc(&sock, &LocalIpcRequest::UpgradeStatus).await {
-                            Ok(LocalIpcResponse::UpgradeStatus(Some(prog)))
-                                if prog.job_id == started.job_id =>
+            {
+                // Prefer StartSelfUpdateV2 (forwarding `--insecure`), falling back to legacy
+                // StartSelfUpdate when upgrading an older v0.3.x daemon!
+                let v2_resp = send_ipc(
+                    &sock,
+                    &LocalIpcRequest::StartSelfUpdateV2 {
+                        channel: Some(eff_channel),
+                        source: parsed_source.clone(),
+                        target_version: version.clone(),
+                        force,
+                        insecure: insecure.then_some(true),
+                    },
+                )
+                .await;
+                let started_resp = match v2_resp {
+                    Ok(LocalIpcResponse::UpgradeStarted(s)) => Ok(s),
+                    Ok(LocalIpcResponse::Error(e)) => {
+                        // Retry with legacy StartSelfUpdate if an older v0.3.x daemon couldn't decode V2.
+                        let e_lc = e.to_ascii_lowercase();
+                        if e_lc.contains("codec error")
+                            || e_lc.contains("deserial")
+                            || e_lc.contains("variant")
+                            || e_lc.contains("hit the end")
+                        {
+                            match send_ipc(
+                                &sock,
+                                &LocalIpcRequest::StartSelfUpdate {
+                                    channel: Some(eff_channel),
+                                    source: parsed_source,
+                                    target_version: version.clone(),
+                                    force,
+                                },
+                            )
+                            .await?
                             {
-                                match prog.stage {
-                                    UpgradeStage::Downloading => {
-                                        let line = if let Some(tot) = prog.total_bytes.filter(|&t| t > 0) {
+                                LocalIpcResponse::UpgradeStarted(s) => Ok(s),
+                                LocalIpcResponse::Error(e2) => Err(anyhow::anyhow!(e2)),
+                                _ => Err(anyhow::anyhow!(
+                                    "unexpected IPC response starting self-update"
+                                )),
+                            }
+                        } else {
+                            Err(anyhow::anyhow!(e))
+                        }
+                    }
+                    Ok(_) => Err(anyhow::anyhow!(
+                        "unexpected IPC response starting self-update"
+                    )),
+                    Err(e) => Err(e),
+                }?;
+                let started = started_resp;
+                println!(
+                    "Self-update job {} started on running daemon (current v{before_ver}, gen {before_gen})...",
+                    started.job_id
+                );
+
+                let mut last_line = String::new();
+                let mut saw_handoff = false;
+                let deadline = Instant::now() + Duration::from_secs(240);
+                while Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    match send_ipc(&sock, &LocalIpcRequest::UpgradeStatus).await {
+                        Ok(LocalIpcResponse::UpgradeStatus(Some(prog)))
+                            if prog.job_id == started.job_id =>
+                        {
+                            match prog.stage {
+                                UpgradeStage::Downloading => {
+                                    let line =
+                                        if let Some(tot) = prog.total_bytes.filter(|&t| t > 0) {
                                             let pct = (prog.downloaded_bytes * 100) / tot;
                                             format!(
                                                 "Downloading: {}/{} bytes ({pct}%)",
@@ -507,71 +563,94 @@ async fn main() -> Result<()> {
                                         } else {
                                             format!("Downloading: {} bytes", prog.downloaded_bytes)
                                         };
-                                        if line != last_line {
-                                            println!("{line}");
-                                            last_line = line;
-                                        }
+                                    if line != last_line {
+                                        println!("{line}");
+                                        last_line = line;
                                     }
-                                    UpgradeStage::Handoff => {
-                                        println!("Executing zero-downtime hot upgrade (preserving live PTYs)...");
-                                        saw_handoff = true;
-                                        break;
-                                    }
-                                    UpgradeStage::Failed => {
-                                        let msg = prog
-                                            .error
-                                            .unwrap_or_else(|| "self-update failed".into());
-                                        anyhow::bail!("{msg}");
-                                    }
-                                    UpgradeStage::Cancelled => {
-                                        anyhow::bail!("self-update cancelled");
-                                    }
-                                    stage => {
-                                        let line = format!(
-                                            "{:?}: {}",
-                                            stage,
-                                            prog.message.as_deref().unwrap_or("")
-                                        );
-                                        if line != last_line {
-                                            println!("{line}");
-                                            last_line = line;
-                                        }
+                                }
+                                UpgradeStage::Handoff => {
+                                    println!(
+                                        "Executing zero-downtime hot upgrade (preserving live PTYs)..."
+                                    );
+                                    saw_handoff = true;
+                                    break;
+                                }
+                                UpgradeStage::Failed => {
+                                    let msg =
+                                        prog.error.unwrap_or_else(|| "self-update failed".into());
+                                    anyhow::bail!("{msg}");
+                                }
+                                UpgradeStage::Cancelled => {
+                                    anyhow::bail!("self-update cancelled");
+                                }
+                                stage => {
+                                    let line = format!(
+                                        "{:?}: {}",
+                                        stage,
+                                        prog.message.as_deref().unwrap_or("")
+                                    );
+                                    if line != last_line {
+                                        println!("{line}");
+                                        last_line = line;
                                     }
                                 }
                             }
-                            Err(_) => {
-                                // Socket briefly closed during `execve` handoff!
-                                saw_handoff = true;
-                                break;
-                            }
-                            _ => {}
                         }
+                        Err(_) => {
+                            saw_handoff = true;
+                            break;
+                        }
+                        _ => {}
                     }
+                }
 
-                    if !saw_handoff {
-                        anyhow::bail!("timed out waiting for daemon self-update handoff");
-                    }
+                if !saw_handoff {
+                    anyhow::bail!("timed out waiting for daemon self-update handoff");
+                }
 
-                    for _ in 0..80 {
-                        tokio::time::sleep(Duration::from_millis(150)).await;
-                        if let Ok(LocalIpcResponse::Status {
-                            pid,
-                            generation,
-                            version: live_ver,
-                            window_count,
-                            ..
-                        }) = send_ipc(&sock, &LocalIpcRequest::Status).await
-                        {
-                            if generation > before_gen || live_ver != before_ver {
+                for _ in 0..80 {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    if let Ok(resp) = query_status_prefer_v2(&sock).await {
+                        match resp {
+                            LocalIpcResponse::StatusV2 {
+                                pid,
+                                generation,
+                                version: live_ver,
+                                window_count,
+                                last_rollback,
+                                ..
+                            } if generation > before_gen || live_ver != before_ver => {
+                                if let Some(rb) = last_rollback {
+                                    anyhow::bail!(
+                                        "self-update to v{} failed during startup and automatically rolled back to v{live_ver}: {}",
+                                        rb.failed_version.as_deref().unwrap_or("unknown"),
+                                        rb.reason
+                                    );
+                                }
                                 println!(
                                     "Self-update complete: v{before_ver} -> v{live_ver} (pid={pid}, gen {before_gen} -> {generation}, live_windows={window_count})"
                                 );
                                 return Ok(());
                             }
+                            LocalIpcResponse::Status {
+                                pid,
+                                generation,
+                                version: live_ver,
+                                window_count,
+                                ..
+                            } if generation > before_gen || live_ver != before_ver => {
+                                println!(
+                                    "Self-update complete: v{before_ver} -> v{live_ver} (pid={pid}, gen {before_gen} -> {generation}, live_windows={window_count})"
+                                );
+                                return Ok(());
+                            }
+                            _ => {}
                         }
                     }
-                    anyhow::bail!("handoff triggered, but timed out waiting for upgraded daemon to come online");
                 }
+                anyhow::bail!(
+                    "handoff triggered, but timed out waiting for upgraded daemon to come online"
+                );
             }
 
             // Stopped daemon or --dry-run: perform offline manifest check / binary replacement.
@@ -625,6 +704,9 @@ async fn main() -> Result<()> {
                 .build()?;
 
             let base = relay_url.trim_end_matches('/');
+            let ts = Utc::now().timestamp();
+            let token_sha = sha256_bytes(join_token.as_bytes());
+            let pop_sig = identity.sign_enroll_pop(ts, Some(&token_sha));
             let req = TokenEnrollRequest {
                 token: join_token,
                 node_id: identity.node_id().clone(),
@@ -637,6 +719,8 @@ async fn main() -> Result<()> {
                     client: false,
                 },
                 version: Some(DAEMON_VERSION.to_string()),
+                timestamp_unix: Some(ts),
+                pop_signature_hex: Some(pop_sig),
             };
 
             let http_resp = client
@@ -676,6 +760,7 @@ async fn main() -> Result<()> {
             println!(" Node ID:               {}", identity.node_id());
             println!(" Display Name:          {}", resp.node.display_name);
             println!(" Key Fingerprint:       {}", identity.fingerprint());
+            println!(" Dual Fingerprint:      {}", identity.dual_fingerprint());
             println!(" Daemon Version:        v{}", DAEMON_VERSION);
             println!(" Config Saved:          {}", config_path.display());
             println!("============================================================");
@@ -728,8 +813,7 @@ async fn main() -> Result<()> {
             window_id,
             socket,
         } => {
-            let valid_url =
-                validate_external_http_url(&url).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let valid_url = validate_external_http_url(&url).map_err(|e| anyhow::anyhow!("{e}"))?;
             let wid = window_id
                 .or_else(|| std::env::var(ENV_WINDOW_ID).ok())
                 .ok_or_else(|| {
@@ -753,8 +837,35 @@ async fn main() -> Result<()> {
         }
         Command::Status { socket } => {
             let sock = socket.unwrap_or_else(|| default_socket_path(&cfg_dir));
-            let resp = send_ipc(&sock, &LocalIpcRequest::Status).await?;
+            let resp = query_status_prefer_v2(&sock).await?;
             match resp {
+                LocalIpcResponse::StatusV2 {
+                    node_id,
+                    pid,
+                    generation,
+                    version,
+                    window_count,
+                    lan_endpoints,
+                    relay_connected,
+                    relay_carrier,
+                    last_rollback,
+                } => {
+                    println!("Node ID:         {node_id}");
+                    println!("PID / Gen:       {pid} (generation {generation}, v{version})");
+                    println!("Windows:         {window_count}");
+                    println!("LAN Endpoints:   {lan_endpoints:?}");
+                    println!("Relay Connected: {relay_connected}");
+                    if let Some(c) = relay_carrier {
+                        println!("Relay Carrier:   {c}");
+                    }
+                    if let Some(rb) = last_rollback {
+                        println!(
+                            "Last Rollback:   from v{} ({})",
+                            rb.failed_version.as_deref().unwrap_or("unknown"),
+                            rb.reason
+                        );
+                    }
+                }
                 LocalIpcResponse::Status {
                     node_id,
                     pid,
@@ -783,13 +894,43 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn read_rollback_notice_from_env() -> Option<RollbackNotice> {
+    let from_ver = std::env::var(ENV_ROLLED_BACK_FROM)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let reason = std::env::var(ENV_ROLLED_BACK_REASON)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if from_ver.is_none() && reason.is_none() {
+        return None;
+    }
+    Some(RollbackNotice {
+        failed_version: from_ver,
+        reason: reason.unwrap_or_else(|| "hot upgrade startup check failed".into()),
+        rolled_back_at: Utc::now().timestamp(),
+    })
+}
+
+async fn query_status_prefer_v2(sock: &PathBuf) -> Result<LocalIpcResponse> {
+    match send_ipc(sock, &LocalIpcRequest::StatusV2).await {
+        Ok(resp @ LocalIpcResponse::StatusV2 { .. }) => Ok(resp),
+        _ => send_ipc(sock, &LocalIpcRequest::Status).await,
+    }
+}
+
 async fn send_ipc(sock: &PathBuf, req: &LocalIpcRequest) -> Result<LocalIpcResponse> {
-    let mut stream = UnixStream::connect(sock).await?;
-    stream.write_all(&[UNIX_MAGIC_IPC]).await?;
-    let bytes = encode_wire(req)?;
-    write_length_prefixed(&mut stream, &bytes).await?;
-    let resp_bytes = read_length_prefixed(&mut stream).await?;
-    Ok(decode_wire(&resp_bytes)?)
+    tokio::time::timeout(IPC_CLIENT_TIMEOUT, async move {
+        let mut stream = UnixStream::connect(sock).await?;
+        stream.write_all(&[UNIX_MAGIC_IPC]).await?;
+        let bytes = encode_wire(req)?;
+        write_length_prefixed(&mut stream, &bytes).await?;
+        let resp_bytes = read_length_prefixed(&mut stream).await?;
+        Ok(decode_wire(&resp_bytes)?)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("IPC request timed out on '{}'", sock.display()))?
 }
 
 fn build_serve_child_args(
@@ -799,6 +940,7 @@ fn build_serve_child_args(
     relay: Option<&str>,
     insecure: bool,
     supervise: bool,
+    log_file: Option<&Path>,
 ) -> Vec<String> {
     let mut args = vec![
         "--config-dir".to_string(),
@@ -822,20 +964,88 @@ fn build_serve_child_args(
     }
     if supervise {
         args.push("--supervise".into());
+        if let Some(lf) = log_file {
+            args.push("--log-file".into());
+            args.push(lf.to_string_lossy().to_string());
+        }
     }
     args
 }
 
+struct RotatingLogSink {
+    path: PathBuf,
+    file: std::fs::File,
+    written: u64,
+}
+
+impl RotatingLogSink {
+    const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
+
+    fn open(path: PathBuf) -> Result<Self> {
+        let file = open_rotated_log_file(&path)?;
+        let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            path,
+            file,
+            written,
+        })
+    }
+
+    fn write_chunk(&mut self, bytes: &[u8]) {
+        use std::io::Write;
+        if self.written.saturating_add(bytes.len() as u64) >= Self::MAX_LOG_BYTES {
+            let _ = self.file.flush();
+            let backup = PathBuf::from(format!("{}.1", self.path.display()));
+            let _ = std::fs::rename(&self.path, backup);
+            if let Ok(new_file) = open_rotated_log_file(&self.path) {
+                self.file = new_file;
+                self.written = 0;
+            }
+        }
+        if self.file.write_all(bytes).is_ok() {
+            self.written = self.written.saturating_add(bytes.len() as u64);
+        }
+    }
+}
+
+fn spawn_log_pump<R>(
+    mut reader: R,
+    sink: std::sync::Arc<parking_lot::Mutex<RotatingLogSink>>,
+) -> tokio::task::JoinHandle<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 8192];
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let chunk = buf[..n].to_vec();
+                    let sink_c = sink.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        sink_c.lock().write_chunk(&chunk);
+                    })
+                    .await;
+                }
+            }
+        }
+    })
+}
+
 fn open_rotated_log_file(log_path: &Path) -> Result<std::fs::File> {
-    if let Some(parent) = log_path.parent() {
+    if let Some(parent) = log_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
     }
     const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
-    if let Ok(meta) = std::fs::metadata(log_path) {
-        if meta.len() >= MAX_LOG_BYTES {
-            let backup = PathBuf::from(format!("{}.1", log_path.display()));
-            let _ = std::fs::rename(log_path, backup);
-        }
+    if let Ok(meta) = std::fs::metadata(log_path)
+        && meta.len() >= MAX_LOG_BYTES
+    {
+        let backup = PathBuf::from(format!("{}.1", log_path.display()));
+        let _ = std::fs::rename(log_path, backup);
     }
     #[cfg(unix)]
     {
@@ -844,6 +1054,7 @@ fn open_rotated_log_file(log_path: &Path) -> Result<std::fs::File> {
             .create(true)
             .append(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(log_path)?)
     }
     #[cfg(not(unix))]
@@ -885,7 +1096,15 @@ async fn spawn_detached_daemon(
     let log_out = open_rotated_log_file(log_path)?;
     let log_err = log_out.try_clone()?;
 
-    let args = build_serve_child_args(cfg_dir, listen, socket, relay, insecure, supervise);
+    let args = build_serve_child_args(
+        cfg_dir,
+        listen,
+        socket,
+        relay,
+        insecure,
+        supervise,
+        Some(log_path),
+    );
     let mut cmd = std::process::Command::new(&exe);
     cmd.args(&args)
         .stdin(Stdio::null())
@@ -952,40 +1171,118 @@ async fn spawn_detached_daemon(
     )
 }
 
+struct SupervisorLockGuard {
+    _lock_file: std::fs::File,
+    pid_path: PathBuf,
+}
+
+impl Drop for SupervisorLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.pid_path);
+    }
+}
+
+fn acquire_supervisor_lock(cfg_dir: &Path) -> Result<Option<SupervisorLockGuard>> {
+    std::fs::create_dir_all(cfg_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(cfg_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let lock_path = cfg_dir.join("nyaterminald-supervisor.lock");
+    let pid_path = cfg_dir.join("nyaterminald-supervisor.pid");
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let lock_file = opts.open(&lock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            return Ok(None);
+        }
+    }
+    let _ = std::fs::write(&pid_path, format!("{}\n", std::process::id()));
+    Ok(Some(SupervisorLockGuard {
+        _lock_file: lock_file,
+        pid_path,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_supervisor(
     cfg_dir: &Path,
     effective_sock: &PathBuf,
+    log_file: Option<&Path>,
     listen: Option<SocketAddr>,
     socket: Option<&PathBuf>,
     relay: Option<&str>,
     insecure: bool,
 ) -> Result<()> {
+    let Some(_sup_lock) = acquire_supervisor_lock(cfg_dir)? else {
+        info!(
+            "supervisor: another supervisor already holds lock in {}; exiting",
+            cfg_dir.display()
+        );
+        return Ok(());
+    };
+
     if send_ipc(effective_sock, &LocalIpcRequest::Status)
         .await
         .is_ok()
     {
-        info!("supervisor: nyaterminald is already running on {}; exiting", effective_sock.display());
+        info!(
+            "supervisor: nyaterminald is already running on {}; exiting",
+            effective_sock.display()
+        );
         return Ok(());
     }
 
     let exec_path = resolve_stable_exe_path()?;
-    let args = build_serve_child_args(cfg_dir, listen, socket, relay, insecure, false);
+    let args = build_serve_child_args(cfg_dir, listen, socket, relay, insecure, false, None);
     let mut backoff_secs: u64 = 2;
 
     #[cfg(unix)]
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
 
     loop {
         let active_bin = resolve_active_managed_binary(cfg_dir, &exec_path, DAEMON_VERSION)
             .await
             .unwrap_or_else(|| exec_path.clone());
         let started_at = Instant::now();
-        let mut child = tokio::process::Command::new(&active_bin)
-            .args(&args)
-            .stdin(Stdio::null())
-            .spawn()?;
+        let mut cmd = tokio::process::Command::new(&active_bin);
+        cmd.args(&args).stdin(Stdio::null());
+        let use_rotating_pipe = log_file.is_some();
+        if use_rotating_pipe {
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
+
+        let mut child = cmd.spawn()?;
         let child_pid = child.id();
+
+        // Runtime log rotation: pump child stdout/stderr through a rotating writer task (10 MiB
+        // cap -> `.log.1`). Because the pipe write FDs are inherited across in-place `execve`
+        // hot upgrades, log rotation continues seamlessly without restarting the supervisor!
+        let mut log_pump_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        if let Some(lp) = log_file {
+            let log_writer = std::sync::Arc::new(parking_lot::Mutex::new(RotatingLogSink::open(
+                lp.to_path_buf(),
+            )?));
+            if let Some(stdout) = child.stdout.take() {
+                log_pump_tasks.push(spawn_log_pump(stdout, log_writer.clone()));
+            }
+            if let Some(stderr) = child.stderr.take() {
+                log_pump_tasks.push(spawn_log_pump(stderr, log_writer));
+            }
+        }
         info!(
             "supervisor (pid={}) spawned nyaterminald (pid={:?})",
             std::process::id(),
@@ -997,15 +1294,26 @@ async fn run_supervisor(
             StopSignal,
         }
 
-        let ev = tokio::select! {
-            res = child.wait() => SuperEvent::Exited(res),
-            _ = tokio::signal::ctrl_c() => SuperEvent::StopSignal,
-            _ = async {
-                #[cfg(unix)]
-                { sigterm.recv().await; }
-                #[cfg(not(unix))]
-                { std::future::pending::<()>().await; }
-            } => SuperEvent::StopSignal,
+        let ev = loop {
+            tokio::select! {
+                res = child.wait() => break SuperEvent::Exited(res),
+                _ = tokio::signal::ctrl_c() => break SuperEvent::StopSignal,
+                _ = async {
+                    #[cfg(unix)]
+                    { sigterm.recv().await; }
+                    #[cfg(not(unix))]
+                    { std::future::pending::<()>().await; }
+                } => break SuperEvent::StopSignal,
+                _ = async {
+                    #[cfg(unix)]
+                    { sighup.recv().await; }
+                    #[cfg(not(unix))]
+                    { std::future::pending::<()>().await; }
+                } => {
+                    // Ignore SIGHUP in supervisor so terminal disconnects never kill the daemon.
+                    continue;
+                }
+            }
         };
 
         match ev {
@@ -1017,14 +1325,41 @@ async fn run_supervisor(
                         libc::kill(pid as libc::pid_t, libc::SIGTERM);
                     }
                 }
-                let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+                if tokio::time::timeout(Duration::from_secs(5), child.wait())
+                    .await
+                    .is_err()
+                {
+                    warn!(
+                        "supervisor: nyaterminald did not exit within 5s after SIGTERM; sending SIGKILL"
+                    );
+                    let _ = child.kill().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                }
+                for t in log_pump_tasks {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
+                }
                 return Ok(());
             }
             SuperEvent::Exited(Ok(status)) if status.success() => {
+                for t in log_pump_tasks {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
+                }
                 info!("supervisor: nyaterminald exited cleanly; stopping supervisor");
                 return Ok(());
             }
+            SuperEvent::Exited(Ok(status)) if status.code() == Some(EXIT_ALREADY_RUNNING) => {
+                for t in log_pump_tasks {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
+                }
+                info!(
+                    "supervisor: nyaterminald reported already running (exit {EXIT_ALREADY_RUNNING}); stopping supervisor"
+                );
+                return Ok(());
+            }
             SuperEvent::Exited(res) => {
+                for t in log_pump_tasks {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
+                }
                 if started_at.elapsed() >= Duration::from_secs(30) {
                     backoff_secs = 2;
                 }

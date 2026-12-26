@@ -60,24 +60,6 @@ public enum RemoteOpenURLPolicy: String, CaseIterable, Identifiable {
     }
 }
 
-public enum SidebarDetailMode: String, CaseIterable, Identifiable {
-    case agent
-    case cwd
-    case process
-    case none
-
-    public var id: String { rawValue }
-
-    public var title: String {
-        switch self {
-        case .agent: return "Agent Activity (Default)"
-        case .cwd: return "Working Directory"
-        case .process: return "Running Process"
-        case .none: return "Hidden"
-        }
-    }
-}
-
 public enum AppearanceMode: String, CaseIterable, Identifiable {
     case system
     case dark
@@ -118,58 +100,88 @@ public final class AppPreferences {
     public var fontFamily: String { Self.defaultFontFamily }
     /// Fixed CJK fallback font family (`PingFang SC`).
     public var cjkFontFamily: String { Self.defaultCJKFontFamily }
+
     public var fontSize: Float {
-        didSet { save(fontSize, key: "fontSize") }
+        didSet {
+            guard fontSize != oldValue else { return }
+            save(fontSize, key: "fontSize", bumpsTerminalRevision: true)
+        }
     }
     public var optionKey: OptionKeyPolicy {
-        didSet { save(optionKey.rawValue, key: "optionKey") }
+        didSet {
+            guard optionKey != oldValue else { return }
+            save(optionKey.rawValue, key: "optionKey", bumpsTerminalRevision: true)
+        }
     }
     public var copyOnSelect: Bool {
-        didSet { save(copyOnSelect, key: "copyOnSelect") }
+        didSet {
+            guard copyOnSelect != oldValue else { return }
+            save(copyOnSelect, key: "copyOnSelect", bumpsTerminalRevision: true)
+        }
     }
     public var clipboardRead: ClipboardPolicy {
-        didSet { save(clipboardRead.rawValue, key: "clipboardRead") }
+        didSet {
+            guard clipboardRead != oldValue else { return }
+            save(clipboardRead.rawValue, key: "clipboardRead", bumpsTerminalRevision: true)
+        }
     }
     public var clipboardWrite: ClipboardPolicy {
-        didSet { save(clipboardWrite.rawValue, key: "clipboardWrite") }
+        didSet {
+            guard clipboardWrite != oldValue else { return }
+            save(clipboardWrite.rawValue, key: "clipboardWrite", bumpsTerminalRevision: true)
+        }
     }
     public var remoteOpenURL: RemoteOpenURLPolicy {
-        didSet { save(remoteOpenURL.rawValue, key: "remoteOpenURL") }
+        didSet {
+            guard remoteOpenURL != oldValue else { return }
+            save(remoteOpenURL.rawValue, key: "remoteOpenURL", bumpsTerminalRevision: false)
+        }
     }
     public var appearance: AppearanceMode {
-        didSet { save(appearance.rawValue, key: "appearance") }
-    }
-
-    public var sidebarDetail: SidebarDetailMode {
-        didSet { save(sidebarDetail.rawValue, key: "sidebarDetail") }
-    }
-    public var showCarrierPill: Bool {
-        didSet { save(showCarrierPill, key: "showCarrierPill") }
+        didSet {
+            guard appearance != oldValue else { return }
+            save(appearance.rawValue, key: "appearance", bumpsTerminalRevision: true)
+        }
     }
     public var showHiddenFiles: Bool {
-        didSet { save(showHiddenFiles, key: "showHiddenFiles") }
-    }
-    public var showIOSComposeBar: Bool {
-        didSet { save(showIOSComposeBar, key: "showIOSComposeBar") }
+        didSet {
+            guard showHiddenFiles != oldValue else { return }
+            save(showHiddenFiles, key: "showHiddenFiles", bumpsTerminalRevision: false)
+        }
     }
 
     public var notificationsEnabled: Bool {
-        didSet { save(notificationsEnabled, key: "notificationsEnabled") }
+        didSet {
+            guard notificationsEnabled != oldValue else { return }
+            save(notificationsEnabled, key: "notificationsEnabled", bumpsTerminalRevision: false)
+        }
     }
     public var notifyOnDone: Bool {
-        didSet { save(notifyOnDone, key: "notifyOnDone") }
+        didSet {
+            guard notifyOnDone != oldValue else { return }
+            save(notifyOnDone, key: "notifyOnDone", bumpsTerminalRevision: false)
+        }
     }
     public var notifyOnWaiting: Bool {
-        didSet { save(notifyOnWaiting, key: "notifyOnWaiting") }
+        didSet {
+            guard notifyOnWaiting != oldValue else { return }
+            save(notifyOnWaiting, key: "notifyOnWaiting", bumpsTerminalRevision: false)
+        }
     }
     public var notifyOnError: Bool {
-        didSet { save(notifyOnError, key: "notifyOnError") }
+        didSet {
+            guard notifyOnError != oldValue else { return }
+            save(notifyOnError, key: "notifyOnError", bumpsTerminalRevision: false)
+        }
     }
     public var notificationSound: Bool {
-        didSet { save(notificationSound, key: "notificationSound") }
+        didSet {
+            guard notificationSound != oldValue else { return }
+            save(notificationSound, key: "notificationSound", bumpsTerminalRevision: false)
+        }
     }
 
-    /// Monotonic counter incremented whenever terminal visual/input prefs change.
+    /// Monotonic counter incremented strictly when terminal visual/input prefs actually change.
     public var revision: Int = 0
 
     private let defaults = UserDefaults.standard
@@ -187,10 +199,7 @@ public final class AppPreferences {
         self.clipboardWrite = d.string(forKey: p + "clipboardWrite").flatMap(ClipboardPolicy.init(rawValue:)) ?? .allow
         self.remoteOpenURL = d.string(forKey: p + "remoteOpenURL").flatMap(RemoteOpenURLPolicy.init(rawValue:)) ?? .ask
         self.appearance = d.string(forKey: p + "appearance").flatMap(AppearanceMode.init(rawValue:)) ?? .system
-        self.sidebarDetail = d.string(forKey: p + "sidebarDetail").flatMap(SidebarDetailMode.init(rawValue:)) ?? .agent
-        self.showCarrierPill = d.object(forKey: p + "showCarrierPill") as? Bool ?? true
         self.showHiddenFiles = d.object(forKey: p + "showHiddenFiles") as? Bool ?? false
-        self.showIOSComposeBar = d.object(forKey: p + "showIOSComposeBar") as? Bool ?? true
         self.notificationsEnabled = d.object(forKey: p + "notificationsEnabled") as? Bool ?? true
         self.notifyOnDone = d.object(forKey: p + "notifyOnDone") as? Bool ?? true
         self.notifyOnWaiting = d.object(forKey: p + "notifyOnWaiting") as? Bool ?? true
@@ -206,12 +215,14 @@ public final class AppPreferences {
     }
 
     public func resetFontSize() {
-        fontSize = Self.defaultFontSize
+        if fontSize != Self.defaultFontSize {
+            fontSize = Self.defaultFontSize
+        }
     }
 
-    private func save(_ value: Any, key: String) {
+    private func save(_ value: Any, key: String, bumpsTerminalRevision: Bool) {
         defaults.set(value, forKey: prefix + key)
-        if ["fontSize", "optionKey", "copyOnSelect", "clipboardRead", "clipboardWrite", "appearance"].contains(key) {
+        if bumpsTerminalRevision {
             revision += 1
         }
     }

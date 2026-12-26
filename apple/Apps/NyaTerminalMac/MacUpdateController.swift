@@ -37,9 +37,11 @@ final class MacUpdateController: NSObject, SPUUpdaterDelegate {
 
     private var updaterController: SPUStandardUpdaterController!
     private var canCheckObservation: NSKeyValueObservation?
+    private var autoCheckObservation: NSKeyValueObservation?
     private weak var store: FleetStore?
     private var started: Bool = false
     private var retriedAlternateInCycle: Bool = false
+    private var probeGeneration: UInt64 = 0
 
     let bridge: AppUpdateBridge
 
@@ -90,6 +92,16 @@ final class MacUpdateController: NSObject, SPUUpdaterDelegate {
                 self?.bridge.canCheckForUpdates = canCheck
             }
         }
+        self.autoCheckObservation = updaterController.updater.observe(
+            \.automaticallyChecksForUpdates,
+            options: [.new]
+        ) { [weak self] updater, _ in
+            let autoCheck = updater.automaticallyChecksForUpdates
+            Task { @MainActor [weak self] in
+                guard let self, self.bridge.automaticallyChecksForUpdates != autoCheck else { return }
+                self.bridge.automaticallyChecksForUpdates = autoCheck
+            }
+        }
     }
 
     func attach(store: FleetStore) {
@@ -124,13 +136,18 @@ final class MacUpdateController: NSObject, SPUUpdaterDelegate {
         didFinishUpdateCycleFor updateCheck: SPUUpdateCheck,
         error: (any Error)?
     ) {
-        guard let nsErr = error as NSError?, nsErr.domain == NSURLErrorDomain else {
-            return
-        }
+        let retryable = Self.shouldFallbackToAlternateMirror(for: error)
         Task { @MainActor [weak self] in
-            guard let self,
-                  self.store?.updateSourceMode == .auto,
-                  !self.retriedAlternateInCycle else {
+            guard let self else { return }
+            guard retryable, self.store?.updateSourceMode == .auto else {
+                // Reset retry latch once a cycle succeeds or terminates with a non-retryable outcome
+                // so future scheduled 24h background checks retain single-retry mirror fallback.
+                self.retriedAlternateInCycle = false
+                return
+            }
+            if self.retriedAlternateInCycle {
+                // Alternate mirror also failed; end this cycle cleanly and re-arm for the next cycle.
+                self.retriedAlternateInCycle = false
                 return
             }
             self.retriedAlternateInCycle = true
@@ -148,10 +165,58 @@ final class MacUpdateController: NSObject, SPUUpdaterDelegate {
         }
     }
 
+    /// Recursively unwraps `NSUnderlyingErrorKey` to decide whether a Sparkle 2 cycle error is a
+    /// transport/mirror failure eligible for single-retry alternate-mirror fallback.
+    /// Explicitly excludes non-network Sparkle outcomes (`noUpdateError`, `signatureError`,
+    /// `validationError`, `installationCanceledError`).
+    nonisolated static func shouldFallbackToAlternateMirror(for error: (any Error)?) -> Bool {
+        guard let root = error as NSError? else { return false }
+
+        // Sparkle 2 wraps URL/HTTP errors inside `SUSparkleErrorDomain`, while also reporting
+        // non-network outcomes (already up-to-date, EdDSA signature failure, validation failure,
+        // user cancellation) in the same domain. Never fall back on those terminal outcomes.
+        let nonRetryableSparkleCodes: Set<Int> = [
+            Int(SUError.noUpdateError.rawValue),
+            Int(SUError.signatureError.rawValue),
+            Int(SUError.validationError.rawValue),
+            Int(SUError.installationCanceledError.rawValue),
+        ]
+        let retryableSparkleCodes: Set<Int> = [
+            Int(SUError.appcastError.rawValue),
+            Int(SUError.appcastParseError.rawValue),
+            Int(SUError.downloadError.rawValue),
+        ]
+
+        var visited: Set<ObjectIdentifier> = []
+        var cursor: NSError? = root
+        var sawRetryableSparkleCode = false
+
+        while let current = cursor {
+            if !visited.insert(ObjectIdentifier(current)).inserted {
+                break
+            }
+            if current.domain == SUSparkleErrorDomain {
+                if nonRetryableSparkleCodes.contains(current.code) {
+                    return false
+                }
+                if retryableSparkleCodes.contains(current.code) {
+                    sawRetryableSparkleCode = true
+                }
+            }
+            if current.domain == NSURLErrorDomain {
+                return current.code != NSURLErrorCancelled
+            }
+            cursor = current.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return sawRetryableSparkleCode
+    }
+
     // MARK: - Non-blocking Async Source Selection
 
     private func refreshFeedAndStartIfNeeded(triggerRetryReset: Bool) async {
         guard updaterController != nil else { return }
+        probeGeneration &+= 1
+        let gen = probeGeneration
         if triggerRetryReset {
             retriedAlternateInCycle = false
         }
@@ -172,10 +237,13 @@ final class MacUpdateController: NSObject, SPUUpdaterDelegate {
                 setResolvedFeed(url: Self.githubFeedURL, label: "GitHub")
             }
         case .auto:
-            let (url, label) = await Self.probeFastestAppcast(timeoutSeconds: 2.0)
+            let (url, label) = await Self.probeFastestAppcast(timeoutSeconds: 2.5)
+            // Ignore stale probe results if the user switched update source while probing.
+            guard gen == probeGeneration else { return }
             setResolvedFeed(url: url, label: label)
         }
 
+        guard gen == probeGeneration else { return }
         if !started {
             startUpdaterNow()
         }
@@ -205,7 +273,8 @@ final class MacUpdateController: NSObject, SPUUpdaterDelegate {
         return Locale.current.region?.identifier == "CN"
     }
 
-    /// Happy Eyeballs async race (capped at `timeoutSeconds`) returning the fastest reachable appcast.
+    /// Happy Eyeballs async race (capped at `timeoutSeconds`) returning the fastest reachable
+    /// valid XML/RSS appcast (rejecting captive-portal HTML 200 responses).
     private static func probeFastestAppcast(timeoutSeconds: Double) async -> (String, String) {
         let candidates: [(String, String)] = [
             (cnbFeedURL, "CNB (Auto)"),
@@ -222,17 +291,21 @@ final class MacUpdateController: NSObject, SPUUpdaterDelegate {
                 group.addTask {
                     guard let url = URL(string: urlStr) else { return nil }
                     var req = URLRequest(url: url)
-                    req.httpMethod = "HEAD"
+                    req.httpMethod = "GET"
+                    req.setValue("bytes=0-511", forHTTPHeaderField: "Range")
                     req.cachePolicy = .reloadIgnoringLocalCacheData
                     do {
-                        let (_, resp) = try await session.data(for: req)
-                        if let http = resp as? HTTPURLResponse, (200..<400).contains(http.statusCode) {
-                            return (urlStr, label)
+                        let (data, resp) = try await session.data(for: req)
+                        guard let http = resp as? HTTPURLResponse,
+                              http.statusCode == 200 || http.statusCode == 206,
+                              Self.looksLikeXMLAppcast(data)
+                        else {
+                            return nil
                         }
+                        return (urlStr, label)
                     } catch {
                         return nil
                     }
-                    return nil
                 }
             }
             for await result in group {
@@ -250,5 +323,18 @@ final class MacUpdateController: NSObject, SPUUpdaterDelegate {
         return shouldDefaultToCNB()
             ? (cnbFeedURL, "CNB (Auto)")
             : (githubFeedURL, "GitHub (Auto)")
+    }
+
+    private nonisolated static func looksLikeXMLAppcast(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
+        let prefix = data.prefix(512)
+        // Lossy UTF-8 decoding prevents rejecting valid appcasts when byte 512 bisects a multi-byte character.
+        var text = String(decoding: prefix, as: UTF8.self)
+        if text.hasPrefix("\u{FEFF}") {
+            text.removeFirst()
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // Require `<rss` (either directly or after `<?xml ...?>`) so XHTML captive portals are rejected.
+        return trimmed.hasPrefix("<rss") || (trimmed.hasPrefix("<?xml") && trimmed.contains("<rss"))
     }
 }

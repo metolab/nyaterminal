@@ -1,16 +1,50 @@
 import NyaApp
 import NyaCore
 import SwiftUI
+import UIKit
+
+@MainActor
+final class IOSAppDelegate: NSObject, UIApplicationDelegate {
+    let notifier = AgentNotificationCoordinator()
+
+    func application(
+        _ application: UIApplication,
+        willFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        // Register UNUserNotificationCenter delegate BEFORE launch finishes so iOS delivers
+        // cold-launch notification taps to `AgentNotificationCoordinator`.
+        notifier.registerDelegate()
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        notifier.registerDelegate()
+        return true
+    }
+}
 
 @main
 struct NyaTerminalIOSApp: App {
+    @UIApplicationDelegateAdaptor(IOSAppDelegate.self) private var appDelegate
     @State private var store = FleetStore()
-    @State private var registry = AppSessionRegistry()
+    @State private var registry = AppSessionRegistry(maxCachedSessions: AppSessionRegistry.defaultMaxCachedSessions)
+    @State private var hasWiredNotifications = false
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
             NyaRootView(store: store, registry: registry)
+                .onAppear {
+                    guard !hasWiredNotifications else { return }
+                    hasWiredNotifications = true
+                    wireNotifications()
+                }
+                .onOpenURL { url in
+                    _ = AgentNotificationCoordinator.handleDeepLink(url, store: store)
+                }
                 .onChange(of: scenePhase) { _, phase in
                     switch phase {
                     case .active:
@@ -109,6 +143,38 @@ struct NyaTerminalIOSApp: App {
                 }
                 .keyboardShortcut("0", modifiers: .command)
             }
+        }
+    }
+
+    private func wireNotifications() {
+        let notifier = appDelegate.notifier
+        notifier.registerDelegate()
+        notifier.requestAuthorizationIfNeeded()
+
+        store.onAgentNotification = { alert in
+            let prefs = store.preferences
+            let target = WindowSelection(nodeId: alert.nodeId, windowId: alert.windowId)
+            let isTargetFocused = registry.isAppForeground
+                && store.selection == target
+                && (registry.currentSession(for: target)?.isActiveInUI == true)
+            guard AgentNotificationPolicy.shouldPost(
+                alert: alert,
+                preferences: prefs,
+                isTargetWindowActivelyFocused: isTargetFocused,
+                isScreenLocked: false
+            ) else {
+                return
+            }
+            notifier.post(alert: alert, withSound: prefs.notificationSound)
+        }
+
+        store.onAgentNotificationCleared = { nodeId, windowId in
+            notifier.withdraw(nodeId: nodeId, windowId: windowId)
+        }
+
+        notifier.setSelectWindowHandler { nodeId, windowId in
+            store.selectWindowOrDefer(WindowSelection(nodeId: nodeId, windowId: windowId))
+            notifier.withdraw(nodeId: nodeId, windowId: windowId)
         }
     }
 }

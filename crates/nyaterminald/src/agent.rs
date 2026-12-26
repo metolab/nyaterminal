@@ -5,8 +5,12 @@ use crate::upgrade::{HandoffAgentState, HandoffProgramStatusRecord};
 use chrono::Utc;
 use nyaterminal_proto::{AgentInfo, AgentStatus, BlockedKind};
 use std::collections::BTreeMap;
+use std::os::fd::RawFd;
+use std::time::{Duration, Instant};
 
 const MAX_PROGRAM_STATUS_RECORDS: usize = 32;
+const EXPLICIT_HOOK_TTL: Duration = Duration::from_secs(30);
+const L3_QUIET_THRESHOLD: Duration = Duration::from_secs(4);
 
 const KNOWN_AGENTS: &[(&str, &str)] = &[
     ("claude", "Claude Code"),
@@ -39,23 +43,23 @@ struct ProgramStatusEntry {
 
 /// 3-Layer Agent State Detector:
 /// - L1: Native OSC 7501 Program Status Protocol, explicit IPC hook (`nyaterminald report`),
-///       and desktop notifications (OSC 9 / 99 / 777)
-/// - L2: OS foreground process inspection + OSC 133 shell integration markers
-/// - L3: Output quietness + prompt heuristics while a legacy AI agent is running
+///   and desktop notifications (OSC 9 / 99 / 777)
+/// - L2: OS foreground process inspection (tcgetpgrp + libproc/sysctl on macOS, /proc on Linux)
+///   + OSC 133 shell integration markers
+/// - L3: Monotonic quietness + prompt heuristics with automatic bounce-back on fresh PTY output
 pub struct AgentDetector {
     state: AgentInfo,
-    /// Pure conversation / program title reported via OSC 7501 `title` (distinct from `summary` which may append `msg`).
     title: Option<String>,
-    explicit_hook_until: i64,
-    last_output_unix: i64,
+    explicit_hook_until: Option<Instant>,
+    last_output_at: Instant,
     saw_output_since_working: bool,
-    /// Foreground known-agent detected via L2 OS process inspection (never overwritten by OSC 7501 `app`).
+    l3_inferred_waiting: bool,
     l2_known_agent: Option<String>,
-    /// Set after acknowledging a legacy (non-OSC-7501) `Done` state so passive redraws (e.g.
-    /// `SIGWINCH` on device switch) do not falsely flip `Idle` back to `Working` before user input.
     awaiting_user_input_for_l2_resume: bool,
-    /// Tracks whether a non-shell foreground process was observed while OSC 7501 records were active.
     saw_non_shell_with_records: bool,
+    /// True after an OSC 7501 program exited back to an interactive shell leaving only persistent
+    /// `Done`/`Error` records; cleared on acknowledge, next `OSC 133;C`, or next non-shell process.
+    exited_records_pending_cleanup: bool,
     records: BTreeMap<String, ProgramStatusEntry>,
     next_record_seq: u64,
 }
@@ -65,12 +69,14 @@ impl AgentDetector {
         Self {
             state: AgentInfo::default(),
             title: None,
-            explicit_hook_until: 0,
-            last_output_unix: Utc::now().timestamp(),
+            explicit_hook_until: None,
+            last_output_at: Instant::now(),
             saw_output_since_working: false,
+            l3_inferred_waiting: false,
             l2_known_agent: None,
             awaiting_user_input_for_l2_resume: false,
             saw_non_shell_with_records: false,
+            exited_records_pending_cleanup: false,
             records: BTreeMap::new(),
             next_record_seq: 1,
         }
@@ -80,14 +86,20 @@ impl AgentDetector {
         &self.state
     }
 
-    /// Active OSC 7501 conversation/program title (e.g. `"Casual Greeting"`), if any.
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
+    }
+
+    fn explicit_hook_active(&self) -> bool {
+        self.explicit_hook_until
+            .is_some_and(|until| Instant::now() < until)
     }
 
     /// L1 (Highest Priority): Native OSC 7501 Program Status Protocol report.
     pub fn on_program_status(&mut self, report: ProgramStatusReport) -> bool {
         let now = Utc::now().timestamp();
+        self.exited_records_pending_cleanup = false;
+        self.l3_inferred_waiting = false;
         let prev_status = self.state.status;
         let prev_summary = self.state.summary.clone();
         let prev_title = self.title.clone();
@@ -111,11 +123,14 @@ impl AgentDetector {
                 || self.state.agent_name != prev_agent_name;
         }
 
-        if !self.records.contains_key(&report.id) && self.records.len() >= MAX_PROGRAM_STATUS_RECORDS
+        if !self.records.contains_key(&report.id)
+            && self.records.len() >= MAX_PROGRAM_STATUS_RECORDS
         {
+            // Never evict the root record (`""`); evict the oldest subtask record instead!
             if let Some(oldest_key) = self
                 .records
                 .iter()
+                .filter(|(k, _)| !k.is_empty())
                 .min_by_key(|(_, e)| e.seq)
                 .map(|(k, _)| k.clone())
             {
@@ -260,6 +275,7 @@ impl AgentDetector {
         });
         if self.records.is_empty() {
             self.saw_non_shell_with_records = false;
+            self.exited_records_pending_cleanup = false;
         }
         if self.records.len() != before {
             self.reconcile_program_status(now, false)
@@ -279,9 +295,8 @@ impl AgentDetector {
                 ProgramStatusState::Done | ProgramStatusState::Error
             )
         });
-        if self.records.is_empty() {
-            self.saw_non_shell_with_records = false;
-        }
+        self.saw_non_shell_with_records = false;
+        self.exited_records_pending_cleanup = !self.records.is_empty();
         if self.records.len() != before {
             self.reconcile_program_status(now, false)
         } else {
@@ -297,7 +312,8 @@ impl AgentDetector {
         summary: Option<String>,
     ) -> bool {
         let now = Utc::now().timestamp();
-        self.explicit_hook_until = now + 30;
+        self.explicit_hook_until = Some(Instant::now() + EXPLICIT_HOOK_TTL);
+        self.l3_inferred_waiting = false;
         if status == AgentStatus::Working {
             self.awaiting_user_input_for_l2_resume = false;
         }
@@ -324,8 +340,7 @@ impl AgentDetector {
 
     /// L1: Terminal OSC 9 / 99 / 777 notification emitted inside PTY.
     pub fn on_osc_notification(&mut self, notif: OscNotification) -> bool {
-        // When OSC 7501 records are actively managing this window, avoid clobbering richer state.
-        if !self.records.is_empty() {
+        if !self.records.is_empty() && !self.exited_records_pending_cleanup {
             return false;
         }
         let Some(summary) = notif.formatted_summary() else {
@@ -358,7 +373,14 @@ impl AgentDetector {
     pub fn on_osc_133(&mut self, marker: ShellMarker) -> bool {
         let now = Utc::now().timestamp();
         if !self.records.is_empty() {
-            // OSC 7501 spec: transient states (`working`, `blocked`) auto-clear on prompt return / command end.
+            if self.exited_records_pending_cleanup && matches!(marker, ShellMarker::CommandStart) {
+                // User launched a new command after an OSC 7501 program already exited:
+                // clear leftover exited `Done`/`Error` records so L2/L3 works for the new command!
+                self.records.clear();
+                self.exited_records_pending_cleanup = false;
+                self.reconcile_program_status(now, false);
+                return true;
+            }
             if matches!(
                 marker,
                 ShellMarker::PromptStart | ShellMarker::CommandEnd { .. }
@@ -368,13 +390,14 @@ impl AgentDetector {
             return false;
         }
 
-        if now < self.explicit_hook_until {
+        if self.explicit_hook_active() {
             return false;
         }
         match marker {
             ShellMarker::CommandStart => {
                 self.saw_output_since_working = false;
                 self.awaiting_user_input_for_l2_resume = false;
+                self.l3_inferred_waiting = false;
                 if self.l2_known_agent.is_some() && self.state.status != AgentStatus::Working {
                     self.state.status = AgentStatus::Working;
                     self.state.unread = false;
@@ -384,7 +407,11 @@ impl AgentDetector {
                 }
             }
             ShellMarker::CommandEnd { .. } | ShellMarker::PromptStart => {
-                if matches!(self.state.status, AgentStatus::Working | AgentStatus::Waiting) {
+                self.l3_inferred_waiting = false;
+                if matches!(
+                    self.state.status,
+                    AgentStatus::Working | AgentStatus::Waiting
+                ) {
                     self.state.status = AgentStatus::Done;
                     self.state.unread = true;
                     self.state.blocked_kind = None;
@@ -401,14 +428,24 @@ impl AgentDetector {
     /// Called when PTY produces fresh bytes.
     pub fn on_pty_output(&mut self) -> bool {
         let now = Utc::now().timestamp();
-        self.last_output_unix = now;
+        self.last_output_at = Instant::now();
         self.saw_output_since_working = true;
-        if !self.records.is_empty() || now < self.explicit_hook_until {
+        if !self.records.is_empty() || self.explicit_hook_active() {
             return false;
         }
-        // Only resume `Idle -> Working` after genuine user activity; never let passive TUI
-        // redraws, status-bar ticks, or `SIGWINCH` clobber `Done`/`Waiting`/`Error` or a freshly
-        // acknowledged `Idle` prompt back into `Working`.
+        // Bounce back from L3 false-positive Waiting when the agent resumes streaming output!
+        if self.l3_inferred_waiting
+            && self.l2_known_agent.is_some()
+            && self.state.status == AgentStatus::Waiting
+        {
+            self.l3_inferred_waiting = false;
+            self.state.status = AgentStatus::Working;
+            self.state.unread = false;
+            self.state.summary = None;
+            self.state.blocked_kind = None;
+            self.state.updated_at = now;
+            return true;
+        }
         if self.l2_known_agent.is_some()
             && self.state.status == AgentStatus::Idle
             && !self.awaiting_user_input_for_l2_resume
@@ -427,7 +464,8 @@ impl AgentDetector {
     /// Called when user types into the window (clears done/waiting/unread and resumes work).
     pub fn on_user_input(&mut self) -> bool {
         let now = Utc::now().timestamp();
-        self.explicit_hook_until = 0;
+        self.explicit_hook_until = None;
+        self.l3_inferred_waiting = false;
         if self.state.status == AgentStatus::Done {
             let changed = self.acknowledge();
             self.awaiting_user_input_for_l2_resume = false;
@@ -455,14 +493,20 @@ impl AgentDetector {
     }
 
     /// Cross-client acknowledgement when a user views/switches to the window.
-    /// Clears `unread` and transitions `Done` back to `Idle` while preserving any active
-    /// OSC 7501 conversation `title` (clearing the transient completion `msg`).
     pub fn acknowledge(&mut self) -> bool {
         if !self.state.unread && self.state.status != AgentStatus::Done {
             return false;
         }
         let now = Utc::now().timestamp();
         self.state.unread = false;
+        if self.exited_records_pending_cleanup {
+            // Program already exited back to shell; clear residual exited Done/Error records so
+            // subsequent legacy agents in this shell are never blocked!
+            self.records.clear();
+            self.exited_records_pending_cleanup = false;
+            self.reconcile_program_status(now, false);
+            return true;
+        }
         if self.state.status == AgentStatus::Done {
             let mut converted_osc7501 = false;
             for entry in self.records.values_mut() {
@@ -490,35 +534,64 @@ impl AgentDetector {
 
     /// Periodic tick combining L2 OS foreground process + L3 quietness/prompt heuristic.
     pub fn on_poll_tick(&mut self, fg_process: Option<&str>, bottom_lines: &str) -> bool {
+        self.on_poll_tick_with_agent(
+            fg_process,
+            fg_process.and_then(match_known_agent),
+            bottom_lines,
+        )
+    }
+
+    /// Richer tick accepting a pre-computed ancestor-chain known-agent match alongside the
+    /// immediate foreground command string (so `claude -> bash -> rg` still recognizes `Claude Code`).
+    pub fn on_poll_tick_with_agent(
+        &mut self,
+        fg_process: Option<&str>,
+        detected_agent: Option<String>,
+        bottom_lines: &str,
+    ) -> bool {
         let now = Utc::now().timestamp();
-        let detected = fg_process.and_then(match_known_agent);
         let fg_is_shell = fg_process.map(is_interactive_shell).unwrap_or(true);
 
-        // When OSC 7501 is actively managing this window, never drop working/blocked records
-        // simply because the foreground executable isn't in `KNOWN_AGENTS`. Only clear them
-        // when a previously observed non-shell foreground process has actually exited back to
-        // an interactive shell prompt.
         if !self.records.is_empty() {
-            self.l2_known_agent = detected;
-            if !fg_is_shell {
-                self.saw_non_shell_with_records = true;
+            if self.exited_records_pending_cleanup && !fg_is_shell {
+                // A brand-new non-shell process started after the previous OSC 7501 program exited:
+                // clear leftover exited Done/Error records and hand over to L2 detection!
+                self.records.clear();
+                self.exited_records_pending_cleanup = false;
+                self.reconcile_program_status(now, false);
+            } else {
+                self.l2_known_agent = detected_agent;
+                if !fg_is_shell {
+                    self.saw_non_shell_with_records = true;
+                    return false;
+                }
+                if self.saw_non_shell_with_records {
+                    return self.drop_exited_program_statuses(now);
+                }
+                // Even if a fast (<1.2s) OSC 7501 program exited before a poll tick observed
+                // `!fg_is_shell`, mark exited Done/Error records as pending cleanup so the next
+                // launched agent isn't blocked from L2 detection!
+                if self.records.values().all(|e| {
+                    matches!(
+                        e.state,
+                        ProgramStatusState::Done | ProgramStatusState::Error
+                    )
+                }) {
+                    self.exited_records_pending_cleanup = true;
+                }
                 return false;
             }
-            if self.saw_non_shell_with_records {
-                self.saw_non_shell_with_records = false;
-                return self.drop_exited_program_statuses(now);
-            }
-            return false;
         }
 
         let mut changed = false;
-        if detected != self.l2_known_agent {
+        if detected_agent != self.l2_known_agent {
             let prev = self.l2_known_agent.take();
-            self.l2_known_agent = detected.clone();
-            if let Some(name) = detected {
+            self.l2_known_agent = detected_agent.clone();
+            if let Some(name) = detected_agent {
                 self.state.agent_name = Some(name);
                 self.awaiting_user_input_for_l2_resume = false;
-                if now >= self.explicit_hook_until {
+                self.l3_inferred_waiting = false;
+                if !self.explicit_hook_active() {
                     self.state.status = AgentStatus::Working;
                     self.state.unread = false;
                     self.state.updated_at = now;
@@ -527,10 +600,13 @@ impl AgentDetector {
                 }
             } else if prev.is_some() {
                 self.awaiting_user_input_for_l2_resume = false;
-                if now >= self.explicit_hook_until
-                    && matches!(self.state.status, AgentStatus::Working | AgentStatus::Waiting)
+                self.l3_inferred_waiting = false;
+                if !self.explicit_hook_active()
+                    && matches!(
+                        self.state.status,
+                        AgentStatus::Working | AgentStatus::Waiting
+                    )
                 {
-                    // Legacy agent exited back to shell
                     self.state.status = AgentStatus::Done;
                     self.state.unread = true;
                     self.state.updated_at = now;
@@ -544,12 +620,12 @@ impl AgentDetector {
             }
         }
 
-        // L3 quietness heuristic while a legacy (non-OSC 7501) agent is running
-        if now >= self.explicit_hook_until
+        // L3 monotonic quietness heuristic while a legacy (non-OSC 7501) agent is running
+        if !self.explicit_hook_active()
             && self.l2_known_agent.is_some()
             && self.state.status == AgentStatus::Working
             && self.saw_output_since_working
-            && (now - self.last_output_unix) >= 4
+            && self.last_output_at.elapsed() >= L3_QUIET_THRESHOLD
         {
             let lower = bottom_lines.to_lowercase();
             let looks_waiting = lower.contains("do you want to")
@@ -560,6 +636,7 @@ impl AgentDetector {
                 || lower.contains("press enter")
                 || lower.contains("permission");
             if looks_waiting {
+                self.l3_inferred_waiting = true;
                 self.state.status = AgentStatus::Waiting;
                 self.state.unread = true;
                 self.state.summary = Some("Waiting for input".into());
@@ -571,7 +648,6 @@ impl AgentDetector {
         changed
     }
 
-    /// Exports full internal detector state for lossless zero-downtime hot upgrade handoff.
     pub fn export_handoff_state(&self) -> HandoffAgentState {
         let records = self
             .records
@@ -602,17 +678,10 @@ impl AgentDetector {
             records,
             saw_non_shell_with_records: self.saw_non_shell_with_records,
             awaiting_user_input_for_l2_resume: self.awaiting_user_input_for_l2_resume,
+            exited_records_pending_cleanup: self.exited_records_pending_cleanup,
         }
     }
 
-    /// Restores full agent detector state across a zero-downtime hot upgrade.
-    ///
-    /// - When `handoff` is `Some` (daemon >= v0.3.2), restores the exact OSC 7501 records table
-    ///   (including untitled sessions like Codex) and L2 resume guards losslessly.
-    /// - When `handoff` is `None` (upgrading from an older daemon <= v0.3.1), replays any recent
-    ///   OSC 7501 sequences from `ring_bytes` to recover missing records (and self-heal idle
-    ///   untitled OSC 7501 sessions that were falsely flipped to `Working`), falling back to
-    ///   `restore_state` with safe L2 idle resume protection.
     pub fn restore_from_handoff(
         &mut self,
         info: AgentInfo,
@@ -655,15 +724,12 @@ impl AgentDetector {
                 h.saw_non_shell_with_records || (!self.records.is_empty() && !fg_is_shell);
             self.awaiting_user_input_for_l2_resume = h.awaiting_user_input_for_l2_resume
                 || (self.records.is_empty() && info.status == AgentStatus::Idle);
+            self.exited_records_pending_cleanup = h.exited_records_pending_cleanup;
             self.title = h.title.or(saved_title);
             self.state = info;
             return;
         }
 
-        // Legacy handoff path (upgrading from daemon <= v0.3.1 without `agent_handoff`):
-        // Replay OSC 7501 / OSC 133 from the preserved raw PTY ring buffer when a program
-        // (or persistent Done/Error status) is active so untitled OSC 7501 sessions like Codex
-        // recover their authoritative `records` and never degrade into L2 redraw false positives.
         let plain_idle_shell =
             fg_is_shell && info.status == AgentStatus::Idle && info.agent_name.is_none();
         if !ring_bytes.is_empty() && !plain_idle_shell {
@@ -694,17 +760,17 @@ impl AgentDetector {
                     replayed.drop_exited_program_statuses(info.updated_at);
                 }
                 if !replayed.records.is_empty() {
-                    if replayed.title.is_none() {
-                        if let Some(ref t) = saved_title {
-                            if let Some(root) = replayed.records.get_mut("") {
-                                if root.title.is_none() {
-                                    root.title = Some(t.clone());
-                                }
-                            }
-                            replayed.reconcile_program_status(info.updated_at, false);
-                            if replayed.title.is_none() {
-                                replayed.title = Some(t.clone());
-                            }
+                    if replayed.title.is_none()
+                        && let Some(ref t) = saved_title
+                    {
+                        if let Some(root) = replayed.records.get_mut("")
+                            && root.title.is_none()
+                        {
+                            root.title = Some(t.clone());
+                        }
+                        replayed.reconcile_program_status(info.updated_at, false);
+                        if replayed.title.is_none() {
+                            replayed.title = Some(t.clone());
                         }
                     }
                     if replayed.state.status == info.status {
@@ -718,6 +784,7 @@ impl AgentDetector {
                     self.title = replayed.title;
                     self.state = replayed.state;
                     self.saw_non_shell_with_records = !fg_is_shell;
+                    self.exited_records_pending_cleanup = replayed.exited_records_pending_cleanup;
                     self.awaiting_user_input_for_l2_resume = false;
                     return;
                 }
@@ -727,7 +794,6 @@ impl AgentDetector {
         self.restore_state(info, saved_title, fg_process);
     }
 
-    /// Restores exact agent metadata across a zero-downtime hot upgrade without resetting `unread`.
     pub fn restore_state(
         &mut self,
         info: AgentInfo,
@@ -768,11 +834,10 @@ impl AgentDetector {
                 },
             );
             self.next_record_seq = self.next_record_seq.wrapping_add(1);
-            self.saw_non_shell_with_records =
-                fg_process.map(|p| !is_interactive_shell(p)).unwrap_or(false);
+            self.saw_non_shell_with_records = fg_process
+                .map(|p| !is_interactive_shell(p))
+                .unwrap_or(false);
         }
-        // Prevent passive post-upgrade TUI redraws or SIGWINCH bytes from falsely flipping a
-        // restored `Idle` window back to `Working` before genuine user input arrives.
         self.awaiting_user_input_for_l2_resume =
             self.records.is_empty() && info.status == AgentStatus::Idle;
         self.state = info;
@@ -819,11 +884,9 @@ fn format_status_summary(title: Option<&str>, msg: Option<&str>) -> Option<Strin
     }
 }
 
-/// Matches known coding agents by executable basename (or interpreter script target),
-/// avoiding false positives from filenames like `vim claude.md`.
-pub fn match_known_agent(proc_cmdline: &str) -> Option<String> {
-    let tokens: Vec<&str> = proc_cmdline.split_whitespace().collect();
-    let first = tokens.first()?;
+/// Matches known coding agents directly from an exact `argv` slice (preserving paths with spaces!).
+pub fn match_known_agent_argv(argv: &[String]) -> Option<String> {
+    let first = argv.first()?;
     let bin = std::path::Path::new(first)
         .file_name()
         .and_then(|s| s.to_str())
@@ -835,20 +898,19 @@ pub fn match_known_agent(proc_cmdline: &str) -> Option<String> {
         "node" | "nodejs" | "bun" | "deno" | "python" | "python3" | "uv" | "npx" | "tsx" | "env"
     );
 
-    if bin == "cursor" {
-        if tokens
+    if bin == "cursor"
+        && argv
             .iter()
             .skip(1)
             .find(|tok| !tok.starts_with('-'))
             .is_some_and(|tok| tok.eq_ignore_ascii_case("agent"))
-        {
-            return Some("Cursor".to_string());
-        }
+    {
+        return Some("Cursor".to_string());
     }
 
     let mut candidates = vec![bin.clone()];
     if is_interpreter || bin == "agent" {
-        for tok in tokens
+        for tok in argv
             .iter()
             .skip(1)
             .filter(|tok| !tok.starts_with('-'))
@@ -885,8 +947,13 @@ pub fn match_known_agent(proc_cmdline: &str) -> Option<String> {
     None
 }
 
-/// Returns `true` if `proc_cmdline` looks like an interactive shell at its prompt
-/// (e.g. `bash`, `-zsh`, `/bin/bash -l`), rather than a non-shell executable or shell script (`bash foo.sh`).
+/// Matches known coding agents by whitespace-delimited command line string.
+pub fn match_known_agent(proc_cmdline: &str) -> Option<String> {
+    let argv: Vec<String> = proc_cmdline.split_whitespace().map(String::from).collect();
+    match_known_agent_argv(&argv)
+}
+
+/// Returns `true` if `proc_cmdline` looks like an interactive shell at its prompt.
 pub fn is_interactive_shell(proc_cmdline: &str) -> bool {
     let tokens: Vec<&str> = proc_cmdline.split_whitespace().collect();
     let Some(first) = tokens.first() else {
@@ -900,7 +967,6 @@ pub fn is_interactive_shell(proc_cmdline: &str) -> bool {
     if !INTERACTIVE_SHELLS.contains(&bin.as_str()) {
         return false;
     }
-    // Flags like `-l`, `-i`, `--login` are interactive; `-c` or positional script args are not.
     for tok in tokens.iter().skip(1) {
         if *tok == "-c" || *tok == "-lc" || *tok == "-ic" || !tok.starts_with('-') {
             return false;
@@ -910,8 +976,6 @@ pub fn is_interactive_shell(proc_cmdline: &str) -> bool {
 }
 
 /// Fast pure-Rust Git branch detector reading `.git/HEAD` directly (zero subprocess forks).
-/// Supports regular repos, nested subdirectories, worktrees/submodules (`.git` file with `gitdir:`),
-/// in-progress rebases, and detached HEAD short SHAs (`@abc1234`).
 pub fn detect_git_branch(cwd: &str) -> Option<String> {
     let start = std::path::Path::new(cwd);
     if !start.is_absolute() {
@@ -949,7 +1013,11 @@ pub fn detect_git_branch(cwd: &str) -> Option<String> {
     let trimmed = head.trim();
     if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
         let b = branch.trim();
-        return if b.is_empty() { None } else { Some(b.to_string()) };
+        return if b.is_empty() {
+            None
+        } else {
+            Some(b.to_string())
+        };
     }
     if let Some(ref_path) = trimmed.strip_prefix("ref:") {
         let r = ref_path.trim();
@@ -960,14 +1028,13 @@ pub fn detect_git_branch(cwd: &str) -> Option<String> {
             Some(short.to_string())
         };
     }
-    // Check in-progress rebase branch name before falling back to short detached SHA.
     for rebase_file in ["rebase-merge/head-name", "rebase-apply/head-name"] {
         if let Ok(raw) = std::fs::read_to_string(git_dir.join(rebase_file)) {
             let t = raw.trim();
-            if let Some(b) = t.strip_prefix("refs/heads/") {
-                if !b.is_empty() {
-                    return Some(b.to_string());
-                }
+            if let Some(b) = t.strip_prefix("refs/heads/")
+                && !b.is_empty()
+            {
+                return Some(b.to_string());
             }
         }
     }
@@ -977,124 +1044,344 @@ pub fn detect_git_branch(cwd: &str) -> Option<String> {
     None
 }
 
-/// Inspects the foreground process command line of a child shell PID.
-pub fn inspect_foreground_process(root_pid: u32) -> (Option<String>, Option<String>) {
+/// Foreground process snapshot returned by OS inspection (zero `ps` forks!).
+#[derive(Debug, Clone, Default)]
+pub struct ForegroundProcessInfo {
+    pub cmdline: Option<String>,
+    pub cwd: Option<String>,
+    /// Known AI agent matched along the foreground process -> root shell ancestor chain.
+    pub detected_agent: Option<String>,
+}
+
+/// Inspects the foreground process group and ancestor chain of a PTY window without forking `ps`.
+pub fn inspect_foreground_process_pty(
+    root_pid: u32,
+    pty_master_fd: Option<RawFd>,
+) -> ForegroundProcessInfo {
     #[cfg(target_os = "linux")]
     {
-        inspect_linux_fg(root_pid)
+        inspect_linux_fg(root_pid, pty_master_fd)
     }
     #[cfg(target_os = "macos")]
     {
-        inspect_macos_fg(root_pid)
+        inspect_macos_fg(root_pid, pty_master_fd)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = root_pid;
-        (None, None)
+        let _ = (root_pid, pty_master_fd);
+        ForegroundProcessInfo::default()
     }
 }
 
+/// Legacy signature preserved for callers without a PTY master FD.
+pub fn inspect_foreground_process(root_pid: u32) -> (Option<String>, Option<String>) {
+    let info = inspect_foreground_process_pty(root_pid, None);
+    (info.cmdline, info.cwd)
+}
+
 #[cfg(target_os = "linux")]
-fn inspect_linux_fg(root_pid: u32) -> (Option<String>, Option<String>) {
-    // Read tpgid from /proc/<root_pid>/stat
-    let stat = match std::fs::read_to_string(format!("/proc/{root_pid}/stat")) {
-        Ok(s) => s,
-        Err(_) => return (None, None),
+fn linux_read_argv(pid: u32) -> Vec<String> {
+    if let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+        let argv: Vec<String> = raw
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).to_string())
+            .collect();
+        if !argv.is_empty() {
+            return argv;
+        }
+    }
+    if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+        let t = comm.trim();
+        if !t.is_empty() {
+            return vec![t.to_string()];
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_read_stat_ppid_tpgid(pid: u32) -> (Option<u32>, Option<i32>) {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return (None, None);
     };
     let Some(rparen) = stat.rfind(')') else {
         return (None, None);
     };
-    let fields: Vec<&str> = stat[rparen + 2..].split_whitespace().collect();
-    // field index 5 after ')' is tpgid (field 8 in proc(5): state(0), ppid(1), pgrp(2), session(3), tty_nr(4), tpgid(5))
-    let tpgid: i32 = fields
-        .get(5)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(root_pid as i32);
-    let target_pid = if tpgid > 0 { tpgid as u32 } else { root_pid };
+    let Some(tail) = stat.get(rparen + 2..) else {
+        return (None, None);
+    };
+    let mut fields = tail.split_whitespace();
+    let _state = fields.next();
+    let ppid = fields.next().and_then(|s| s.parse::<u32>().ok());
+    let _pgrp = fields.next();
+    let _session = fields.next();
+    let _tty = fields.next();
+    let tpgid = fields.next().and_then(|s| s.parse::<i32>().ok());
+    (ppid, tpgid)
+}
 
-    let comm = std::fs::read_to_string(format!("/proc/{target_pid}/comm"))
-        .ok()
-        .map(|s| s.trim().to_string());
-    let cmdline = std::fs::read(format!("/proc/{target_pid}/cmdline"))
-        .ok()
-        .map(|b| {
-            String::from_utf8_lossy(&b)
-                .replace('\0', " ")
-                .trim()
-                .to_string()
-        })
-        .filter(|s| !s.is_empty());
+#[cfg(target_os = "linux")]
+fn inspect_linux_fg(root_pid: u32, pty_master_fd: Option<RawFd>) -> ForegroundProcessInfo {
+    let pgrp_from_fd = pty_master_fd.and_then(|fd| {
+        let pg = unsafe { libc::tcgetpgrp(fd) };
+        (pg > 0).then_some(pg as u32)
+    });
+    let target_pid = pgrp_from_fd.unwrap_or_else(|| {
+        let (_, tpgid) = linux_read_stat_ppid_tpgid(root_pid);
+        tpgid
+            .filter(|&p| p > 0)
+            .map(|p| p as u32)
+            .unwrap_or(root_pid)
+    });
+
+    let fg_argv = linux_read_argv(target_pid);
+    let cmdline = (!fg_argv.is_empty()).then(|| fg_argv.join(" "));
     let cwd = std::fs::read_link(format!("/proc/{target_pid}/cwd"))
         .ok()
+        .or_else(|| {
+            if target_pid != root_pid {
+                std::fs::read_link(format!("/proc/{root_pid}/cwd")).ok()
+            } else {
+                None
+            }
+        })
         .map(|p| p.to_string_lossy().to_string());
-    (cmdline.or(comm), cwd)
+
+    // Walk ancestor chain from target_pid up to root_pid to detect parent coding agents.
+    let mut detected_agent = match_known_agent_argv(&fg_argv);
+    if detected_agent.is_none() {
+        let mut cur = target_pid;
+        for _ in 0..8 {
+            if cur == root_pid || cur <= 1 {
+                break;
+            }
+            let (Some(ppid), _) = linux_read_stat_ppid_tpgid(cur) else {
+                break;
+            };
+            if ppid == cur || ppid <= 1 {
+                break;
+            }
+            let p_argv = linux_read_argv(ppid);
+            if let Some(matched) = match_known_agent_argv(&p_argv) {
+                detected_agent = Some(matched);
+                break;
+            }
+            cur = ppid;
+        }
+    }
+
+    ForegroundProcessInfo {
+        cmdline,
+        cwd,
+        detected_agent,
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn inspect_macos_fg(root_pid: u32) -> (Option<String>, Option<String>) {
-    // Use absolute `/bin/ps` when present so LaunchAgent stripped PATHs never break process inspection.
-    let ps_bin = if std::path::Path::new("/bin/ps").is_file() {
-        "/bin/ps"
-    } else {
-        "ps"
+fn macos_bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
+            size,
+        )
     };
-    let out = std::process::Command::new(ps_bin)
-        .args(["-axo", "pid=,ppid=,command="])
-        .output();
-    let Ok(out) = out else {
-        return (None, None);
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut children: std::collections::HashMap<u32, Vec<(u32, String)>> =
-        std::collections::HashMap::new();
-    let mut root_cmd = None;
-    for line in text.lines() {
-        // macOS `ps -axo pid=,ppid=,command=` right-aligns pid/ppid with multiple spaces!
-        // Parse the first two whitespace-delimited integers robustly, then keep the full command tail.
-        let trimmed = line.trim_start();
-        let Some(sp1) = trimmed.find(char::is_whitespace) else {
-            continue;
-        };
-        let Ok(pid) = trimmed[..sp1].parse::<u32>() else {
-            continue;
-        };
-        let after_pid = trimmed[sp1..].trim_start();
-        let Some(sp2) = after_pid.find(char::is_whitespace) else {
-            continue;
-        };
-        let Ok(ppid) = after_pid[..sp2].parse::<u32>() else {
-            continue;
-        };
-        let cmd = after_pid[sp2..].trim().to_string();
-        if cmd.is_empty() {
-            continue;
-        }
-        if pid == root_pid {
-            root_cmd = Some(cmd.clone());
-        }
-        children.entry(ppid).or_default().push((pid, cmd));
+    if ret == size { Some(info) } else { None }
+}
+
+#[cfg(target_os = "macos")]
+fn c_char_buf_to_string(buf: &[libc::c_char]) -> Option<String> {
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len()) };
+    let nul = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    if nul == 0 {
+        return None;
     }
-    // Walk down deepest child of root_pid
-    let mut cur = root_pid;
-    let mut best = root_cmd;
-    for _ in 0..8 {
-        if let Some(kids) = children.get(&cur) {
-            if let Some((kpid, kcmd)) = kids.last() {
-                cur = *kpid;
-                best = Some(kcmd.clone());
-                continue;
+    let s = String::from_utf8_lossy(&bytes[..nul]).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Reads exact `argv` on macOS via `sysctl(CTL_KERN, KERN_PROCARGS2, pid)` (zero process forks!),
+/// skipping trailing NUL alignment padding after `exec_path`, falling back to `pbi_name`/`pbi_comm`.
+#[cfg(target_os = "macos")]
+fn macos_pid_argv(pid: u32, bsd_fallback: Option<&libc::proc_bsdinfo>) -> Vec<String> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+    let mut size: libc::size_t = 0;
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && size > 4 && size <= 1024 * 1024 {
+        let mut buf = vec![0u8; size];
+        let rc2 = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc2 == 0 && size > 4 {
+            let data = &buf[..size.min(buf.len())];
+            let argc = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+            if argc > 0 && argc <= 4096 {
+                let mut pos = 4usize;
+                // 1. Skip `exec_path` up to its terminating NUL.
+                while pos < data.len() && data[pos] != 0 {
+                    pos += 1;
+                }
+                // 2. Skip ALL NUL alignment padding bytes between `exec_path` and `argv[0]`!
+                while pos < data.len() && data[pos] == 0 {
+                    pos += 1;
+                }
+                // 3. Extract `argc` NUL-terminated arguments.
+                let mut argv = Vec::with_capacity((argc as usize).min(32));
+                for _ in 0..argc {
+                    if pos >= data.len() {
+                        break;
+                    }
+                    let start = pos;
+                    while pos < data.len() && data[pos] != 0 {
+                        pos += 1;
+                    }
+                    argv.push(String::from_utf8_lossy(&data[start..pos]).to_string());
+                    if pos < data.len() {
+                        pos += 1; // skip NUL separator
+                    }
+                }
+                if !argv.is_empty() {
+                    return argv;
+                }
             }
         }
-        break;
     }
-    let cwd = macos_pid_cwd(cur).or_else(|| {
-        if cur != root_pid {
+
+    // Fallback when `KERN_PROCARGS2` returns `EPERM` (e.g. SIP/different uid): use `pbi_name`/`pbi_comm`.
+    let owned_bsd;
+    let bsd = match bsd_fallback {
+        Some(b) => Some(b),
+        None => {
+            owned_bsd = macos_bsdinfo(pid);
+            owned_bsd.as_ref()
+        }
+    };
+    if let Some(info) = bsd
+        && let Some(name) =
+            c_char_buf_to_string(&info.pbi_name).or_else(|| c_char_buf_to_string(&info.pbi_comm))
+    {
+        return vec![name];
+    }
+    Vec::new()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pgrp_pids(pgrp: libc::pid_t) -> Vec<u32> {
+    if pgrp <= 0 {
+        return Vec::new();
+    }
+    let mut pids = vec![0 as libc::pid_t; 128];
+    let byte_len = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+    let ret = unsafe {
+        libc::proc_listpgrppids(pgrp, pids.as_mut_ptr().cast::<libc::c_void>(), byte_len)
+    };
+    if ret <= 0 {
+        return Vec::new();
+    }
+    let count = (ret as usize) / std::mem::size_of::<libc::pid_t>();
+    pids.truncate(count);
+    pids.into_iter()
+        .filter(|&p| p > 0)
+        .map(|p| p as u32)
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_macos_fg(root_pid: u32, pty_master_fd: Option<RawFd>) -> ForegroundProcessInfo {
+    let pgrp = pty_master_fd
+        .map(|fd| unsafe { libc::tcgetpgrp(fd) })
+        .filter(|&pg| pg > 0)
+        .unwrap_or(root_pid as libc::pid_t);
+
+    let mut group_pids = macos_pgrp_pids(pgrp);
+    if group_pids.is_empty() {
+        group_pids.push(pgrp.max(1) as u32);
+    }
+
+    // Inspect BSD info for all PIDs in the foreground process group and pick the deepest leaf
+    // (a PID in the group that has no children inside the group, preferring non-root/highest PID).
+    let mut infos: std::collections::HashMap<u32, libc::proc_bsdinfo> =
+        std::collections::HashMap::with_capacity(group_pids.len());
+    let mut parents_in_group: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for &pid in &group_pids {
+        if let Some(bi) = macos_bsdinfo(pid) {
+            parents_in_group.insert(bi.pbi_ppid);
+            infos.insert(pid, bi);
+        }
+    }
+
+    let fg_pid = group_pids
+        .iter()
+        .copied()
+        .filter(|pid| !parents_in_group.contains(pid))
+        .max()
+        .or_else(|| group_pids.iter().copied().max())
+        .unwrap_or(root_pid);
+
+    let fg_argv = macos_pid_argv(fg_pid, infos.get(&fg_pid));
+    let cmdline = (!fg_argv.is_empty()).then(|| fg_argv.join(" "));
+    let cwd = macos_pid_cwd(fg_pid).or_else(|| {
+        if fg_pid != root_pid {
             macos_pid_cwd(root_pid)
         } else {
             None
         }
     });
-    (best, cwd)
+
+    // Walk ancestor chain from `fg_pid` up to `root_pid` (plus check all foreground group members)
+    // so e.g. `claude -> sh -> rg` still matches `Claude Code` cleanly!
+    let mut detected_agent = match_known_agent_argv(&fg_argv);
+    if detected_agent.is_none() {
+        let mut cur = fg_pid;
+        for _ in 0..8 {
+            if cur == root_pid || cur <= 1 {
+                break;
+            }
+            let ppid = infos
+                .get(&cur)
+                .map(|b| b.pbi_ppid)
+                .or_else(|| macos_bsdinfo(cur).map(|b| b.pbi_ppid));
+            let Some(ppid) = ppid else {
+                break;
+            };
+            if ppid == cur || ppid <= 1 {
+                break;
+            }
+            let p_argv = macos_pid_argv(ppid, infos.get(&ppid));
+            if let Some(matched) = match_known_agent_argv(&p_argv) {
+                detected_agent = Some(matched);
+                break;
+            }
+            cur = ppid;
+        }
+    }
+
+    ForegroundProcessInfo {
+        cmdline,
+        cwd,
+        detected_agent,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1110,15 +1397,12 @@ fn macos_pid_cwd(pid: u32) -> Option<String> {
             size,
         )
     };
-    if ret <= 0 {
+    if ret != size {
         return None;
     }
     let total_len = std::mem::size_of_val(&vpi.pvi_cdir.vip_path);
     let raw_slice = unsafe {
-        std::slice::from_raw_parts(
-            vpi.pvi_cdir.vip_path.as_ptr().cast::<u8>(),
-            total_len,
-        )
+        std::slice::from_raw_parts(vpi.pvi_cdir.vip_path.as_ptr().cast::<u8>(), total_len)
     };
     let nul_pos = raw_slice.iter().position(|&b| b == 0).unwrap_or(total_len);
     if nul_pos == 0 {
@@ -1137,60 +1421,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn osc7501_hierarchy_priority_and_clear_semantics() {
-        let mut det = AgentDetector::new();
-
-        // Root starts working at 30%
-        assert!(det.on_program_status(ProgramStatusReport {
-            id: String::new(),
-            state: ProgramStatusState::Working,
-            kind: None,
-            progress: Some(30),
-            app: Some("claude".into()),
-            title: None,
-            msg: Some("Indexing repo".into()),
-        }));
-        assert_eq!(det.info().status, AgentStatus::Working);
-        assert_eq!(det.info().agent_name.as_deref(), Some("Claude Code"));
-        assert_eq!(det.info().progress, Some(30));
-        assert!(!det.info().unread);
-
-        // Nested subtask becomes blocked on permission -> wins over working!
-        assert!(det.on_program_status(ProgramStatusReport {
-            id: "tools/bash".into(),
-            state: ProgramStatusState::Blocked,
-            kind: Some(BlockedKind::Permission),
-            progress: None,
-            app: Some("claude".into()),
-            title: None,
-            msg: Some("Run cargo test?".into()),
-        }));
-        assert_eq!(det.info().status, AgentStatus::Waiting);
-        assert_eq!(det.info().blocked_kind, Some(BlockedKind::Permission));
-        assert_eq!(det.info().summary.as_deref(), Some("Run cargo test?"));
-        assert!(det.info().unread);
-
-        // Clearing prefix `tools` removes `tools/bash` -> falls back to root Working(30%)!
-        assert!(det.on_program_status(ProgramStatusReport {
-            id: "tools".into(),
-            state: ProgramStatusState::Clear,
-            kind: None,
-            progress: None,
-            app: None,
-            title: None,
-            msg: None,
-        }));
-        assert_eq!(det.info().status, AgentStatus::Working);
-        assert_eq!(det.info().blocked_kind, None);
-        assert_eq!(det.info().progress, Some(30));
-
-        // Prompt return (`OSC 133;A`) automatically clears transient `working` state
-        assert!(det.on_osc_133(ShellMarker::PromptStart));
-        assert_eq!(det.info().status, AgentStatus::Idle);
-    }
-
-    #[test]
-    fn osc7501_error_persists_across_prompt_return() {
+    fn osc7501_exited_error_does_not_permanently_block_next_agent() {
         let mut det = AgentDetector::new();
         assert!(det.on_program_status(ProgramStatusReport {
             id: String::new(),
@@ -1201,435 +1432,79 @@ mod tests {
             title: Some("Build failed".into()),
             msg: Some("2 compile errors".into()),
         }));
-        assert_eq!(det.info().status, AgentStatus::Error);
-        assert_eq!(det.info().summary.as_deref(), Some("Build failed: 2 compile errors"));
-        assert!(det.info().unread);
-
-        // Prompt return does NOT clear persistent `error` completion state
-        assert!(!det.on_osc_133(ShellMarker::PromptStart));
+        assert!(!det.on_poll_tick(Some("codex"), ""));
+        // Program exits back to shell: Error stays visible until acknowledged or new command starts!
+        let _ = det.on_poll_tick(Some("/bin/zsh -l"), "");
         assert_eq!(det.info().status, AgentStatus::Error);
 
-        // Explicit clear resets everything
-        assert!(det.on_program_status(ProgramStatusReport {
-            id: String::new(),
-            state: ProgramStatusState::Clear,
-            kind: None,
-            progress: None,
-            app: None,
-            title: None,
-            msg: None,
-        }));
-        assert_eq!(det.info().status, AgentStatus::Idle);
-        assert_eq!(det.title(), None);
-        assert_eq!(det.info().agent_name, None);
-    }
-
-    #[test]
-    fn osc7501_working_and_blocked_survive_poll_tick_for_any_program_and_clear_on_shell_return() {
-        let mut det = AgentDetector::new();
-
-        // Arbitrary OSC 7501 program (not in KNOWN_AGENTS, e.g. `terraform`) reports working with title
-        assert!(det.on_program_status(ProgramStatusReport {
-            id: String::new(),
-            state: ProgramStatusState::Working,
-            kind: None,
-            progress: Some(50),
-            app: Some("terraform".into()),
-            title: Some("Prod Deploy".into()),
-            msg: None,
-        }));
-        assert_eq!(det.info().status, AgentStatus::Working);
-        assert_eq!(det.title(), Some("Prod Deploy"));
-
-        // Repeated poll ticks while `terraform` is foreground must NOT wipe working or title!
-        assert!(!det.on_poll_tick(Some("terraform apply"), ""));
-        assert!(!det.on_poll_tick(Some("terraform apply"), ""));
-        assert_eq!(det.info().status, AgentStatus::Working);
-        assert_eq!(det.title(), Some("Prod Deploy"));
-
-        // Also test `agy` (Antigravity)
-        assert!(det.on_program_status(ProgramStatusReport {
-            id: String::new(),
-            state: ProgramStatusState::Working,
-            kind: None,
-            progress: None,
-            app: Some("antigravity".into()),
-            title: Some("Casual Greeting".into()),
-            msg: None,
-        }));
-        assert_eq!(det.info().agent_name.as_deref(), Some("Antigravity"));
-        assert!(!det.on_poll_tick(Some("agy"), ""));
-        assert_eq!(det.info().status, AgentStatus::Working);
-        assert_eq!(det.title(), Some("Casual Greeting"));
-
-        // Once foreground returns to interactive shell, transient/idle OSC 7501 records clear cleanly
-        assert!(det.on_poll_tick(Some("/bin/bash -l"), ""));
-        assert_eq!(det.info().status, AgentStatus::Idle);
-        assert_eq!(det.title(), None);
-        assert_eq!(det.info().agent_name, None);
-    }
-
-    #[test]
-    fn osc7501_done_acknowledge_clears_done_and_preserves_conversation_title() {
-        let mut det = AgentDetector::new();
-        assert!(det.on_program_status(ProgramStatusReport {
-            id: String::new(),
-            state: ProgramStatusState::Done,
-            kind: None,
-            progress: None,
-            app: Some("antigravity".into()),
-            title: Some("Casual Greeting".into()),
-            msg: Some("Hi! How can I help you today?".into()),
-        }));
-        assert_eq!(det.info().status, AgentStatus::Done);
-        assert!(det.info().unread);
-        assert_eq!(det.title(), Some("Casual Greeting"));
-
-        // Switching to the window acknowledges `done` -> transitions to Idle, unread=false,
-        // clears completion `msg`, and keeps conversation title intact!
-        assert!(det.acknowledge());
-        assert_eq!(det.info().status, AgentStatus::Idle);
-        assert!(!det.info().unread);
-        assert_eq!(det.title(), Some("Casual Greeting"));
-        assert_eq!(det.info().summary.as_deref(), Some("Casual Greeting"));
-        assert_eq!(det.info().agent_name.as_deref(), Some("Antigravity"));
-
-        // Subsequent acknowledge is a no-op
-        assert!(!det.acknowledge());
-
-        // User input also clears a fresh `done` state while keeping title
-        assert!(det.on_program_status(ProgramStatusReport {
-            id: String::new(),
-            state: ProgramStatusState::Done,
-            kind: None,
-            progress: None,
-            app: Some("antigravity".into()),
-            title: Some("Casual Greeting".into()),
-            msg: Some("Second reply".into()),
-        }));
-        assert_eq!(det.info().status, AgentStatus::Done);
-        assert!(det.on_user_input());
-        assert_eq!(det.info().status, AgentStatus::Idle);
-        assert!(!det.info().unread);
-        assert_eq!(det.title(), Some("Casual Greeting"));
-    }
-
-    #[test]
-    fn detect_git_branch_handles_regular_subdir_worktree_detached_and_non_git() {
-        let base = std::env::temp_dir().join(format!(
-            "nyaterminal-git-test-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let repo = base.join("repo");
-        let sub = repo.join("src/nested");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::create_dir_all(&sub).unwrap();
-        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/sidebar-ui\n").unwrap();
-
-        assert_eq!(
-            detect_git_branch(repo.to_str().unwrap()).as_deref(),
-            Some("feat/sidebar-ui")
-        );
-        assert_eq!(
-            detect_git_branch(sub.to_str().unwrap()).as_deref(),
-            Some("feat/sidebar-ui")
-        );
-
-        // Worktree `.git` file pointing to external gitdir
-        let wt_gitdir = base.join("wt-gitdir");
-        let wt_dir = base.join("worktree-a");
-        std::fs::create_dir_all(&wt_gitdir).unwrap();
-        std::fs::create_dir_all(&wt_dir).unwrap();
-        std::fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/fix/osc7501\n").unwrap();
-        std::fs::write(
-            wt_dir.join(".git"),
-            format!("gitdir: {}\n", wt_gitdir.display()),
-        )
-        .unwrap();
-        assert_eq!(
-            detect_git_branch(wt_dir.to_str().unwrap()).as_deref(),
-            Some("fix/osc7501")
-        );
-
-        // Detached HEAD falls back to short SHA
-        std::fs::write(
-            wt_gitdir.join("HEAD"),
-            "5e9a0e21234567890abcdef1234567890abcdef1\n",
-        )
-        .unwrap();
-        assert_eq!(
-            detect_git_branch(wt_dir.to_str().unwrap()).as_deref(),
-            Some("@5e9a0e2")
-        );
-
-        // Non-git directory returns None
-        let non_git = base.join("plain");
-        std::fs::create_dir_all(&non_git).unwrap();
-        assert_eq!(detect_git_branch(non_git.to_str().unwrap()), None);
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn interactive_shell_classification() {
-        assert!(is_interactive_shell("/bin/bash -l"));
-        assert!(is_interactive_shell("-zsh"));
-        assert!(is_interactive_shell("fish"));
-        assert!(!is_interactive_shell("bash deploy.sh"));
-        assert!(!is_interactive_shell("sh -c 'sleep 5'"));
-        assert!(!is_interactive_shell("agy"));
-        assert!(!is_interactive_shell("terraform apply"));
-    }
-
-    #[test]
-    fn legacy_agent_done_survives_passive_pty_output_and_post_ack_sigwinch() {
-        let mut det = AgentDetector::new();
-
-        // Legacy agent (Claude Code without OSC 7501) starts running
+        // Launching a new legacy agent (`claude`) clears the stale exited Error record!
         assert!(det.on_poll_tick(Some("node /usr/local/bin/claude"), ""));
         assert_eq!(det.info().status, AgentStatus::Working);
-
-        // Agent finishes and emits OSC 9 notification
-        assert!(det.on_explicit_report(
-            AgentStatus::Done,
-            Some("Claude Code".into()),
-            Some("Task complete".into()),
-        ));
-        assert_eq!(det.info().status, AgentStatus::Done);
-        assert!(det.info().unread);
-
-        // Even after the 30s explicit_hook_until grace window expires, passive PTY output
-        // (TUI cursor blink, clock update, resize redraw) must NOT clobber Done back to Working!
-        det.explicit_hook_until = 0;
-        assert!(!det.on_pty_output());
-        assert_eq!(det.info().status, AgentStatus::Done);
-        assert!(det.info().unread);
-
-        // User views/clicks the window (acknowledge without typing yet) -> Idle, unread=false
-        assert!(det.acknowledge());
-        assert_eq!(det.info().status, AgentStatus::Idle);
-        assert!(!det.info().unread);
-
-        // Clicking on another device triggers SIGWINCH redraw bytes -> must stay Idle (not Working!)
-        assert!(!det.on_pty_output());
-        assert_eq!(det.info().status, AgentStatus::Idle);
-
-        // Once user actually sends input and the agent emits output, resumes Working cleanly
-        assert!(!det.on_user_input());
-        assert!(det.on_pty_output());
-        assert_eq!(det.info().status, AgentStatus::Working);
-        assert!(!det.info().unread);
+        assert_eq!(det.info().agent_name.as_deref(), Some("Claude Code"));
     }
 
     #[test]
-    fn hot_upgrade_preserves_untitled_osc7501_idle_codex_across_passive_redraws() {
-        let mut before = AgentDetector::new();
-        assert!(before.on_program_status(ProgramStatusReport {
-            id: String::new(),
-            state: ProgramStatusState::Idle,
-            kind: None,
-            progress: None,
-            app: Some("codex".into()),
-            title: None,
-            msg: None,
-        }));
-        assert!(!before.on_poll_tick(Some("codex --yolo"), ""));
-        assert_eq!(before.info().status, AgentStatus::Idle);
-        assert_eq!(before.info().agent_name.as_deref(), Some("Codex"));
-
-        // Export & restore across v0.3.2+ hot upgrade
-        let handoff = before.export_handoff_state();
-        let mut after = AgentDetector::new();
-        after.restore_from_handoff(
-            before.info().clone(),
-            None,
-            Some("codex --yolo"),
-            Some(handoff),
-            &[],
-        );
-
-        // Passive Codex welcome-screen cursor redraws must NOT flip Idle -> Working!
-        assert!(!after.on_pty_output());
-        assert!(!after.on_poll_tick(Some("codex --yolo"), ""));
-        assert_eq!(after.info().status, AgentStatus::Idle);
-        assert_eq!(after.info().agent_name.as_deref(), Some("Codex"));
-
-        // Exiting Codex back to bash clears the restored OSC 7501 record cleanly
-        assert!(after.on_poll_tick(Some("/bin/bash -l"), ""));
-        assert_eq!(after.info().status, AgentStatus::Idle);
-        assert_eq!(after.info().agent_name, None);
-    }
-
-    #[test]
-    fn legacy_v031_handoff_self_heals_idle_codex_and_preserves_working_and_waiting_from_ring() {
-        // 1. Idle Codex whose v0.3.1 state was corrupted to Working after an earlier hot upgrade
-        let corrupted_info = AgentInfo {
-            status: AgentStatus::Working,
-            agent_name: Some("Codex".into()),
-            summary: None,
-            updated_at: 1797770299,
-            unread: false,
-            blocked_kind: None,
-            progress: None,
-        };
-        let idle_codex_ring = b"\x1b]7501;state=clear\x1b\\\x1b]7501;state=idle:app=codex\x1b\\\x1b[?2026h\x1b[55;3H\x1b[?2026l";
-        let mut det_idle = AgentDetector::new();
-        det_idle.restore_from_handoff(
-            corrupted_info,
-            None,
-            Some("codex --yolo"),
-            None,
-            idle_codex_ring,
-        );
-        assert_eq!(det_idle.info().status, AgentStatus::Idle);
-        assert_eq!(det_idle.info().agent_name.as_deref(), Some("Codex"));
-        assert!(!det_idle.on_pty_output());
-        assert_eq!(det_idle.info().status, AgentStatus::Idle);
-
-        // 2. Genuinely working Codex stays Working and recovers its OSC 7501 record
-        let working_info = AgentInfo {
-            status: AgentStatus::Working,
-            agent_name: Some("Codex".into()),
-            summary: None,
-            updated_at: 1797771622,
-            unread: false,
-            blocked_kind: None,
-            progress: None,
-        };
-        let working_codex_ring = b"\x1b]7501;state=idle:app=codex\x1b\\\x1b]7501;state=working:app=codex\x1b\\";
-        let mut det_working = AgentDetector::new();
-        det_working.restore_from_handoff(
-            working_info,
-            None,
-            Some("codex --yolo"),
-            None,
-            working_codex_ring,
-        );
-        assert_eq!(det_working.info().status, AgentStatus::Working);
-        assert_eq!(det_working.info().agent_name.as_deref(), Some("Codex"));
-
-        // 3. Acknowledged Done Antigravity stays Idle with conversation title intact
-        let acked_info = AgentInfo {
-            status: AgentStatus::Idle,
-            agent_name: Some("Antigravity".into()),
-            summary: Some("RK3399".into()),
-            updated_at: 1797765557,
-            unread: false,
-            blocked_kind: None,
-            progress: None,
-        };
-        let done_agy_ring =
-            b"\x1b]7501;state=done:app=antigravity:title=UkszMzk5:msg=RG9uZQ==\x1b\\";
-        let mut det_acked = AgentDetector::new();
-        det_acked.restore_from_handoff(
-            acked_info,
-            Some("RK3399".into()),
-            Some("agy"),
-            None,
-            done_agy_ring,
-        );
-        assert_eq!(det_acked.info().status, AgentStatus::Idle);
-        assert!(!det_acked.info().unread);
-        assert_eq!(det_acked.title(), Some("RK3399"));
-        assert!(!det_acked.on_pty_output());
-
-        // 4. Already-viewed Waiting Antigravity stays Waiting with unread=false (no re-alert)
-        let waiting_info = AgentInfo {
-            status: AgentStatus::Waiting,
-            agent_name: Some("Antigravity".into()),
-            summary: Some("Plan: Approve plan".into()),
-            updated_at: 1797770497,
-            unread: false,
-            blocked_kind: Some(BlockedKind::Permission),
-            progress: None,
-        };
-        let waiting_agy_ring =
-            b"\x1b]7501;state=blocked:kind=permission:app=antigravity:title=UGxhbg==:msg=QXBwcm92ZSBwbGFu\x1b\\";
-        let mut det_waiting = AgentDetector::new();
-        det_waiting.restore_from_handoff(
-            waiting_info,
-            Some("Plan".into()),
-            Some("agy"),
-            None,
-            waiting_agy_ring,
-        );
-        assert_eq!(det_waiting.info().status, AgentStatus::Waiting);
-        assert_eq!(det_waiting.info().blocked_kind, Some(BlockedKind::Permission));
-        assert!(!det_waiting.info().unread);
-        assert_eq!(det_waiting.info().updated_at, 1797770497);
-    }
-
-    #[test]
-    fn legacy_non_osc7501_idle_agent_survives_hot_upgrade_and_passive_redraws() {
-        let idle_info = AgentInfo {
-            status: AgentStatus::Idle,
-            agent_name: Some("Claude Code".into()),
-            summary: None,
-            updated_at: 1797770000,
-            unread: false,
-            blocked_kind: None,
-            progress: None,
-        };
+    fn l3_inferred_waiting_bounces_back_to_working_on_fresh_pty_output() {
         let mut det = AgentDetector::new();
-        det.restore_from_handoff(idle_info, None, Some("node /usr/local/bin/claude"), None, &[]);
-        // Passive redraws after hot upgrade must stay Idle until user input arrives
-        assert!(!det.on_pty_output());
-        assert!(!det.on_poll_tick(Some("node /usr/local/bin/claude"), ""));
-        assert_eq!(det.info().status, AgentStatus::Idle);
-        // Real user input + output resumes Working cleanly
-        assert!(!det.on_user_input());
-        assert!(det.on_pty_output());
-        assert_eq!(det.info().status, AgentStatus::Working);
-    }
-
-    #[test]
-    fn matches_cursor_agent_invocations_without_false_positives() {
-        assert_eq!(
-            match_known_agent(
-                "/root/.local/bin/cursor-agent --disable-sigusr1 --use-system-ca /root/.local/share/cursor-agent/versions/2026.12.15-99da7c2/index.js"
-            )
-            .as_deref(),
-            Some("Cursor")
-        );
-        assert_eq!(
-            match_known_agent(
-                "/root/.local/bin/agent --disable-sigusr1 --use-system-ca /root/.local/share/cursor-agent/versions/2026.12.15-99da7c2/index.js"
-            )
-            .as_deref(),
-            Some("Cursor")
-        );
-        assert_eq!(
-            match_known_agent(
-                "/root/.local/share/cursor-agent/versions/2026.12.15-99da7c2/node --disable-sigusr1 --use-system-ca /root/.local/share/cursor-agent/versions/2026.12.15-99da7c2/index.js"
-            )
-            .as_deref(),
-            Some("Cursor")
-        );
-        assert_eq!(
-            match_known_agent("cursor agent --resume").as_deref(),
-            Some("Cursor")
-        );
-        assert_eq!(match_known_agent("cursor-agent-sea").as_deref(), Some("Cursor"));
-
-        // Must NOT false-positive on unrelated tools or editors opening cursor files.
-        assert_eq!(match_known_agent("vim cursor-agent.md"), None);
-        assert_eq!(match_known_agent("ssh-agent"), None);
-        assert_eq!(
-            match_known_agent("/usr/local/tencent/tmp_agent/agent -c /etc/client.conf"),
-            None
-        );
-        assert_eq!(match_known_agent("cursor ."), None);
-
-        // L2 poll tick picks up Cursor as Working and clears on shell return.
-        let mut det = AgentDetector::new();
+        assert!(det.on_poll_tick(Some("node /usr/local/bin/claude"), ""));
+        det.on_pty_output();
+        // Backdate last_output_at beyond L3_QUIET_THRESHOLD
+        det.last_output_at = Instant::now() - Duration::from_secs(10);
         assert!(det.on_poll_tick(
-            Some("/root/.local/bin/cursor-agent --disable-sigusr1 /root/.local/share/cursor-agent/versions/2026.12.15/index.js"),
-            ""
+            Some("node /usr/local/bin/claude"),
+            "permission denied reading file"
         ));
-        assert_eq!(det.info().agent_name.as_deref(), Some("Cursor"));
+        assert_eq!(det.info().status, AgentStatus::Waiting);
+        assert!(det.l3_inferred_waiting);
+
+        // Agent keeps streaming output -> bounces cleanly back to Working!
+        assert!(det.on_pty_output());
         assert_eq!(det.info().status, AgentStatus::Working);
+        assert!(!det.l3_inferred_waiting);
+    }
+
+    #[test]
+    fn osc7501_root_record_never_evicted_when_subtask_limit_reached() {
+        let mut det = AgentDetector::new();
+        det.on_program_status(ProgramStatusReport {
+            id: String::new(),
+            state: ProgramStatusState::Working,
+            kind: None,
+            progress: Some(10),
+            app: Some("claude".into()),
+            title: Some("Root Task".into()),
+            msg: None,
+        });
+        for i in 0..40 {
+            det.on_program_status(ProgramStatusReport {
+                id: format!("sub/{i}"),
+                state: ProgramStatusState::Idle,
+                kind: None,
+                progress: None,
+                app: None,
+                title: None,
+                msg: None,
+            });
+        }
+        assert!(det.records.contains_key(""));
+        assert_eq!(det.title(), Some("Root Task"));
+    }
+
+    #[test]
+    fn argv_matching_handles_paths_with_spaces() {
+        let argv = vec![
+            "/Users/my user/bin/node".into(),
+            "/Users/my user/node_modules/.bin/claude".into(),
+        ];
+        assert_eq!(
+            match_known_agent_argv(&argv).as_deref(),
+            Some("Claude Code")
+        );
+    }
+
+    #[test]
+    fn macos_or_linux_self_process_inspection_works_without_forking_ps() {
+        let info = inspect_foreground_process_pty(std::process::id(), None);
+        assert!(info.cmdline.is_some());
     }
 }

@@ -1,39 +1,62 @@
 use crate::manager::HostManager;
 use crate::self_update::{SelfUpdateRuntimeConfig, UpgradeController};
 use crate::upgrade::{
-    acquire_socket_lock, exec_replace_with_env, resolve_stable_exe_path, validate_exec_binary,
-    UpgradeHandoffState, ENV_NO_TRAMPOLINE, ENV_ROLLBACK_BINARY, ENV_ROLLBACK_RESTORE_DEST,
+    ENV_NO_TRAMPOLINE, ENV_ROLLBACK_BINARY, ENV_ROLLBACK_RESTORE_DEST, ENV_ROLLED_BACK_FROM,
+    ENV_ROLLED_BACK_REASON, UpgradeHandoffState, acquire_socket_lock, exec_replace_with_env,
+    resolve_stable_exe_path, validate_exec_binary,
 };
 use anyhow::Result;
-use nyaterminal_crypto::NodeIdentity;
+use nyaterminal_crypto::{
+    HandshakeReplayCache, NodeIdentity, decode_32, verify_identity_binding_sig,
+};
 use nyaterminal_proto::{
-    decode_wire, encode_wire, AppMessage, AutoUpgradePolicy, Capabilities, E2eePacket, LaneId,
-    LocalIpcRequest, LocalIpcResponse, NodeId, NodeInfo, RelayWire, StartUpgradeRequest,
-    UpdateChannel, UpdateSource, UpgradeSource, DEFAULT_DAEMON_PORT,
+    AppMessage, AutoUpgradePolicy, Capabilities, DEFAULT_DAEMON_PORT, E2eePacket, LaneId,
+    LocalIpcRequest, LocalIpcResponse, NodeId, NodeInfo, NodeInfoV4, PROTOCOL_VERSION, RelayWire,
+    RollbackNotice, StartUpgradeRequest, UpdateChannel, UpdateSource, UpgradeSource, decode_wire,
+    encode_wire,
 };
 use nyaterminal_transport::{
-    connect_relay, discover_lan_endpoints, read_length_prefixed, write_length_prefixed,
-    DirectPeerConn, DirectServer, E2eeSession, RelayConnectConfig, RelayConnection,
+    DirectPeerConn, DirectServer, E2eeSession, RelayConnectConfig, RelayConnection, TlsTrustMode,
+    connect_relay_with_trust, discover_lan_endpoints, read_length_prefixed, write_length_prefixed,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{RwLock, mpsc};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 pub const UNIX_MAGIC_IPC: u8 = 0x01;
 pub const UNIX_MAGIC_CLIENT: u8 = 0x02;
+
+const IPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const ACK_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Typed error returned by `start_daemon` when another daemon already holds the socket lock.
+#[derive(Debug)]
+pub struct AlreadyRunningError(pub String);
+
+impl std::fmt::Display for AlreadyRunningError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AlreadyRunningError {}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct DaemonStoredConfig {
     pub relay_url: Option<String>,
     pub insecure_skip_tls_verify: bool,
+    pub tls_pinned_cert_sha256: Option<String>,
+    pub tls_custom_ca_pem: Option<String>,
     pub display_name: Option<String>,
     pub listen_port: Option<u16>,
     pub update_channel: UpdateChannel,
@@ -41,6 +64,8 @@ pub struct DaemonStoredConfig {
     pub trusted_release_pubkeys: Vec<String>,
     pub auto_upgrade: AutoUpgradePolicy,
     pub auto_upgrade_interval_secs: Option<u64>,
+    /// Explicitly opt in to permitting unsigned dev binary pushes over E2EE (default: false).
+    pub allow_unsigned_push: bool,
 }
 
 impl DaemonStoredConfig {
@@ -52,11 +77,72 @@ impl DaemonStoredConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(p) = path.parent() {
+        if let Some(p) = path.parent()
+            && !p.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(p)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+            }
         }
-        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
-        Ok(())
+        let payload = serde_json::to_string_pretty(self)?;
+        let tmp = path.with_extension(format!("tmp.{}", ulid::Ulid::new()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let write_res = (|| -> Result<()> {
+            let mut f = opts.open(&tmp)?;
+            f.write_all(payload.as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        write_res
+    }
+
+    pub fn resolve_tls_trust(&self, cli_insecure: bool) -> TlsTrustMode {
+        if let Some(ref hex_pin) = self.tls_pinned_cert_sha256 {
+            let trimmed = hex_pin.trim();
+            if !trimmed.is_empty() {
+                if let Ok(pin_bytes) = decode_32(trimmed) {
+                    return TlsTrustMode::PinnedSha256(pin_bytes);
+                }
+                warn!(
+                    "configured tls_pinned_cert_sha256 is malformed; failing closed to DefaultRoots"
+                );
+                return TlsTrustMode::DefaultRoots;
+            }
+        }
+        if let Some(ref ca) = self.tls_custom_ca_pem {
+            let trimmed = ca.trim();
+            if !trimmed.is_empty() {
+                if trimmed.contains("BEGIN CERTIFICATE") {
+                    return TlsTrustMode::CustomCaPem(trimmed.as_bytes().to_vec());
+                } else if let Ok(pem_bytes) = std::fs::read(trimmed) {
+                    return TlsTrustMode::CustomCaPem(pem_bytes);
+                } else {
+                    warn!(
+                        "failed reading configured tls_custom_ca_pem '{}'; failing closed to DefaultRoots",
+                        trimmed
+                    );
+                    return TlsTrustMode::DefaultRoots;
+                }
+            }
+        }
+        if cli_insecure || self.insecure_skip_tls_verify {
+            TlsTrustMode::InsecureSkipCertOnly
+        } else {
+            TlsTrustMode::DefaultRoots
+        }
     }
 }
 
@@ -69,6 +155,8 @@ pub struct DaemonOptions {
     pub insecure_skip_tls_verify: bool,
     pub generation: u64,
     pub restore_state: Option<UpgradeHandoffState>,
+    /// Optional rollback notice when this process came back via emergency startup rollback.
+    pub last_rollback: Option<RollbackNotice>,
     /// Optional extra trusted peers (e.g. for direct LAN tests without relay).
     pub extra_trusted_peers: Vec<(NodeId, [u8; 32])>,
 }
@@ -97,6 +185,7 @@ pub struct RunningDaemon {
     pub upgrade_rx: mpsc::Receiver<UpgradeRequest>,
     pub shutdown_rx: mpsc::Receiver<()>,
     _socket_lock: std::fs::File,
+    acceptors_cancel: CancellationToken,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -127,6 +216,11 @@ impl RunningDaemon {
             self.generation + 1
         );
 
+        // Stop accepting new Unix/Direct/Relay requests BEFORE freezing windows so no new
+        // window can be spawned during the window between `freeze_all_for_upgrade` and `execve`!
+        self.acceptors_cancel.cancel();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
         let handoff_windows = self.manager.freeze_all_for_upgrade().await?;
         let state = UpgradeHandoffState {
             generation: self.generation + 1,
@@ -140,7 +234,7 @@ impl RunningDaemon {
         let state_path = self.config_dir.join("upgrade-state.bin");
         state.write_to_file(&state_path)?;
 
-        // Abort listeners & drop flock so the new binary can rebind TCP + Unix socket immediately.
+        // Abort remaining tasks & drop flock so the new binary can rebind TCP + Unix socket immediately.
         for t in self.tasks {
             t.abort();
         }
@@ -168,6 +262,9 @@ impl RunningDaemon {
             (ENV_ROLLBACK_BINARY, rollback_str.as_deref()),
             (ENV_ROLLBACK_RESTORE_DEST, restore_dest_str.as_deref()),
             (ENV_NO_TRAMPOLINE, Some("1")),
+            // Always clear any prior rollback notice so future successful upgrades never inherit it.
+            (ENV_ROLLED_BACK_FROM, None),
+            (ENV_ROLLED_BACK_REASON, None),
         ];
 
         let res = exec_replace_with_env(&target_bin, &args, &env_overrides);
@@ -177,6 +274,7 @@ impl RunningDaemon {
     }
 
     pub fn shutdown(self) {
+        self.acceptors_cancel.cancel();
         for t in self.tasks {
             t.abort();
         }
@@ -206,7 +304,9 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
 
     let is_restoring = opts.restore_state.is_some();
 
-    if let Some(parent) = opts.socket_path.parent() {
+    if let Some(parent) = opts.socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
     }
     // Acquire exclusive socket lock & bind listeners BEFORE adopting inherited PTY FDs so that
@@ -231,20 +331,25 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
                 }
             }
         }
-        acquired.ok_or_else(|| last_err.unwrap())?
+        match acquired {
+            Some(f) => f,
+            None => {
+                let msg = last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "socket lock already held".into());
+                return Err(anyhow::Error::new(AlreadyRunningError(msg)));
+            }
+        }
     };
     let _ = std::fs::remove_file(&opts.socket_path);
     let unix_listener = UnixListener::bind(&opts.socket_path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ =
-            std::fs::set_permissions(&opts.socket_path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&opts.socket_path, std::fs::Permissions::from_mode(0o600));
     }
 
     // Retry direct TCP bind briefly in case an in-place execve upgrade is releasing the socket.
-    // If a non-zero default port is still busy (e.g. shared-network containers or multiple users),
-    // fall back cleanly to an ephemeral port instead of crash-looping.
     let mut direct_server = {
         let mut last_err = None;
         let mut bound = None;
@@ -308,6 +413,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
     });
     let trusted_peers: Arc<RwLock<HashMap<NodeId, [u8; 32]>>> =
         Arc::new(RwLock::new((*static_trusted).clone()));
+    let replay_cache = Arc::new(HandshakeReplayCache::new(4096, Duration::from_secs(300)));
 
     let active_direct: Arc<RwLock<HashMap<NodeId, Vec<DirectPeerConn>>>> =
         Arc::new(RwLock::new(HashMap::new()));
@@ -317,8 +423,11 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
     }));
     let (upgrade_tx, upgrade_rx) = mpsc::channel::<UpgradeRequest>(4);
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(4);
+    let acceptors_cancel = CancellationToken::new();
 
     let stored_cfg = DaemonStoredConfig::load(&opts.config_dir.join("nyaterminald.json"));
+    let tls_trust = stored_cfg.resolve_tls_trust(opts.insecure_skip_tls_verify);
+
     let upgrade_ctrl = UpgradeController::new(
         SelfUpdateRuntimeConfig {
             config_dir: opts.config_dir.clone(),
@@ -329,9 +438,9 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
             update_source: stored_cfg.update_source,
             trusted_release_pubkeys: stored_cfg.trusted_release_pubkeys,
             auto_upgrade: stored_cfg.auto_upgrade,
-            auto_upgrade_interval_secs: stored_cfg
-                .auto_upgrade_interval_secs
-                .unwrap_or(6 * 3600),
+            auto_upgrade_interval_secs: stored_cfg.auto_upgrade_interval_secs.unwrap_or(6 * 3600),
+            allow_unsigned_push: stored_cfg.allow_unsigned_push,
+            last_rollback: opts.last_rollback,
         },
         upgrade_tx.clone(),
         manager.events_sender(),
@@ -343,7 +452,25 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         tasks.push(auto_task);
     }
 
-    // 1. Local Unix socket acceptor (IPC reports/status/upgrade/self-update/shutdown + local direct Apple/CLI clients)
+    // Daemon-level periodic orphan PID reaper so stubborn children from the last closed
+    // window are always reaped even when 0 windows remain active.
+    {
+        let cancel = acceptors_cancel.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(10));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        crate::upgrade::reap_orphan_pids();
+                    }
+                }
+            }
+        }));
+    }
+
+    // 1. Local Unix socket acceptor (IPC + local Apple/CLI clients)
     {
         let mgr = manager.clone();
         let nid = node_id.clone();
@@ -352,9 +479,14 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         let upg_tx = upgrade_tx.clone();
         let sht_tx = shutdown_tx.clone();
         let upg_ctrl = upgrade_ctrl.clone();
+        let cancel = acceptors_cancel.clone();
         tasks.push(tokio::spawn(async move {
             loop {
-                match unix_listener.accept().await {
+                let accepted = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    res = unix_listener.accept() => res,
+                };
+                match accepted {
                     Ok((stream, _)) => {
                         let mgr = mgr.clone();
                         let nid = nid.clone();
@@ -363,9 +495,19 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
                         let upg_tx = upg_tx.clone();
                         let sht_tx = sht_tx.clone();
                         let upg_ctrl = upg_ctrl.clone();
+                        let conn_cancel = cancel.clone();
                         tokio::spawn(async move {
                             handle_unix_conn(
-                                stream, mgr, nid, generation, lan, rstat, upg_tx, sht_tx, upg_ctrl,
+                                stream,
+                                mgr,
+                                nid,
+                                generation,
+                                lan,
+                                rstat,
+                                upg_tx,
+                                sht_tx,
+                                upg_ctrl,
+                                conn_cancel,
                             )
                             .await;
                         });
@@ -385,14 +527,25 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         let mgr = manager.clone();
         let tp = trusted_peers.clone();
         let ad = active_direct.clone();
+        let rc = replay_cache.clone();
+        let cancel = acceptors_cancel.clone();
         tasks.push(tokio::spawn(async move {
-            while let Some(conn) = direct_server.accept().await {
+            loop {
+                let conn_opt = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    c = direct_server.accept() => c,
+                };
+                let Some(conn) = conn_opt else {
+                    break;
+                };
                 let id = id.clone();
                 let mgr = mgr.clone();
                 let tp = tp.clone();
                 let ad = ad.clone();
+                let rc = rc.clone();
+                let conn_cancel = cancel.clone();
                 tokio::spawn(async move {
-                    handle_direct_peer(conn, id, mgr, tp, ad).await;
+                    handle_direct_peer(conn, id, mgr, tp, ad, rc, conn_cancel).await;
                 });
             }
         }));
@@ -406,20 +559,25 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         let tp = trusted_peers.clone();
         let ad = active_direct.clone();
         let rstat = relay_status.clone();
+        let rc = replay_cache.clone();
         let insecure = opts.insecure_skip_tls_verify;
         let listen_port = direct_addr.port();
+        let cancel = acceptors_cancel.clone();
 
         tasks.push(tokio::spawn(async move {
             run_relay_uplink(
                 id,
                 relay_url,
                 insecure,
+                tls_trust,
                 listen_port,
                 mgr,
                 stp,
                 tp,
                 ad,
                 rstat,
+                rc,
+                cancel,
             )
             .await;
         }));
@@ -437,6 +595,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         upgrade_rx,
         shutdown_rx,
         _socket_lock: socket_lock,
+        acceptors_cancel,
         tasks,
     })
 }
@@ -452,14 +611,44 @@ async fn handle_unix_conn(
     upgrade_tx: mpsc::Sender<UpgradeRequest>,
     shutdown_tx: mpsc::Sender<()>,
     upgrade_ctrl: UpgradeController,
+    cancel: CancellationToken,
 ) {
+    // Defense-in-depth on Unix: enforce same-UID peer credentials before reading any byte!
+    #[cfg(unix)]
+    {
+        let euid = unsafe { libc::geteuid() };
+        match stream.peer_cred() {
+            Ok(cred) if cred.uid() == euid => {}
+            Ok(cred) => {
+                warn!(
+                    "rejecting Unix socket connection from foreign uid={} (expected {})",
+                    cred.uid(),
+                    euid
+                );
+                return;
+            }
+            Err(e) => {
+                warn!("failed querying Unix socket peer_cred: {e}");
+                return;
+            }
+        }
+    }
+
     let mut magic = [0u8; 1];
-    if stream.read_exact(&mut magic).await.is_err() {
+    if tokio::time::timeout(IPC_READ_TIMEOUT, stream.read_exact(&mut magic))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .is_none()
+    {
         return;
     }
+
     match magic[0] {
         UNIX_MAGIC_IPC => {
-            let Ok(req_bytes) = read_length_prefixed(&mut stream).await else {
+            let Ok(Ok(req_bytes)) =
+                tokio::time::timeout(IPC_READ_TIMEOUT, read_length_prefixed(&mut stream)).await
+            else {
                 return;
             };
             let mut trigger_upgrade: Option<Option<PathBuf>> = None;
@@ -488,6 +677,20 @@ async fn handle_unix_conn(
                         lan_endpoints,
                         relay_connected: st.connected,
                         relay_carrier: st.carrier.clone(),
+                    }
+                }
+                Ok(LocalIpcRequest::StatusV2) => {
+                    let st = relay_status.read().await;
+                    LocalIpcResponse::StatusV2 {
+                        node_id,
+                        pid: std::process::id(),
+                        generation,
+                        version: env!("CARGO_PKG_VERSION").to_string(),
+                        window_count: manager.window_count().await,
+                        lan_endpoints,
+                        relay_connected: st.connected,
+                        relay_carrier: st.carrier.clone(),
+                        last_rollback: upgrade_ctrl.last_rollback(),
                     }
                 }
                 Ok(LocalIpcRequest::Upgrade { binary_path }) => {
@@ -523,6 +726,30 @@ async fn handle_unix_conn(
                         Err(e) => LocalIpcResponse::Error(e.to_string()),
                     }
                 }
+                Ok(LocalIpcRequest::StartSelfUpdateV2 {
+                    channel,
+                    source,
+                    target_version,
+                    force,
+                    insecure,
+                }) => {
+                    let eff_channel = channel.unwrap_or(upgrade_ctrl.config().update_channel);
+                    let req = StartUpgradeRequest {
+                        target_version,
+                        source: UpgradeSource::Channel {
+                            channel: eff_channel,
+                            source,
+                        },
+                        force,
+                    };
+                    match upgrade_ctrl
+                        .start_upgrade_with_opts(req, insecure, None)
+                        .await
+                    {
+                        Ok(started) => LocalIpcResponse::UpgradeStarted(started),
+                        Err(e) => LocalIpcResponse::Error(e.to_string()),
+                    }
+                }
                 Ok(LocalIpcRequest::UpgradeStatus) => {
                     LocalIpcResponse::UpgradeStatus(upgrade_ctrl.upgrade_status().await)
                 }
@@ -539,7 +766,9 @@ async fn handle_unix_conn(
                 Err(e) => LocalIpcResponse::Error(e.to_string()),
             };
             if let Ok(b) = encode_wire(&resp) {
-                let _ = write_length_prefixed(&mut stream, &b).await;
+                let _ =
+                    tokio::time::timeout(IPC_READ_TIMEOUT, write_length_prefixed(&mut stream, &b))
+                        .await;
                 let _ = stream.flush().await;
             }
             if let Some(bin) = trigger_upgrade {
@@ -562,26 +791,44 @@ async fn handle_unix_conn(
 
             let writer_task = tokio::spawn(async move {
                 while let Some((lane, msg)) = rx.recv().await {
-                    if let Ok(bytes) = encode_wire(&(lane, msg)) {
-                        if write_length_prefixed(&mut writer, &bytes).await.is_err() {
-                            break;
-                        }
+                    if let Ok(bytes) = encode_wire(&(lane, msg))
+                        && write_length_prefixed(&mut writer, &bytes).await.is_err()
+                    {
+                        break;
                     }
                 }
             });
 
-            while let Ok(frame) = read_length_prefixed(&mut reader).await {
-                if let Ok((_lane, msg)) = decode_wire::<(LaneId, AppMessage)>(&frame) {
-                    manager
-                        .handle_app_message(&local_client_id, sub_id, msg, tx.clone())
-                        .await;
-                } else {
-                    break;
+            loop {
+                let frame_res = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    res = read_length_prefixed(&mut reader) => res,
+                };
+                match frame_res {
+                    Ok(frame) => {
+                        if let Ok((_lane, msg)) = decode_wire::<(LaneId, AppMessage)>(&frame) {
+                            manager
+                                .handle_app_message_with_proto(
+                                    &local_client_id,
+                                    sub_id,
+                                    PROTOCOL_VERSION,
+                                    PROTOCOL_VERSION,
+                                    msg,
+                                    tx.clone(),
+                                )
+                                .await;
+                        } else {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
                 }
             }
 
             writer_task.abort();
-            manager.detach_client_session(&local_client_id, sub_id).await;
+            manager
+                .detach_client_session(&local_client_id, sub_id)
+                .await;
         }
         _ => {}
     }
@@ -593,6 +840,8 @@ async fn handle_direct_peer(
     manager: HostManager,
     trusted_peers: Arc<RwLock<HashMap<NodeId, [u8; 32]>>>,
     active_direct: Arc<RwLock<HashMap<NodeId, Vec<DirectPeerConn>>>>,
+    replay_cache: Arc<HandshakeReplayCache>,
+    cancel: CancellationToken,
 ) {
     let Ok(Some((_lane, init_pkt))) =
         tokio::time::timeout(Duration::from_secs(5), conn.recv()).await
@@ -602,7 +851,8 @@ async fn handle_direct_peer(
     };
 
     let initiator_node = match &init_pkt {
-        E2eePacket::HandshakeInit { initiator_node, .. } => initiator_node.clone(),
+        E2eePacket::HandshakeInit { initiator_node, .. }
+        | E2eePacket::HandshakeInitV4 { initiator_node, .. } => initiator_node.clone(),
         _ => {
             conn.close();
             return;
@@ -623,8 +873,12 @@ async fn handle_direct_peer(
         return;
     };
 
-    let (e2ee, resp_pkt) = match E2eeSession::accept_responder(&identity, init_pkt, Some(expected_x))
-    {
+    let (e2ee, resp_pkt) = match E2eeSession::accept_responder_with_replay_cache(
+        &identity,
+        init_pkt,
+        Some(expected_x),
+        Some(&replay_cache),
+    ) {
         Ok(res) => res,
         Err(e) => {
             warn!("direct Noise handshake failed from {}: {e}", initiator_node);
@@ -638,16 +892,20 @@ async fn handle_direct_peer(
         return;
     }
 
+    let peer_proto = e2ee.negotiated_protocol_version();
     info!(
-        "accepted direct peer {} via {} ({})",
+        "accepted direct peer {} (proto v{}) via {} ({})",
         initiator_node,
+        peer_proto,
         conn.kind().as_str(),
         conn.remote_addr()
     );
 
     {
         let mut ad = active_direct.write().await;
-        ad.entry(initiator_node.clone()).or_default().push(conn.clone());
+        ad.entry(initiator_node.clone())
+            .or_default()
+            .push(conn.clone());
     }
 
     let sub_id = manager.next_sub_id();
@@ -656,38 +914,71 @@ async fn handle_direct_peer(
     let e2ee_writer = e2ee.clone();
     let writer_task = tokio::spawn(async move {
         while let Some((lane, msg)) = out_rx.recv().await {
-            if let Ok(pkt) = e2ee_writer.seal(lane, msg) {
-                if conn_writer.send(lane, &pkt).await.is_err() {
-                    break;
-                }
+            if let Ok(pkt) = e2ee_writer.seal(lane, msg)
+                && conn_writer.send(lane, &pkt).await.is_err()
+            {
+                break;
             }
         }
     });
 
-    while let Some((lane, pkt)) = conn.recv().await {
-        match pkt {
-            E2eePacket::SessionPing { session_id, nonce } => {
-                let _ = conn
-                    .send(lane, &E2eePacket::SessionPong { session_id, nonce })
-                    .await;
+    let mut ack_interval = tokio::time::interval(ACK_FLUSH_INTERVAL);
+    ack_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = ack_interval.tick(), if peer_proto >= 4 => {
+                let acks = e2ee.take_pending_acks();
+                if !acks.is_empty() {
+                    let _ = out_tx.try_send((LaneId::CONTROL, AppMessage::LaneAckBatch { acks }));
+                }
             }
-            E2eePacket::Cipher { .. } => match e2ee.open(pkt) {
-                Ok(msgs) => {
-                    for (_l, msg) in msgs {
-                        manager
-                            .handle_app_message(&initiator_node, sub_id, msg, out_tx.clone())
+            next = conn.recv() => {
+                let Some((lane, pkt)) = next else { break; };
+                match pkt {
+                    E2eePacket::SessionPing { session_id, nonce }
+                        if e2ee.accepts_session_id(session_id) =>
+                    {
+                        let _ = conn
+                            .send(lane, &E2eePacket::SessionPong { session_id, nonce })
                             .await;
                     }
+                    E2eePacket::RekeyInitV4 { .. } => {
+                        match e2ee.accept_rekey_v4(&identity, pkt, Some(&replay_cache)) {
+                            Ok(resp) => {
+                                let _ = conn.send(LaneId::HANDSHAKE, &resp).await;
+                            }
+                            Err(e) => {
+                                debug!("direct rekey rejected from {}: {e}", initiator_node);
+                            }
+                        }
+                    }
+                    E2eePacket::Cipher { .. } => match e2ee.open_on_lane(lane, pkt) {
+                        Ok(msgs) => {
+                            for (_l, msg) in msgs {
+                                manager
+                                    .handle_app_message_with_proto(
+                                        &initiator_node,
+                                        sub_id,
+                                        peer_proto,
+                                        peer_proto,
+                                        msg,
+                                        out_tx.clone(),
+                                    )
+                                    .await;
+                            }
+                        }
+                        Err(e) => debug!("direct decrypt error from {}: {e}", initiator_node),
+                    },
+                    _ => {}
                 }
-                Err(e) => debug!("direct decrypt error from {}: {e}", initiator_node),
-            },
-            _ => {}
+            }
         }
     }
 
     writer_task.abort();
     conn.close();
-    // Prune closed direct connections from active_direct so long-lived daemons never leak handles.
     {
         let mut ad = active_direct.write().await;
         if let Some(list) = ad.get_mut(&initiator_node) {
@@ -703,9 +994,17 @@ async fn handle_direct_peer(
 struct RelayPeerHandle {
     session: Arc<E2eeSession>,
     sub_id: u64,
-    in_tx: mpsc::UnboundedSender<AppMessage>,
+    out_tx: mpsc::Sender<(LaneId, AppMessage)>,
+    in_tx: mpsc::Sender<AppMessage>,
     worker_task: tokio::task::JoinHandle<()>,
     writer_task: tokio::task::JoinHandle<()>,
+}
+
+fn jittered_backoff(base: Duration) -> Duration {
+    let ms = base.as_millis() as f64;
+    let rand_u16 = (ulid::Ulid::new().0 & 0xFFFF) as f64;
+    let factor = 0.80 + (rand_u16 / 65535.0) * 0.40;
+    Duration::from_millis((ms * factor).max(100.0) as u64)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -713,16 +1012,22 @@ async fn run_relay_uplink(
     identity: Arc<NodeIdentity>,
     relay_url: String,
     insecure_skip_tls_verify: bool,
+    tls_trust: TlsTrustMode,
     listen_port: u16,
     manager: HostManager,
     static_trusted: Arc<HashMap<NodeId, [u8; 32]>>,
     trusted_peers: Arc<RwLock<HashMap<NodeId, [u8; 32]>>>,
     active_direct: Arc<RwLock<HashMap<NodeId, Vec<DirectPeerConn>>>>,
     relay_status: Arc<RwLock<RelayRuntimeStatus>>,
+    replay_cache: Arc<HandshakeReplayCache>,
+    cancel: CancellationToken,
 ) {
     let mut backoff = Duration::from_secs(1);
 
     loop {
+        if cancel.is_cancelled() {
+            break;
+        }
         let lan = discover_lan_endpoints(listen_port);
         let cfg = RelayConnectConfig {
             relay_url: relay_url.clone(),
@@ -735,21 +1040,39 @@ async fn run_relay_uplink(
             node_version: env!("CARGO_PKG_VERSION").to_string(),
         };
 
-        match connect_relay(&identity, &cfg, Duration::from_secs(8)).await {
+        let conn_res = tokio::select! {
+            _ = cancel.cancelled() => break,
+            res = connect_relay_with_trust(&identity, &cfg, Some(&tls_trust), Duration::from_secs(8)) => res,
+        };
+
+        match conn_res {
             Ok(conn) => {
                 let connected_at = tokio::time::Instant::now();
-                info!("connected to relay {} via wss", relay_url);
+                let relay_proto = conn.negotiated_protocol_version();
+                info!(
+                    "connected to relay {} via wss (proto v{})",
+                    relay_url, relay_proto
+                );
                 {
                     let mut st = relay_status.write().await;
                     st.connected = true;
                     st.carrier = Some("wss".into());
                 }
-                let removed = update_trusted_from_dir(
-                    &static_trusted,
-                    &trusted_peers,
-                    conn.initial_directory(),
-                )
-                .await;
+                let removed = if relay_proto >= 4 {
+                    update_trusted_from_dir_v4(
+                        &static_trusted,
+                        &trusted_peers,
+                        conn.initial_directory_v4(),
+                    )
+                    .await
+                } else {
+                    update_trusted_from_dir(
+                        &static_trusted,
+                        &trusted_peers,
+                        conn.initial_directory(),
+                    )
+                    .await
+                };
                 disconnect_direct_peers(&active_direct, &removed).await;
 
                 run_relay_session_loop(
@@ -759,6 +1082,8 @@ async fn run_relay_uplink(
                     &static_trusted,
                     &trusted_peers,
                     &active_direct,
+                    &replay_cache,
+                    &cancel,
                 )
                 .await;
 
@@ -768,17 +1093,31 @@ async fn run_relay_uplink(
                     st.carrier = None;
                 }
 
+                if cancel.is_cancelled() {
+                    break;
+                }
                 // Prevent zero-backoff reconnect storms if relay drops immediately post-auth!
                 if connected_at.elapsed() >= Duration::from_secs(15) {
                     backoff = Duration::from_secs(1);
                 } else {
-                    tokio::time::sleep(backoff).await;
+                    let wait = jittered_backoff(backoff);
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(wait) => {}
+                    }
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                 }
             }
             Err(e) => {
-                warn!("relay connect failed ({relay_url}): {e}; retrying in {:?}", backoff);
-                tokio::time::sleep(backoff).await;
+                let wait = jittered_backoff(backoff);
+                warn!(
+                    "relay connect failed ({relay_url}): {e}; retrying in {:?}",
+                    wait
+                );
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(wait) => {}
+                }
                 backoff = (backoff * 2).min(Duration::from_secs(30));
             }
         }
@@ -802,6 +1141,7 @@ async fn disconnect_direct_peers(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_relay_session_loop(
     identity: &Arc<NodeIdentity>,
     conn: &RelayConnection,
@@ -809,14 +1149,35 @@ async fn run_relay_session_loop(
     static_trusted: &Arc<HashMap<NodeId, [u8; 32]>>,
     trusted_peers: &Arc<RwLock<HashMap<NodeId, [u8; 32]>>>,
     active_direct: &Arc<RwLock<HashMap<NodeId, Vec<DirectPeerConn>>>>,
+    replay_cache: &Arc<HandshakeReplayCache>,
+    cancel: &CancellationToken,
 ) {
+    let relay_proto = conn.negotiated_protocol_version();
+    let mut last_dir_seq: u64 = conn.initial_directory_seq();
     let mut peers: HashMap<NodeId, RelayPeerHandle> = HashMap::new();
     let mut ping_interval = tokio::time::interval(Duration::from_secs(5));
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut ack_interval = tokio::time::interval(ACK_FLUSH_INTERVAL);
+    ack_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_pong = tokio::time::Instant::now();
     let mut ping_nonce: u64 = 1;
 
     loop {
         tokio::select! {
+            _ = cancel.cancelled() => {
+                conn.close();
+                break;
+            }
+            _ = ack_interval.tick() => {
+                for st in peers.values() {
+                    if st.session.negotiated_protocol_version() >= 4 {
+                        let acks = st.session.take_pending_acks();
+                        if !acks.is_empty() {
+                            let _ = st.out_tx.try_send((LaneId::CONTROL, AppMessage::LaneAckBatch { acks }));
+                        }
+                    }
+                }
+            }
             msg = conn.recv() => {
                 let Some(wire) = msg else { break; };
                 match wire {
@@ -825,6 +1186,24 @@ async fn run_relay_session_loop(
                     }
                     RelayWire::DirectoryUpdate { nodes } => {
                         let removed = update_trusted_from_dir(static_trusted, trusted_peers, &nodes).await;
+                        disconnect_direct_peers(active_direct, &removed).await;
+                        for nid in removed {
+                            if let Some(st) = peers.remove(&nid) {
+                                st.worker_task.abort();
+                                st.writer_task.abort();
+                                manager.detach_client_session(&nid, st.sub_id).await;
+                            }
+                        }
+                    }
+                    RelayWire::DirectoryUpdateV4 { seq, nodes } => {
+                        if seq > 0 && seq <= last_dir_seq {
+                            debug!("ignoring stale DirectoryUpdateV4 seq={seq} (last={last_dir_seq})");
+                            continue;
+                        }
+                        if seq > 0 {
+                            last_dir_seq = seq;
+                        }
+                        let removed = update_trusted_from_dir_v4(static_trusted, trusted_peers, &nodes).await;
                         disconnect_direct_peers(active_direct, &removed).await;
                         for nid in removed {
                             if let Some(st) = peers.remove(&nid) {
@@ -853,13 +1232,30 @@ async fn run_relay_session_loop(
                             continue;
                         };
                         match pkt {
-                            E2eePacket::HandshakeInit { .. } => {
+                            E2eePacket::HandshakeInit {
+                                ref initiator_node, ..
+                            }
+                            | E2eePacket::HandshakeInitV4 {
+                                ref initiator_node, ..
+                            } => {
+                                if *initiator_node != src_node {
+                                    warn!(
+                                        "rejecting relayed handshake with mismatched initiator_node {} != src_node {}",
+                                        initiator_node, src_node
+                                    );
+                                    continue;
+                                }
                                 let expected_x = trusted_peers.read().await.get(&src_node).copied();
                                 let Some(expected_x) = expected_x else {
                                     warn!("ignoring relayed handshake from untrusted {}", src_node);
                                     continue;
                                 };
-                                match E2eeSession::accept_responder(identity, pkt, Some(expected_x)) {
+                                match E2eeSession::accept_responder_with_replay_cache(
+                                    identity,
+                                    pkt,
+                                    Some(expected_x),
+                                    Some(replay_cache),
+                                ) {
                                     Ok((e2ee, resp_pkt)) => {
                                         if let Ok(resp_bytes) = encode_wire(&resp_pkt) {
                                             let _ = conn.send(&RelayWire::RelayEnvelope {
@@ -874,6 +1270,7 @@ async fn run_relay_session_loop(
                                             prev.writer_task.abort();
                                             manager.detach_client_session(&src_node, prev.sub_id).await;
                                         }
+                                        let peer_proto = e2ee.negotiated_protocol_version();
                                         let sub_id = manager.next_sub_id();
                                         let (tx, mut rx) = mpsc::channel::<(LaneId, AppMessage)>(512);
                                         let conn_w = conn.clone();
@@ -882,38 +1279,41 @@ async fn run_relay_session_loop(
                                         let e2ee_w = e2ee.clone();
                                         let writer_task = tokio::spawn(async move {
                                             while let Some((l, m)) = rx.recv().await {
-                                                if let Ok(sealed) = e2ee_w.seal(l, m) {
-                                                    if let Ok(b) = encode_wire(&sealed) {
-                                                        if conn_w.send(&RelayWire::RelayEnvelope {
-                                                            src_node: my_id.clone(),
-                                                            dst_node: dst_id.clone(),
-                                                            lane: l,
-                                                            payload: b,
-                                                        }).await.is_err() {
-                                                            break;
-                                                        }
-                                                    }
+                                                if let Ok(sealed) = e2ee_w.seal(l, m)
+                                                    && let Ok(b) = encode_wire(&sealed)
+                                                    && conn_w.send(&RelayWire::RelayEnvelope {
+                                                        src_node: my_id.clone(),
+                                                        dst_node: dst_id.clone(),
+                                                        lane: l,
+                                                        payload: b,
+                                                    }).await.is_err()
+                                                {
+                                                    break;
                                                 }
                                             }
                                         });
-                                        // Per-peer inbound worker prevents slow disk RPCs from one peer
-                                        // from head-of-line blocking other peers or Relay Pong heartbeats,
-                                        // while unbounded delivery prevents silently dropping large E2EE
-                                        // FileChunk / FinishUpload bursts over RelayWss!
-                                        let (in_tx, mut in_rx) = mpsc::unbounded_channel::<AppMessage>();
+                                        let (in_tx, mut in_rx) = mpsc::channel::<AppMessage>(256);
                                         let mgr_worker = manager.clone();
                                         let src_worker = src_node.clone();
                                         let tx_worker = tx.clone();
                                         let worker_task = tokio::spawn(async move {
                                             while let Some(m) = in_rx.recv().await {
                                                 mgr_worker
-                                                    .handle_app_message(&src_worker, sub_id, m, tx_worker.clone())
+                                                    .handle_app_message_with_proto(
+                                                        &src_worker,
+                                                        sub_id,
+                                                        peer_proto,
+                                                        relay_proto,
+                                                        m,
+                                                        tx_worker.clone(),
+                                                    )
                                                     .await;
                                             }
                                         });
                                         peers.insert(src_node, RelayPeerHandle {
                                             session: e2ee,
                                             sub_id,
+                                            out_tx: tx,
                                             in_tx,
                                             worker_task,
                                             writer_task,
@@ -922,31 +1322,63 @@ async fn run_relay_session_loop(
                                     Err(e) => warn!("relayed Noise handshake failed from {}: {e}", src_node),
                                 }
                             }
-                            E2eePacket::SessionPing { session_id, nonce } => {
-                                // Only answer SessionPing if this peer has an active E2EE session matching `session_id`!
+                            E2eePacket::RekeyInitV4 { .. } => {
                                 if let Some(st) = peers.get(&src_node) {
-                                    if st.session.session_id() == session_id {
-                                        if let Ok(b) = encode_wire(&E2eePacket::SessionPong { session_id, nonce }) {
-                                            let _ = conn.send(&RelayWire::RelayEnvelope {
-                                                src_node: identity.node_id().clone(),
-                                                dst_node: src_node,
-                                                lane,
-                                                payload: b,
-                                            }).await;
+                                    match st.session.accept_rekey_v4(identity, pkt, Some(replay_cache)) {
+                                        Ok(resp) => {
+                                            if let Ok(b) = encode_wire(&resp) {
+                                                let _ = conn.send(&RelayWire::RelayEnvelope {
+                                                    src_node: identity.node_id().clone(),
+                                                    dst_node: src_node,
+                                                    lane: LaneId::HANDSHAKE,
+                                                    payload: b,
+                                                }).await;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            debug!("relayed rekey rejected from {}: {e}", src_node);
                                         }
                                     }
                                 }
                             }
+                            E2eePacket::SessionPing { session_id, nonce } => {
+                                if let Some(st) = peers.get(&src_node)
+                                    && st.session.accepts_session_id(session_id)
+                                    && let Ok(b) = encode_wire(&E2eePacket::SessionPong { session_id, nonce })
+                                {
+                                    let _ = conn.send(&RelayWire::RelayEnvelope {
+                                        src_node: identity.node_id().clone(),
+                                        dst_node: src_node,
+                                        lane,
+                                        payload: b,
+                                    }).await;
+                                }
+                            }
                             E2eePacket::Cipher { .. } => {
+                                let mut overrun = false;
                                 if let Some(st) = peers.get(&src_node) {
-                                    match st.session.open(pkt) {
+                                    match st.session.open_on_lane(lane, pkt) {
                                         Ok(msgs) => {
                                             for (_l, m) in msgs {
-                                                let _ = st.in_tx.send(m);
+                                                if st.in_tx.try_send(m).is_err() {
+                                                    warn!(
+                                                        "relayed peer {} inbound queue saturated (256); detaching slow/overrun peer",
+                                                        src_node
+                                                    );
+                                                    overrun = true;
+                                                    break;
+                                                }
                                             }
                                         }
                                         Err(e) => debug!("relayed decrypt error from {}: {e}", src_node),
                                     }
+                                }
+                                if overrun
+                                    && let Some(st) = peers.remove(&src_node)
+                                {
+                                    st.worker_task.abort();
+                                    st.writer_task.abort();
+                                    manager.detach_client_session(&src_node, st.sub_id).await;
                                 }
                             }
                             _ => {}
@@ -986,6 +1418,48 @@ async fn update_trusted_from_dir(
     let mut next = static_trusted.clone();
     for n in nodes {
         next.insert(n.node_id.clone(), n.x25519_pubkey);
+    }
+    let mut map = trusted.write().await;
+    let removed: Vec<NodeId> = map
+        .keys()
+        .filter(|id| !next.contains_key(*id))
+        .cloned()
+        .collect();
+    *map = next;
+    removed
+}
+
+/// Protocol v4 directory update enforcing Ed25519 `identity_binding_sig` verification for every
+/// v4 peer so a compromised relay cannot substitute X25519 static keys.
+async fn update_trusted_from_dir_v4(
+    static_trusted: &HashMap<NodeId, [u8; 32]>,
+    trusted: &Arc<RwLock<HashMap<NodeId, [u8; 32]>>>,
+    nodes: &[NodeInfoV4],
+) -> Vec<NodeId> {
+    let mut next = static_trusted.clone();
+    for entry in nodes {
+        let info = &entry.info;
+        if entry.protocol_version >= 4 {
+            if !entry.identity_binding_sig.is_empty()
+                && verify_identity_binding_sig(
+                    &info.node_id,
+                    &info.ed25519_pubkey,
+                    &info.x25519_pubkey,
+                    &entry.identity_binding_sig,
+                )
+                .is_ok()
+            {
+                next.insert(info.node_id.clone(), info.x25519_pubkey);
+            } else {
+                warn!(
+                    "rejecting v4 directory peer {} with missing or invalid identity_binding_sig",
+                    info.node_id
+                );
+            }
+        } else {
+            // Rolling-upgrade compatibility for v0.3.x nodes without binding sigs.
+            next.insert(info.node_id.clone(), info.x25519_pubkey);
+        }
     }
     let mut map = trusted.write().await;
     let removed: Vec<NodeId> = map

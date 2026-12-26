@@ -11,8 +11,32 @@ struct HTMLPreviewPane: View {
     @Environment(\.openURL) private var openURL
 
     var body: some View {
-        PreviewWebViewHost(controller: session.webController, showProgressBar: true)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        VStack(spacing: 0) {
+            if !session.htmlJavaScriptEnabled {
+                HStack(spacing: 8) {
+                    Image(systemName: "shield.lefthalf.filled")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("JavaScript is disabled in HTML Preview")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Enable JS") {
+                        session.htmlJavaScriptEnabled = true
+                        session.showToast("JavaScript enabled for session")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(Color.primary.opacity(0.04))
+                Divider().opacity(0.6)
+            }
+
+            PreviewWebViewHost(controller: session.webController, showProgressBar: true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
             .onAppear {
                 let openExternal = openURL
                 session.webController.onOpenExternalURL = { url in openExternal(url) }

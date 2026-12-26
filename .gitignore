@@ -14,7 +14,6 @@ apple/.build-*
 apple/.swiftpm
 apple/Packages/**/.build
 apple/Packages/**/.swiftpm
-apple/Packages/**/Package.resolved
 apple/build
 apple/DerivedData
 apple/NyaTerminal.xcodeproj

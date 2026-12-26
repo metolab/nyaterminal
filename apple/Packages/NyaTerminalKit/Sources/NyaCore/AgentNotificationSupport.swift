@@ -77,9 +77,19 @@ public enum AgentNotificationPolicy {
         isScreenLocked: Bool
     ) -> Bool {
         guard preferences.notificationsEnabled else { return false }
-        if alert.status == "done" && !preferences.notifyOnDone { return false }
-        if alert.status == "waiting" && !preferences.notifyOnWaiting { return false }
-        if alert.status == "error" && !preferences.notifyOnError { return false }
+        let allowedStatus: Bool
+        switch alert.status {
+        case "done":
+            allowedStatus = preferences.notifyOnDone
+        case "waiting":
+            allowedStatus = preferences.notifyOnWaiting
+        case "error":
+            allowedStatus = preferences.notifyOnError
+        default:
+            // Explicit allowlist: unknown, idle, or working statuses must never post notifications.
+            allowedStatus = false
+        }
+        guard allowedStatus else { return false }
         if isTargetWindowActivelyFocused && !isScreenLocked {
             return false
         }

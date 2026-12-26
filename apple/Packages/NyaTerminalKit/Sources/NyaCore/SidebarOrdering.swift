@@ -38,8 +38,21 @@ public enum OrderRankKey: Comparable, Hashable, Sendable {
     public static func < (lhs: OrderRankKey, rhs: OrderRankKey) -> Bool {
         switch (lhs, rhs) {
         case let (.numeric(a, ra), .numeric(b, rb)):
+            // Strict total order on `(Double, isNonInt64, Int64, raw)`:
+            // Since Double(Int64) is monotonically non-decreasing, comparing `a != b` first and
+            // partitioning exact Int64 ranks before non-Int64 floats within equal-Double buckets
+            // guarantees strict weak ordering (no 3-cycles near Int64.min / Int64.max).
             if a != b { return a < b }
-            return ra < rb
+            switch (Int64(ra), Int64(rb)) {
+            case let (.some(ia), .some(ib)) where ia != ib:
+                return ia < ib
+            case (.some, nil):
+                return true
+            case (nil, .some):
+                return false
+            default:
+                return ra < rb
+            }
         case (.numeric, .lexical), (.numeric, .unset), (.lexical, .unset):
             return true
         case let (.lexical(a), .lexical(b)):
@@ -175,9 +188,14 @@ public enum SidebarOrderPlanner {
             if let prev = prevRank, nextRank == nil, prev < Int64.max - rankStep {
                 return [movingId: String(prev + rankStep)]
             }
-            if let prev = prevRank, let next = nextRank, next - prev >= 2 {
-                let mid = prev + (next - prev) / 2
-                return [movingId: String(mid)]
+            if let prev = prevRank, let next = nextRank, prev < next {
+                // Overflow-free unsigned distance across the entire Int64.min...Int64.max range
+                // (avoids Swift signed subtraction trap when prev < 0 and next > 0).
+                let dist = UInt64(bitPattern: next &- prev)
+                if dist >= 2 {
+                    let mid = Int64(bitPattern: UInt64(bitPattern: prev) &+ (dist / 2))
+                    return [movingId: String(mid)]
+                }
             }
         }
 
@@ -340,9 +358,8 @@ public enum SidebarOrderPlanner {
                 let otherMin = others.map { OrderRankKey($0.labels[LabelKey.order]) }.min() ?? .unset
                 let currentKey = OrderRankKey(window.labels[LabelKey.order])
                 if case let .numeric(minVal, _) = otherMin, !(currentKey < otherMin) {
-                    let base = Int64(floor(minVal))
-                    if base > Int64.min + rankStep {
-                        result[LabelKey.order] = String(base - rankStep)
+                    if let promoted = Self.safeDecrementRank(from: minVal) {
+                        result[LabelKey.order] = promoted
                     }
                 }
                 return result
@@ -359,10 +376,9 @@ public enum SidebarOrderPlanner {
                     .min() ?? .unset
                 let currentKey = effectiveDirOrderRank(for: window)
                 if case let .numeric(minVal, _) = otherMin, !(currentKey < otherMin) {
-                    let base = Int64(floor(minVal))
-                    if base > Int64.min + rankStep {
+                    if let promoted = Self.safeDecrementRank(from: minVal) {
                         result[LabelKey.dirOrder] = encodeDirOrderLabel(
-                            rank: String(base - rankStep),
+                            rank: promoted,
                             scopeToken: stableDirectoryScopeToken(for: window)
                         )
                     }
@@ -374,6 +390,36 @@ public enum SidebarOrderPlanner {
             }
         }
         return result
+    }
+
+    /// Safely computes a strictly smaller rank string than `minVal` without trapping on extreme
+    /// finite Doubles (`1e30`, `-1e30`, `Int64.min`, etc.).
+    private static func safeDecrementRank(from minVal: Double) -> String? {
+        guard minVal.isFinite else { return nil }
+        let floored = floor(minVal)
+        // Stay comfortably within Int64 representable range (IEEE 754 Double loses precision past 2^53).
+        let safeMin = Double(Int64.min / 2)
+        let safeMax = Double(Int64.max / 2)
+        if floored >= safeMin && floored <= safeMax {
+            let base = Int64(floored)
+            if base > Int64.min + rankStep {
+                return String(base - rankStep)
+            }
+        }
+        // Extreme positive Double (e.g. 1e30): rank 0 sorts strictly before it.
+        if floored > safeMax {
+            return "0"
+        }
+        // Extreme negative Double: fall back to a strictly smaller Double string if representable.
+        let shifted = floored - Double(rankStep)
+        if shifted.isFinite && shifted < minVal {
+            return String(shifted)
+        }
+        let scaled = floored * 2.0
+        if scaled.isFinite && scaled < minVal {
+            return String(scaled)
+        }
+        return nil
     }
 }
 
@@ -419,7 +465,32 @@ public struct SidebarFlatLayout: Equatable, Sendable {
         hasUpgradeMessage: (String) -> Bool
     ) {
         let hosts = canonicalOrderedNodes(nodes.filter { $0.isHost })
-        self.hostNodeIds = hosts.map(\.nodeId)
+        var entriesByNodeId: [String: [SidebarDirectoryEntry]] = [:]
+        for node in hosts where isHostExpanded(node.nodeId) {
+            let wins = canonicalOrderedWindows(for: node)
+            entriesByNodeId[node.nodeId] = buildSidebarDirectoryEntries(nodeId: node.nodeId, orderedWindows: wins)
+        }
+        self.init(
+            showRelayBanner: showRelayBanner,
+            orderedHosts: hosts,
+            entriesByNodeId: entriesByNodeId,
+            isHostExpanded: isHostExpanded,
+            isDirectoryExpanded: isDirectoryExpanded,
+            hasUpgradeMessage: hasUpgradeMessage
+        )
+    }
+
+    /// Precomputed initializer eliminating redundant sorting/grouping when callers already built
+    /// ordered host lists and directory entries for the current snapshot.
+    public init(
+        showRelayBanner: Bool,
+        orderedHosts: [CoreNodeInfo],
+        entriesByNodeId: [String: [SidebarDirectoryEntry]],
+        isHostExpanded: (String) -> Bool,
+        isDirectoryExpanded: (String) -> Bool,
+        hasUpgradeMessage: (String) -> Bool
+    ) {
+        self.hostNodeIds = orderedHosts.map(\.nodeId)
         var built: [Section] = []
         if showRelayBanner {
             built.append(Section(nodeId: nil, rows: [.relayBanner]))
@@ -428,17 +499,16 @@ public struct SidebarFlatLayout: Equatable, Sendable {
             self.hostSectionOffset = 0
         }
 
-        for node in hosts {
+        for node in orderedHosts {
             var rows: [Row] = [.hostHeader(nodeId: node.nodeId)]
             if hasUpgradeMessage(node.nodeId) {
                 rows.append(.hostUpgradeStatus(nodeId: node.nodeId))
             }
             if isHostExpanded(node.nodeId) {
-                let wins = canonicalOrderedWindows(for: node)
-                if wins.isEmpty {
+                let entries = entriesByNodeId[node.nodeId] ?? []
+                if entries.isEmpty {
                     rows.append(.hostEmptyPlaceholder(nodeId: node.nodeId))
                 } else {
-                    let entries = buildSidebarDirectoryEntries(nodeId: node.nodeId, orderedWindows: wins)
                     for entry in entries {
                         switch entry {
                         case .single(let win):

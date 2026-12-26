@@ -54,9 +54,11 @@ bool nyaterminal_write_input(
     size_t len
 );
 
-bool nyaterminal_add_credits(
+bool nyaterminal_resize_terminal(
     uint64_t stream_token,
-    uint32_t credits
+    uint16_t cols,
+    uint16_t rows,
+    bool take_control
 );
 
 #ifdef __cplusplus

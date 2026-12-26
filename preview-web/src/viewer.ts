@@ -1,6 +1,6 @@
 import MarkdownIt from 'markdown-it';
 import markdownItFootnote from 'markdown-it-footnote';
-import DOMPurify from 'dompurify';
+import DOMPurify, { type Config as DOMPurifyConfig } from 'dompurify';
 import hljs from 'highlight.js/lib/common';
 import katex from 'katex';
 
@@ -142,8 +142,44 @@ function escapeHTML(str: string): string {
     .replace(/"/g, '&quot;');
 }
 
-// Per-render nonce so untrusted inline HTML in Markdown can never spoof internal viewer attributes.
+// Per-render cryptographic nonce so untrusted inline HTML in Markdown can never spoof internal viewer attributes.
 let activeRenderNonce = '';
+
+export function generateRenderNonce(): string {
+  const bytes = new Uint8Array(16);
+  if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+const HLJS_MAX_CHARS = 100_000;
+const HLJS_MAX_LINE_CHARS = 4_096;
+
+export function isSafeForHighlight(raw: string): boolean {
+  if (raw.length > HLJS_MAX_CHARS) return false;
+  let lineStart = 0;
+  while (lineStart < raw.length) {
+    const nl = raw.indexOf('\n', lineStart);
+    const lineEnd = nl === -1 ? raw.length : nl;
+    if (lineEnd - lineStart > HLJS_MAX_LINE_CHARS) return false;
+    if (nl === -1) break;
+    lineStart = nl + 1;
+  }
+  return true;
+}
+
+const KATEX_SAFE_OPTIONS = {
+  throwOnError: false,
+  strict: false,
+  trust: false,
+  maxSize: 50,
+  maxExpand: 500,
+} as const;
 
 // MARK: - Markdown-it Custom Plugins
 
@@ -292,10 +328,8 @@ function mathPlugin(md: MarkdownIt): void {
   const renderKaTeX = (expr: string, displayMode: boolean): string => {
     try {
       return katex.renderToString(expr, {
+        ...KATEX_SAFE_OPTIONS,
         displayMode,
-        throwOnError: false,
-        strict: false,
-        trust: false,
       });
     } catch {
       return `<code class="nya-math-error">${escapeHTML(expr)}</code>`;
@@ -303,12 +337,12 @@ function mathPlugin(md: MarkdownIt): void {
   };
 
   md.renderer.rules.math_inline = (tokens, idx) =>
-    `<span class="nya-math-inline">${renderKaTeX(tokens[idx].content, false)}</span>`;
+    `<span class="nya-math-inline" data-nya-n="${activeRenderNonce}">${renderKaTeX(tokens[idx].content, false)}</span>`;
   // Use `<span class="nya-math-block">` inside paragraphs (valid HTML5, styled `display: block`)
   md.renderer.rules.math_inline_display = (tokens, idx) =>
-    `<span class="nya-math-block">${renderKaTeX(tokens[idx].content, true)}</span>`;
+    `<span class="nya-math-block" data-nya-n="${activeRenderNonce}">${renderKaTeX(tokens[idx].content, true)}</span>`;
   md.renderer.rules.math_block = (tokens, idx) =>
-    `<div class="nya-math-block">${renderKaTeX(tokens[idx].content, true)}</div>`;
+    `<div class="nya-math-block" data-nya-n="${activeRenderNonce}">${renderKaTeX(tokens[idx].content, true)}</div>`;
 }
 
 // 2. GitHub Callouts: > [!NOTE], [!TIP], [!IMPORTANT], [!WARNING], [!CAUTION]
@@ -426,19 +460,17 @@ md.renderer.rules.fence = (tokens, idx) => {
   if (lang === 'math') {
     try {
       const rendered = katex.renderToString(raw.trim(), {
+        ...KATEX_SAFE_OPTIONS,
         displayMode: true,
-        throwOnError: false,
-        strict: false,
-        trust: false,
       });
-      return `<div class="nya-math-block">${rendered}</div>`;
+      return `<div class="nya-math-block" data-nya-n="${activeRenderNonce}">${rendered}</div>`;
     } catch {
       return `<div class="nya-math-block"><code class="nya-math-error">${escapeHTML(raw)}</code></div>`;
     }
   }
 
   let highlighted: string;
-  if (lang && hljs.getLanguage(lang)) {
+  if (lang && hljs.getLanguage(lang) && isSafeForHighlight(raw)) {
     try {
       highlighted = hljs.highlight(raw, { language: lang, ignoreIllegals: true }).value;
     } catch {
@@ -485,9 +517,9 @@ md.renderer.rules.image = (tokens, idx, options, env, self) => {
   return self.renderToken(tokens, idx, options);
 };
 
-// MARK: - DOMPurify Configuration
+// MARK: - DOMPurify Configuration & Style/SVG Defense-in-Depth
 
-const PURIFY_CONFIG: DOMPurify.Config = {
+const PURIFY_CONFIG: DOMPurifyConfig = {
   USE_PROFILES: { html: true, svg: true, svgFilters: false, mathMl: true },
   ADD_TAGS: ['video', 'audio', 'source', 'track', 'picture', 'figure', 'figcaption', 'details', 'summary', 'mark', 'kbd', 'abbr'],
   ADD_ATTR: [
@@ -498,6 +530,195 @@ const PURIFY_CONFIG: DOMPurify.Config = {
   FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'textarea', 'select', 'meta', 'base', 'link', 'style', 'foreignObject'],
   FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur', 'autoplay'],
 };
+
+const MERMAID_SVG_PURIFY_CONFIG: DOMPurifyConfig = {
+  USE_PROFILES: { svg: true, svgFilters: false, html: false },
+  ADD_TAGS: ['style'],
+  ADD_ATTR: ['xlink:href', 'preserveAspectRatio'],
+  FORBID_TAGS: ['foreignObject', 'script', 'iframe', 'object', 'embed', 'animate', 'set'],
+  FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur', 'onanimationstart'],
+};
+
+const KATEX_ALLOWED_STYLE_PROPS = new Set([
+  'width', 'min-width', 'max-width', 'height', 'min-height', 'max-height',
+  'top', 'bottom', 'left', 'right',
+  'margin', 'margin-top', 'margin-bottom', 'margin-left', 'margin-right',
+  'padding', 'padding-top', 'padding-bottom', 'padding-left', 'padding-right',
+  'border-top-width', 'border-bottom-width', 'border-left-width', 'border-right-width',
+  'border-color', 'border-bottom-style', 'border-top-style', 'border-left-style', 'border-right-style',
+  'vertical-align', 'font-size', 'font-style', 'font-weight', 'color', 'background-color',
+  'display', 'position', 'text-align', 'transform',
+]);
+
+const DANGEROUS_CSS_VALUE_RE = /(@import|expression\s*\(|-moz-binding|behavior\s*:|javascript\s*:|vbscript\s*:|(?:-webkit-)?image-set\s*\(|cross-fade\s*\()/i;
+const DANGEROUS_CSS_BLOCK_GLOBAL_RE = /(@import\b[^;]*(?:;|$)|expression\s*\([^)]*\)|-moz-binding\s*:[^;]*(?:;|$)|behavior\s*:[^;]*(?:;|$)|(?:javascript|vbscript)\s*:[^;)]*|(?:-webkit-)?image-set\s*\([^)]*\)|cross-fade\s*\([^)]*\)|position\s*:\s*(?:fixed|sticky)\b[^;]*(?:;|$))/gi;
+const CSS_URL_CALL_RE = /url\s*\(([^)]*)\)/gi;
+const CSS_ESCAPE_RE = /\\([0-9a-fA-F]{1,6})\s?|\\([^\n\r\f0-9a-fA-F])/g;
+
+function decodeCSSBackslashEscapes(css: string): string {
+  return css.replace(CSS_ESCAPE_RE, (_match, hex?: string, literal?: string) => {
+    if (hex) {
+      const cp = parseInt(hex, 16);
+      if (Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff) {
+        try {
+          return String.fromCodePoint(cp);
+        } catch {
+          return '';
+        }
+      }
+      return '';
+    }
+    return literal ?? '';
+  });
+}
+
+function sanitizeCSSUrls(css: string): string {
+  let prev = '';
+  let cur = decodeCSSBackslashEscapes(css.replace(/\/\*[\s\S]*?\*\//g, ''));
+  for (let pass = 0; pass < 4 && cur !== prev; pass++) {
+    prev = cur;
+    cur = cur
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(DANGEROUS_CSS_BLOCK_GLOBAL_RE, '')
+      .replace(CSS_URL_CALL_RE, (_match, rawArg: string) => {
+        const inner = rawArg.trim().replace(/^['"]|['"]$/g, '').trim();
+        if (/^#[A-Za-z0-9_-]+$/.test(inner)) {
+          return `url(${inner})`;
+        }
+        return 'none';
+      });
+  }
+  return cur;
+}
+
+function sanitizeInlineStyle(rawStyle: string, mode: 'katex' | 'table-cell' | 'mermaid-svg'): string {
+  const cleaned = decodeCSSBackslashEscapes(rawStyle.replace(/\/\*[\s\S]*?\*\//g, ''));
+  const kept: string[] = [];
+  for (const decl of cleaned.split(';')) {
+    const colonIdx = decl.indexOf(':');
+    if (colonIdx <= 0) continue;
+    const prop = decl.slice(0, colonIdx).trim().toLowerCase();
+    const val = decl.slice(colonIdx + 1).trim();
+    if (!prop || !val) continue;
+    if (DANGEROUS_CSS_VALUE_RE.test(val)) continue;
+
+    if (mode === 'table-cell') {
+      if (prop === 'text-align' && /^(left|center|right)$/i.test(val)) {
+        kept.push(`text-align:${val.toLowerCase()}`);
+      }
+      continue;
+    }
+
+    if (mode === 'katex') {
+      if (!KATEX_ALLOWED_STYLE_PROPS.has(prop)) continue;
+      if (/url\s*\(/i.test(val)) continue;
+      if (prop === 'position' && !/^(relative|absolute|static)$/i.test(val)) continue;
+      kept.push(`${prop}:${val}`);
+      continue;
+    }
+
+    // mermaid-svg
+    if (prop === 'position' && /^(fixed|sticky)$/i.test(val)) continue;
+    const safeVal = sanitizeCSSUrls(val);
+    kept.push(`${prop}:${safeVal}`);
+  }
+  return kept.join(';');
+}
+
+let activeSanitizeMode: 'markdown' | 'mermaid-svg' = 'markdown';
+
+DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
+  const attrName = data.attrName.toLowerCase();
+
+  if (attrName === 'href' || attrName === 'xlink:href') {
+    const trimmed = (data.attrValue || '').trim();
+    if (/^(javascript|vbscript|data):/i.test(trimmed)) {
+      data.keepAttr = false;
+      data.attrValue = '';
+    }
+    return;
+  }
+
+  if (attrName !== 'style') return;
+
+  if (activeSanitizeMode === 'mermaid-svg') {
+    const safe = sanitizeInlineStyle(data.attrValue || '', 'mermaid-svg');
+    if (!safe) {
+      data.keepAttr = false;
+      data.attrValue = '';
+    } else {
+      data.attrValue = safe;
+    }
+    return;
+  }
+
+  // Markdown mode: restrict `style` strictly to verified KaTeX math containers & GFM table alignment.
+  if (node instanceof Element) {
+    if (
+      activeRenderNonce &&
+      node.closest(
+        `[data-nya-n="${activeRenderNonce}"].nya-math-inline, [data-nya-n="${activeRenderNonce}"].nya-math-block`
+      )
+    ) {
+      const safe = sanitizeInlineStyle(data.attrValue || '', 'katex');
+      if (!safe) {
+        data.keepAttr = false;
+        data.attrValue = '';
+      } else {
+        data.attrValue = safe;
+      }
+      return;
+    }
+
+    if (node.tagName === 'TH' || node.tagName === 'TD') {
+      const safe = sanitizeInlineStyle(data.attrValue || '', 'table-cell');
+      if (!safe) {
+        data.keepAttr = false;
+        data.attrValue = '';
+      } else {
+        data.attrValue = safe;
+      }
+      return;
+    }
+  }
+
+  data.keepAttr = false;
+  data.attrValue = '';
+});
+
+export function sanitizeMermaidSVG(rawSVG: string): string {
+  const prevMode = activeSanitizeMode;
+  activeSanitizeMode = 'mermaid-svg';
+  let sanitized: string;
+  try {
+    sanitized = DOMPurify.sanitize(rawSVG, MERMAID_SVG_PURIFY_CONFIG);
+  } finally {
+    activeSanitizeMode = prevMode;
+  }
+
+  const tpl = document.createElement('template');
+  tpl.innerHTML = sanitized;
+  tpl.content.querySelectorAll('foreignObject, script, iframe, object, embed').forEach((el) => el.remove());
+  tpl.content.querySelectorAll('style').forEach((styleEl) => {
+    const rawCss = styleEl.textContent || '';
+    styleEl.textContent = sanitizeCSSUrls(rawCss);
+  });
+  return tpl.innerHTML;
+}
+
+export function renderMarkdownToSanitizedHTML(markdown: string, nonce?: string): { html: string; nonce: string } {
+  const renderNonce = nonce ?? generateRenderNonce();
+  activeRenderNonce = renderNonce;
+  const rawHTML = md.render(markdown || '');
+  const prevMode = activeSanitizeMode;
+  activeSanitizeMode = 'markdown';
+  try {
+    const cleanHTML = DOMPurify.sanitize(rawHTML, PURIFY_CONFIG);
+    return { html: cleanHTML, nonce: renderNonce };
+  } finally {
+    activeSanitizeMode = prevMode;
+  }
+}
 
 // MARK: - Mermaid Lazy Loader & Serialized Rendering Engine
 
@@ -532,13 +753,27 @@ function loadMermaid(): Promise<typeof window.mermaid> {
   return mermaidLoadPromise;
 }
 
-function configureMermaid(isDark: boolean): void {
-  if (!window.mermaid) return;
+export function buildMermaidConfig(isDark: boolean): Record<string, unknown> {
   const fontStack = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif';
-  window.mermaid.initialize({
+  return {
     startOnLoad: false,
     securityLevel: 'strict',
     suppressErrorRendering: true,
+    htmlLabels: false,
+    flowchart: { htmlLabels: false },
+    class: { htmlLabels: false },
+    secure: [
+      'secure',
+      'securityLevel',
+      'startOnLoad',
+      'maxTextSize',
+      'suppressErrorRendering',
+      'maxEdges',
+      'htmlLabels',
+      'themeCSS',
+      'fontFamily',
+      'themeVariables',
+    ],
     fontFamily: fontStack,
     theme: isDark ? 'dark' : 'default',
     themeVariables: isDark
@@ -584,7 +819,12 @@ function configureMermaid(isDark: boolean): void {
           edgeLabelBackground: '#FBFBFA',
           fontFamily: fontStack,
         },
-  });
+  };
+}
+
+function configureMermaid(isDark: boolean): void {
+  if (!window.mermaid) return;
+  window.mermaid.initialize(buildMermaidConfig(isDark));
 }
 
 function enqueueMermaidRender(card: HTMLElement, gen: number, index: number): void {
@@ -606,17 +846,17 @@ async function renderMermaidCardSerialized(card: HTMLElement, gen: number, index
     if (gen !== renderGeneration || !mmd || !card.isConnected) return;
     configureMermaid(themeForRender);
 
-    const svgId = `nya-mmd-${gen}-${index}-${Math.random().toString(36).slice(2, 7)}`;
-    const { svg, bindFunctions } = await mmd.render(svgId, source);
+    const svgId = `nya-mmd-${gen}-${index}-${generateRenderNonce().slice(0, 8)}`;
+    const { svg } = await mmd.render(svgId, source);
     if (gen !== renderGeneration || !card.isConnected) return;
 
-    viewport.innerHTML = svg;
+    const cleanSvg = sanitizeMermaidSVG(svg);
+    viewport.innerHTML = cleanSvg;
     const svgEl = viewport.querySelector('svg');
     if (svgEl) {
       svgEl.removeAttribute('height');
       svgEl.style.maxWidth = '100%';
       svgEl.style.height = 'auto';
-      bindFunctions?.(viewport);
     }
     card.dataset.renderedTheme = themeForRender ? 'dark' : 'light';
     card.dataset.rendered = '1';
@@ -747,10 +987,11 @@ function openLightboxImage(src: string, alt: string, originalSrc?: string): void
 function openLightboxSVG(svgMarkup: string): void {
   if (!lbOverlayEl || !lbContentEl) return;
 
+  const cleanSvg = sanitizeMermaidSVG(svgMarkup);
   lbContentEl.innerHTML = '';
   const holder = document.createElement('div');
   holder.className = 'nya-lightbox-svg-holder';
-  holder.innerHTML = svgMarkup;
+  holder.innerHTML = cleanSvg;
   const svgEl = holder.querySelector('svg');
   if (svgEl) {
     svgEl.style.maxWidth = '88vw';
@@ -765,7 +1006,7 @@ function openLightboxSVG(svgMarkup: string): void {
   lb.tx = 0;
   lb.ty = 0;
   lb.kind = 'svg';
-  lb.copyPayload = svgMarkup;
+  lb.copyPayload = cleanSvg;
   lb.originalSrc = undefined;
   lb.pointers.clear();
   if (lbCopyEl) lbCopyEl.textContent = 'Copy SVG';
@@ -923,6 +1164,48 @@ function initLightboxEvents(): void {
   });
 }
 
+// MARK: - Delegated Link Interception (Covers HTML `<a href>` and Mermaid SVG `<a xlink:href>`)
+
+function extractAnchorHref(anchor: Element): string {
+  return (
+    anchor.getAttribute('href') ??
+    anchor.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ??
+    anchor.getAttribute('xlink:href') ??
+    ''
+  ).trim();
+}
+
+export function handleDelegatedLinkClick(e: Event, rootEl: HTMLElement | null = shellRootEl): void {
+  const target = e.target;
+  if (!(target instanceof Element)) return;
+  const anchor = target.closest('a');
+  if (!anchor) return;
+  const href = extractAnchorHref(anchor);
+  if (!href) return;
+
+  if (href.startsWith('#')) {
+    const targetId = safeDecodeURIComponent(href.slice(1));
+    const dest =
+      (targetId ? rootEl?.querySelector(`[id="${CSS.escape(targetId)}"]`) : null) ||
+      (targetId ? rootEl?.querySelector(`[name="${CSS.escape(targetId)}"]`) : null);
+    if (dest) {
+      e.preventDefault();
+      dest.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    return;
+  }
+
+  e.preventDefault();
+  e.stopPropagation();
+  if (/^(javascript|vbscript|data):/i.test(href)) return;
+  postToSwift({ type: 'openLink', href });
+}
+
+function initDelegatedLinkInterception(): void {
+  shellRootEl?.addEventListener('click', (e) => handleDelegatedLinkClick(e, shellRootEl), true);
+  lbContentEl?.addEventListener('click', (e) => handleDelegatedLinkClick(e, shellRootEl), true);
+}
+
 // MARK: - Detached Fragment Hydration (Zero Spurious 404s, Full `<video><source>` Support)
 
 function hydrateDetachedFragment(fragment: DocumentFragment, assetMap: Record<string, string>, nonce: string): void {
@@ -1039,25 +1322,8 @@ function hydrateDetachedFragment(fragment: DocumentFragment, assetMap: Record<st
   fragment.querySelectorAll<HTMLVideoElement>('video').forEach((v) => wireMediaElement(v, 'video'));
   fragment.querySelectorAll<HTMLAudioElement>('audio').forEach((a) => wireMediaElement(a, 'audio'));
 
-  // 3. Intercept <a> clicks cleanly
-  fragment.querySelectorAll<HTMLAnchorElement>('a[href]').forEach((a) => {
-    const href = a.getAttribute('href') || '';
-    a.addEventListener('click', (e) => {
-      if (href.startsWith('#')) {
-        const targetId = safeDecodeURIComponent(href.slice(1));
-        const target =
-          (targetId ? shellRootEl?.querySelector(`[id="${CSS.escape(targetId)}"]`) : null) ||
-          (targetId ? shellRootEl?.querySelector(`[name="${CSS.escape(targetId)}"]`) : null);
-        if (target) {
-          e.preventDefault();
-          target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }
-        return;
-      }
-      e.preventDefault();
-      postToSwift({ type: 'openLink', href });
-    });
-  });
+  // 3. Link clicks are intercepted via delegated capture listeners on `shellRootEl` and `lbContentEl`
+  //    so dynamically rendered Mermaid SVG `<a href>` / `<a xlink:href>` nodes are covered as well.
 
   // 4. Wire verified code copy buttons
   fragment.querySelectorAll<HTMLButtonElement>(`.nya-code-card[data-nya-n="${nonce}"] button[data-copy-code]`).forEach((btn) => {
@@ -1176,8 +1442,6 @@ function releaseActiveMedia(container: HTMLElement): void {
 window.__nyaRender = (payload: RenderPayload) => {
   renderGeneration += 1;
   const gen = renderGeneration;
-  activeRenderNonce = Math.random().toString(36).slice(2, 10);
-  const nonce = activeRenderNonce;
   closeLightbox();
 
   applyAppearance({
@@ -1189,8 +1453,7 @@ window.__nyaRender = (payload: RenderPayload) => {
   if (!shellRootEl) return;
   releaseActiveMedia(shellRootEl);
 
-  const rawHTML = md.render(payload.markdown || '');
-  const cleanHTML = DOMPurify.sanitize(rawHTML, PURIFY_CONFIG);
+  const { html: cleanHTML, nonce } = renderMarkdownToSanitizedHTML(payload.markdown || '');
 
   // Hydrate inside a detached template before mounting so media URLs are rewritten BEFORE WebKit fetches!
   const tpl = document.createElement('template');
@@ -1225,5 +1488,6 @@ window.__nyaClear = () => {
 
 // Bootstrap
 initLightboxEvents();
+initDelegatedLinkInterception();
 window.__nyaViewerReady = true;
 postToSwift({ type: 'ready' });

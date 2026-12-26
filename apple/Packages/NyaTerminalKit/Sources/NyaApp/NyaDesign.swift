@@ -13,6 +13,7 @@ public enum NyaTheme {
     #if canImport(AppKit)
     public static let mainWindowIdentifier = NSUserInterfaceItemIdentifier("moe.lyn.nyaterminal.v2.main")
     public static let previewWindowIdentifier = NSUserInterfaceItemIdentifier("moe.lyn.nyaterminal.v2.preview")
+    public static let mainWindowDidConfigureNotification = Notification.Name("moe.lyn.nyaterminal.v2.mainWindowDidConfigure")
     #endif
 
     public static let terminalBackground: Color = adaptiveColor(
@@ -83,31 +84,72 @@ public func compactDisplayPath(_ raw: String?) -> String? {
     return raw
 }
 
-/// Single-owner hover state for the entire sidebar so hovering quickly across rows,
-/// opening a context menu, or deactivating the window never leaves stale hover pills behind.
+/// Single-owner hover coordinator for the sidebar: hovering Row B clears Row A in O(1) via a
+/// non-observed callback (zero sibling `@Observable` invalidations), and leaving the sidebar or
+/// resigning active clears the active owner cleanly so context menus never leave ghost hover pills.
 @MainActor
 @Observable
 public final class SidebarHoverState {
-    public private(set) var hoveredId: String?
+    public private(set) var clearGeneration: UInt64 = 0
+    @ObservationIgnored private var activeOwnerKey: String?
+    @ObservationIgnored private var clearActiveOwner: (() -> Void)?
 
     public init() {}
 
-    public func setHovered(_ id: String, inside: Bool) {
-        if inside {
-            if hoveredId != id { hoveredId = id }
-        } else if hoveredId == id {
-            hoveredId = nil
+    public func claim(_ key: String, clearPrevious: @escaping () -> Void) {
+        if activeOwnerKey != key {
+            let prev = clearActiveOwner
+            activeOwnerKey = key
+            clearActiveOwner = clearPrevious
+            prev?()
+        } else {
+            clearActiveOwner = clearPrevious
+        }
+    }
+
+    public func release(_ key: String) {
+        if activeOwnerKey == key {
+            activeOwnerKey = nil
+            clearActiveOwner = nil
         }
     }
 
     public func clear() {
-        if hoveredId != nil { hoveredId = nil }
+        let prev = clearActiveOwner
+        activeOwnerKey = nil
+        clearActiveOwner = nil
+        prev?()
+        clearGeneration &+= 1
     }
 }
 
 #if canImport(AppKit)
+/// AppKit view overriding `resetCursorRects()` so column resize dividers show the resize cursor
+/// without ever corrupting the global `NSCursor` push/pop stack.
+private final class ResizeCursorNSView: NSView {
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .resizeLeftRight)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+}
+
+private struct ResizeCursorRectOverlay: NSViewRepresentable {
+    func makeNSView(context: Context) -> ResizeCursorNSView {
+        ResizeCursorNSView(frame: .zero)
+    }
+
+    func updateNSView(_ nsView: ResizeCursorNSView, context: Context) {
+        nsView.window?.invalidateCursorRects(for: nsView)
+    }
+}
+
 /// Subtle 1pt column divider with a generous 8pt hit target for silky 120fps column resizing.
-/// Uses `.global` coordinate space so moving the divider itself never causes feedback jitter.
+/// Uses `.global` coordinate space so moving the divider itself never causes feedback jitter,
+/// and uses AppKit `resetCursorRects()` rather than `NSCursor.push()`/`pop()`.
 public struct ColumnResizeEdge: View {
     @Binding var width: CGFloat
     let range: ClosedRange<CGFloat>
@@ -115,8 +157,6 @@ public struct ColumnResizeEdge: View {
     let onCommit: ((CGFloat) -> Void)?
 
     @State private var dragStart: CGFloat?
-    @State private var isHovering: Bool = false
-    @State private var cursorPushed: Bool = false
 
     public init(
         width: Binding<CGFloat>,
@@ -135,85 +175,73 @@ public struct ColumnResizeEdge: View {
             .fill(NyaTheme.hairline)
             .frame(width: 1)
             .overlay {
-                Color.clear
-                    .frame(width: 8)
-                    .contentShape(Rectangle())
-                    .onHover { inside in
-                        isHovering = inside
-                        updateCursor()
-                    }
-                    .onDisappear {
-                        if cursorPushed {
-                            NSCursor.pop()
-                            cursorPushed = false
+                ZStack {
+                    ResizeCursorRectOverlay()
+                    Color.clear
+                }
+                .frame(width: 8)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                        .onChanged { value in
+                            let start = dragStart ?? width
+                            if dragStart == nil {
+                                dragStart = start
+                            }
+                            let delta = growsRight ? value.translation.width : -value.translation.width
+                            let next = min(max((start + delta).rounded(), range.lowerBound), range.upperBound)
+                            if next != width {
+                                width = next
+                            }
                         }
-                    }
-                    .gesture(
-                        DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                            .onChanged { value in
-                                let start = dragStart ?? width
-                                if dragStart == nil {
-                                    dragStart = start
-                                    updateCursor()
-                                }
-                                let delta = growsRight ? value.translation.width : -value.translation.width
-                                let next = min(max((start + delta).rounded(), range.lowerBound), range.upperBound)
-                                if next != width {
-                                    width = next
-                                }
-                            }
-                            .onEnded { _ in
-                                dragStart = nil
-                                updateCursor()
-                                onCommit?(width)
-                            }
-                    )
-                    .accessibilityHidden(true)
+                        .onEnded { _ in
+                            dragStart = nil
+                            onCommit?(width)
+                        }
+                )
+                .accessibilityHidden(true)
             }
     }
+}
 
-    private func updateCursor() {
-        let shouldShow = isHovering || dragStart != nil
-        if shouldShow && !cursorPushed {
-            NSCursor.resizeLeftRight.push()
-            cursorPushed = true
-        } else if !shouldShow && cursorPushed {
-            NSCursor.pop()
-            cursorPushed = false
+private final class SeamlessWindowChromeNSView: NSView {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        configureIfNeeded()
+    }
+
+    func configureIfNeeded() {
+        guard let window else { return }
+        var changed = false
+        if window.titlebarSeparatorStyle != .none {
+            window.titlebarSeparatorStyle = .none
+            changed = true
+        }
+        if window.identifier != NyaTheme.mainWindowIdentifier {
+            window.identifier = NyaTheme.mainWindowIdentifier
+            changed = true
+        }
+        if changed {
+            NotificationCenter.default.post(
+                name: NyaTheme.mainWindowDidConfigureNotification,
+                object: window
+            )
         }
     }
 }
 
-/// Removes the default macOS toolbar separator hairline and stamps a stable window identifier
-/// so `smartClose()` and notifications identify the main window reliably.
+/// Removes the default macOS toolbar separator hairline and synchronously stamps a stable window
+/// identifier upon attaching to its `NSWindow` so `smartClose()`, `syncMainWindowForegroundState()`,
+/// and notifications identify the main window immediately on cold launch.
 public struct SeamlessWindowChrome: NSViewRepresentable {
     public init() {}
 
     public func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        DispatchQueue.main.async { [weak view] in
-            configure(window: view?.window)
-        }
-        return view
+        SeamlessWindowChromeNSView(frame: .zero)
     }
 
     public func updateNSView(_ nsView: NSView, context: Context) {
-        guard let window = nsView.window else { return }
-        if window.titlebarSeparatorStyle != .none || window.identifier != NyaTheme.mainWindowIdentifier {
-            DispatchQueue.main.async { [weak window] in
-                configure(window: window)
-            }
-        }
-    }
-
-    private func configure(window: NSWindow?) {
-        guard let window else { return }
-        if window.titlebarSeparatorStyle != .none {
-            window.titlebarSeparatorStyle = .none
-        }
-        if window.identifier != NyaTheme.mainWindowIdentifier {
-            window.identifier = NyaTheme.mainWindowIdentifier
-        }
+        (nsView as? SeamlessWindowChromeNSView)?.configureIfNeeded()
     }
 }
 #endif

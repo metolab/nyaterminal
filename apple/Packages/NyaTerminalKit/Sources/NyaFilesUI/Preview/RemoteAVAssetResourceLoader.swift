@@ -6,7 +6,8 @@ import UniformTypeIdentifiers
 
 /// On-demand byte-range `AVAssetResourceLoaderDelegate` backed by `RemoteByteRangeCache`.
 /// Allows remote video and audio files (even hundreds of MBs) to begin playing and scrubbing immediately
-/// over E2EE WSS/Direct without downloading the entire file first.
+/// over E2EE WSS/Direct without downloading the entire file first, while gating background fetches
+/// via AVFoundation playback-buffer backpressure rather than prematurely terminating requests.
 public final class RemoteAVAssetResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
     public static let customScheme = "nyaterminal-stream"
 
@@ -17,11 +18,14 @@ public final class RemoteAVAssetResourceLoader: NSObject, AVAssetResourceLoaderD
     private final class RequestEntry: @unchecked Sendable {
         var task: Task<Void, Never>?
         var cancelled: Bool = false
+        var activeWaiterId: UUID?
     }
 
     private struct TaskState {
         var entries: [ObjectIdentifier: RequestEntry] = [:]
         var invalidated: Bool = false
+        var fetchAllowed: Bool = true
+        var backpressureWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
     }
 
     private let stateLock = OSAllocatedUnfairLock<TaskState>(initialState: TaskState())
@@ -56,17 +60,42 @@ public final class RemoteAVAssetResourceLoader: NSObject, AVAssetResourceLoaderD
         return asset
     }
 
+    /// Updates backpressure gate based on `AVPlayerItem.isPlaybackBufferFull` / playback state.
+    /// When `false`, long open-ended loading requests pause after their current bounded window instead
+    /// of calling `finishLoading()` early (which would truncate playback in AVFoundation).
+    public func setFetchAllowed(_ allowed: Bool) {
+        let toResume: [CheckedContinuation<Void, Error>] = stateLock.withLock { st in
+            st.fetchAllowed = allowed
+            guard allowed, !st.invalidated else { return [] }
+            let list = Array(st.backpressureWaiters.values)
+            st.backpressureWaiters.removeAll()
+            for entry in st.entries.values {
+                entry.activeWaiterId = nil
+            }
+            return list
+        }
+        for cont in toResume {
+            cont.resume()
+        }
+    }
+
     public func invalidate() {
-        let tasksToCancel: [Task<Void, Never>] = stateLock.withLock { st in
+        let (tasksToCancel, waitersToFail): ([Task<Void, Never>], [CheckedContinuation<Void, Error>]) = stateLock.withLock { st in
             st.invalidated = true
             let all = st.entries.values.compactMap { entry -> Task<Void, Never>? in
                 entry.cancelled = true
+                entry.activeWaiterId = nil
                 return entry.task
             }
             st.entries.removeAll()
-            return all
+            let waiters = Array(st.backpressureWaiters.values)
+            st.backpressureWaiters.removeAll()
+            return (all, waiters)
         }
         rangeCache.invalidate()
+        for cont in waitersToFail {
+            cont.resume(throwing: CancellationError())
+        }
         for t in tasksToCancel {
             t.cancel()
         }
@@ -115,11 +144,14 @@ public final class RemoteAVAssetResourceLoader: NSObject, AVAssetResourceLoaderD
         didCancel loadingRequest: AVAssetResourceLoadingRequest
     ) {
         let reqKey = ObjectIdentifier(loadingRequest)
-        let task: Task<Void, Never>? = stateLock.withLock { st in
-            guard let entry = st.entries.removeValue(forKey: reqKey) else { return nil }
+        let (task, waiter): (Task<Void, Never>?, CheckedContinuation<Void, Error>?) = stateLock.withLock { st in
+            guard let entry = st.entries.removeValue(forKey: reqKey) else { return (nil, nil) }
             entry.cancelled = true
-            return entry.task
+            let cont = entry.activeWaiterId.flatMap { st.backpressureWaiters.removeValue(forKey: $0) }
+            entry.activeWaiterId = nil
+            return (entry.task, cont)
         }
+        waiter?.resume(throwing: CancellationError())
         task?.cancel()
     }
 
@@ -128,6 +160,46 @@ public final class RemoteAVAssetResourceLoader: NSObject, AVAssetResourceLoaderD
     private func isRequestCancelled(_ loadingRequest: AVAssetResourceLoadingRequest, entry: RequestEntry) -> Bool {
         if Task.isCancelled || loadingRequest.isCancelled { return true }
         return stateLock.withLock { $0.invalidated || entry.cancelled }
+    }
+
+    private func waitForFetchPermission(_ loadingRequest: AVAssetResourceLoadingRequest, entry: RequestEntry) async throws {
+        let waiterId = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                enum Action {
+                    case resume
+                    case fail
+                    case parked
+                }
+                let action: Action = stateLock.withLock { st in
+                    if st.invalidated || entry.cancelled || Task.isCancelled || loadingRequest.isCancelled {
+                        return .fail
+                    }
+                    if st.fetchAllowed {
+                        return .resume
+                    }
+                    st.backpressureWaiters[waiterId] = cont
+                    entry.activeWaiterId = waiterId
+                    return .parked
+                }
+                switch action {
+                case .resume:
+                    cont.resume()
+                case .fail:
+                    cont.resume(throwing: CancellationError())
+                case .parked:
+                    break
+                }
+            }
+        } onCancel: {
+            let cont: CheckedContinuation<Void, Error>? = stateLock.withLock { st in
+                if entry.activeWaiterId == waiterId {
+                    entry.activeWaiterId = nil
+                }
+                return st.backpressureWaiters.removeValue(forKey: waiterId)
+            }
+            cont?.resume(throwing: CancellationError())
+        }
     }
 
     private func onLoaderQueue(_ work: @escaping () -> Void) async {
@@ -164,6 +236,12 @@ public final class RemoteAVAssetResourceLoader: NSObject, AVAssetResourceLoaderD
                 return
             }
 
+            #if os(iOS)
+            let maxBytesPerWindow: UInt64 = 4 * 1024 * 1024
+            #else
+            let maxBytesPerWindow: UInt64 = 8 * 1024 * 1024
+            #endif
+
             var currentOffset = UInt64(max(0, dataReq.currentOffset))
             let endOffset: UInt64
             if dataReq.requestsAllDataToEndOfResource {
@@ -174,8 +252,20 @@ public final class RemoteAVAssetResourceLoader: NSObject, AVAssetResourceLoaderD
             }
 
             let chunkSize = rangeCache.chunkSize
+            var bytesDeliveredInWindow: UInt64 = 0
+
             while currentOffset < endOffset {
                 if isRequestCancelled(loadingRequest, entry: entry) { return }
+
+                // True backpressure: once a bounded prefetch window has been pushed to AVFoundation,
+                // suspend cleanly if the playback buffer is full rather than calling finishLoading()
+                // early (which would signal premature EOF to AVPlayer).
+                if bytesDeliveredInWindow >= maxBytesPerWindow {
+                    try await waitForFetchPermission(loadingRequest, entry: entry)
+                    if isRequestCancelled(loadingRequest, entry: entry) { return }
+                    bytesDeliveredInWindow = 0
+                }
+
                 let blockIndex = currentOffset / chunkSize
                 let blockStart = blockIndex * chunkSize
                 let blockData = try await rangeCache.fetchAlignedBlock(blockIndex: blockIndex)
@@ -193,6 +283,7 @@ public final class RemoteAVAssetResourceLoader: NSObject, AVAssetResourceLoaderD
                     dataReq.respond(with: slice)
                 }
                 currentOffset += UInt64(remainingNeeded)
+                bytesDeliveredInWindow += UInt64(remainingNeeded)
             }
 
             await onLoaderQueue {

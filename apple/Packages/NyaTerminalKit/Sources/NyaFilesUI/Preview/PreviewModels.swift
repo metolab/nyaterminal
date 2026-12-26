@@ -1,5 +1,6 @@
 import Foundation
 import NyaCore
+import PDFKit
 
 /// Unified item descriptor fed to `PreviewSession` from either `FileBrowserModel` or terminal link clicks.
 public struct PreviewItem: Identifiable, Equatable, Sendable {
@@ -288,9 +289,40 @@ public struct MediaPreviewContent: Equatable, Sendable {
     public var metadata: MediaMetadata?
 }
 
+/// Thread-safe reference wrapper allowing a background-parsed `PDFDocument` to travel across
+/// concurrency domains into `PDFPreviewPane` without re-parsing the PDF on the main thread.
+public final class SendablePDFDocumentBox: @unchecked Sendable {
+    public let document: PDFDocument
+
+    public init(_ document: PDFDocument) {
+        self.document = document
+    }
+}
+
 public struct PDFPreviewContent: Equatable, Sendable {
     public let localURL: URL
     public let pageCount: Int
+    public let isLocked: Bool
+    public let documentBox: SendablePDFDocumentBox?
+
+    public init(
+        localURL: URL,
+        pageCount: Int,
+        isLocked: Bool = false,
+        documentBox: SendablePDFDocumentBox? = nil
+    ) {
+        self.localURL = localURL
+        self.pageCount = pageCount
+        self.isLocked = isLocked
+        self.documentBox = documentBox
+    }
+
+    public static func == (lhs: PDFPreviewContent, rhs: PDFPreviewContent) -> Bool {
+        lhs.localURL == rhs.localURL
+            && lhs.pageCount == rhs.pageCount
+            && lhs.isLocked == rhs.isLocked
+            && lhs.documentBox?.document === rhs.documentBox?.document
+    }
 }
 
 public struct BinaryPreviewContent: Equatable, Sendable {
@@ -300,6 +332,7 @@ public struct BinaryPreviewContent: Equatable, Sendable {
 }
 
 public enum PreviewContentState: Equatable, Sendable {
+    case idle
     case loading(String)
     case image(ImagePreviewContent)
     case text(TextPreviewContent)

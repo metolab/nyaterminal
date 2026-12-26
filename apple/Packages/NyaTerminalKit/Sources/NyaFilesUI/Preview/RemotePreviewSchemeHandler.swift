@@ -175,25 +175,30 @@ public final class PreviewAppAssetSchemeHandler: NSObject, WKURLSchemeHandler, @
         let cleaned = rawPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard !cleaned.isEmpty, !cleaned.contains(".."), !cleaned.contains("\0") else { return nil }
 
-        let mime = PreviewMIMEType.mimeType(for: cleaned)
-        if let cached = activeCache.withLock({ $0[cleaned] }) {
-            return (cached, mime)
-        }
-
         let rootPath = root.standardizedFileURL.path
         let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
 
         let directURL = root.appendingPathComponent(cleaned).standardizedFileURL
         guard directURL.path.hasPrefix(rootPrefix) else { return nil }
 
+        // Normalize cache key strictly relative to bundle root so paths like `assets/././mermaid.min.js`
+        // can never clone multi-MB entries under distinct keys in memory.
+        let normalizedKey = String(directURL.path.dropFirst(rootPrefix.count))
+        guard !normalizedKey.isEmpty else { return nil }
+
+        let mime = PreviewMIMEType.mimeType(for: normalizedKey)
+        if let cached = activeCache.withLock({ $0[normalizedKey] }) {
+            return (cached, mime)
+        }
+
         let fm = FileManager.default
         if fm.fileExists(atPath: directURL.path), let data = try? Data(contentsOf: directURL) {
-            activeCache.withLock { $0[cleaned] = data }
+            activeCache.withLock { $0[normalizedKey] = data }
             return (data, mime)
         }
 
         // Transparently inflate compressed `.z` asset (RFC 1951 raw deflate via Foundation `.zlib`).
-        let compressedURL = root.appendingPathComponent(cleaned + ".z").standardizedFileURL
+        let compressedURL = root.appendingPathComponent(normalizedKey + ".z").standardizedFileURL
         guard compressedURL.path.hasPrefix(rootPrefix),
               fm.fileExists(atPath: compressedURL.path),
               let compressedData = try? Data(contentsOf: compressedURL),
@@ -202,7 +207,7 @@ public final class PreviewAppAssetSchemeHandler: NSObject, WKURLSchemeHandler, @
             return nil
         }
 
-        activeCache.withLock { $0[cleaned] = inflated }
+        activeCache.withLock { $0[normalizedKey] = inflated }
         return (inflated, mime)
     }
 
@@ -285,7 +290,7 @@ public final class RemoteFileSchemeHandler: NSObject, WKURLSchemeHandler, @unche
     }
 
     public enum ResolvedTarget: Equatable, Sendable {
-        case file(nodeId: String, remotePath: String)
+        case file(nodeId: String, remotePath: String, confinedRoot: String?)
         case forbidden
         case notFound
     }
@@ -312,15 +317,52 @@ public final class RemoteFileSchemeHandler: NSObject, WKURLSchemeHandler, @unche
 
     private let backend: any FileBackendProtocol
     private let stateLock = OSAllocatedUnfairLock<State>(initialState: State())
+    #if os(iOS)
+    private nonisolated static let maxRangeCaches = 4
+    private nonisolated static let maxCachedChunksPerFile = 12 // 4 * 12 * 512 KiB = 24 MiB ceiling
+    #else
     private nonisolated static let maxRangeCaches = 8
+    private nonisolated static let maxCachedChunksPerFile = 32
+    #endif
     private nonisolated static let maxFullDownloadBytes: UInt64 = 64 * 1024 * 1024
     private nonisolated static let readChunkSize: UInt32 = 512 * 1024
 
-    /// Dot-directories and credential files always blocked inside directory-scoped HTML mounts.
-    private nonisolated static let blockedDirectoryComponents: Set<String> = [
+    /// Offline CSP attached to `nya-fs://` responses so previewed HTML/SVG can never exfiltrate
+    /// data to external origins even when the user opts in to JavaScript for a session.
+    public nonisolated static let htmlPreviewCSP =
+        "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' blob:; style-src 'self' 'unsafe-inline' data:; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data: blob:; connect-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none';"
+
+    /// Dot-directories, shell history, and credential/key files always blocked in preview scopes.
+    private nonisolated static let blockedPathComponents: Set<String> = [
         ".ssh", ".gnupg", ".aws", ".kube", ".git", ".netrc", ".npmrc", ".pypirc",
-        ".docker", ".config", ".local",
+        ".docker", ".config", ".local", ".git-credentials", ".htpasswd", ".pgpass",
+        ".my.cnf", ".kubeconfig", ".zsh_history", ".bash_history", ".sh_history",
+        ".python_history", ".node_repl_history", ".mysql_history", ".psql_history",
+        "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "authorized_keys", "known_hosts",
+        "credentials", "keychain-db",
     ]
+
+    private nonisolated static let blockedFileExtensions: Set<String> = [
+        "pem", "key", "p12", "pfx", "jks", "kdbx", "ovpn", "keychain", "keychain-db",
+    ]
+
+    /// Returns `true` if any segment of `remotePath` references a sensitive credential/key/history path.
+    public nonisolated static func isSensitivePath(_ remotePath: String) -> Bool {
+        let segments = remotePath.split(separator: "/", omittingEmptySubsequences: true)
+        for segSub in segments {
+            let lower = String(segSub).lowercased()
+            if blockedPathComponents.contains(lower) || lower == ".env" || lower.hasPrefix(".env.") {
+                return true
+            }
+            if let dot = lower.lastIndex(of: "."), dot > lower.startIndex {
+                let ext = String(lower[lower.index(after: dot)...])
+                if blockedFileExtensions.contains(ext) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
 
     public init(backend: any FileBackendProtocol) {
         self.backend = backend
@@ -395,14 +437,22 @@ public final class RemoteFileSchemeHandler: NSObject, WKURLSchemeHandler, @unche
         // 1. Explicit static read-only grant (`/__grant__/<grantId>/<filename>`)
         if segments.count >= 2 && segments[0] == "__grant__" {
             let grantId = segments[1]
-            guard let targetPath = scope.explicitGrants[grantId] else {
+            guard let targetPath = scope.explicitGrants[grantId],
+                  !Self.isSensitivePath(targetPath)
+            else {
                 return .forbidden
             }
-            return .file(nodeId: scope.nodeId, remotePath: targetPath)
+            return .file(nodeId: scope.nodeId, remotePath: targetPath, confinedRoot: nil)
         }
 
         // 2. Directory-scoped access (HTML preview)
         guard scope.allowDirectoryAccess else {
+            return .forbidden
+        }
+
+        // Never allow wide same-origin directory reads at `/` or inside sensitive directories.
+        let root = scope.rootDirectory
+        if root == "/" || Self.isSensitivePath(root) {
             return .forbidden
         }
 
@@ -414,8 +464,7 @@ public final class RemoteFileSchemeHandler: NSObject, WKURLSchemeHandler, @unche
                 depth -= 1
                 if depth < 0 { return .forbidden }
             } else if seg != "." && !seg.isEmpty {
-                let lower = seg.lowercased()
-                if Self.blockedDirectoryComponents.contains(lower) || lower == ".env" || lower.hasPrefix(".env.") {
+                if Self.isSensitivePath(seg) {
                     return .forbidden
                 }
                 depth += 1
@@ -432,15 +481,33 @@ public final class RemoteFileSchemeHandler: NSObject, WKURLSchemeHandler, @unche
             relPath = relPath.hasSuffix("/") ? (relPath + "index.html") : (relPath + "/index.html")
         }
 
-        let root = scope.rootDirectory
-        let rootPrefix = root == "/" ? "/" : root + "/"
-        let combined = root == "/" ? ("/" + relPath) : (root + "/" + relPath)
-        let resolved = Self.normalizePOSIXPath(combined)
+        let resolved: String
+        let confinedRoot: String?
+        if root == "." {
+            resolved = Self.normalizePOSIXPath(relPath)
+            guard !resolved.hasPrefix("/"),
+                  !resolved.hasPrefix(".."),
+                  resolved != "..",
+                  resolved != "~",
+                  !resolved.hasPrefix("~/")
+            else {
+                return .forbidden
+            }
+            confinedRoot = "."
+        } else {
+            let rootPrefix = root + "/"
+            let combined = root + "/" + relPath
+            resolved = Self.normalizePOSIXPath(combined)
+            guard resolved == root || resolved.hasPrefix(rootPrefix) else {
+                return .forbidden
+            }
+            confinedRoot = root
+        }
 
-        guard resolved == root || resolved.hasPrefix(rootPrefix) else {
+        guard !Self.isSensitivePath(resolved) else {
             return .forbidden
         }
-        return .file(nodeId: scope.nodeId, remotePath: resolved)
+        return .file(nodeId: scope.nodeId, remotePath: resolved, confinedRoot: confinedRoot)
     }
 
     /// Pure lexical POSIX path normalizer that preserves remote `~` prefixes without touching local CWD.
@@ -546,7 +613,7 @@ public final class RemoteFileSchemeHandler: NSObject, WKURLSchemeHandler, @unche
         case .notFound:
             respondErrorStatus(urlSchemeTask, url: url, statusCode: 404, message: "Not found")
             return
-        case .file(let nodeId, let remotePath):
+        case .file(let nodeId, let remotePath, let confinedRoot):
             let key = ObjectIdentifier(urlSchemeTask as AnyObject)
             let token = url.host?.lowercased() ?? ""
             let box = TaskBox(task: urlSchemeTask, scopeToken: token)
@@ -563,6 +630,7 @@ public final class RemoteFileSchemeHandler: NSObject, WKURLSchemeHandler, @unche
                     url: url,
                     nodeId: nodeId,
                     remotePath: remotePath,
+                    confinedRoot: confinedRoot,
                     rangeHeader: rangeHeader
                 )
             }
@@ -598,6 +666,7 @@ public final class RemoteFileSchemeHandler: NSObject, WKURLSchemeHandler, @unche
         url: URL,
         nodeId: String,
         remotePath: String,
+        confinedRoot: String?,
         rangeHeader: String?
     ) async {
         defer {
@@ -613,6 +682,7 @@ public final class RemoteFileSchemeHandler: NSObject, WKURLSchemeHandler, @unche
                     url: url,
                     nodeId: nodeId,
                     remotePath: remotePath,
+                    confinedRoot: confinedRoot,
                     mime: mime,
                     rangeHeader: rangeHeader
                 )
@@ -622,6 +692,7 @@ public final class RemoteFileSchemeHandler: NSObject, WKURLSchemeHandler, @unche
                     url: url,
                     nodeId: nodeId,
                     remotePath: remotePath,
+                    confinedRoot: confinedRoot,
                     mime: mime
                 )
             }
@@ -634,6 +705,8 @@ public final class RemoteFileSchemeHandler: NSObject, WKURLSchemeHandler, @unche
                 status = 404
             } else if msg.lowercased().contains("not found") || msg.lowercased().contains("no such file") {
                 status = 404
+            } else if msg.lowercased().contains("escapes confined root") || msg.lowercased().contains("permission denied") {
+                status = 403
             } else {
                 status = 500
             }
@@ -647,10 +720,11 @@ public final class RemoteFileSchemeHandler: NSObject, WKURLSchemeHandler, @unche
         url: URL,
         nodeId: String,
         remotePath: String,
+        confinedRoot: String?,
         mime: String,
         rangeHeader: String
     ) async throws {
-        let cache = rangeCache(for: nodeId, remotePath: remotePath)
+        let cache = rangeCache(for: nodeId, remotePath: remotePath, confinedRoot: confinedRoot)
         let totalSize = try await cache.resolveTotalSize()
         try Task.checkCancellation()
 
@@ -659,12 +733,21 @@ public final class RemoteFileSchemeHandler: NSObject, WKURLSchemeHandler, @unche
             let headers = [
                 "Content-Range": "bytes */\(totalSize)",
                 "Accept-Ranges": "bytes",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
             ]
             let resp = HTTPURLResponse(url: url, statusCode: 416, httpVersion: "HTTP/1.1", headerFields: headers)!
             await finishWithResponse(box: box, response: resp, body: nil)
 
         case .invalid:
-            try await serveFullRequest(box: box, url: url, nodeId: nodeId, remotePath: remotePath, mime: mime)
+            try await serveFullRequest(
+                box: box,
+                url: url,
+                nodeId: nodeId,
+                remotePath: remotePath,
+                confinedRoot: confinedRoot,
+                mime: mime
+            )
 
         case .valid(let range):
             let chunkSize = cache.chunkSize
@@ -679,6 +762,8 @@ public final class RemoteFileSchemeHandler: NSObject, WKURLSchemeHandler, @unche
                 let headers = [
                     "Content-Range": "bytes */\(resolvedTotal)",
                     "Accept-Ranges": "bytes",
+                    "X-Content-Type-Options": "nosniff",
+                    "Referrer-Policy": "no-referrer",
                 ]
                 let resp = HTTPURLResponse(url: url, statusCode: 416, httpVersion: "HTTP/1.1", headerFields: headers)!
                 await finishWithResponse(box: box, response: resp, body: nil)
@@ -697,6 +782,9 @@ public final class RemoteFileSchemeHandler: NSObject, WKURLSchemeHandler, @unche
                 "Content-Length": "\(expectedLength)",
                 "Accept-Ranges": "bytes",
                 "Cache-Control": "no-store",
+                "Content-Security-Policy": Self.htmlPreviewCSP,
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
             ]
             let resp = HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: headers)!
 
@@ -740,13 +828,15 @@ public final class RemoteFileSchemeHandler: NSObject, WKURLSchemeHandler, @unche
         url: URL,
         nodeId: String,
         remotePath: String,
+        confinedRoot: String?,
         mime: String
     ) async throws {
         let first = try await backend.readFileRange(
             nodeId: nodeId,
             path: remotePath,
             offset: 0,
-            length: Self.readChunkSize
+            length: Self.readChunkSize,
+            confinedRoot: confinedRoot
         )
         try Task.checkCancellation()
 
@@ -766,6 +856,9 @@ public final class RemoteFileSchemeHandler: NSObject, WKURLSchemeHandler, @unche
             "Content-Length": "\(first.totalSize)",
             "Accept-Ranges": "bytes",
             "Cache-Control": "no-store",
+            "Content-Security-Policy": Self.htmlPreviewCSP,
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
         ]
         let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
 
@@ -786,7 +879,8 @@ public final class RemoteFileSchemeHandler: NSObject, WKURLSchemeHandler, @unche
                 nodeId: nodeId,
                 path: remotePath,
                 offset: offset,
-                length: Self.readChunkSize
+                length: Self.readChunkSize,
+                confinedRoot: confinedRoot
             )
             try Task.checkCancellation()
             if chunk.data.isEmpty {
@@ -806,8 +900,12 @@ public final class RemoteFileSchemeHandler: NSObject, WKURLSchemeHandler, @unche
         await finishStreamOnMain(box: box)
     }
 
-    private nonisolated func rangeCache(for nodeId: String, remotePath: String) -> RemoteByteRangeCache {
-        let key = "\(nodeId)::\(remotePath)"
+    private nonisolated func rangeCache(
+        for nodeId: String,
+        remotePath: String,
+        confinedRoot: String?
+    ) -> RemoteByteRangeCache {
+        let key = "\(nodeId)::\(confinedRoot ?? "")::\(remotePath)"
         return stateLock.withLock { st in
             if let existing = st.rangeCaches[key] {
                 if let idx = st.rangeCacheLRU.firstIndex(of: key) {
@@ -820,8 +918,9 @@ public final class RemoteFileSchemeHandler: NSObject, WKURLSchemeHandler, @unche
                 backend: backend,
                 nodeId: nodeId,
                 remotePath: remotePath,
+                confinedRoot: confinedRoot,
                 chunkSize: 512 * 1024,
-                maxCachedChunks: 32
+                maxCachedChunks: Self.maxCachedChunksPerFile
             )
             st.rangeCaches[key] = created
             st.rangeCacheLRU.append(key)

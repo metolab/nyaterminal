@@ -127,8 +127,21 @@ final class MockFileBackend: FileBackendProtocol, @unchecked Sendable {
                 requestedPath: target,
                 resolvedPath: target,
                 exists: exists,
-                entries: entries
+                entries: entries,
+                truncated: false
             )
+        }
+    }
+
+    func createDir(nodeId: String, path: String) async throws {
+        let norm = normalize(path)
+        lock.withLock { st in
+            var cur = norm
+            while !cur.isEmpty && cur != "/" {
+                st.dirs[nodeId, default: []].insert(cur)
+                cur = normalize(URL(fileURLWithPath: cur).deletingLastPathComponent().path)
+            }
+            st.dirs[nodeId, default: []].insert("/")
         }
     }
 
@@ -359,7 +372,8 @@ final class FileClipboardServiceTests: XCTestCase {
         backend.putFile(nodeId: "host-a", path: "/srv/design.png", data: pngBytes, modifiedUnix: 777)
 
         let mat = FileMaterializer(backend: backend, config: .init(cacheRoot: tempRoot.appendingPathComponent("cache")))
-        let clipboard = FileClipboardService(materializer: mat)
+        // Disable background prewarm here to strictly verify lazy zero-download copy semantics.
+        let clipboard = FileClipboardService(materializer: mat, prewarmLimitBytes: 0)
         let pb = NSPasteboard(name: .init("moe.lyn.nyaterminal.test.\(UUID().uuidString)"))
         defer { pb.releaseGlobally() }
 
@@ -407,7 +421,8 @@ final class FileClipboardServiceTests: XCTestCase {
     func testSmartTerminalPasteDoesNotHijackPlainTextWithPreviewTIFF() {
         let backend = MockFileBackend()
         let mat = FileMaterializer(backend: backend, config: .init(cacheRoot: tempRoot.appendingPathComponent("cache")))
-        let clipboard = FileClipboardService(materializer: mat)
+        // Disable background prewarm here to strictly verify lazy zero-download copy semantics.
+        let clipboard = FileClipboardService(materializer: mat, prewarmLimitBytes: 0)
         let pb = NSPasteboard(name: .init("moe.lyn.nyaterminal.test.\(UUID().uuidString)"))
         defer { pb.releaseGlobally() }
 
@@ -459,7 +474,7 @@ final class FileClipboardServiceTests: XCTestCase {
         backend.putFile(nodeId: "host-a", path: "/batch/folder/nested.txt", data: Data("NESTED".utf8), modifiedUnix: 30)
 
         let mat = FileMaterializer(backend: backend, config: .init(cacheRoot: tempRoot.appendingPathComponent("cache")))
-        let clipboard = FileClipboardService(materializer: mat)
+        let clipboard = FileClipboardService(materializer: mat, prewarmLimitBytes: 0)
         let pb = NSPasteboard(name: .init("moe.lyn.nyaterminal.multi.\(UUID().uuidString)"))
         defer { pb.releaseGlobally() }
 
@@ -481,6 +496,58 @@ final class FileClipboardServiceTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(byName["two.txt"])), Data("TWO".utf8))
         let folderURL = try XCTUnwrap(byName["folder"])
         XCTAssertEqual(try Data(contentsOf: folderURL.appendingPathComponent("nested.txt")), Data("NESTED".utf8))
+    }
+
+    @MainActor
+    func testSmallRegularFilePrewarmsAsynchronouslyWhileLargeFilesAndDirsStayLazy() async throws {
+        let backend = MockFileBackend()
+        backend.putFile(nodeId: "host-a", path: "/srv/small.txt", data: Data("HI".utf8), modifiedUnix: 10)
+        backend.putFile(nodeId: "host-a", path: "/srv/large.bin", data: Data(repeating: 0xAB, count: 64), modifiedUnix: 20)
+        backend.putFile(nodeId: "host-a", path: "/srv/dir/a.txt", data: Data("A".utf8), modifiedUnix: 30)
+
+        let mat = FileMaterializer(backend: backend, config: .init(cacheRoot: tempRoot.appendingPathComponent("prewarm-cache")))
+        let clipboard = FileClipboardService(materializer: mat, prewarmLimitBytes: 16)
+        let pb = NSPasteboard(name: .init("moe.lyn.nyaterminal.prewarm.\(UUID().uuidString)"))
+        defer { pb.releaseGlobally() }
+
+        let refs = [
+            FileTransferRef(nodeId: "host-a", path: "/srv/small.txt", name: "small.txt", isDirectory: false, size: 2, modifiedUnix: 10),
+            FileTransferRef(nodeId: "host-a", path: "/srv/large.bin", name: "large.bin", isDirectory: false, size: 64, modifiedUnix: 20),
+            FileTransferRef(nodeId: "host-a", path: "/srv/dir", name: "dir", isDirectory: true, size: 0, modifiedUnix: 30),
+        ]
+        clipboard.copyFiles(refs, to: pb)
+
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline && backend.downloadCalls < 1 {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(backend.downloadCalls, 1, "Only small regular file (<= limit) should prewarm asynchronously")
+        XCTAssertNotNil(mat.cachedURL(for: refs[0]))
+        XCTAssertNil(mat.cachedURL(for: refs[1]))
+        XCTAssertNil(mat.cachedURL(for: refs[2]))
+    }
+
+    func testSanitizePathTraversalInDataUploadAndUniqueLocalURL() async throws {
+        let backend = MockFileBackend()
+        let mat = FileMaterializer(backend: backend, config: .init(cacheRoot: tempRoot.appendingPathComponent("san-cache")))
+        let svc = FileTransferService(backend: backend, materializer: mat)
+
+        let created = try await svc.pasteIntoDirectory(
+            payload: .dataItems([ClipboardDataItem(data: Data("x".utf8), fileName: "../../.ssh/authorized_keys")]),
+            targetNodeId: "host-a",
+            targetDirectory: "/tmp/safe"
+        )
+        XCTAssertEqual(created.count, 1)
+        XCTAssertEqual(
+            URL(fileURLWithPath: created[0]).deletingLastPathComponent().path,
+            "/tmp/safe",
+            "Upload path must remain confined inside targetDirectory: \(created[0])"
+        )
+        XCTAssertNotEqual(URL(fileURLWithPath: created[0]).lastPathComponent, "..")
+
+        let safeLocal = FileTransferService.uniqueLocalURL(in: tempRoot, preferredName: "..")
+        XCTAssertEqual(safeLocal.deletingLastPathComponent().standardizedFileURL, tempRoot.standardizedFileURL)
+        XCTAssertEqual(safeLocal.lastPathComponent, "file")
     }
 }
 #endif
@@ -679,63 +746,29 @@ final class FileBrowserModelTests: XCTestCase {
     }
 }
 
-// MARK: - 5. Markdown Parser & Syntax Highlighter Tests
+// MARK: - 5. SVG Sandbox & Syntax Highlighter Tests
 
 final class MarkdownAndSyntaxTests: XCTestCase {
-    func testMarkdownParserCoversFullGFM() {
-        let md = """
-        # Architecture Overview
+    func testSandboxedSVGBuilderUsesDataImageCSPRemovesInlineScriptAndCapsSize() {
+        let svgPayload = Data(#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><circle r="10"/></svg>"#.utf8)
+        let html = SandboxedSVGBuilder.buildHTML(fromData: svgPayload)
+        XCTAssertNotNil(html)
+        XCTAssertTrue(html?.contains("data:image/svg+xml;base64,") == true)
+        XCTAssertTrue(html?.contains("script-src 'none'") == true)
+        XCTAssertTrue(html?.contains("no-referrer") == true)
+        XCTAssertFalse(html?.contains("<script>alert(1)</script>") == true)
 
-        A paragraph with **bold**, `inline code`, and [a link](https://example.com).
+        // > 16 MiB SVG must be rejected cleanly
+        let huge = Data(count: Int(SandboxedSVGBuilder.maxSVGBytes) + 1)
+        XCTAssertNil(SandboxedSVGBuilder.buildHTML(fromData: huge))
+    }
 
-        > [!WARNING]
-        > Handle caches carefully!
-
-        - [x] Build NyaCore infrastructure
-        - [ ] Ship v2 file manager
-          - Nested sub-item
-
-        ```rust
-        fn main() {
-            println!("hi");
-        }
-        ```
-
-        | Feature | Status | Count |
-        | :--- | :---: | ---: |
-        | Preview | Done | 42 |
-
-        ![Diagram](./arch.png)
-
-        ---
-        """
-
-        let doc = MarkdownParser.parse(md)
-        XCTAssertEqual(doc.blocks.count, 8)
-        XCTAssertEqual(doc.blocks[0], .heading(level: 1, text: "Architecture Overview"))
-        XCTAssertEqual(doc.blocks[1], .paragraph(text: "A paragraph with **bold**, `inline code`, and [a link](https://example.com)."))
-        XCTAssertEqual(doc.blocks[2], .blockquote(callout: .warning, lines: ["Handle caches carefully!"]))
-
-        if case .list(let items) = doc.blocks[3] {
-            XCTAssertEqual(items.count, 3)
-            XCTAssertEqual(items[0].checked, true)
-            XCTAssertEqual(items[1].checked, false)
-            XCTAssertEqual(items[2].indentLevel, 1)
-        } else {
-            XCTFail("Expected list block")
-        }
-
-        XCTAssertEqual(doc.blocks[4], .codeBlock(language: "rust", code: "fn main() {\n    println!(\"hi\");\n}"))
-        XCTAssertEqual(
-            doc.blocks[5],
-            .table(
-                headers: ["Feature", "Status", "Count"],
-                alignments: [.leading, .center, .trailing],
-                rows: [["Preview", "Done", "42"]]
-            )
-        )
-        XCTAssertEqual(doc.blocks[6], .image(alt: "Diagram", source: "./arch.png"))
-        XCTAssertEqual(doc.blocks[7], .thematicBreak)
+    func testSyntaxHighlighterComputeRunsMatchesInPlaceColoring() {
+        let code = "func hello() -> Int {\n    // comment\n    return 42\n}\n"
+        let runs = SyntaxHighlighter.computeHighlightRuns(code, fileExtension: "swift")
+        XCTAssertTrue(runs.contains(where: { $0.kind == .keyword }))
+        XCTAssertTrue(runs.contains(where: { $0.kind == .comment }))
+        XCTAssertTrue(runs.contains(where: { $0.kind == .number }))
     }
 
     func testSyntaxHighlighterMultiLineCommentsAndBackwardsCompatibility() {

@@ -9,11 +9,159 @@ import AppKit
 import UIKit
 #endif
 
+// MARK: - Sandboxed SVG Rendering Helpers (Zero-Click JS / Local File Escape Prevention)
+
+/// Shared strict sandbox helpers for SVG preview:
+/// - Caps raw SVG reads at 16 MiB on a background thread.
+/// - Encodes SVG into `<img src="data:image/svg+xml;base64,...">`, which per WebKit/SVG spec
+///   completely disables embedded `<script>`, event handlers, and external network fetches.
+/// - Pairs with `.nonPersistent()`, `allowsContentJavaScript = false`, strict CSP, `baseURL: nil`,
+///   and a delegate denying all navigations, while applying transforms via `WKContentWorld.defaultClient`.
+public enum SandboxedSVGBuilder {
+    public static let maxSVGBytes: Int64 = 16 * 1024 * 1024
+
+    public static let cspHeader =
+        "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none';"
+
+    public nonisolated static func buildHTML(from url: URL, viewportViewportMeta: Bool = false) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let fileSize = (attrs[.size] as? NSNumber)?.int64Value,
+              fileSize >= 0,
+              fileSize <= maxSVGBytes,
+              let rawData = try? Data(contentsOf: url, options: .mappedIfSafe)
+        else {
+            return nil
+        }
+        return buildHTML(fromData: rawData, viewportViewportMeta: viewportViewportMeta)
+    }
+
+    public nonisolated static func buildHTML(fromData rawData: Data, viewportViewportMeta: Bool = false) -> String? {
+        guard Int64(rawData.count) <= maxSVGBytes else { return nil }
+        let base64 = rawData.base64EncodedString()
+        let viewportTag = viewportViewportMeta
+            ? #"<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=10.0, user-scalable=yes">"#
+            : ""
+        let maxW = viewportViewportMeta ? "92vw" : "90vw"
+        let maxH = viewportViewportMeta ? "84vh" : "82vh"
+        return """
+        <!doctype html>
+        <html><head><meta charset="utf-8">
+        <meta name="referrer" content="no-referrer">
+        <meta http-equiv="Content-Security-Policy" content="\(cspHeader)">
+        \(viewportTag)
+        <style>
+        html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:transparent;
+                     display:flex; align-items:center; justify-content:center;
+                     user-select:none; -webkit-user-select:none; }
+        #svg-wrap { width:\(maxW); height:\(maxH); display:flex; align-items:center; justify-content:center;
+                    transition: transform 0.12s ease-out; }
+        #svg-wrap > img { width:100%; height:100%; max-width:\(maxW); max-height:\(maxH);
+                          object-fit:contain; pointer-events:none; -webkit-user-drag:none; }
+        </style></head><body><div id="svg-wrap"><img id="svg-img" alt="" src="data:image/svg+xml;base64,\(base64)"></div></body></html>
+        """
+    }
+
+    @MainActor
+    public static func makeSandboxedConfiguration() -> WKWebViewConfiguration {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        return config
+    }
+}
+
+/// Hardened `WKNavigationDelegate` + `WKUIDelegate` denying all navigations, popups, media capture,
+/// and page JavaScript inside SVG preview `WKWebView`s.
+@MainActor
+final class SandboxedSVGNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        preferences: WKWebpagePreferences,
+        decisionHandler: @escaping @MainActor (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
+    ) {
+        preferences.allowsContentJavaScript = false
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+        let urlStr = navigationAction.request.url?.absoluteString ?? ""
+        if isMainFrame && navigationAction.navigationType == .other && urlStr == "about:blank" {
+            decisionHandler(.allow, preferences)
+        } else {
+            decisionHandler(.cancel, preferences)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        nil
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void
+    ) {
+        decisionHandler(.deny)
+    }
+}
+
+// MARK: - Shared Downsampled Static Image Decoder (EXIF-Oriented, OOM-Safe)
+
+private enum SafeImageDecoder {
+    #if os(iOS)
+    static let maxStaticPixelSize: Int = 4096
+    static let maxAnimatedFramePixelSize: Int = 2048
+    #else
+    static let maxStaticPixelSize: Int = 8192
+    static let maxAnimatedFramePixelSize: Int = 4096
+    #endif
+
+    static func decodeDownsampledCGImage(at url: URL, maxPixelSize: Int = maxStaticPixelSize) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        if let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary) {
+            return thumb
+        }
+        return CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+    }
+
+    static func frameDelay(source: CGImageSource, index: Int) -> TimeInterval {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] else {
+            return 0.1
+        }
+        if let gif = props[kCGImagePropertyGIFDictionary] as? [CFString: Any] {
+            if let d = gif[kCGImagePropertyGIFUnclampedDelayTime] as? Double, d >= 0.02 { return d }
+            if let d = gif[kCGImagePropertyGIFDelayTime] as? Double, d >= 0.02 { return d }
+        }
+        if let webp = props[kCGImagePropertyWebPDictionary] as? [CFString: Any] {
+            if let d = webp[kCGImagePropertyWebPUnclampedDelayTime] as? Double, d >= 0.02 { return d }
+            if let d = webp[kCGImagePropertyWebPDelayTime] as? Double, d >= 0.02 { return d }
+        }
+        if let png = props[kCGImagePropertyPNGDictionary] as? [CFString: Any] {
+            if let d = png[kCGImagePropertyAPNGUnclampedDelayTime] as? Double, d >= 0.02 { return d }
+            if let d = png[kCGImagePropertyAPNGDelayTime] as? Double, d >= 0.02 { return d }
+        }
+        return 0.1
+    }
+}
+
 /// Full-featured built-in Image Preview pane:
 /// - Smooth zoom (pinch, mouse wheel / ⌘-scroll, double-click Fit ↔ 100%, +/-/Fit/1:1 controls, 10%–1600%)
 /// - Smooth ±90° rotation & horizontal flip
 /// - Click-and-drag panning with native openHand / closedHand cursor
-/// - Animated GIF / WebP playback + crisp vector SVG rendering
+/// - Animated GIF / WebP playback (streaming dual-frame on iOS < 16 MiB) + sandboxed vector SVG rendering
 /// - Transparency checkerboard strictly under image bounds
 /// - Hover previous/next navigation chevrons & floating bottom control pill
 struct ImagePreviewPane: View {
@@ -67,7 +215,6 @@ struct ImagePreviewPane: View {
             #endif
 
             #if os(macOS)
-            // Floating left/right previous/next edge chevrons on hover (macOS only; iOS uses swipe & bottom bar)
             if session.canGoPrevious || session.canGoNext {
                 HStack {
                     if session.canGoPrevious {
@@ -91,7 +238,6 @@ struct ImagePreviewPane: View {
                 .animation(.easeOut(duration: 0.16), value: isHoveringCanvas)
             }
 
-            // Floating bottom image control bar (macOS only; iOS controls live cleanly in mobile toolbar/menu)
             VStack {
                 Spacer()
                 imageControlPill
@@ -281,7 +427,8 @@ private struct MacInteractiveImageCanvas: NSViewRepresentable {
 }
 
 /// Custom AppKit canvas delivering native trackpad pinch zoom, mouse-wheel zoom, click-and-drag pan
-/// with grab hand cursor, double-click Fit ↔ 100% toggle, rotation/flip, animated GIFs, and checkerboard!
+/// with grab hand cursor, double-click Fit ↔ 100% toggle, rotation/flip, background EXIF-oriented
+/// downsampled decoding, animated GIFs, and transparency checkerboard.
 private final class InteractiveImageHostView: NSView {
     var onTransformChange: ((ImageTransformState) -> Void)?
     private(set) var currentURL: URL?
@@ -290,6 +437,7 @@ private final class InteractiveImageHostView: NSView {
     private let imageView = NSImageView()
     private let errorLabel = NSTextField(labelWithString: "Unable to decode image")
     private var loadedImage: NSImage?
+    private var decodeTask: Task<Void, Never>?
     private var naturalPixelSize: NSSize = .zero
     private var transformState = ImageTransformState()
     private var isDragging = false
@@ -326,6 +474,10 @@ private final class InteractiveImageHostView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
+    deinit {
+        decodeTask?.cancel()
+    }
+
     override var isFlipped: Bool { false }
 
     func setCanvasAppearance(isDark: Bool) {
@@ -348,35 +500,82 @@ private final class InteractiveImageHostView: NSView {
     }
 
     func load(url: URL, metadata: ImageMetadata) {
+        decodeTask?.cancel()
         currentURL = url
-        let img = NSImage(contentsOf: url)
-        loadedImage = img
-        imageView.image = img
-        imageView.animates = metadata.isAnimated
-
-        if img == nil {
-            naturalPixelSize = .zero
-            checkerView.isHidden = true
-            errorLabel.isHidden = false
-            needsLayout = true
-            return
-        }
+        loadedImage = nil
+        imageView.image = nil
+        checkerView.isHidden = true
         errorLabel.isHidden = true
+        naturalPixelSize = .zero
 
-        if metadata.pixelWidth > 0 && metadata.pixelHeight > 0 {
-            let backing = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-            // 100% scale corresponds to 1 image pixel = 1 screen pixel on Retina or logical pt cleanly.
-            naturalPixelSize = NSSize(
-                width: CGFloat(metadata.pixelWidth) / backing,
-                height: CGFloat(metadata.pixelHeight) / backing
-            )
-        } else if let img {
-            naturalPixelSize = img.size
-        } else {
-            naturalPixelSize = .zero
+        let isAnimated = metadata.isAnimated
+        let hasAlpha = metadata.hasAlpha
+        let metaW = metadata.pixelWidth
+        let metaH = metadata.pixelHeight
+
+        decodeTask = Task { [weak self] in
+            let decodedCG: CGImage?
+            let animatedData: Data?
+            if isAnimated {
+                // Keep native GIF/WebP animation on macOS by reading bytes off main thread.
+                let data = await Task.detached(priority: .userInitiated) {
+                    try? Data(contentsOf: url, options: .mappedIfSafe)
+                }.value
+                animatedData = data
+                decodedCG = nil
+            } else {
+                animatedData = nil
+                decodedCG = await Task.detached(priority: .userInitiated) {
+                    SafeImageDecoder.decodeDownsampledCGImage(at: url)
+                }.value
+            }
+
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.currentURL == url else { return }
+                let img: NSImage?
+                if let animatedData {
+                    img = NSImage(data: animatedData)
+                } else if let decodedCG {
+                    img = NSImage(cgImage: decodedCG, size: NSSize(width: decodedCG.width, height: decodedCG.height))
+                } else {
+                    img = NSImage(contentsOf: url)
+                }
+
+                self.loadedImage = img
+                self.imageView.image = img
+                self.imageView.animates = isAnimated
+
+                guard let img else {
+                    self.naturalPixelSize = .zero
+                    self.checkerView.isHidden = true
+                    self.errorLabel.isHidden = false
+                    self.needsLayout = true
+                    return
+                }
+                self.errorLabel.isHidden = true
+
+                let backing = self.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+                if let decodedCG, decodedCG.width > 0 && decodedCG.height > 0 {
+                    // Use oriented pixel dimensions from EXIF-transformed CGImage (never stretched!).
+                    let effW = metaW > 0 ? metaW : decodedCG.width
+                    let effH = metaH > 0 ? metaH : decodedCG.height
+                    self.naturalPixelSize = NSSize(
+                        width: CGFloat(effW) / backing,
+                        height: CGFloat(effH) / backing
+                    )
+                } else if metaW > 0 && metaH > 0 {
+                    self.naturalPixelSize = NSSize(
+                        width: CGFloat(metaW) / backing,
+                        height: CGFloat(metaH) / backing
+                    )
+                } else {
+                    self.naturalPixelSize = img.size
+                }
+                self.checkerView.isHidden = !hasAlpha
+                self.needsLayout = true
+            }
         }
-        checkerView.isHidden = !metadata.hasAlpha
-        needsLayout = true
     }
 
     func applyTransform(_ next: ImageTransformState) {
@@ -409,11 +608,7 @@ private final class InteractiveImageHostView: NSView {
         let effW = transformState.isQuarterTurnRotated ? naturalPixelSize.height : naturalPixelSize.width
         let effH = transformState.isQuarterTurnRotated ? naturalPixelSize.width : naturalPixelSize.height
         let ratio = min(availW / max(effW, 1), availH / max(effH, 1))
-        return min(ratio, 1.0) // Fit never upscales small crisp icons blurrily unless user zooms in!
-    }
-
-    private func effectiveScale() -> CGFloat {
-        transformState.isFitMode ? computeFitScale() : transformState.scale
+        return min(ratio, 1.0)
     }
 
     private func layoutImageAndChecker() {
@@ -446,7 +641,6 @@ private final class InteractiveImageHostView: NSView {
             height: max(1, unrotatedH)
         )
 
-        // Reset layer transform before setting frame to avoid AppKit anchor-point shift.
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
@@ -492,8 +686,6 @@ private final class InteractiveImageHostView: NSView {
             super.scrollWheel(with: event)
             return
         }
-        // Discrete mouse wheel OR Command/Option + trackpad scroll zooms smoothly;
-        // regular two-finger trackpad scroll pans the image!
         let isZoomGesture = !event.hasPreciseScrollingDeltas
             || event.modifierFlags.contains(.command)
             || event.modifierFlags.contains(.option)
@@ -511,7 +703,6 @@ private final class InteractiveImageHostView: NSView {
             needsLayout = true
             onTransformChange?(transformState)
         } else {
-            // Trackpad two-finger pan
             transformState.offset.width += event.scrollingDeltaX
             transformState.offset.height += event.scrollingDeltaY
             needsLayout = true
@@ -600,64 +791,280 @@ private final class CheckerboardNSView: NSView {
     }
 }
 
-/// Crisp vector SVG viewer rendered via lazy `WKWebView` with transparent background & transform support.
+/// Interactive subclass forwarding scroll-wheel & pinch gestures on macOS SVG preview into `$transform`.
+private final class SandboxedMacSVGWebView: WKWebView {
+    var onZoomFactor: ((CGFloat) -> Void)?
+    var onPanDelta: ((CGFloat, CGFloat) -> Void)?
+
+    override func scrollWheel(with event: NSEvent) {
+        let isZoomGesture = !event.hasPreciseScrollingDeltas
+            || event.modifierFlags.contains(.command)
+            || event.modifierFlags.contains(.option)
+        if isZoomGesture {
+            let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY * 0.008 : event.scrollingDeltaY * 0.08
+            guard abs(delta) > 0.0001 else { return }
+            onZoomFactor?(exp(delta))
+        } else {
+            onPanDelta?(event.scrollingDeltaX, event.scrollingDeltaY)
+        }
+    }
+
+    override func magnify(with event: NSEvent) {
+        let factor = 1.0 + event.magnification
+        if factor > 0 {
+            onZoomFactor?(factor)
+        }
+    }
+}
+
+/// Crisp, fully sandboxed vector SVG viewer for macOS:
+/// - Background load capped at 16 MiB -> `<img src="data:image/svg+xml;base64,...">`
+/// - `.nonPersistent()` data store, `allowsContentJavaScript = false`, strict CSP, `baseURL: nil`,
+///   and navigation-blocking delegate
+/// - Transform applied strictly inside `WKContentWorld.defaultClient`
 private struct SVGPreviewCanvas: NSViewRepresentable {
     let url: URL
     @Binding var transform: ImageTransformState
 
-    func makeNSView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        let wv = WKWebView(frame: .zero, configuration: config)
+    func makeCoordinator() -> Coordinator {
+        Coordinator(transform: $transform)
+    }
+
+    func makeNSView(context: Context) -> SandboxedMacSVGWebView {
+        let config = SandboxedSVGBuilder.makeSandboxedConfiguration()
+        let wv = SandboxedMacSVGWebView(frame: .zero, configuration: config)
         wv.setValue(false, forKey: "drawsBackground")
-        loadSVG(into: wv)
+        wv.navigationDelegate = context.coordinator.navDelegate
+        wv.uiDelegate = context.coordinator.navDelegate
+        wv.onZoomFactor = { [weak coord = context.coordinator] factor in
+            coord?.applyZoomFactor(factor)
+        }
+        wv.onPanDelta = { [weak coord = context.coordinator] dx, dy in
+            coord?.applyPanDelta(dx: dx, dy: dy)
+        }
+        context.coordinator.lastURL = url
+        context.coordinator.loadSVG(url: url, into: wv)
         return wv
     }
 
-    func updateNSView(_ wv: WKWebView, context: Context) {
+    func updateNSView(_ wv: SandboxedMacSVGWebView, context: Context) {
+        context.coordinator.transform = $transform
         if context.coordinator.lastURL != url {
             context.coordinator.lastURL = url
-            loadSVG(into: wv)
+            context.coordinator.loadSVG(url: url, into: wv)
         }
-        let scale = transform.isFitMode ? 1.0 : Double(transform.scale)
-        let rot = transform.rotationDegrees
-        let flipX = transform.flippedHorizontally ? -1 : 1
-        let tx = Double(transform.offset.width)
-        let ty = Double(transform.offset.height)
-        let js = """
-        (function(){
-          var el = document.getElementById('svg-wrap');
-          if (el) {
-            el.style.transform = 'translate(\(tx)px, \(ty)px) rotate(\(rot)deg) scale(\(scale * Double(flipX)), \(scale))';
-          }
-        })();
-        """
-        wv.evaluateJavaScript(js, completionHandler: nil)
+        context.coordinator.applyTransform(transform, to: wv)
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
+    @MainActor
     final class Coordinator {
+        var transform: Binding<ImageTransformState>
         var lastURL: URL?
-    }
+        let navDelegate = SandboxedSVGNavigationDelegate()
+        private var loadTask: Task<Void, Never>?
 
-    private func loadSVG(into wv: WKWebView) {
-        let svgRaw = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-        let html = """
-        <!doctype html>
-        <html><head><meta charset="utf-8"><style>
-        html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:transparent;
-                     display:flex; align-items:center; justify-content:center;
-                     user-select:none; -webkit-user-select:none; }
-        #svg-wrap { width:90vw; height:82vh; display:flex; align-items:center; justify-content:center;
-                    transition: transform 0.12s ease-out; }
-        #svg-wrap > svg { width:100%; height:100%; max-width:90vw; max-height:82vh; }
-        </style></head><body><div id="svg-wrap">\(svgRaw)</div></body></html>
-        """
-        wv.loadHTMLString(html, baseURL: url.deletingLastPathComponent())
+        init(transform: Binding<ImageTransformState>) {
+            self.transform = transform
+        }
+
+        deinit {
+            loadTask?.cancel()
+        }
+
+        func loadSVG(url: URL, into wv: WKWebView) {
+            loadTask?.cancel()
+            loadTask = Task { [weak self, weak wv] in
+                let html = await Task.detached(priority: .userInitiated) {
+                    SandboxedSVGBuilder.buildHTML(from: url, viewportViewportMeta: false)
+                }.value
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self, weak wv] in
+                    guard let self, let wv, self.lastURL == url else { return }
+                    if let html {
+                        wv.loadHTMLString(html, baseURL: nil)
+                    } else {
+                        wv.loadHTMLString(
+                            "<!doctype html><html><body style='margin:0;display:flex;align-items:center;justify-content:center;height:100vh;color:#888;font:13px -apple-system,sans-serif;'>SVG exceeds 16 MB preview limit</body></html>",
+                            baseURL: nil
+                        )
+                    }
+                }
+            }
+        }
+
+        func applyTransform(_ t: ImageTransformState, to wv: WKWebView) {
+            let scale = t.isFitMode ? 1.0 : Double(t.scale)
+            let rot = t.rotationDegrees
+            let flipX = t.flippedHorizontally ? -1 : 1
+            let tx = Double(t.offset.width)
+            let ty = Double(t.offset.height)
+            let js = """
+            (function(){
+              var el = document.getElementById('svg-wrap');
+              if (el) {
+                el.style.transform = 'translate(\(tx)px, \(ty)px) rotate(\(rot)deg) scale(\(scale * Double(flipX)), \(scale))';
+              }
+            })();
+            """
+            wv.evaluateJavaScript(js, in: nil, in: .defaultClient, completionHandler: nil)
+        }
+
+        func applyZoomFactor(_ factor: CGFloat) {
+            var next = transform.wrappedValue
+            next.zoom(by: factor)
+            transform.wrappedValue = next
+        }
+
+        func applyPanDelta(dx: CGFloat, dy: CGFloat) {
+            var next = transform.wrappedValue
+            next.offset.width += dx
+            next.offset.height += dy
+            transform.wrappedValue = next
+        }
     }
 }
 #else
-// MARK: - iOS Native Photos-Grade Interactive Image Canvas (UIScrollView + GIF/WebP + Checkerboard + SVG)
+// MARK: - iOS Dual-Frame Streaming Animated Image Player (< 16 MiB RAM!)
+
+@MainActor
+private final class IOSAnimatedImagePlayer {
+    private let source: CGImageSource
+    private let frameCount: Int
+    private let delays: [TimeInterval]
+    private let decodeQueue = DispatchQueue(label: "moe.lyn.nyaterminal.v2.animdecode", qos: .userInitiated)
+    private final class DisplayLinkProxy: NSObject {
+        weak var owner: IOSAnimatedImagePlayer?
+        init(_ owner: IOSAnimatedImagePlayer) { self.owner = owner }
+        @MainActor @objc func tick(_ link: CADisplayLink) {
+            owner?.step(link)
+        }
+    }
+
+    private weak var targetImageView: UIImageView?
+
+    private var displayLink: CADisplayLink?
+    private var currentFrameIndex: Int = 0
+    private var accumulatedTime: TimeInterval = 0
+    private var lastTimestamp: CFTimeInterval = 0
+    private var nextDecodedIndex: Int = -1
+    private var nextDecodedImage: UIImage?
+    private var isDecodingNext: Bool = false
+    private var stopped: Bool = false
+
+    init?(url: URL, targetImageView: UIImageView) {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+        let count = CGImageSourceGetCount(src)
+        guard count > 1 else { return nil }
+        self.source = src
+        self.frameCount = count
+        self.delays = (0..<count).map { SafeImageDecoder.frameDelay(source: src, index: $0) }
+        self.targetImageView = targetImageView
+    }
+
+    func start(initialFrame: UIImage, attachDisplayLink: Bool) {
+        stop()
+        stopped = false
+        currentFrameIndex = 0
+        accumulatedTime = 0
+        lastTimestamp = 0
+        targetImageView?.image = initialFrame
+        if attachDisplayLink {
+            attachLinkIfNeeded()
+        }
+    }
+
+    func setAttachedToWindow(_ attached: Bool) {
+        guard !stopped else { return }
+        if attached {
+            attachLinkIfNeeded()
+        } else {
+            displayLink?.invalidate()
+            displayLink = nil
+            lastTimestamp = 0
+        }
+    }
+
+    private func attachLinkIfNeeded() {
+        guard !stopped, displayLink == nil else { return }
+        lastTimestamp = 0
+        prefetchFrame(index: (currentFrameIndex + 1) % frameCount)
+        let proxy = DisplayLinkProxy(self)
+        let link = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    func stop() {
+        stopped = true
+        displayLink?.invalidate()
+        displayLink = nil
+        nextDecodedImage = nil
+        nextDecodedIndex = -1
+        isDecodingNext = false
+    }
+
+    deinit {
+        displayLink?.invalidate()
+    }
+
+    fileprivate func step(_ link: CADisplayLink) {
+        guard !stopped, let imageView = targetImageView else {
+            stop()
+            return
+        }
+        if lastTimestamp == 0 {
+            lastTimestamp = link.timestamp
+            return
+        }
+        let dt = min(link.timestamp - lastTimestamp, 0.25)
+        lastTimestamp = link.timestamp
+        accumulatedTime += dt
+
+        let currentDelay = delays[currentFrameIndex]
+        guard accumulatedTime >= currentDelay else { return }
+
+        let nextIdx = (currentFrameIndex + 1) % frameCount
+        if nextDecodedIndex == nextIdx, let ready = nextDecodedImage {
+            accumulatedTime = 0
+            currentFrameIndex = nextIdx
+            imageView.image = ready
+            nextDecodedImage = nil
+            nextDecodedIndex = -1
+            prefetchFrame(index: (nextIdx + 1) % frameCount)
+        } else if !isDecodingNext {
+            prefetchFrame(index: nextIdx)
+        }
+    }
+
+    private func prefetchFrame(index: Int) {
+        guard !stopped, !isDecodingNext else { return }
+        isDecodingNext = true
+        let src = source
+        decodeQueue.async { [weak self] in
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: SafeImageDecoder.maxAnimatedFramePixelSize,
+            ]
+            let cg = CGImageSourceCreateThumbnailAtIndex(src, index, opts as CFDictionary)
+                ?? CGImageSourceCreateImageAtIndex(src, index, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+            let img = cg.map { UIImage(cgImage: $0) }
+            Task { @MainActor [weak self] in
+                guard let self, !self.stopped else { return }
+                self.isDecodingNext = false
+                if let img {
+                    self.nextDecodedIndex = index
+                    self.nextDecodedImage = img
+                }
+            }
+        }
+    }
+}
+
+// MARK: - iOS Native Photos-Grade Interactive Image Canvas
 
 private struct IOSInteractiveImageCanvas: UIViewRepresentable {
     let url: URL
@@ -724,6 +1131,7 @@ private final class IOSZoomableImageHostView: UIView, UIScrollViewDelegate, UIGe
     private let errorLabel = UILabel()
 
     private var decodeTask: Task<Void, Never>?
+    private var animatedPlayer: IOSAnimatedImagePlayer?
     private var naturalPointSize: CGSize = .zero
     private var baseFittedSize: CGSize = .zero
     private var fitScale: CGFloat = 1.0
@@ -793,6 +1201,11 @@ private final class IOSZoomableImageHostView: UIView, UIScrollViewDelegate, UIGe
         decodeTask?.cancel()
     }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        animatedPlayer?.setAttachedToWindow(window != nil)
+    }
+
     func setCanvasAppearance(isDark: Bool) {
         let bg = isDark
             ? UIColor(red: 0x14 / 255.0, green: 0x16 / 255.0, blue: 0x1A / 255.0, alpha: 1)
@@ -804,6 +1217,8 @@ private final class IOSZoomableImageHostView: UIView, UIScrollViewDelegate, UIGe
 
     func load(url: URL, metadata: ImageMetadata) {
         decodeTask?.cancel()
+        animatedPlayer?.stop()
+        animatedPlayer = nil
         currentURL = url
         imageView.image = nil
         checkerView.isHidden = true
@@ -820,34 +1235,39 @@ private final class IOSZoomableImageHostView: UIView, UIScrollViewDelegate, UIGe
         let metaH = metadata.pixelHeight
 
         decodeTask = Task { [weak self] in
-            let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
-                if isAnimated, let animated = Self.decodeAnimatedImage(at: url) {
-                    return animated
-                }
-                return UIImage(contentsOfFile: url.path)
+            let maxPx = isAnimated ? SafeImageDecoder.maxAnimatedFramePixelSize : SafeImageDecoder.maxStaticPixelSize
+            let firstCG = await Task.detached(priority: .userInitiated) {
+                SafeImageDecoder.decodeDownsampledCGImage(at: url, maxPixelSize: maxPx)
             }.value
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self, self.currentURL == url else { return }
                 self.spinner.stopAnimating()
-                guard let img = decoded else {
+                guard let firstCG else {
                     self.errorLabel.isHidden = false
                     return
                 }
+                let firstImg = UIImage(cgImage: firstCG)
                 self.errorLabel.isHidden = true
-                self.imageView.image = img
                 self.checkerView.isHidden = !hasAlpha
 
-                if metaW > 0 && metaH > 0 {
-                    // Use oriented UIImage dimensions so EXIF portrait rotations are honored cleanly.
-                    let uiRatio = img.size.height > 0 ? img.size.width / img.size.height : 1
-                    let metaRatio = CGFloat(metaW) / CGFloat(metaH)
-                    let swapped = (uiRatio > 1.05 && metaRatio < 0.95) || (uiRatio < 0.95 && metaRatio > 1.05)
-                    let pxW = CGFloat(swapped ? metaH : metaW)
-                    let pxH = CGFloat(swapped ? metaW : metaH)
-                    self.naturalPointSize = CGSize(width: pxW / screenScale, height: pxH / screenScale)
+                if isAnimated, let player = IOSAnimatedImagePlayer(url: url, targetImageView: self.imageView) {
+                    self.animatedPlayer = player
+                    player.start(initialFrame: firstImg, attachDisplayLink: self.window != nil)
                 } else {
-                    self.naturalPointSize = img.size
+                    self.imageView.image = firstImg
+                }
+
+                if metaW > 0 && metaH > 0 {
+                    self.naturalPointSize = CGSize(
+                        width: CGFloat(metaW) / screenScale,
+                        height: CGFloat(metaH) / screenScale
+                    )
+                } else {
+                    self.naturalPointSize = CGSize(
+                        width: CGFloat(firstCG.width) / screenScale,
+                        height: CGFloat(firstCG.height) / screenScale
+                    )
                 }
                 self.relayoutBaseCanvas(resetZoom: true)
             }
@@ -1053,43 +1473,6 @@ private final class IOSZoomableImageHostView: UIView, UIScrollViewDelegate, UIGe
         }
         return false
     }
-
-    // MARK: - Animated GIF / WebP Decoder
-
-    private nonisolated static func decodeAnimatedImage(at url: URL) -> UIImage? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        let count = CGImageSourceGetCount(source)
-        guard count > 1 else { return nil }
-
-        // Cap decoded frames to keep memory footprint well-bounded on iOS devices.
-        let maxFrames = min(count, 180)
-        var frames: [UIImage] = []
-        frames.reserveCapacity(maxFrames)
-        var totalDuration: TimeInterval = 0
-
-        for i in 0..<maxFrames {
-            guard let cg = CGImageSourceCreateImageAtIndex(source, i, nil) else { continue }
-            frames.append(UIImage(cgImage: cg))
-            totalDuration += frameDelay(source: source, index: i)
-        }
-        guard !frames.isEmpty else { return nil }
-        return UIImage.animatedImage(with: frames, duration: max(totalDuration, 0.1))
-    }
-
-    private nonisolated static func frameDelay(source: CGImageSource, index: Int) -> TimeInterval {
-        guard let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] else {
-            return 0.1
-        }
-        if let gif = props[kCGImagePropertyGIFDictionary] as? [CFString: Any] {
-            if let d = gif[kCGImagePropertyGIFUnclampedDelayTime] as? Double, d >= 0.02 { return d }
-            if let d = gif[kCGImagePropertyGIFDelayTime] as? Double, d >= 0.02 { return d }
-        }
-        if let webp = props[kCGImagePropertyWebPDictionary] as? [CFString: Any] {
-            if let d = webp[kCGImagePropertyWebPUnclampedDelayTime] as? Double, d >= 0.02 { return d }
-            if let d = webp[kCGImagePropertyWebPDelayTime] as? Double, d >= 0.02 { return d }
-        }
-        return 0.1
-    }
 }
 
 private final class CheckerboardUIView: UIView {
@@ -1130,64 +1513,126 @@ private final class CheckerboardUIView: UIView {
     }
 }
 
-/// Crisp vector SVG viewer for iOS via `WKWebView` with native pinch-to-zoom, pan, rotation, and flip.
+/// Crisp, fully sandboxed vector SVG viewer for iOS with synchronized zoom binding, rotation, and flip.
 private struct IOSSVGPreviewCanvas: UIViewRepresentable {
     let url: URL
     @Binding var transform: ImageTransformState
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(transform: $transform)
+    }
 
     func makeUIView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
+        let config = SandboxedSVGBuilder.makeSandboxedConfiguration()
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.isOpaque = false
         wv.backgroundColor = .clear
         wv.scrollView.backgroundColor = .clear
         wv.scrollView.minimumZoomScale = 1.0
         wv.scrollView.maximumZoomScale = 10.0
-        loadSVG(into: wv)
+        // Do NOT replace `wv.scrollView.delegate` — WebKit relies on its internal delegate to
+        // return `WKContentView` from `viewForZooming(in:)` for pinch-to-zoom and `setZoomScale`.
+        wv.navigationDelegate = context.coordinator.navDelegate
+        wv.uiDelegate = context.coordinator.navDelegate
+        context.coordinator.observeZoom(of: wv)
         context.coordinator.lastURL = url
+        context.coordinator.loadSVG(url: url, into: wv)
         return wv
     }
 
     func updateUIView(_ wv: WKWebView, context: Context) {
+        context.coordinator.transform = $transform
         if context.coordinator.lastURL != url {
             context.coordinator.lastURL = url
-            loadSVG(into: wv)
+            context.coordinator.loadSVG(url: url, into: wv)
         }
-        let rot = transform.rotationDegrees
-        let flipX = transform.flippedHorizontally ? -1 : 1
-        let js = """
-        (function(){
-          var el = document.getElementById('svg-wrap');
-          if (el) {
-            el.style.transform = 'rotate(\(rot)deg) scale(\(flipX), 1)';
-          }
-        })();
-        """
-        wv.evaluateJavaScript(js, completionHandler: nil)
+        context.coordinator.syncTransform(transform, to: wv)
     }
 
-    final class Coordinator {
+    @MainActor
+    final class Coordinator: NSObject {
+        var transform: Binding<ImageTransformState>
         var lastURL: URL?
-    }
+        let navDelegate = SandboxedSVGNavigationDelegate()
+        private var loadTask: Task<Void, Never>?
+        private var zoomObservation: NSKeyValueObservation?
+        private var isSyncingFromScroll = false
 
-    private func loadSVG(into wv: WKWebView) {
-        let svgRaw = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-        let html = """
-        <!doctype html>
-        <html><head><meta charset="utf-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=10.0, user-scalable=yes">
-        <style>
-        html, body { margin:0; padding:0; width:100%; height:100%; background:transparent;
-                     display:flex; align-items:center; justify-content:center;
-                     -webkit-user-select:none; user-select:none; }
-        #svg-wrap { width:92vw; height:84vh; display:flex; align-items:center; justify-content:center;
-                    transition: transform 0.18s ease-out; }
-        #svg-wrap > svg { width:100%; height:100%; max-width:92vw; max-height:84vh; }
-        </style></head><body><div id="svg-wrap">\(svgRaw)</div></body></html>
-        """
-        wv.loadHTMLString(html, baseURL: url.deletingLastPathComponent())
+        init(transform: Binding<ImageTransformState>) {
+            self.transform = transform
+        }
+
+        deinit {
+            loadTask?.cancel()
+            zoomObservation?.invalidate()
+        }
+
+        func observeZoom(of wv: WKWebView) {
+            zoomObservation?.invalidate()
+            zoomObservation = wv.scrollView.observe(\.zoomScale, options: [.new]) { [weak self] scrollView, _ in
+                let scale = scrollView.zoomScale
+                Task { @MainActor [weak self] in
+                    self?.handleZoomScaleChange(scale)
+                }
+            }
+        }
+
+        private func handleZoomScaleChange(_ zoomScale: CGFloat) {
+            isSyncingFromScroll = true
+            defer { isSyncingFromScroll = false }
+            var next = transform.wrappedValue
+            if zoomScale <= 1.02 {
+                next.isFitMode = true
+                next.scale = 1.0
+            } else {
+                next.isFitMode = false
+                next.scale = min(max(zoomScale, ImageTransformState.minScale), ImageTransformState.maxScale)
+            }
+            if transform.wrappedValue != next {
+                transform.wrappedValue = next
+            }
+        }
+
+        func loadSVG(url: URL, into wv: WKWebView) {
+            loadTask?.cancel()
+            loadTask = Task { [weak self, weak wv] in
+                let html = await Task.detached(priority: .userInitiated) {
+                    SandboxedSVGBuilder.buildHTML(from: url, viewportViewportMeta: true)
+                }.value
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self, weak wv] in
+                    guard let self, let wv, self.lastURL == url else { return }
+                    if let html {
+                        wv.loadHTMLString(html, baseURL: nil)
+                    } else {
+                        wv.loadHTMLString(
+                            "<!doctype html><html><body style='margin:0;display:flex;align-items:center;justify-content:center;height:100vh;color:#888;font:14px -apple-system,sans-serif;'>SVG exceeds 16 MB preview limit</body></html>",
+                            baseURL: nil
+                        )
+                    }
+                }
+            }
+        }
+
+        func syncTransform(_ t: ImageTransformState, to wv: WKWebView) {
+            if !isSyncingFromScroll {
+                let desiredZoom = t.isFitMode ? 1.0 : min(max(t.scale, wv.scrollView.minimumZoomScale), wv.scrollView.maximumZoomScale)
+                if abs(wv.scrollView.zoomScale - desiredZoom) > 0.02 {
+                    wv.scrollView.setZoomScale(desiredZoom, animated: true)
+                }
+            }
+            let rot = t.rotationDegrees
+            let flipX = t.flippedHorizontally ? -1 : 1
+            let js = """
+            (function(){
+              var el = document.getElementById('svg-wrap');
+              if (el) {
+                el.style.transform = 'rotate(\(rot)deg) scale(\(flipX), 1)';
+              }
+            })();
+            """
+            wv.evaluateJavaScript(js, in: nil, in: .defaultClient, completionHandler: nil)
+        }
     }
 }
 #endif

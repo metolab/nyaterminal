@@ -3,9 +3,9 @@
 
 Standard library only (requires `openssl` on PATH).
 
-Preflight check (verify Bundle ID + App Store Connect App record exist):
+Preflight check (verify Bundle ID, App Store Connect App record & strict build monotonicity):
     ASC_KEY_PATH=…/AuthKey_XXXX.p8 ASC_KEY_ID=XXXX ASC_ISSUER_ID=… \
-        python3 -I scripts/testflight.py --check [--bundle-id moe.lyn.nyaterminal.v2.ios]
+        python3 -I scripts/testflight.py --check [--bundle-id moe.lyn.nyaterminal.v2.ios] [--expect-build 20]
 
 Post-upload automation (called by scripts/release-ios.sh):
     ASC_KEY_PATH=… ASC_KEY_ID=… ASC_ISSUER_ID=… \
@@ -17,6 +17,7 @@ FILE holds "What to Test" paragraphs starting with "zh-Hans:" and/or "en-US:".
 """
 import argparse
 import base64
+import http.client
 import json
 import os
 import subprocess
@@ -29,6 +30,11 @@ import urllib.request
 DEFAULT_BUNDLE_ID = "moe.lyn.nyaterminal.v2.ios"
 DEFAULT_PUBLIC_GROUP = "Public"
 API = "https://api.appstoreconnect.apple.com"
+HTTP_TIMEOUT_SECONDS = 30
+
+_CACHED_JWT: str | None = None
+_CACHED_JWT_MONO_EXP: float = 0.0
+_CACHED_JWT_WALL_EXP: float = 0.0
 
 
 def log(*parts):
@@ -51,11 +57,29 @@ def raw_signature(der: bytes) -> bytes:
     return out
 
 
+def invalidate_token_cache() -> None:
+    global _CACHED_JWT, _CACHED_JWT_MONO_EXP, _CACHED_JWT_WALL_EXP
+    _CACHED_JWT = None
+    _CACHED_JWT_MONO_EXP = 0.0
+    _CACHED_JWT_WALL_EXP = 0.0
+
+
 def token() -> str:
+    """Returns a cached ES256 App Store Connect JWT (refreshed every ~15 min, sleep-safe)."""
+    global _CACHED_JWT, _CACHED_JWT_MONO_EXP, _CACHED_JWT_WALL_EXP
+    now_monotonic = time.monotonic()
+    now_wall = time.time()
+    if (
+        _CACHED_JWT is not None
+        and now_monotonic < _CACHED_JWT_MONO_EXP
+        and now_wall < _CACHED_JWT_WALL_EXP
+    ):
+        return _CACHED_JWT
+
     for var in ("ASC_KEY_PATH", "ASC_KEY_ID", "ASC_ISSUER_ID"):
         if not os.environ.get(var):
             sys.exit(f"missing required environment variable: {var}")
-    now = int(time.time())
+    now = int(now_wall)
     header = b64(json.dumps({"alg": "ES256", "kid": os.environ["ASC_KEY_ID"], "typ": "JWT"}).encode())
     claims = b64(
         json.dumps(
@@ -73,28 +97,55 @@ def token() -> str:
         capture_output=True,
         check=True,
     ).stdout
-    return f"{header}.{claims}.{b64(raw_signature(der))}"
+    _CACHED_JWT = f"{header}.{claims}.{b64(raw_signature(der))}"
+    # Refresh 5 minutes before actual 20-minute JWT expiry (checking both monotonic & wall clock
+    # so macOS system sleep cannot serve an expired token).
+    _CACHED_JWT_MONO_EXP = now_monotonic + 900.0
+    _CACHED_JWT_WALL_EXP = now_wall + 900.0
+    return _CACHED_JWT
 
 
-def call(method: str, path: str, body=None):
-    request = urllib.request.Request(
-        API + path,
-        method=method,
-        data=json.dumps(body).encode() if body is not None else None,
-    )
-    request.add_header("Authorization", "Bearer " + token())
-    if body is not None:
-        request.add_header("Content-Type", "application/json")
-    try:
-        with urllib.request.urlopen(request) as response:
-            text = response.read()
-            return response.status, json.loads(text) if text else None
-    except urllib.error.HTTPError as error:
-        text = error.read()
+def call(method: str, path: str, body=None, retries: int = 4):
+    payload = json.dumps(body).encode() if body is not None else None
+    last_err: Exception | None = None
+    refreshed_on_401 = False
+    for attempt in range(1, retries + 1):
+        request = urllib.request.Request(API + path, method=method, data=payload)
+        request.add_header("Authorization", "Bearer " + token())
+        if payload is not None:
+            request.add_header("Content-Type", "application/json")
         try:
-            return error.code, json.loads(text)
-        except ValueError:
-            return error.code, text.decode(errors="replace")
+            with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+                text = response.read()
+                return response.status, json.loads(text) if text else None
+        except urllib.error.HTTPError as error:
+            text = error.read()
+            if error.code == 401 and not refreshed_on_401 and attempt < retries:
+                refreshed_on_401 = True
+                invalidate_token_cache()
+                log(f"ASC {method} {path} returned HTTP 401; refreshing JWT and retrying ({attempt}/{retries})")
+                continue
+            if error.code in (429, 500, 502, 503, 504) and attempt < retries:
+                retry_after = error.headers.get("Retry-After") if error.headers else None
+                delay = float(retry_after) if (retry_after and retry_after.isdigit()) else float(2 ** attempt)
+                delay = min(max(delay, 1.0), 60.0)
+                log(f"ASC {method} {path} returned HTTP {error.code}; retrying in {delay:.0f}s ({attempt}/{retries})")
+                time.sleep(delay)
+                continue
+            try:
+                return error.code, json.loads(text)
+            except ValueError:
+                return error.code, text.decode(errors="replace")
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as error:
+            last_err = error
+            if attempt < retries:
+                delay = min(float(2 ** attempt), 30.0)
+                log(f"ASC {method} {path} transient network error: {error}; retrying in {delay:.0f}s ({attempt}/{retries})")
+                time.sleep(delay)
+                continue
+            raise
+    assert last_err is not None
+    raise last_err
 
 
 def get(path: str):
@@ -133,7 +184,12 @@ def find_app(bundle_id: str) -> dict | None:
     return exact[0] if exact else None
 
 
-def preflight(bundle_id: str, public_group: str, require_external: bool) -> int:
+def preflight(
+    bundle_id: str,
+    public_group: str,
+    require_external: bool,
+    expect_build: str | None = None,
+) -> int:
     q_bid = urllib.parse.quote(bundle_id, safe="")
     log("checking Bundle ID in Developer Portal:", bundle_id)
     bundle_ids = get(f"/v1/bundleIds?filter[identifier]={q_bid}")
@@ -158,16 +214,35 @@ def preflight(bundle_id: str, public_group: str, require_external: bool) -> int:
     log("  App record OK:", attrs.get("name"), f"(id={app_id}, sku={attrs.get('sku')}, bundleId={attrs.get('bundleId')})")
 
     builds = get(
-        f"/v1/builds?filter[app]={app_id}&sort=-uploadedDate&limit=5"
+        f"/v1/builds?filter[app]={app_id}&sort=-uploadedDate&limit=20"
         "&fields[builds]=version,processingState,uploadedDate"
     )
+    max_existing_build = 0
     if builds:
         log("  Recent builds:")
-        for item in builds:
+        for item in builds[:5]:
             ba = item["attributes"]
             log(f"    build {ba.get('version')} ({ba.get('processingState')}, uploaded {ba.get('uploadedDate')})")
+        for item in builds:
+            v = str(item["attributes"].get("version") or "").strip()
+            if v.isdigit():
+                max_existing_build = max(max_existing_build, int(v))
     else:
         log("  Recent builds: none yet (first upload!)")
+
+    if expect_build is not None:
+        exp_str = expect_build.strip()
+        if not exp_str.isdigit():
+            log(f"  ERROR: expected build number '{exp_str}' is not a positive integer.")
+            return 1
+        exp_int = int(exp_str)
+        if exp_int <= max_existing_build:
+            log(
+                f"  ERROR: CURRENT_PROJECT_VERSION ({exp_int}) must be strictly greater than "
+                f"existing App Store Connect max build ({max_existing_build})."
+            )
+            return 1
+        log(f"  Build monotonicity OK: target {exp_int} > existing max {max_existing_build}")
 
     groups = get(f"/v1/apps/{app_id}/betaGroups")
     if groups:
@@ -294,12 +369,7 @@ def post_upload(build_number: str, bundle_id: str, external: bool, public_group:
 
 
 def bootstrap(bundle_id: str, public_group: str, copy_from_bundle_id: str | None) -> int:
-    """One-time TestFlight setup for a newly created App Store Connect app record.
-
-    Creates Internal (all builds + account holder tester) and Public (public link enabled)
-    beta groups, populates zh-Hans / en-US Beta App descriptions, and fills Beta App Review
-    contact info (copied dynamically from `copy_from_bundle_id` if provided, avoiding PII in git).
-    """
+    """One-time TestFlight setup for a newly created App Store Connect app record."""
     app_obj = find_app(bundle_id)
     if not app_obj:
         log("App record NOT FOUND in App Store Connect for:", bundle_id)
@@ -308,7 +378,6 @@ def bootstrap(bundle_id: str, public_group: str, copy_from_bundle_id: str | None
     app_id = app_obj["id"]
     log("bootstrapping TestFlight for:", app_obj["attributes"].get("name"), f"(id={app_id}, bundleId={bundle_id})")
 
-    # Optionally fetch non-secret contact details from an existing app (e.g. moe.lyn.nyaterminal)
     contact = {}
     feedback_email = None
     if copy_from_bundle_id:
@@ -326,7 +395,6 @@ def bootstrap(bundle_id: str, public_group: str, copy_from_bundle_id: str | None
                     feedback_email = loc["attributes"]["feedbackEmail"]
                     break
 
-    # 1. Ensure Internal & External (Public) beta groups exist
     groups = get(f"/v1/apps/{app_id}/betaGroups")
     by_name = {g["attributes"].get("name"): g for g in groups}
 
@@ -356,7 +424,6 @@ def bootstrap(bundle_id: str, public_group: str, copy_from_bundle_id: str | None
     else:
         log("Internal beta group already exists:", internal_group["attributes"].get("name"))
 
-    # Add App Store Connect Admin/Account Holder users as internal beta testers if needed
     if internal_group is not None:
         existing_testers = {
             t["attributes"].get("email")
@@ -411,7 +478,6 @@ def bootstrap(bundle_id: str, public_group: str, copy_from_bundle_id: str | None
     else:
         log(f"external group '{public_group}' already exists:", by_name[public_group]["attributes"].get("publicLink"))
 
-    # 2. Ensure Beta App Localizations (zh-Hans & en-US)
     descriptions = {
         "zh-Hans": (
             "NyaTerminal Next 是面向自托管 nyaterminald 与 nyaterminal-relay 的原生 iPhone、iPad 持久化终端客户端。"
@@ -453,7 +519,6 @@ def bootstrap(bundle_id: str, public_group: str, copy_from_bundle_id: str | None
             )
         log("beta app localization", locale, "set" if st < 300 else detail(res))
 
-    # 3. Update Beta App Review Detail
     st, res = call("GET", f"/v1/apps/{app_id}/betaAppReviewDetail")
     if st < 300 and res and res.get("data"):
         detail_id = res["data"]["id"]
@@ -489,6 +554,11 @@ def main():
     )
     parser.add_argument("--check", action="store_true", help="Run App Store Connect preflight check and exit")
     parser.add_argument(
+        "--expect-build",
+        default=None,
+        help="Optional target CFBundleVersion verified to be strictly higher than existing ASC builds during --check",
+    )
+    parser.add_argument(
         "--bootstrap",
         action="store_true",
         help="Initialize TestFlight groups, descriptions, and review detail for a newly created App record",
@@ -504,7 +574,7 @@ def main():
     args = parser.parse_args()
 
     if args.check:
-        sys.exit(preflight(args.bundle_id, args.group, args.external))
+        sys.exit(preflight(args.bundle_id, args.group, args.external, args.expect_build))
 
     if args.bootstrap:
         sys.exit(bootstrap(args.bundle_id, args.group, args.copy_from))

@@ -4,24 +4,33 @@ version = "0.0.0"
 publish = false
 edition.workspace = true
 
+[features]
+default = ["server-tls", "updates"]
+server-tls = ["dep:rcgen"]
+updates = ["dep:reqwest"]
+
 [dependencies]
 nyaterminal-proto.workspace = true
 nyaterminal-crypto.workspace = true
 tokio.workspace = true
-bytes.workspace = true
+tokio-util.workspace = true
+parking_lot.workspace = true
 futures.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 rustls.workspace = true
-tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
-rcgen.workspace = true
+rcgen = { workspace = true, optional = true }
 webpki-roots.workspace = true
 if-addrs.workspace = true
 rand.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 chrono.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, optional = true }
 sha2.workspace = true
 hex.workspace = true
+url.workspace = true
+ulid.workspace = true
+subtle.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

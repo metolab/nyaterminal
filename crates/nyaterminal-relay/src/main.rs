@@ -1,9 +1,10 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use ipnet::IpNet;
 use nyaterminal_proto::{NodeId, UpdateChannel, UpdateSource};
 use nyaterminal_relay::{
-    format_install_command, format_upgrade_command, run_relay_self_update, start_relay_server,
-    RelayConfig, RelayDb,
+    DecideEnrollmentError, RelayConfig, RelayDb, format_install_command, format_upgrade_command,
+    run_relay_self_update, start_relay_server,
 };
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -44,6 +45,21 @@ enum Command {
         /// Default update source injected into `/install.sh` & `/api/version` (`auto`, `github`, `cnb`, or custom URL).
         #[arg(long)]
         update_source: Option<String>,
+        /// Trusted reverse-proxy CIDRs allowed to set X-Forwarded-For / X-Real-IP (repeatable, e.g. 127.0.0.1/32).
+        #[arg(long = "trusted-proxy")]
+        trusted_proxies: Vec<IpNet>,
+        /// Allow WebAuthn authenticators without hardware User Verification (UV) bit (falls back to `preferred`).
+        #[arg(long, default_value_t = false)]
+        allow_uv_preferred: bool,
+        /// Optional internal bind address serving Prometheus `/metrics` (e.g. 127.0.0.1:9090).
+        #[arg(long)]
+        metrics_bind: Option<SocketAddr>,
+        /// Additional trusted Ed25519 release signing public keys (64-hex, repeatable).
+        #[arg(long = "trusted-pubkey")]
+        trusted_pubkeys: Vec<String>,
+        /// Disable background prefetching of signed host release manifests for `/install.sh`.
+        #[arg(long, default_value_t = false)]
+        disable_manifest_prefetch: bool,
     },
     /// Download, verify (Ed25519 + SHA-256), and replace the `nyaterminal-relay` binary.
     SelfUpdate {
@@ -59,6 +75,9 @@ enum Command {
         force: bool,
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+        /// Additional trusted Ed25519 release signing public keys (64-hex, repeatable).
+        #[arg(long = "trusted-pubkey")]
+        trusted_pubkeys: Vec<String>,
     },
     /// Issue a pre-authorized join token & one-line install script command for a host machine.
     IssueToken {
@@ -118,6 +137,27 @@ fn resolve_db_path(data_dir: Option<PathBuf>) -> PathBuf {
     dir.join("relay.sqlite")
 }
 
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let ctrl_c = tokio::signal::ctrl_c();
+        if let Some(ref mut term) = sigterm {
+            tokio::select! {
+                _ = ctrl_c => {},
+                _ = term.recv() => {},
+            }
+        } else {
+            let _ = ctrl_c.await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -140,6 +180,11 @@ async fn main() -> Result<()> {
             tls_cert,
             tls_key,
             update_source,
+            trusted_proxies,
+            allow_uv_preferred,
+            metrics_bind,
+            trusted_pubkeys,
+            disable_manifest_prefetch,
         } => {
             let parsed_source = update_source
                 .as_deref()
@@ -151,10 +196,15 @@ async fn main() -> Result<()> {
                     bind_addr: bind,
                     public_url,
                     rp_id,
-                    enable_tls: tls || tls_cert.is_some(),
+                    enable_tls: tls || tls_cert.is_some() || tls_key.is_some(),
                     tls_cert_pem: tls_cert,
                     tls_key_pem: tls_key,
                     default_update_source: parsed_source,
+                    trusted_proxies,
+                    allow_uv_preferred,
+                    metrics_bind,
+                    trusted_release_pubkeys: trusted_pubkeys,
+                    disable_manifest_prefetch,
                 },
             )
             .await?;
@@ -167,7 +217,7 @@ async fn main() -> Result<()> {
                 println!("============================================================");
             }
             info!("nyaterminal-relay running on {} (WSS)", running.local_addr);
-            tokio::signal::ctrl_c().await?;
+            wait_for_shutdown_signal().await;
             info!("shutting down nyaterminal-relay");
             running.shutdown();
         }
@@ -177,10 +227,11 @@ async fn main() -> Result<()> {
             insecure,
             force,
             dry_run,
+            trusted_pubkeys,
         } => {
             let ch = UpdateChannel::parse_str(&channel)?;
             let src = UpdateSource::parse_str(&source)?;
-            run_relay_self_update(ch, &src, insecure, force, dry_run).await?;
+            run_relay_self_update(ch, &src, insecure, force, dry_run, &trusted_pubkeys).await?;
         }
         Command::IssueToken {
             label,
@@ -259,11 +310,20 @@ async fn main() -> Result<()> {
                 &enrollment_id,
                 true,
                 name,
-                if labels.is_empty() { None } else { Some(labels) },
+                if labels.is_empty() {
+                    None
+                } else {
+                    Some(labels)
+                },
                 pub_eps,
             )? {
-                Some(node) => println!("Approved node {} ({})", node.display_name, node.node_id),
-                None => anyhow::bail!("enrollment '{enrollment_id}' not found or not pending"),
+                Ok(Some(node)) => {
+                    println!("Approved node {} ({})", node.display_name, node.node_id)
+                }
+                Ok(None) => anyhow::bail!("enrollment '{enrollment_id}' not found or not pending"),
+                Err(DecideEnrollmentError::KeyConflict) => anyhow::bail!(
+                    "node_id is already approved with different public keys; revoke it first"
+                ),
             }
         }
         Command::Nodes => {

@@ -7,12 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Relay release tag to build & publish (e.g. relay-v0.3.0)'
+        description: 'Relay release tag to build & publish (e.g. relay-v0.4.0)'
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   verify-version:
@@ -24,21 +24,46 @@ jobs:
       protocol_version: ${{ steps.check.outputs.protocol_version }}
       min_protocol_version: ${{ steps.check.outputs.min_protocol_version }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Validate workflow_dispatch tag input
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$INPUT_TAG" =~ ^relay-v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Invalid relay tag input '$INPUT_TAG'." >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
+
       - name: Verify relay tag matches crates/nyaterminal-relay/Cargo.toml
         id: check
         shell: bash
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$TAG" =~ ^relay-v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Invalid relay tag '${TAG}'." >&2
+            exit 1
+          fi
           RELAY_VER="$(awk -F'"' '/^version *=/{print $2; exit}' crates/nyaterminal-relay/Cargo.toml)"
           EXPECTED="relay-v${RELAY_VER}"
           if [ "$TAG" != "$EXPECTED" ]; then
             echo "ERROR: Tag '${TAG}' does not match crates/nyaterminal-relay/Cargo.toml version '${EXPECTED}'." >&2
             exit 1
           fi
-          PROTO_VER="$(awk '/pub const PROTOCOL_VERSION:/ {gsub(/[^0-9]/,"",$NF); print $NF; exit}' crates/nyaterminal-proto/src/lib.rs)"
-          MIN_PROTO="$(awk '/pub const MIN_SUPPORTED_PROTOCOL_VERSION:/ {gsub(/[^0-9]/,"",$NF); print $NF; exit}' crates/nyaterminal-proto/src/lib.rs)"
+          PROTO_VER="$(sed -nE 's/^[[:space:]]*pub const PROTOCOL_VERSION:[[:space:]]*u16[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*;.*/\1/p' crates/nyaterminal-proto/src/lib.rs | head -n 1)"
+          MIN_PROTO="$(sed -nE 's/^[[:space:]]*pub const MIN_SUPPORTED_PROTOCOL_VERSION:[[:space:]]*u16[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*;.*/\1/p' crates/nyaterminal-proto/src/lib.rs | head -n 1)"
+          if [[ ! "$PROTO_VER" =~ ^[1-9][0-9]*$ ]] || [[ ! "$MIN_PROTO" =~ ^[1-9][0-9]*$ ]] || [ "$MIN_PROTO" -gt "$PROTO_VER" ]; then
+            echo "ERROR: Invalid protocol version range parsed from crates/nyaterminal-proto/src/lib.rs (min='${MIN_PROTO}', max='${PROTO_VER}')." >&2
+            exit 1
+          fi
           CHANNEL="stable"
           case "$RELAY_VER" in
             *-*) CHANNEL="beta" ;;
@@ -66,30 +91,42 @@ jobs:
             rust_target: aarch64-unknown-linux-musl
             arch: aarch64
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.verify-version.outputs.tag }}
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: web/package-lock.json
+
       - name: Build embedded React admin UI
         run: cd web && npm ci && npm run build
+
       - name: Install musl toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
-      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.rust_target }}
-      - uses: Swatinem/rust-cache@v2
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.rust_target }}
+
       - name: Build static Linux nyaterminal-relay
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          TARGET: ${{ matrix.rust_target }}
         run: |
-          cargo build --release --target ${{ matrix.rust_target }} -p nyaterminal-relay
+          cargo build --release --target "$TARGET" -p nyaterminal-relay
+
       - name: Package Linux archive
         env:
           VER: ${{ needs.verify-version.outputs.version }}
@@ -101,7 +138,8 @@ jobs:
           mkdir -p dist
           tar -C "target/${TARGET}/release" -czf "dist/nyaterminal-relay-${VER}-linux-${ARCH}.tar.gz" nyaterminal-relay
           ls -lh dist/
-      - uses: actions/upload-artifact@v4
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: relay-linux-${{ matrix.arch }}
           path: dist/*.tar.gz
@@ -109,12 +147,17 @@ jobs:
   publish-github:
     needs: [verify-version, build-linux]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     concurrency:
       group: channels-publish
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.verify-version.outputs.tag }}
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets
           merge-multiple: true
@@ -151,6 +194,8 @@ jobs:
 
       - name: Update & sign orphan channels branch (v1/relay/{channel}.json, .sig)
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           NYATERMINAL_RELEASE_SIGNING_KEY: ${{ secrets.NYATERMINAL_RELEASE_SIGNING_KEY }}
           TAG: ${{ needs.verify-version.outputs.tag }}
           VER: ${{ needs.verify-version.outputs.version }}
@@ -159,16 +204,29 @@ jobs:
           MIN_PROTO: ${{ needs.verify-version.outputs.min_protocol_version }}
         run: |
           set -euo pipefail
+          BASIC_AUTH="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${BASIC_AUTH}"
+
           mkdir -p channels-work
           git -C channels-work init
           git -C channels-work config user.name "github-actions[bot]"
           git -C channels-work config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git -C channels-work remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git -C channels-work remote add origin "https://github.com/${GH_REPO}.git"
 
-          if git -C channels-work fetch --depth=1 origin channels 2>/dev/null; then
+          set +e
+          git -C channels-work ls-remote --exit-code --heads origin channels >/dev/null
+          LS_RC=$?
+          set -e
+          if [ "$LS_RC" -eq 0 ]; then
+            git -C channels-work fetch origin channels
             git -C channels-work checkout -B channels FETCH_HEAD
-          else
+          elif [ "$LS_RC" -eq 2 ]; then
             git -C channels-work checkout --orphan channels
+          else
+            echo "ERROR: failed to query remote channels branch (exit ${LS_RC})" >&2
+            exit "$LS_RC"
           fi
 
           python3 scripts/update-channel-manifest.py channel \
@@ -184,13 +242,19 @@ jobs:
           git -C channels-work add v1/relay/
           if ! git -C channels-work diff --cached --quiet; then
             git -C channels-work commit -m "chore(channels): publish relay ${TAG} (${CHANNEL})"
+            PUSHED=0
             for attempt in 1 2 3; do
               if git -C channels-work push origin HEAD:refs/heads/channels; then
+                PUSHED=1
                 break
               fi
-              git -C channels-work fetch --depth=1 origin channels
+              git -C channels-work fetch origin channels
               git -C channels-work rebase FETCH_HEAD
             done
+            if [ "$PUSHED" -ne 1 ]; then
+              echo "ERROR: failed to push channels branch after 3 attempts" >&2
+              exit 1
+            fi
           fi
 
   mirror-cnb:
@@ -201,20 +265,31 @@ jobs:
       group: cnb-mirror-sync
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets
           merge-multiple: true
+
       - name: Checkout channels branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          git clone --branch channels "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" channels-work
+          BASIC_AUTH="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${BASIC_AUTH}"
+          git clone --branch channels "https://github.com/${GH_REPO}.git" channels-work
+
       - name: Reconcile & mirror signed releases + channels to cnb.cool
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
           CNB_REPO: ${{ vars.CNB_REPO || github.repository }}
           TAG: ${{ needs.verify-version.outputs.tag }}
@@ -223,7 +298,7 @@ jobs:
           python3 scripts/sync-cnb-release.py \
             --repo-dir . \
             --channels-dir channels-work \
-            --github-repo "${{ github.repository }}" \
+            --github-repo "$GH_REPO" \
             --cnb-repo "$CNB_REPO" \
             --tag "$TAG" \
             --local-assets-tag "$TAG" \

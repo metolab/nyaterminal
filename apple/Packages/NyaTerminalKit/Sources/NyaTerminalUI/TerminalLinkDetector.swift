@@ -55,7 +55,7 @@ public struct TerminalDetectedLink: Equatable, Sendable {
     public var parsedWebURL: URL? {
         guard isWebURL else { return nil }
         return URL(string: url)
-            ?? url.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
+            ?? TerminalLinkDetector.percentEncodeIRI(url).flatMap(URL.init(string:))
     }
 
     /// Clean, human-readable header title for context menus.
@@ -128,6 +128,56 @@ public enum TerminalLinkDetector {
     private static let maxWrapScanRows = 10
     private static let verticalBorderChars: Set<Character> = ["│", "┃", "║", "┆", "┇", "┊", "┋", "▏", "▕"]
     private static let urlSchemes = ["https://", "http://", "file://"]
+    private static let urlSchemeBytes: [[UInt8]] = [
+        Array("https://".utf8),
+        Array("http://".utf8),
+        Array("file://".utf8),
+    ]
+    private static let nonURLUnicodePunctuation: Set<UInt32> = [
+        0x3000, 0x3001, 0x3002, 0x3008, 0x3009, 0x300A, 0x300B, 0x300C, 0x300D,
+        0x300E, 0x300F, 0x3010, 0x3011, 0x3014, 0x3015, 0xFF01, 0xFF08, 0xFF09,
+        0xFF0C, 0xFF1A, 0xFF1B, 0xFF1F, 0xFF3B, 0xFF3D, 0xFF5B, 0xFF5D,
+        0x2018, 0x2019, 0x201C, 0x201D, 0x2026,
+    ]
+
+    /// Lazily-sliced window covering only `row ± maxWrapScanRows` so long viewports never
+    /// allocate or index rows outside the scan window.
+    private struct IndexedRowWindow {
+        let baseRow: Int
+        let totalRowCount: Int
+        let rows: [IndexedRow]
+
+        init(viewportLines: [String], aroundRow row: Int, maxColumns: Int) {
+            self.totalRowCount = viewportLines.count
+            guard !viewportLines.isEmpty else {
+                self.baseRow = 0
+                self.rows = []
+                return
+            }
+            let lo = max(0, row - TerminalLinkDetector.maxWrapScanRows)
+            let hi = min(viewportLines.count - 1, row + TerminalLinkDetector.maxWrapScanRows)
+            self.baseRow = lo
+            if lo <= hi {
+                var slice: [IndexedRow] = []
+                slice.reserveCapacity(hi - lo + 1)
+                for r in lo...hi {
+                    slice.append(TerminalLinkDetector.indexedRow(viewportLines[r], maxColumns: maxColumns))
+                }
+                self.rows = slice
+            } else {
+                self.rows = []
+            }
+        }
+
+        subscript(_ absoluteRow: Int) -> IndexedRow? {
+            let idx = absoluteRow - baseRow
+            guard idx >= 0, idx < rows.count else { return nil }
+            return rows[idx]
+        }
+
+        var startRow: Int { baseRow }
+        var endRow: Int { baseRow + rows.count - 1 }
+    }
 
     /// Primary entry point combining Ghostty's authoritative cell-level probe (OSC 8 + soft-wrap)
     /// with plain-text viewport URL detection (hard-wrapped TUI URLs & mouse-captured fallback).
@@ -143,7 +193,7 @@ public enum TerminalLinkDetector {
             return nil
         }
 
-        let parsedRows = viewportLines.map { indexedRow($0, maxColumns: columns) }
+        let parsedWindow = IndexedRowWindow(viewportLines: viewportLines, aroundRow: row, maxColumns: columns)
 
         if let probe = probeGhosttyCell,
            let ghosttyMatch = detectFromGhostty(
@@ -151,7 +201,7 @@ public enum TerminalLinkDetector {
                row: row,
                columns: columns,
                rows: rows,
-               parsedRows: parsedRows,
+               parsedRows: parsedWindow,
                probe: probe
            )
         {
@@ -163,12 +213,12 @@ public enum TerminalLinkDetector {
                    atColumn: col,
                    row: row,
                    columns: columns,
-                   parsedRows: parsedRows
+                   parsedRows: parsedWindow
                ),
                textMatch.url.count > ghosttyMatch.url.count,
                textMatch.url.hasPrefix(ghosttyMatch.url)
             {
-                let visibleJoined = extractJoinedText(spans: ghosttyMatch.spans, parsedRows: parsedRows)
+                let visibleJoined = extractJoinedText(spans: ghosttyMatch.spans, parsedRows: parsedWindow)
                 if visibleJoined == ghosttyMatch.url {
                     return TerminalDetectedLink(
                         url: textMatch.url,
@@ -184,7 +234,7 @@ public enum TerminalLinkDetector {
             atColumn: col,
             row: row,
             columns: columns,
-            parsedRows: parsedRows
+            parsedRows: parsedWindow
         )
     }
 
@@ -199,12 +249,12 @@ public enum TerminalLinkDetector {
         guard col >= 0, col < columns, row >= 0, row < viewportLines.count else {
             return nil
         }
-        let parsedRows = viewportLines.map { indexedRow($0, maxColumns: columns) }
+        let parsedWindow = IndexedRowWindow(viewportLines: viewportLines, aroundRow: row, maxColumns: columns)
         return detectInParsedRows(
             atColumn: col,
             row: row,
             columns: columns,
-            parsedRows: parsedRows
+            parsedRows: parsedWindow
         )
     }
 
@@ -215,7 +265,7 @@ public enum TerminalLinkDetector {
         row: Int,
         columns: Int,
         rows: Int,
-        parsedRows: [IndexedRow],
+        parsedRows: IndexedRowWindow,
         probe: (_ col: Int, _ row: Int) -> String?
     ) -> TerminalDetectedLink? {
         guard let rawURL = probe(col, row)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -443,15 +493,18 @@ public enum TerminalLinkDetector {
         atColumn col: Int,
         row: Int,
         columns: Int,
-        parsedRows: [IndexedRow]
+        parsedRows: IndexedRowWindow
     ) -> TerminalDetectedLink? {
-        guard row >= 0, row < parsedRows.count else { return nil }
-        let startRow = max(0, row - maxWrapScanRows)
-        let endRow = min(parsedRows.count - 1, row + maxWrapScanRows)
+        guard parsedRows[row] != nil else { return nil }
+        let startRow = max(parsedRows.startRow, row - maxWrapScanRows)
+        let endRow = min(parsedRows.endRow, row + maxWrapScanRows)
 
         var r = startRow
         while r <= endRow {
-            let line = parsedRows[r]
+            guard let line = parsedRows[r] else {
+                r += 1
+                continue
+            }
             let candidates = findURLStarts(in: line)
             for startIdx in candidates {
                 guard let match = extractWrappedURL(
@@ -487,13 +540,23 @@ public enum TerminalLinkDetector {
         return starts
     }
 
+    /// Zero-allocation ASCII case-insensitive scheme matcher.
     private static func matchesScheme(in cells: [IndexedCell], at index: Int) -> Bool {
-        for scheme in urlSchemes {
-            let chars = Array(scheme)
-            guard index + chars.count <= cells.count else { continue }
+        for schemeBytes in urlSchemeBytes {
+            guard index + schemeBytes.count <= cells.count else { continue }
             var ok = true
-            for offset in 0..<chars.count {
-                if cells[index + offset].char.lowercased() != String(chars[offset]) {
+            for offset in 0..<schemeBytes.count {
+                let ch = cells[index + offset].char
+                guard let scalar = ch.unicodeScalars.first,
+                      ch.unicodeScalars.count == 1,
+                      scalar.isASCII
+                else {
+                    ok = false
+                    break
+                }
+                let raw = UInt8(scalar.value)
+                let lowered = (raw >= 0x41 && raw <= 0x5A) ? (raw &+ 32) : raw
+                if lowered != schemeBytes[offset] {
                     ok = false
                     break
                 }
@@ -509,7 +572,7 @@ public enum TerminalLinkDetector {
         startingAtRow startRow: Int,
         cellIndex startCellIndex: Int,
         columns: Int,
-        parsedRows: [IndexedRow]
+        parsedRows: IndexedRowWindow
     ) -> TerminalDetectedLink? {
         struct Piece {
             let row: Int
@@ -518,9 +581,10 @@ public enum TerminalLinkDetector {
             let colEnd: Int
         }
 
-        let firstRow = parsedRows[startRow]
-        let leftBorderCol = firstRow.leftBorderColumn(before: firstRow.cells[startCellIndex].colStart)
-        let rightBorderCol = firstRow.rightBorderColumn(after: firstRow.cells[startCellIndex].colStart)
+        guard let firstRow = parsedRows[startRow] else { return nil }
+        let urlStartCol = firstRow.cells[startCellIndex].colStart
+        let leftBorderCol = firstRow.leftBorderColumn(before: urlStartCol)
+        let rightBorderCol = firstRow.rightBorderColumn(after: urlStartCol)
         let contentRightLimit = rightBorderCol ?? columns
 
         var pieces: [Piece] = []
@@ -528,8 +592,7 @@ public enum TerminalLinkDetector {
         var curCellIdx = startCellIndex
         var consumedRows = 0
 
-        while curRow < parsedRows.count && consumedRows < maxWrapScanRows {
-            let rowObj = parsedRows[curRow]
+        while let rowObj = parsedRows[curRow], consumedRows < maxWrapScanRows {
             let cells = rowObj.cells
             var i = curCellIdx
             var rowEndCol = -1
@@ -554,7 +617,7 @@ public enum TerminalLinkDetector {
             }
 
             // Check whether this row's URL fragment reached the wrap edge and continues on curRow + 1.
-            guard rowEndCol >= 0, curRow + 1 < parsedRows.count else { break }
+            guard rowEndCol >= 0, let nextRow = parsedRows[curRow + 1] else { break }
 
             let trailingClear: Bool
             if stoppedAtBoundary {
@@ -564,22 +627,25 @@ public enum TerminalLinkDetector {
             }
 
             let reachedWrapEdge: Bool
+            let touchedExactEdge: Bool
             if let rightBorder = rightBorderCol {
                 reachedWrapEdge = rowEndCol >= max(0, rightBorder - 3)
+                touchedExactEdge = rowEndCol >= max(0, rightBorder - 2)
             } else {
                 let wrapThreshold = columns >= 30 ? (columns - 4) : (columns - 2)
                 reachedWrapEdge = rowEndCol >= max(0, wrapThreshold)
+                touchedExactEdge = rowEndCol >= max(0, columns - 1)
             }
 
             guard trailingClear && reachedWrapEdge else { break }
 
             // Inspect the next row to see if it cleanly continues the URL.
-            let nextRow = parsedRows[curRow + 1]
             guard let nextStartIdx = continuationStartCellIndex(
                 in: nextRow,
                 leftBorderCol: leftBorderCol,
                 contentRightLimit: contentRightLimit,
-                previousEndedWithEquals: pieces.last?.char == "="
+                previousEndedWithEquals: pieces.last?.char == "=",
+                touchedExactEdge: touchedExactEdge
             ) else {
                 break
             }
@@ -619,7 +685,8 @@ public enum TerminalLinkDetector {
         in nextRow: IndexedRow,
         leftBorderCol: Int?,
         contentRightLimit: Int,
-        previousEndedWithEquals: Bool
+        previousEndedWithEquals: Bool,
+        touchedExactEdge: Bool
     ) -> Int? {
         let cells = nextRow.cells
         var idx = 0
@@ -668,26 +735,58 @@ public enum TerminalLinkDetector {
             return nil
         }
 
+        // Tighten hard-wrap prose rejection: when a line did NOT soft-wrap at the exact right edge,
+        // reject joining a fresh capitalized English prose sentence (e.g., "Press Enter to continue").
+        if !touchedExactEdge,
+           let scalar = first.char.unicodeScalars.first,
+           scalar.isASCII,
+           scalar.value >= 0x41 && scalar.value <= 0x5A
+        {
+            var tokenEnd = idx
+            var hasURLDelimiter = false
+            while tokenEnd < cells.count, cells[tokenEnd].colStart < contentRightLimit, cells[tokenEnd].char != " " {
+                let c = cells[tokenEnd].char
+                if "/?&#=%-_.:~".contains(c) {
+                    hasURLDelimiter = true
+                    break
+                }
+                tokenEnd += 1
+            }
+            let followedBySpace = tokenEnd < cells.count && cells[tokenEnd].char == " "
+            if !hasURLDelimiter && followedBySpace {
+                return nil
+            }
+        }
+
         return idx
     }
 
     private static func isURLCharacter(_ ch: Character) -> Bool {
-        guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else {
-            return false
+        guard !verticalBorderChars.contains(ch) else { return false }
+        for scalar in ch.unicodeScalars {
+            let v = scalar.value
+            // Reject controls, whitespace, BiDi overrides/isolates, zero-width formatters, and fullwidth punctuation.
+            if v <= 0x20 || (v >= 0x7F && v <= 0x9F)
+                || v == 0x00AD || v == 0x061C
+                || (v >= 0x200B && v <= 0x200F)
+                || (v >= 0x202A && v <= 0x202E)
+                || v == 0x2060
+                || (v >= 0x2066 && v <= 0x2069)
+                || v == 0xFEFF
+                || nonURLUnicodePunctuation.contains(v)
+            {
+                return false
+            }
+            if scalar.isASCII {
+                switch v {
+                case 0x22, 0x27, 0x3C, 0x3E, 0x60, 0x7B, 0x7C, 0x7D, 0x5C, 0x5E:
+                    return false
+                default:
+                    break
+                }
+            }
         }
-        if !scalar.isASCII {
-            return false
-        }
-        let v = scalar.value
-        if v <= 0x20 || v >= 0x7F {
-            return false
-        }
-        switch ch {
-        case "\"", "'", "<", ">", "`", "{", "}", "|", "\\", "^":
-            return false
-        default:
-            return true
-        }
+        return !ch.unicodeScalars.isEmpty
     }
 
     private static func trimTrailingNonURLPieces<T>(_ pieces: inout [T], charOf: (T) -> Character) {
@@ -717,27 +816,44 @@ public enum TerminalLinkDetector {
         }
     }
 
+    /// Percent-encodes only non-ASCII UTF-8 bytes so valid URL delimiters (`#`, `?`, `&`, existing `%XX`)
+    /// are preserved verbatim without double-encoding.
+    public static func percentEncodeIRI(_ raw: String) -> String? {
+        var out = ""
+        out.reserveCapacity(raw.utf8.count)
+        for byte in raw.utf8 {
+            if byte < 0x80 {
+                out.append(Character(UnicodeScalar(byte)))
+            } else {
+                out.append(String(format: "%%%02X", byte))
+            }
+        }
+        return out
+    }
+
     private static func isValidExtractedURL(_ raw: String) -> Bool {
         let lower = raw.lowercased()
         if lower.hasPrefix("https://") || lower.hasPrefix("http://") {
             guard let schemeEnd = raw.range(of: "://")?.upperBound else { return false }
             let rest = raw[schemeEnd...]
-            guard !rest.isEmpty,
-                  let hostPart = rest.split(separator: "/", maxSplits: 1).first,
-                  !hostPart.isEmpty,
-                  !hostPart.hasPrefix(".")
-            else {
+            let authorityEnd = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? rest.endIndex
+            let hostPart = rest[..<authorityEnd]
+            guard !hostPart.isEmpty, !hostPart.hasPrefix(".") else {
                 return false
             }
-            // Host should look like domain.tld, localhost, IPv4, or [IPv6], optionally with :port.
+            // Host must be strictly ASCII (Punycode allowed; raw non-ASCII hostnames rejected).
             let hostWithoutPort: Substring
             if hostPart.hasPrefix("[") {
                 hostWithoutPort = hostPart
             } else {
                 hostWithoutPort = hostPart.split(separator: ":", maxSplits: 1).first ?? hostPart
             }
+            guard hostWithoutPort.unicodeScalars.allSatisfy(\.isASCII) else {
+                return false
+            }
             if hostWithoutPort == "localhost" || hostWithoutPort.contains(".") || hostWithoutPort.hasPrefix("[") {
                 return URL(string: raw) != nil
+                    || percentEncodeIRI(raw).flatMap(URL.init(string:)) != nil
             }
             return false
         }
@@ -827,12 +943,11 @@ public enum TerminalLinkDetector {
         }
     }
 
-    private static func rowInfo(_ rows: [IndexedRow], _ idx: Int) -> IndexedRow? {
-        guard idx >= 0, idx < rows.count else { return nil }
-        return rows[idx]
+    private static func rowInfo(_ rows: IndexedRowWindow, _ idx: Int) -> IndexedRow? {
+        rows[idx]
     }
 
-    private static func extractJoinedText(spans: [TerminalCellSpan], parsedRows: [IndexedRow]) -> String {
+    private static func extractJoinedText(spans: [TerminalCellSpan], parsedRows: IndexedRowWindow) -> String {
         var out = ""
         for span in spans {
             if let r = rowInfo(parsedRows, span.row) {

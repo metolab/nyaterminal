@@ -1,14 +1,17 @@
-use crate::fleet::{load_or_create_client_identity, FleetEngine, FleetUpdate};
+use crate::fleet::{FleetEngine, FleetUpdate, load_or_create_client_identity};
+use crate::logging::{export_core_logs, init_core_logging, set_core_log_forwarder_for};
+use nyaterminal_crypto::decode_32;
 use nyaterminal_proto::{
     AgentStatus, BlockedKind, ConflictPolicy, DaemonUpgradeProgress, EnrollStatusKind, FileKind,
-    LabelPatch, NodeId, ProgressState, StartUpgradeRequest, UpdateChannel, UpdateSource,
-    UpgradeArchiveFormat, UpgradeSource, UpgradeStage, WindowId, LABEL_AGENT_TITLE,
-    LABEL_GIT_BRANCH, PROTOCOL_VERSION,
+    LABEL_AGENT_TITLE, LABEL_GIT_BRANCH, LabelPatch, MIN_SUPPORTED_PROTOCOL_VERSION, NodeId,
+    PROTOCOL_VERSION, ProgressState, RollbackNotice, StartUpgradeRequest, UpdateChannel,
+    UpdateSource, UpgradeArchiveFormat, UpgradeSource, UpgradeStage, WindowId,
 };
+use nyaterminal_transport::TlsTrustMode;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::runtime::Runtime;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -78,6 +81,13 @@ pub struct CoreDaemonUpgradeProgress {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct CoreRollbackNotice {
+    pub failed_version: Option<String>,
+    pub reason: String,
+    pub rolled_back_at: i64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct CoreHostRuntimeInfo {
     pub version: String,
     pub protocol_version: u16,
@@ -92,6 +102,7 @@ pub struct CoreHostRuntimeInfo {
     pub update_channel: String,
     pub update_source: String,
     pub active_upgrade: Option<CoreDaemonUpgradeProgress>,
+    pub last_rollback: Option<CoreRollbackNotice>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -135,6 +146,7 @@ pub struct CoreNodeInfo {
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct CoreFleetSnapshot {
+    pub snapshot_version: u64,
     pub local_node_id: String,
     pub relay_connected: bool,
     pub relay_carrier: Option<String>,
@@ -170,6 +182,7 @@ pub struct CoreListDirResult {
     pub resolved_path: String,
     pub exists: bool,
     pub entries: Vec<CoreFileEntry>,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -197,26 +210,60 @@ pub trait FleetEventCallback: Send + Sync {
     fn on_open_url(&self, node_id: String, window_id: String, url: String);
 }
 
+#[uniffi::export(callback_interface)]
+pub trait CoreLogCallback: Send + Sync {
+    fn on_log(&self, level: String, target: String, message: String);
+}
+
+/// UniFFI 0.28 Client handle.
+///
+/// NOTE: Intentionally does NOT use `#[uniffi::export(async_runtime = "tokio")]` (which pulls in
+/// `async_compat` and spawns a second single-thread runtime). Instead, every `pub async fn`
+/// explicitly dispatches onto `self.rt.spawn(...)`, keeping a single Multi-Thread Tokio Runtime
+/// across the entire process with zero Swift Concurrency / GCD thread starvation.
 #[derive(uniffi::Object)]
 pub struct NyaTerminalClient {
-    rt: Arc<Runtime>,
+    client_id: u64,
+    rt: Option<Runtime>,
     engine: FleetEngine,
+}
+
+impl Drop for NyaTerminalClient {
+    fn drop(&mut self) {
+        self.engine.shutdown_sync();
+        set_core_log_forwarder_for(self.client_id, None);
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+impl NyaTerminalClient {
+    fn runtime(&self) -> Result<&Runtime, CoreError> {
+        self.rt
+            .as_ref()
+            .ok_or_else(|| CoreError::Message("client runtime shut down".into()))
+    }
 }
 
 #[uniffi::export]
 impl NyaTerminalClient {
     #[uniffi::constructor]
     pub fn new(data_dir: String, client_version: String) -> Result<Arc<Self>, CoreError> {
-        let rt = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .worker_threads(2)
-                .build()
-                .map_err(|e| CoreError::Message(e.to_string()))?,
-        );
+        static NEXT_CLIENT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        init_core_logging();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .map_err(|e| CoreError::Message(e.to_string()))?;
         let identity = load_or_create_client_identity(&PathBuf::from(data_dir))?;
         let engine = rt.block_on(async { FleetEngine::new(identity, client_version) });
-        Ok(Arc::new(Self { rt, engine }))
+        Ok(Arc::new(Self {
+            client_id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
+            rt: Some(rt),
+            engine,
+        }))
     }
 
     pub fn node_id(&self) -> String {
@@ -227,14 +274,55 @@ impl NyaTerminalClient {
         self.engine.identity().fingerprint()
     }
 
+    pub fn dual_fingerprint(&self) -> String {
+        self.engine.identity().dual_fingerprint()
+    }
+
     pub fn protocol_version(&self) -> u16 {
         PROTOCOL_VERSION
     }
 
-    /// Subscribes to fleet updates on a dedicated non-Tokio OS thread so Swift callbacks can
-    /// safely call back into UniFFI (`rt.block_on`) without panicking or starving the Tokio pool.
+    pub fn set_suspended(&self, suspended: bool) {
+        self.engine.set_suspended(suspended);
+    }
+
+    pub fn set_log_callback(&self, callback: Option<Box<dyn CoreLogCallback>>) {
+        match callback {
+            Some(cb) => {
+                let shared: Arc<dyn CoreLogCallback> = Arc::from(cb);
+                set_core_log_forwarder_for(
+                    self.client_id,
+                    Some(Arc::new(move |level, target, msg| {
+                        shared.on_log(level, target, msg);
+                    })),
+                );
+            }
+            None => set_core_log_forwarder_for(self.client_id, None),
+        }
+    }
+
+    pub fn export_core_logs(&self) -> String {
+        export_core_logs()
+    }
+
+    pub fn shutdown(&self) {
+        self.engine.shutdown_sync();
+        if let Some(rt) = &self.rt {
+            let eng = self.engine.clone();
+            rt.spawn(async move {
+                eng.shutdown().await;
+            });
+        }
+    }
+
+    /// Subscribes to fleet updates on a dedicated non-Tokio OS thread so Swift callbacks never
+    /// contend with or starve the Tokio worker pool.
     pub fn subscribe_events(&self, callback: Box<dyn FleetEventCallback>) {
+        let Ok(rt) = self.runtime() else {
+            return;
+        };
         let mut rx = self.engine.subscribe_updates();
+        let shutdown = self.engine.shutdown_token.clone();
         let (tx, std_rx) = std::sync::mpsc::channel::<FleetUpdate>();
         let snapshot_pending = Arc::new(AtomicBool::new(false));
         let snapshot_pending_worker = snapshot_pending.clone();
@@ -274,14 +362,18 @@ impl NyaTerminalClient {
                 }
             });
 
-        self.rt.spawn(async move {
+        rt.spawn(async move {
             loop {
-                match rx.recv().await {
+                let ev = tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    res = rx.recv() => res,
+                };
+                match ev {
                     Ok(FleetUpdate::SnapshotChanged) => {
-                        if !snapshot_pending.swap(true, Ordering::AcqRel) {
-                            if tx.send(FleetUpdate::SnapshotChanged).is_err() {
-                                break;
-                            }
+                        if !snapshot_pending.swap(true, Ordering::AcqRel)
+                            && tx.send(FleetUpdate::SnapshotChanged).is_err()
+                        {
+                            break;
                         }
                     }
                     Ok(other) => {
@@ -290,10 +382,10 @@ impl NyaTerminalClient {
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        if !snapshot_pending.swap(true, Ordering::AcqRel) {
-                            if tx.send(FleetUpdate::SnapshotChanged).is_err() {
-                                break;
-                            }
+                        if !snapshot_pending.swap(true, Ordering::AcqRel)
+                            && tx.send(FleetUpdate::SnapshotChanged).is_err()
+                        {
+                            break;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -302,26 +394,80 @@ impl NyaTerminalClient {
         });
     }
 
-    pub fn poke_connectivity(&self) {
-        self.rt.block_on(self.engine.poke_connectivity());
+    // --- Synchronous blocking bridges specifically for `FileMaterializer.materializeBlocking` ---
+
+    pub fn list_dir_blocking(
+        &self,
+        node_id: String,
+        path: String,
+    ) -> Result<CoreListDirResult, CoreError> {
+        let rt = self.runtime()?;
+        let (res, truncated) =
+            rt.block_on(self.engine.list_dir_v2(&NodeId(node_id), path, 10_000))?;
+        Ok(to_core_list_dir(res, truncated))
     }
 
-    pub fn set_suspended(&self, suspended: bool) {
-        self.engine.set_suspended(suspended);
+    pub fn download_file_blocking(
+        &self,
+        node_id: String,
+        remote_path: String,
+        local_path: String,
+    ) -> Result<u64, CoreError> {
+        let rt = self.runtime()?;
+        let n = rt.block_on(self.engine.download_file(
+            &NodeId(node_id),
+            remote_path,
+            &PathBuf::from(local_path),
+        ))?;
+        Ok(n)
     }
 
-    pub fn start_enrollment(
+    // --- Native Async UniFFI APIs (zero Swift cooperative thread blocking!) ---
+
+    pub async fn poke_connectivity(&self) {
+        let Ok(rt) = self.runtime() else {
+            return;
+        };
+        let eng = self.engine.clone();
+        let _ = rt
+            .spawn(async move {
+                eng.poke_connectivity().await;
+            })
+            .await;
+    }
+
+    pub async fn start_enrollment(
         &self,
         relay_url: String,
         display_name: String,
         insecure: bool,
     ) -> Result<CoreEnrollmentTicket, CoreError> {
-        let resp = self.rt.block_on(self.engine.start_enrollment(
-            &relay_url,
-            &display_name,
-            false,
+        self.start_enrollment_with_tls(relay_url, display_name, insecure, None, None)
+            .await
+    }
+
+    pub async fn start_enrollment_with_tls(
+        &self,
+        relay_url: String,
+        display_name: String,
+        insecure: bool,
+        pinned_cert_sha256: Option<String>,
+        custom_ca_pem: Option<String>,
+    ) -> Result<CoreEnrollmentTicket, CoreError> {
+        let rt = self.runtime()?;
+        let trust = resolve_ffi_tls_trust(
             insecure,
-        ))?;
+            pinned_cert_sha256.as_deref(),
+            custom_ca_pem.as_deref(),
+        )?;
+        let eng = self.engine.clone();
+        let resp = rt
+            .spawn(async move {
+                eng.start_enrollment_with_trust(&relay_url, &display_name, false, &trust)
+                    .await
+            })
+            .await
+            .map_err(|e| CoreError::Message(format!("enrollment task failed: {e}")))??;
         Ok(CoreEnrollmentTicket {
             enrollment_id: resp.enrollment_id,
             verification_code: resp.verification_code,
@@ -330,15 +476,38 @@ impl NyaTerminalClient {
         })
     }
 
-    pub fn poll_enrollment(
+    pub async fn poll_enrollment(
         &self,
         relay_url: String,
         enrollment_id: String,
         insecure: bool,
     ) -> Result<String, CoreError> {
-        let st = self
-            .rt
-            .block_on(self.engine.poll_enrollment(&relay_url, &enrollment_id, insecure))?;
+        self.poll_enrollment_with_tls(relay_url, enrollment_id, insecure, None, None)
+            .await
+    }
+
+    pub async fn poll_enrollment_with_tls(
+        &self,
+        relay_url: String,
+        enrollment_id: String,
+        insecure: bool,
+        pinned_cert_sha256: Option<String>,
+        custom_ca_pem: Option<String>,
+    ) -> Result<String, CoreError> {
+        let rt = self.runtime()?;
+        let trust = resolve_ffi_tls_trust(
+            insecure,
+            pinned_cert_sha256.as_deref(),
+            custom_ca_pem.as_deref(),
+        )?;
+        let eng = self.engine.clone();
+        let st = rt
+            .spawn(async move {
+                eng.poll_enrollment_with_trust(&relay_url, &enrollment_id, &trust)
+                    .await
+            })
+            .await
+            .map_err(|e| CoreError::Message(format!("poll task failed: {e}")))??;
         let s = match st.status {
             EnrollStatusKind::Pending => "pending",
             EnrollStatusKind::Approved => "approved",
@@ -348,14 +517,69 @@ impl NyaTerminalClient {
         Ok(s.into())
     }
 
-    pub fn connect_relay(&self, relay_url: String, insecure: bool) {
-        self.rt
-            .block_on(self.engine.connect_relay_loop(relay_url, insecure));
+    pub async fn connect_relay(&self, relay_url: String, insecure: bool) {
+        self.connect_relay_with_tls(relay_url, insecure, None, None)
+            .await;
     }
 
-    pub fn snapshot(&self) -> CoreFleetSnapshot {
-        let snap = self.rt.block_on(self.engine.snapshot());
+    pub async fn connect_relay_with_tls(
+        &self,
+        relay_url: String,
+        insecure: bool,
+        pinned_cert_sha256: Option<String>,
+        custom_ca_pem: Option<String>,
+    ) {
+        let Ok(rt) = self.runtime() else {
+            return;
+        };
+        let tls_trust = match resolve_ffi_tls_trust(
+            insecure,
+            pinned_cert_sha256.as_deref(),
+            custom_ca_pem.as_deref(),
+        ) {
+            Ok(trust) => trust,
+            Err(e) => {
+                let eng = self.engine.clone();
+                let msg = e.to_string();
+                let _ = rt
+                    .spawn(async move {
+                        eng.fail_relay_config(msg).await;
+                    })
+                    .await;
+                return;
+            }
+        };
+        let eng = self.engine.clone();
+        let _ = rt
+            .spawn(async move {
+                eng.connect_relay_loop_with_trust(relay_url, insecure, tls_trust)
+                    .await;
+            })
+            .await;
+    }
+
+    pub async fn snapshot(&self) -> CoreFleetSnapshot {
+        let Ok(rt) = self.runtime() else {
+            return CoreFleetSnapshot {
+                snapshot_version: 0,
+                local_node_id: self.node_id(),
+                relay_connected: false,
+                relay_carrier: None,
+                nodes: Vec::new(),
+            };
+        };
+        let eng = self.engine.clone();
+        let Ok(snap) = rt.spawn(async move { eng.snapshot().await }).await else {
+            return CoreFleetSnapshot {
+                snapshot_version: 0,
+                local_node_id: self.node_id(),
+                relay_connected: false,
+                relay_carrier: None,
+                nodes: Vec::new(),
+            };
+        };
         CoreFleetSnapshot {
+            snapshot_version: snap.snapshot_version,
             local_node_id: snap.local_node_id.0,
             relay_connected: snap.relay_connected,
             relay_carrier: snap.relay_carrier,
@@ -383,7 +607,7 @@ impl NyaTerminalClient {
         }
     }
 
-    pub fn create_window(
+    pub async fn create_window(
         &self,
         node_id: String,
         cols: u16,
@@ -391,68 +615,90 @@ impl NyaTerminalClient {
         cwd: Option<String>,
         labels: HashMap<String, String>,
     ) -> Result<CoreWindowInfo, CoreError> {
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
         let btree: BTreeMap<String, String> = labels.into_iter().collect();
-        let w = self.rt.block_on(self.engine.create_window(
-            &NodeId(node_id),
-            cols,
-            rows,
-            cwd,
-            None,
-            btree,
-        ))?;
+        let w = rt
+            .spawn(async move {
+                eng.create_window(&NodeId(node_id), cols, rows, cwd, None, btree)
+                    .await
+            })
+            .await
+            .map_err(|e| CoreError::Message(format!("create_window task failed: {e}")))??;
         Ok(to_core_window(w))
     }
 
-    pub fn close_window(&self, node_id: String, window_id: String) -> Result<(), CoreError> {
-        self.rt
-            .block_on(self.engine.close_window(&NodeId(node_id), &WindowId(window_id)))?;
+    pub async fn close_window(&self, node_id: String, window_id: String) -> Result<(), CoreError> {
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        rt.spawn(async move {
+            eng.close_window(&NodeId(node_id), &WindowId(window_id))
+                .await
+        })
+        .await
+        .map_err(|e| CoreError::Message(format!("close_window task failed: {e}")))??;
         Ok(())
     }
 
-    pub fn patch_node_labels(
+    pub async fn patch_node_labels(
         &self,
         node_id: String,
         set: HashMap<String, String>,
         remove: Vec<String>,
     ) -> Result<(), CoreError> {
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
         let patch = LabelPatch {
             set: set.into_iter().collect(),
             remove,
         };
-        self.rt
-            .block_on(self.engine.patch_node_labels(&NodeId(node_id), patch))?;
+        rt.spawn(async move { eng.patch_node_labels(&NodeId(node_id), patch).await })
+            .await
+            .map_err(|e| CoreError::Message(format!("patch_node_labels task failed: {e}")))??;
         Ok(())
     }
 
-    pub fn patch_window_labels(
+    pub async fn patch_window_labels(
         &self,
         node_id: String,
         window_id: String,
         set: HashMap<String, String>,
         remove: Vec<String>,
     ) -> Result<CoreWindowInfo, CoreError> {
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
         let patch = LabelPatch {
             set: set.into_iter().collect(),
             remove,
         };
-        let w = self.rt.block_on(self.engine.patch_window_labels(
-            &NodeId(node_id),
-            &WindowId(window_id),
-            patch,
-        ))?;
+        let w = rt
+            .spawn(async move {
+                eng.patch_window_labels(&NodeId(node_id), &WindowId(window_id), patch)
+                    .await
+            })
+            .await
+            .map_err(|e| CoreError::Message(format!("patch_window_labels task failed: {e}")))??;
         Ok(to_core_window(w))
     }
 
-    pub fn acknowledge_agent(&self, node_id: String, window_id: String) -> Result<(), CoreError> {
-        self.rt.block_on(
-            self.engine
-                .acknowledge_agent(&NodeId(node_id), &WindowId(window_id)),
-        )?;
+    pub async fn acknowledge_agent(
+        &self,
+        node_id: String,
+        window_id: String,
+    ) -> Result<(), CoreError> {
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        rt.spawn(async move {
+            eng.acknowledge_agent(&NodeId(node_id), &WindowId(window_id))
+                .await
+        })
+        .await
+        .map_err(|e| CoreError::Message(format!("acknowledge_agent task failed: {e}")))??;
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn attach_terminal(
+    pub async fn attach_terminal(
         &self,
         node_id: String,
         window_id: String,
@@ -462,74 +708,87 @@ impl NyaTerminalClient {
         resume_epoch: Option<u64>,
         last_seq: Option<u64>,
     ) -> Result<u64, CoreError> {
-        let token = self.rt.block_on(self.engine.attach_terminal_fast_path(
-            &NodeId(node_id),
-            &WindowId(window_id),
-            cols,
-            rows,
-            take_control,
-            resume_epoch,
-            last_seq,
-        ))?;
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        let token = rt
+            .spawn(async move {
+                eng.attach_terminal_fast_path(
+                    &NodeId(node_id),
+                    &WindowId(window_id),
+                    cols,
+                    rows,
+                    take_control,
+                    resume_epoch,
+                    last_seq,
+                )
+                .await
+            })
+            .await
+            .map_err(|e| CoreError::Message(format!("attach_terminal task failed: {e}")))??;
         Ok(token)
     }
 
-    pub fn detach_terminal(&self, stream_token: u64) {
-        self.rt
-            .block_on(self.engine.detach_terminal_fast_path(stream_token));
+    pub async fn detach_terminal(&self, stream_token: u64) {
+        let Ok(rt) = self.runtime() else {
+            return;
+        };
+        let eng = self.engine.clone();
+        let _ = rt
+            .spawn(async move {
+                eng.detach_terminal_fast_path(stream_token).await;
+            })
+            .await;
     }
 
-    pub fn resize_terminal(
+    pub async fn resize_terminal(
         &self,
         stream_token: u64,
         cols: u16,
         rows: u16,
         take_control: bool,
     ) -> Result<(), CoreError> {
-        self.rt.block_on(
-            self.engine
-                .resize_terminal_fast_path(stream_token, cols, rows, take_control),
-        )?;
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        rt.spawn(async move {
+            eng.resize_terminal_fast_path(stream_token, cols, rows, take_control)
+                .await
+        })
+        .await
+        .map_err(|e| CoreError::Message(format!("resize_terminal task failed: {e}")))??;
         Ok(())
     }
 
-    pub fn list_dir(&self, node_id: String, path: String) -> Result<CoreListDirResult, CoreError> {
-        let res = self.rt.block_on(self.engine.list_dir(&NodeId(node_id), path))?;
-        Ok(CoreListDirResult {
-            requested_path: res.requested_path,
-            resolved_path: res.resolved_path,
-            exists: res.exists,
-            entries: res
-                .entries
-                .into_iter()
-                .map(|e| CoreFileEntry {
-                    name: e.name,
-                    path: e.path,
-                    kind: match e.kind {
-                        FileKind::File => "file".into(),
-                        FileKind::Directory => "directory".into(),
-                        FileKind::Symlink => "symlink".into(),
-                        FileKind::Other => "other".into(),
-                    },
-                    size: e.size,
-                    modified_unix: e.modified_unix,
-                    mode: e.mode,
-                    symlink_target: e.symlink_target,
-                })
-                .collect(),
-        })
+    pub async fn list_dir(
+        &self,
+        node_id: String,
+        path: String,
+    ) -> Result<CoreListDirResult, CoreError> {
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        let (res, truncated) = rt
+            .spawn(async move { eng.list_dir_v2(&NodeId(node_id), path, 10_000).await })
+            .await
+            .map_err(|e| CoreError::Message(format!("list_dir task failed: {e}")))??;
+        Ok(to_core_list_dir(res, truncated))
     }
 
-    pub fn read_file_range(
+    pub async fn read_file_range(
         &self,
         node_id: String,
         path: String,
         offset: u64,
         length: u32,
+        confined_root: Option<String>,
     ) -> Result<CoreReadFileResult, CoreError> {
-        let res = self
-            .rt
-            .block_on(self.engine.read_file_range(&NodeId(node_id), path, offset, length))?;
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        let res = rt
+            .spawn(async move {
+                eng.read_file_range_v2(&NodeId(node_id), path, offset, length, confined_root)
+                    .await
+            })
+            .await
+            .map_err(|e| CoreError::Message(format!("read_file_range task failed: {e}")))??;
         Ok(CoreReadFileResult {
             path: res.path,
             offset: res.offset,
@@ -539,25 +798,37 @@ impl NyaTerminalClient {
         })
     }
 
-    pub fn upload_file(
+    pub async fn create_dir(&self, node_id: String, path: String) -> Result<(), CoreError> {
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        rt.spawn(async move { eng.create_dir(&NodeId(node_id), path).await })
+            .await
+            .map_err(|e| CoreError::Message(format!("create_dir task failed: {e}")))??;
+        Ok(())
+    }
+
+    pub async fn upload_file(
         &self,
         node_id: String,
         local_path: String,
         remote_path: String,
         policy: String,
     ) -> Result<CoreUploadResult, CoreError> {
-        let pol = match policy.to_lowercase().as_str() {
-            "overwrite" => ConflictPolicy::Overwrite,
-            "skip" => ConflictPolicy::Skip,
-            "fail" => ConflictPolicy::Fail,
-            _ => ConflictPolicy::Rename,
-        };
-        let res = self.rt.block_on(self.engine.upload_file(
-            &NodeId(node_id),
-            &PathBuf::from(local_path),
-            remote_path,
-            pol,
-        ))?;
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        let pol = parse_conflict_policy(&policy);
+        let res = rt
+            .spawn(async move {
+                eng.upload_file(
+                    &NodeId(node_id),
+                    &PathBuf::from(local_path),
+                    remote_path,
+                    pol,
+                )
+                .await
+            })
+            .await
+            .map_err(|e| CoreError::Message(format!("upload_file task failed: {e}")))??;
         Ok(CoreUploadResult {
             final_path: res.final_path,
             bytes_written: res.bytes_written,
@@ -565,25 +836,23 @@ impl NyaTerminalClient {
         })
     }
 
-    pub fn upload_bytes(
+    pub async fn upload_bytes(
         &self,
         node_id: String,
         data: Vec<u8>,
         remote_path: String,
         policy: String,
     ) -> Result<CoreUploadResult, CoreError> {
-        let pol = match policy.to_lowercase().as_str() {
-            "overwrite" => ConflictPolicy::Overwrite,
-            "skip" => ConflictPolicy::Skip,
-            "fail" => ConflictPolicy::Fail,
-            _ => ConflictPolicy::Rename,
-        };
-        let res = self.rt.block_on(self.engine.upload_bytes(
-            &NodeId(node_id),
-            &data,
-            remote_path,
-            pol,
-        ))?;
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        let pol = parse_conflict_policy(&policy);
+        let res = rt
+            .spawn(async move {
+                eng.upload_bytes(&NodeId(node_id), &data, remote_path, pol)
+                    .await
+            })
+            .await
+            .map_err(|e| CoreError::Message(format!("upload_bytes task failed: {e}")))??;
         Ok(CoreUploadResult {
             final_path: res.final_path,
             bytes_written: res.bytes_written,
@@ -591,34 +860,60 @@ impl NyaTerminalClient {
         })
     }
 
-    pub fn reload_node(&self, node_id: String) -> Result<(), CoreError> {
-        self.rt
-            .block_on(self.engine.reload_node(&NodeId(node_id)))?;
+    pub async fn reload_node(&self, node_id: String) -> Result<(), CoreError> {
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        rt.spawn(async move { eng.reload_node(&NodeId(node_id)).await })
+            .await
+            .map_err(|e| CoreError::Message(format!("reload_node task failed: {e}")))??;
         Ok(())
     }
 
-    pub fn download_file(
+    pub async fn download_file(
         &self,
         node_id: String,
         remote_path: String,
         local_path: String,
     ) -> Result<u64, CoreError> {
-        let n = self.rt.block_on(self.engine.download_file(
-            &NodeId(node_id),
-            remote_path,
-            &PathBuf::from(local_path),
-        ))?;
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        let n = rt
+            .spawn(async move {
+                eng.download_file(&NodeId(node_id), remote_path, &PathBuf::from(local_path))
+                    .await
+            })
+            .await
+            .map_err(|e| CoreError::Message(format!("download_file task failed: {e}")))??;
         Ok(n)
     }
 
-    pub fn fetch_relay_version(
+    pub async fn fetch_relay_version(
         &self,
         relay_url: String,
         insecure: bool,
     ) -> Result<CoreRelayVersionInfo, CoreError> {
-        let info = self
-            .rt
-            .block_on(self.engine.fetch_relay_version(&relay_url, insecure))?;
+        self.fetch_relay_version_with_tls(relay_url, insecure, None, None)
+            .await
+    }
+
+    pub async fn fetch_relay_version_with_tls(
+        &self,
+        relay_url: String,
+        insecure: bool,
+        pinned_cert_sha256: Option<String>,
+        custom_ca_pem: Option<String>,
+    ) -> Result<CoreRelayVersionInfo, CoreError> {
+        let rt = self.runtime()?;
+        let trust = resolve_ffi_tls_trust(
+            insecure,
+            pinned_cert_sha256.as_deref(),
+            custom_ca_pem.as_deref(),
+        )?;
+        let eng = self.engine.clone();
+        let info = rt
+            .spawn(async move { eng.fetch_relay_version_with_trust(&relay_url, &trust).await })
+            .await
+            .map_err(|e| CoreError::Message(format!("fetch_relay_version task failed: {e}")))??;
         Ok(CoreRelayVersionInfo {
             relay_version: info.relay_version,
             protocol_version: info.protocol_version,
@@ -627,18 +922,30 @@ impl NyaTerminalClient {
         })
     }
 
-    pub fn fetch_host_channel_manifest(
+    pub async fn fetch_host_channel_manifest(
         &self,
         channel: String,
         source: String,
         insecure: bool,
     ) -> Result<CoreHostChannelManifest, CoreError> {
-        let ch = UpdateChannel::parse_str(&channel).map_err(|e| CoreError::Message(e.to_string()))?;
-        let src = UpdateSource::parse_str(&source).map_err(|e| CoreError::Message(e.to_string()))?;
-        let bundle = self
-            .rt
-            .block_on(self.engine.fetch_host_channel_manifest(ch, &src, &[], insecure))?;
-        let compatible = bundle.manifest.is_protocol_compatible_with(PROTOCOL_VERSION);
+        let rt = self.runtime()?;
+        let ch =
+            UpdateChannel::parse_str(&channel).map_err(|e| CoreError::Message(e.to_string()))?;
+        let src =
+            UpdateSource::parse_str(&source).map_err(|e| CoreError::Message(e.to_string()))?;
+        let eng = self.engine.clone();
+        let bundle = rt
+            .spawn(async move {
+                eng.fetch_host_channel_manifest(ch, &src, &[], insecure)
+                    .await
+            })
+            .await
+            .map_err(|e| {
+                CoreError::Message(format!("fetch_host_channel_manifest task failed: {e}"))
+            })??;
+        let compatible = bundle
+            .manifest
+            .is_protocol_range_compatible(MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION);
         Ok(CoreHostChannelManifest {
             version: bundle.manifest.version,
             tag: bundle.manifest.tag,
@@ -651,10 +958,13 @@ impl NyaTerminalClient {
         })
     }
 
-    pub fn get_host_info(&self, node_id: String) -> Result<CoreHostRuntimeInfo, CoreError> {
-        let info = self
-            .rt
-            .block_on(self.engine.get_host_info(&NodeId(node_id)))?;
+    pub async fn get_host_info(&self, node_id: String) -> Result<CoreHostRuntimeInfo, CoreError> {
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        let (info, last_rollback) = rt
+            .spawn(async move { eng.get_host_info_v2(&NodeId(node_id)).await })
+            .await
+            .map_err(|e| CoreError::Message(format!("get_host_info task failed: {e}")))??;
         Ok(CoreHostRuntimeInfo {
             version: info.version,
             protocol_version: info.protocol_version,
@@ -669,40 +979,50 @@ impl NyaTerminalClient {
             update_channel: info.update_channel.as_str().into(),
             update_source: info.update_source.as_config_str(),
             active_upgrade: info.active_upgrade.map(to_core_upgrade_progress),
+            last_rollback: last_rollback.map(to_core_rollback_notice),
         })
     }
 
     /// Triggers direct channel upgrade on a remote Host (`UpgradeSource::Channel`).
-    pub fn upgrade_remote_daemon(
+    pub async fn upgrade_remote_daemon(
         &self,
         node_id: String,
         channel: String,
         source: Option<String>,
         force: bool,
     ) -> Result<String, CoreError> {
-        let ch = UpdateChannel::parse_str(&channel).map_err(|e| CoreError::Message(e.to_string()))?;
+        let rt = self.runtime()?;
+        let ch =
+            UpdateChannel::parse_str(&channel).map_err(|e| CoreError::Message(e.to_string()))?;
         let src = source
             .as_deref()
             .map(UpdateSource::parse_str)
             .transpose()
             .map_err(|e| CoreError::Message(e.to_string()))?;
-        let resp = self.rt.block_on(self.engine.start_node_upgrade(
-            &NodeId(node_id),
-            StartUpgradeRequest {
-                target_version: None,
-                source: UpgradeSource::Channel {
-                    channel: ch,
-                    source: src,
-                },
-                force,
-            },
-        ))?;
+        let eng = self.engine.clone();
+        let resp = rt
+            .spawn(async move {
+                eng.start_node_upgrade(
+                    &NodeId(node_id),
+                    StartUpgradeRequest {
+                        target_version: None,
+                        source: UpgradeSource::Channel {
+                            channel: ch,
+                            source: src,
+                        },
+                        force,
+                    },
+                )
+                .await
+            })
+            .await
+            .map_err(|e| CoreError::Message(format!("upgrade_remote_daemon task failed: {e}")))??;
         Ok(resp.job_id)
     }
 
     /// Offline/intranet fallback: downloads verified release archive + signed manifest on this
     /// Client and pushes over E2EE to the remote daemon, then triggers zero-downtime hot upgrade.
-    pub fn upgrade_remote_daemon_push(
+    pub async fn upgrade_remote_daemon_push(
         &self,
         node_id: String,
         channel: String,
@@ -710,52 +1030,146 @@ impl NyaTerminalClient {
         insecure: bool,
         force: bool,
     ) -> Result<String, CoreError> {
-        let ch = UpdateChannel::parse_str(&channel).map_err(|e| CoreError::Message(e.to_string()))?;
-        let src = UpdateSource::parse_str(&source).map_err(|e| CoreError::Message(e.to_string()))?;
-        let nid = NodeId(node_id);
-        let resp = self.rt.block_on(async {
-            let host = self.engine.get_host_info(&nid).await?;
-            let bundle = self
-                .engine
-                .fetch_host_push_bundle(ch, &src, &host.os, &host.arch, &[], insecure)
-                .await?;
-            self.engine
-                .push_release_bundle_and_upgrade_node(&nid, &bundle, force)
-                .await
-        })?;
+        let rt = self.runtime()?;
+        let ch =
+            UpdateChannel::parse_str(&channel).map_err(|e| CoreError::Message(e.to_string()))?;
+        let src =
+            UpdateSource::parse_str(&source).map_err(|e| CoreError::Message(e.to_string()))?;
+        let eng = self.engine.clone();
+        let resp = rt
+            .spawn(async move {
+                let nid = NodeId(node_id);
+                let host = eng.get_host_info(&nid).await?;
+                let bundle = eng
+                    .fetch_host_push_bundle(ch, &src, &host.os, &host.arch, &[], insecure)
+                    .await?;
+                eng.push_release_bundle_and_upgrade_node(&nid, &bundle, force)
+                    .await
+            })
+            .await
+            .map_err(|e| {
+                CoreError::Message(format!("upgrade_remote_daemon_push task failed: {e}"))
+            })??;
         Ok(resp.job_id)
     }
 
     /// Developer option: pushes a local binary or `.tar.gz` archive from disk over E2EE.
-    pub fn upgrade_remote_daemon_push_file(
+    pub async fn upgrade_remote_daemon_push_file(
         &self,
         node_id: String,
         local_path: String,
         is_archive: bool,
         force: bool,
     ) -> Result<String, CoreError> {
+        let rt = self.runtime()?;
         let format = if is_archive {
             UpgradeArchiveFormat::TarGz
         } else {
             UpgradeArchiveFormat::RawBinary
         };
-        let resp = self.rt.block_on(self.engine.push_file_and_upgrade_node(
-            &NodeId(node_id),
-            &PathBuf::from(local_path),
-            format,
-            None,
-            None,
-            None,
-            true,
-            force,
-        ))?;
+        let eng = self.engine.clone();
+        let resp = rt
+            .spawn(async move {
+                eng.push_file_and_upgrade_node(
+                    &NodeId(node_id),
+                    &PathBuf::from(local_path),
+                    format,
+                    None,
+                    None,
+                    None,
+                    true,
+                    force,
+                )
+                .await
+            })
+            .await
+            .map_err(|e| {
+                CoreError::Message(format!("upgrade_remote_daemon_push_file task failed: {e}"))
+            })??;
         Ok(resp.job_id)
     }
 
-    pub fn cancel_remote_upgrade(&self, node_id: String) -> Result<(), CoreError> {
-        self.rt
-            .block_on(self.engine.cancel_node_upgrade(&NodeId(node_id)))?;
+    pub async fn cancel_remote_upgrade(&self, node_id: String) -> Result<(), CoreError> {
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        rt.spawn(async move { eng.cancel_node_upgrade(&NodeId(node_id)).await })
+            .await
+            .map_err(|e| CoreError::Message(format!("cancel_remote_upgrade task failed: {e}")))??;
         Ok(())
+    }
+}
+
+fn resolve_ffi_tls_trust(
+    insecure: bool,
+    pinned_cert_sha256: Option<&str>,
+    custom_ca_pem: Option<&str>,
+) -> Result<TlsTrustMode, CoreError> {
+    if let Some(pin) = pinned_cert_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        let bytes = decode_32(pin)
+            .map_err(|e| CoreError::Message(format!("invalid pinned_cert_sha256 '{pin}': {e}")))?;
+        return Ok(TlsTrustMode::PinnedSha256(bytes));
+    }
+    if let Some(ca) = custom_ca_pem.map(str::trim).filter(|s| !s.is_empty()) {
+        let pem_bytes = if ca.contains("BEGIN CERTIFICATE") {
+            ca.as_bytes().to_vec()
+        } else {
+            std::fs::read(ca).map_err(|e| {
+                CoreError::Message(format!("failed reading custom CA PEM '{ca}': {e}"))
+            })?
+        };
+        let mode = TlsTrustMode::CustomCaPem(pem_bytes);
+        nyaterminal_transport::build_rustls_client_config_with_trust(&mode)
+            .map_err(|e| CoreError::Message(format!("invalid custom CA PEM certificate: {e}")))?;
+        return Ok(mode);
+    }
+    if insecure {
+        Ok(TlsTrustMode::InsecureSkipCertOnly)
+    } else {
+        Ok(TlsTrustMode::DefaultRoots)
+    }
+}
+
+fn parse_conflict_policy(policy: &str) -> ConflictPolicy {
+    match policy.to_lowercase().as_str() {
+        "overwrite" => ConflictPolicy::Overwrite,
+        "skip" => ConflictPolicy::Skip,
+        "fail" => ConflictPolicy::Fail,
+        _ => ConflictPolicy::Rename,
+    }
+}
+
+fn to_core_list_dir(res: nyaterminal_proto::ListDirResult, truncated: bool) -> CoreListDirResult {
+    CoreListDirResult {
+        requested_path: res.requested_path,
+        resolved_path: res.resolved_path,
+        exists: res.exists,
+        entries: res
+            .entries
+            .into_iter()
+            .map(|e| CoreFileEntry {
+                name: e.name,
+                path: e.path,
+                kind: match e.kind {
+                    FileKind::File => "file".into(),
+                    FileKind::Directory => "directory".into(),
+                    FileKind::Symlink => "symlink".into(),
+                    FileKind::Other => "other".into(),
+                },
+                size: e.size,
+                modified_unix: e.modified_unix,
+                mode: e.mode,
+                symlink_target: e.symlink_target,
+            })
+            .collect(),
+        truncated,
+    }
+}
+
+fn to_core_rollback_notice(r: RollbackNotice) -> CoreRollbackNotice {
+    CoreRollbackNotice {
+        failed_version: r.failed_version,
+        reason: r.reason,
+        rolled_back_at: r.rolled_back_at,
     }
 }
 
@@ -854,5 +1268,43 @@ fn to_core_window(w: nyaterminal_proto::WindowInfo) -> CoreWindowInfo {
         created_at: w.created_at,
         last_activity_at: w.last_activity_at,
         labels: w.labels.into_iter().collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_ffi_tls_trust_rejects_malformed_pin_and_bad_ca_instead_of_bypassing() {
+        // Malformed hex / colon-separated pin must fail closed with an error, NOT fall back to DefaultRoots.
+        assert!(resolve_ffi_tls_trust(false, Some("AA:BB:CC"), None).is_err());
+        assert!(resolve_ffi_tls_trust(true, Some("not-hex"), None).is_err());
+
+        // Nonexistent CA path and invalid inline PEM must both return Err.
+        assert!(resolve_ffi_tls_trust(false, None, Some("/nonexistent/ca.pem")).is_err());
+        assert!(
+            resolve_ffi_tls_trust(
+                false,
+                None,
+                Some("-----BEGIN CERTIFICATE-----\nINVALID\n-----END CERTIFICATE-----")
+            )
+            .is_err()
+        );
+
+        // Valid 32-byte hex pin succeeds as PinnedSha256 even when insecure=true.
+        let valid_pin = "11".repeat(32);
+        assert!(matches!(
+            resolve_ffi_tls_trust(true, Some(&valid_pin), None).unwrap(),
+            TlsTrustMode::PinnedSha256(_)
+        ));
+        assert!(matches!(
+            resolve_ffi_tls_trust(false, None, None).unwrap(),
+            TlsTrustMode::DefaultRoots
+        ));
+        assert!(matches!(
+            resolve_ffi_tls_trust(true, None, None).unwrap(),
+            TlsTrustMode::InsecureSkipCertOnly
+        ));
     }
 }

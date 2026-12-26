@@ -224,6 +224,48 @@ final class TerminalLinkDetectorTests: XCTestCase {
         XCTAssertEqual(rects[1], CGRect(x: 0, y: 32, width: 96, height: 20))
     }
 
+    func testLinkDetectorSecurityIRIProseRejectionAndRowWindowing() {
+        // 1. IRI query/fragment and localhost? are accepted with clean non-ASCII percent encoding.
+        let iriLines = [
+            "Open https://example.com?q=日本語#节 ok",
+            "Dev https://localhost?debug=1",
+            "Puny https://xn--80ak6aa92e.com/login",
+        ]
+        let iri = TerminalLinkDetector.detectInViewportText(atColumn: 10, row: 0, columns: 60, viewportLines: iriLines)
+        XCTAssertEqual(iri?.url, "https://example.com?q=日本語#节")
+        XCTAssertNotNil(iri?.parsedWebURL)
+        XCTAssertTrue(iri?.parsedWebURL?.absoluteString.contains("#") == true)
+
+        let local = TerminalLinkDetector.detectInViewportText(atColumn: 8, row: 1, columns: 60, viewportLines: iriLines)
+        XCTAssertEqual(local?.url, "https://localhost?debug=1")
+
+        let puny = TerminalLinkDetector.detectInViewportText(atColumn: 10, row: 2, columns: 60, viewportLines: iriLines)
+        XCTAssertEqual(puny?.url, "https://xn--80ak6aa92e.com/login")
+
+        // 2. Non-ASCII IDN host is rejected; BiDi / zero-width chars break URL extraction cleanly.
+        let spoofLines = [
+            "https://аррӏе.com/login",
+            "https://example.com/\u{202E}gpj.exe",
+        ]
+        XCTAssertNil(TerminalLinkDetector.detectInViewportText(atColumn: 10, row: 0, columns: 50, viewportLines: spoofLines))
+        let bidi = TerminalLinkDetector.detectInViewportText(atColumn: 10, row: 1, columns: 50, viewportLines: spoofLines)
+        XCTAssertEqual(bidi?.url, "https://example.com/")
+
+        // 3. Hard-wrapped TUI URL does NOT swallow a capitalized prose sentence on the next line.
+        let proseLines = [
+            "  https://example.com/short/path/ab   ",
+            "  Press Enter to continue             ",
+        ]
+        let noProse = TerminalLinkDetector.detectInViewportText(atColumn: 10, row: 0, columns: 40, viewportLines: proseLines)
+        XCTAssertEqual(noProse?.url, "https://example.com/short/path/ab")
+
+        // 4. Tall 80-row viewport only scans row ± 10 window and still finds link on row 65.
+        var tall = Array(repeating: "plain log line", count: 80)
+        tall[65] = "link https://example.com/row65 end"
+        let found = TerminalLinkDetector.detectInViewportText(atColumn: 12, row: 65, columns: 60, viewportLines: tall)
+        XCTAssertEqual(found?.url, "https://example.com/row65")
+    }
+
     #if canImport(AppKit)
     @MainActor
     func testLiveGhosttySurfaceDetectsOSC8AndWrappedPlainURL() throws {

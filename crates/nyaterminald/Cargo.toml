@@ -1,13 +1,16 @@
 [package]
 name = "nyaterminald"
-version = "0.3.5"
+version = "0.4.0"
 edition.workspace = true
 
 [dependencies]
 nyaterminal-proto.workspace = true
 nyaterminal-crypto.workspace = true
-nyaterminal-transport.workspace = true
+nyaterminal-transport = { path = "../nyaterminal-transport", default-features = false, features = ["updates"] }
 tokio.workspace = true
+tokio-util.workspace = true
+parking_lot.workspace = true
+memchr.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true
@@ -17,7 +20,6 @@ anyhow.workspace = true
 portable-pty.workspace = true
 vt100.workspace = true
 reqwest.workspace = true
-sha2.workspace = true
 ciborium.workspace = true
 flate2.workspace = true
 tar.workspace = true
@@ -26,6 +28,4 @@ dirs.workspace = true
 chrono.workspace = true
 base64.workspace = true
 hex.workspace = true
-bytes.workspace = true
-futures.workspace = true
 ulid.workspace = true

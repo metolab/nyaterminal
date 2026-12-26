@@ -29,9 +29,11 @@ public struct QuickSwitcherView: View {
 
     @State private var query: String = ""
     @State private var selectedIndex: Int = 0
+    @State private var items: [QuickSwitcherItem] = []
     @FocusState private var searchFocused: Bool
     #if canImport(AppKit)
     @State private var keyMonitor: Any?
+    @State private var hostWindow: NSWindow?
     #endif
 
     public init(
@@ -46,8 +48,8 @@ public struct QuickSwitcherView: View {
         self.onDismiss = onDismiss
     }
 
-    private var items: [QuickSwitcherItem] {
-        Self.buildItems(store: store, query: query)
+    private func rebuildItems() {
+        items = Self.buildItems(store: store, query: query)
     }
 
     public static func buildItems(store: FleetStore, query: String) -> [QuickSwitcherItem] {
@@ -262,9 +264,15 @@ public struct QuickSwitcherView: View {
         }
         #if os(macOS)
         .frame(width: 560, height: 420)
+        .background(QuickSwitcherWindowObserver { win in
+            if hostWindow !== win {
+                hostWindow = win
+            }
+        })
         #endif
         .onAppear {
             selectedIndex = 0
+            rebuildItems()
             searchFocused = true
             #if canImport(AppKit)
             installKeyMonitor()
@@ -273,10 +281,15 @@ public struct QuickSwitcherView: View {
         .onDisappear {
             #if canImport(AppKit)
             removeKeyMonitor()
+            hostWindow = nil
             #endif
         }
         .onChange(of: query) { _, _ in
             selectedIndex = 0
+            rebuildItems()
+        }
+        .onChange(of: store.nodes) { _, _ in
+            rebuildItems()
         }
         .onChange(of: items.count) { _, newCount in
             if newCount == 0 {
@@ -291,6 +304,17 @@ public struct QuickSwitcherView: View {
     private func installKeyMonitor() {
         removeKeyMonitor()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            // Fail-closed: only intercept keys directed at the Quick Switcher's own attached key window,
+            // and never hijack Escape / Arrow keys while any IME input client has active marked text.
+            guard let keyWin = NSApp.keyWindow,
+                  let expected = hostWindow,
+                  keyWin === expected,
+                  event.window === keyWin
+            else { return event }
+            if let inputClient = keyWin.firstResponder as? any NSTextInputClient,
+               inputClient.hasMarkedText() {
+                return event
+            }
             let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
             guard mods.isEmpty else { return event }
             switch event.keyCode {
@@ -403,3 +427,31 @@ public struct QuickSwitcherView: View {
         }
     }
 }
+
+#if canImport(AppKit)
+private final class QuickSwitcherWindowObserverNSView: NSView {
+    var onWindow: ((NSWindow?) -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        onWindow?(window)
+    }
+}
+
+private struct QuickSwitcherWindowObserver: NSViewRepresentable {
+    let onWindow: (NSWindow?) -> Void
+
+    func makeNSView(context: Context) -> QuickSwitcherWindowObserverNSView {
+        let view = QuickSwitcherWindowObserverNSView(frame: .zero)
+        view.onWindow = onWindow
+        return view
+    }
+
+    func updateNSView(_ nsView: QuickSwitcherWindowObserverNSView, context: Context) {
+        nsView.onWindow = onWindow
+        if let win = nsView.window {
+            onWindow(win)
+        }
+    }
+}
+#endif

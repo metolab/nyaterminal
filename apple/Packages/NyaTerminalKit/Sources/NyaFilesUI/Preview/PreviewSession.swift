@@ -40,7 +40,7 @@ public final class PreviewSession {
         get { documentMode }
         set { documentMode = newValue }
     }
-    public var htmlJavaScriptEnabled: Bool = true
+    public var htmlJavaScriptEnabled: Bool = false
     public var formatJSON: Bool = false
     #if os(iOS)
     public var wordWrap: Bool = true
@@ -108,6 +108,7 @@ public final class PreviewSession {
 
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var siblingsTask: Task<Void, Never>?
+    @ObservationIgnored private var linkProbeTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var loadGeneration: UInt64 = 0
 
@@ -138,6 +139,7 @@ public final class PreviewSession {
     deinit {
         loadTask?.cancel()
         siblingsTask?.cancel()
+        linkProbeTask?.cancel()
         toastTask?.cancel()
     }
 
@@ -164,19 +166,21 @@ public final class PreviewSession {
     /// Opens a target file alongside its directory siblings (standard File Manager entry point).
     public func open(items newItems: [PreviewItem], selected: PreviewItem, highlightLine: Int? = nil) {
         siblingsTask?.cancel()
+        linkProbeTask?.cancel()
         let list = newItems.isEmpty ? [selected] : (newItems.contains(where: { $0.id == selected.id }) ? newItems : [selected] + newItems)
         self.items = list
         self.currentIndex = list.firstIndex(where: { $0.id == selected.id }) ?? 0
-        loadCurrent(highlightLine: highlightLine, forceAsText: false)
+        loadCurrent(highlightLine: highlightLine, forceAsText: false, forceRefresh: false)
     }
 
     /// Opens a standalone path (e.g. from a terminal `file:line` click or relative Markdown link).
     /// Also populates sibling files in the parent directory asynchronously so `←`/`→` works seamlessly!
     public func openPath(nodeId: String, path: String, highlightLine: Int? = nil) {
+        linkProbeTask?.cancel()
         let item = PreviewItem(nodeId: nodeId, path: path)
         self.items = [item]
         self.currentIndex = 0
-        loadCurrent(highlightLine: highlightLine, forceAsText: false)
+        loadCurrent(highlightLine: highlightLine, forceAsText: false, forceRefresh: false)
         populateSiblingsInBackground(for: item)
     }
 
@@ -189,13 +193,13 @@ public final class PreviewSession {
     public func goPrevious() {
         guard canGoPrevious else { return }
         currentIndex -= 1
-        loadCurrent(highlightLine: nil, forceAsText: false)
+        loadCurrent(highlightLine: nil, forceAsText: false, forceRefresh: false)
     }
 
     public func goNext() {
         guard canGoNext else { return }
         currentIndex += 1
-        loadCurrent(highlightLine: nil, forceAsText: false)
+        loadCurrent(highlightLine: nil, forceAsText: false, forceRefresh: false)
     }
 
     public func toggleDocumentMode() {
@@ -235,35 +239,37 @@ public final class PreviewSession {
     }
 
     public func forceViewAsText() {
-        loadCurrent(highlightLine: nil, forceAsText: true)
+        loadCurrent(highlightLine: nil, forceAsText: true, forceRefresh: false)
     }
 
     public func reloadCurrent() {
         _webController?.invalidateRenderCache()
+        if let item = currentItem {
+            materializer.invalidate(for: item.transferRef)
+        }
         if isShowingRenderedWebDocument {
             webReloadToken &+= 1
         }
-        loadCurrent(highlightLine: nil, forceAsText: false)
+        loadCurrent(highlightLine: nil, forceAsText: false, forceRefresh: true)
     }
 
     public func cancelAll() {
         loadGeneration &+= 1
         loadTask?.cancel()
         siblingsTask?.cancel()
+        linkProbeTask?.cancel()
         loadTask = nil
         siblingsTask = nil
+        linkProbeTask = nil
         resolvedMediaMetadata = nil
         _webController?.stopAndClear()
-        // Immediately unmount active video/audio/heavy panes when closing the floating preview window
-        // so AVPlayer never keeps playing audio in the background after `orderOut`.
-        if case .media = contentState {
-            contentState = .loading("")
-        }
+        // Unload heavy image / PDF / AVPlayer / text buffers completely when closing preview.
+        contentState = .idle
     }
 
     // MARK: - Unified Loading Pipeline
 
-    private func loadCurrent(highlightLine: Int?, forceAsText: Bool) {
+    private func loadCurrent(highlightLine: Int?, forceAsText: Bool, forceRefresh: Bool) {
         guard let item = currentItem else { return }
         loadGeneration &+= 1
         let gen = loadGeneration
@@ -283,8 +289,8 @@ public final class PreviewSession {
             _webController?.stopAndClear()
         }
 
-        // Fast path: already-cached image/PDF renders without a loading flash if local/cached.
-        if category == .image, let cached = materializer.cachedURL(for: item.transferRef) {
+        // Fast path: already-cached image renders without a loading flash if not forcing refresh.
+        if !forceRefresh, category == .image, let cached = materializer.cachedURL(for: item.transferRef) {
             contentState = .loading("Decoding \(item.name)…")
             loadTask = Task { [weak self] in
                 await self?.finishImageLoad(url: cached, item: item, gen: gen)
@@ -306,16 +312,16 @@ public final class PreviewSession {
                     }
 
                 case .image:
-                    try await self.loadImage(item: item, gen: gen)
+                    try await self.loadImage(item: item, gen: gen, forceRefresh: forceRefresh)
 
                 case .markdown, .html, .code, .plainText:
                     try await self.loadText(item: item, highlightLine: highlightLine, forceAsText: forceAsText, gen: gen)
 
                 case .video, .audio:
-                    try await self.loadMedia(item: item, isAudioOnly: category == .audio, gen: gen)
+                    try await self.loadMedia(item: item, isAudioOnly: category == .audio, gen: gen, forceRefresh: forceRefresh)
 
                 case .pdf:
-                    try await self.loadPDF(item: item, gen: gen)
+                    try await self.loadPDF(item: item, gen: gen, forceRefresh: forceRefresh)
 
                 case .archive, .binary:
                     try await self.loadBinaryOrSniffText(item: item, highlightLine: highlightLine, gen: gen)
@@ -333,13 +339,26 @@ public final class PreviewSession {
 
     // MARK: - Type-Specific Loaders
 
-    private func loadImage(item: PreviewItem, gen: UInt64) async throws {
-        if item.size > Self.maxImageBytes {
+    private func resolveVerifiedFileSize(for item: PreviewItem) async throws -> UInt64 {
+        if item.size > 0 { return item.size }
+        let probe = try await backend.readFileRange(nodeId: item.nodeId, path: item.path, offset: 0, length: 1)
+        return probe.totalSize
+    }
+
+    private func loadImage(item: PreviewItem, gen: UInt64, forceRefresh: Bool) async throws {
+        let verifiedSize = try await resolveVerifiedFileSize(for: item)
+        try Task.checkCancellation()
+        if verifiedSize > Self.maxImageBytes {
             let limit = FileMetadataFormatter.formatSize(Self.maxImageBytes, isDirectory: false)
+            guard loadGeneration == gen else { return }
             contentState = .error("Image exceeds preview limit (\(limit))")
             return
         }
-        let localURL = try await materializer.materialize(item.transferRef, trackTransfer: false)
+        let localURL = try await materializer.materialize(
+            item.transferRef,
+            trackTransfer: false,
+            forceRefresh: forceRefresh
+        )
         try Task.checkCancellation()
         await finishImageLoad(url: localURL, item: item, gen: gen)
         prefetchAdjacentImages()
@@ -522,9 +541,9 @@ public final class PreviewSession {
         }
     }
 
-    private func loadMedia(item: PreviewItem, isAudioOnly: Bool, gen: UInt64) async throws {
+    private func loadMedia(item: PreviewItem, isAudioOnly: Bool, gen: UInt64, forceRefresh: Bool) async throws {
         // 1. Local file or already-materialized cache hit -> direct zero-latency local playback!
-        if let cached = materializer.cachedURL(for: item.transferRef) {
+        if !forceRefresh, let cached = materializer.cachedURL(for: item.transferRef) {
             guard loadGeneration == gen else { return }
             contentState = .media(MediaPreviewContent(
                 source: .localFile(cached),
@@ -536,7 +555,11 @@ public final class PreviewSession {
 
         // 2. Small remote media -> materialize to cache once for ultra-smooth playback & instant copy hit.
         if item.size > 0 && item.size <= Self.smallMediaDownloadThreshold {
-            let localURL = try await materializer.materialize(item.transferRef, trackTransfer: false)
+            let localURL = try await materializer.materialize(
+                item.transferRef,
+                trackTransfer: false,
+                forceRefresh: forceRefresh
+            )
             try Task.checkCancellation()
             guard loadGeneration == gen else { return }
             contentState = .media(MediaPreviewContent(
@@ -568,20 +591,36 @@ public final class PreviewSession {
         ))
     }
 
-    private func loadPDF(item: PreviewItem, gen: UInt64) async throws {
-        if item.size > Self.maxPDFBytes {
+    private func loadPDF(item: PreviewItem, gen: UInt64, forceRefresh: Bool) async throws {
+        let verifiedSize = try await resolveVerifiedFileSize(for: item)
+        try Task.checkCancellation()
+        if verifiedSize > Self.maxPDFBytes {
             let limit = FileMetadataFormatter.formatSize(Self.maxPDFBytes, isDirectory: false)
+            guard loadGeneration == gen else { return }
             contentState = .error("PDF exceeds preview limit (\(limit))")
             return
         }
-        let localURL = try await materializer.materialize(item.transferRef, trackTransfer: false)
+        let localURL = try await materializer.materialize(
+            item.transferRef,
+            trackTransfer: false,
+            forceRefresh: forceRefresh
+        )
         try Task.checkCancellation()
-        let pageCount = await Task.detached(priority: .userInitiated) {
-            PDFDocument(url: localURL)?.pageCount ?? 0
+        // Parse `PDFDocument` ONCE off the main thread and hand the boxed document to `PDFPreviewPane`.
+        let parsed: (pageCount: Int, isLocked: Bool, box: SendablePDFDocumentBox?) = await Task.detached(priority: .userInitiated) {
+            guard let doc = PDFDocument(url: localURL) else {
+                return (0, false, nil)
+            }
+            return (doc.pageCount, doc.isLocked, SendablePDFDocumentBox(doc))
         }.value
         try Task.checkCancellation()
         guard loadGeneration == gen else { return }
-        contentState = .pdf(PDFPreviewContent(localURL: localURL, pageCount: pageCount))
+        contentState = .pdf(PDFPreviewContent(
+            localURL: localURL,
+            pageCount: parsed.pageCount,
+            isLocked: parsed.isLocked,
+            documentBox: parsed.box
+        ))
     }
 
     private func loadBinaryOrSniffText(item: PreviewItem, highlightLine: Int?, gen: UInt64) async throws {
@@ -708,8 +747,13 @@ public final class PreviewSession {
 
         let frameCount = max(1, CGImageSourceGetCount(source))
         let props = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
-        let width = (props[kCGImagePropertyPixelWidth] as? Int) ?? 0
-        let height = (props[kCGImagePropertyPixelHeight] as? Int) ?? 0
+        let rawWidth = (props[kCGImagePropertyPixelWidth] as? Int) ?? 0
+        let rawHeight = (props[kCGImagePropertyPixelHeight] as? Int) ?? 0
+        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        // EXIF orientations 5..8 rotate 90°/270° — swap width & height so portrait photos never stretch!
+        let swapped = (orientation >= 5 && orientation <= 8)
+        let width = swapped ? rawHeight : rawWidth
+        let height = swapped ? rawWidth : rawHeight
         let dpi = (props[kCGImagePropertyDPIWidth] as? NSNumber)?.intValue
         let colorModel = props[kCGImagePropertyColorModel] as? String
         let profile = props[kCGImagePropertyProfileName] as? String
@@ -802,16 +846,23 @@ public final class PreviewSession {
 
     /// Opens a relative file or directory link clicked inside Markdown or HTML preview.
     public func openRelativeLink(nodeId: String, remotePath: String) {
+        linkProbeTask?.cancel()
+        let gen = loadGeneration
         let backendRef = backend
-        Task { @MainActor [weak self] in
+        linkProbeTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            if (try? await backendRef.readFileRange(nodeId: nodeId, path: remotePath, offset: 0, length: 1)) == nil,
+            let fileRead = try? await backendRef.readFileRange(nodeId: nodeId, path: remotePath, offset: 0, length: 1)
+            guard !Task.isCancelled, self.loadGeneration == gen else { return }
+            if fileRead == nil,
                let dirRes = try? await backendRef.listDir(nodeId: nodeId, path: remotePath),
+               !Task.isCancelled,
+               self.loadGeneration == gen,
                dirRes.exists,
                let onOpenDirectory = self.onOpenDirectory {
                 onOpenDirectory(nodeId, dirRes.resolvedPath)
                 return
             }
+            guard !Task.isCancelled, self.loadGeneration == gen else { return }
             self.openPath(nodeId: nodeId, path: remotePath)
         }
     }

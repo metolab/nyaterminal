@@ -3,20 +3,42 @@ import NyaCore
 import os
 
 /// Thread-safe, aligned byte-range block cache backed by `FileBackendProtocol.readFileRange`.
-/// Features in-flight block coalescing, short-read completion loops, and bounded LRU eviction.
+/// Features per-waiter continuation coalescing with immediate cancellation propagation,
+/// coalesced total-size probing, short-read completion loops, optional `confinedRoot` propagation,
+/// and bounded LRU eviction.
 /// Shared by both `RemoteAVAssetResourceLoader` (native video/audio player) and
 /// `RemoteFileSchemeHandler` (WebKit `<video>`/`<audio>` HTTP 206 Partial Content streaming).
 public final class RemoteByteRangeCache: @unchecked Sendable {
     public let backend: any FileBackendProtocol
     public let nodeId: String
     public let remotePath: String
+    public let confinedRoot: String?
     public let chunkSize: UInt64
     public let maxCachedChunks: Int
+
+    #if os(iOS)
+    public static let defaultMaxCachedChunks: Int = 24
+    #else
+    public static let defaultMaxCachedChunks: Int = 64
+    #endif
+
+    private final class InFlightEntry<Value: Sendable>: @unchecked Sendable {
+        var task: Task<Void, Never>?
+        /// Waiter IDs registered for this fetch (both parked and not-yet-parked).
+        var pendingWaiters: Set<UUID> = []
+        /// Waiter IDs cancelled before `withCheckedThrowingContinuation` parked them.
+        var earlyCancelledWaiters: Set<UUID> = []
+        /// Parked continuations awaiting completion or individual cancellation.
+        var continuations: [UUID: CheckedContinuation<Value, Error>] = [:]
+        /// Terminal result once completed, failed, cancelled, or invalidated.
+        var result: Result<Value, Error>?
+    }
 
     private struct State {
         var chunks: [UInt64: Data] = [:]
         var lruOrder: [UInt64] = []
-        var inFlight: [UInt64: Task<Data, Error>] = [:]
+        var inFlight: [UInt64: InFlightEntry<Data>] = [:]
+        var inFlightSizeProbe: InFlightEntry<UInt64>?
         var resolvedTotalSize: UInt64
         var hasResolvedTotalSize: Bool
         var invalidated: Bool = false
@@ -28,13 +50,15 @@ public final class RemoteByteRangeCache: @unchecked Sendable {
         backend: any FileBackendProtocol,
         nodeId: String,
         remotePath: String,
+        confinedRoot: String? = nil,
         knownTotalSize: UInt64 = 0,
         chunkSize: UInt64 = 512 * 1024,
-        maxCachedChunks: Int = 64
+        maxCachedChunks: Int = RemoteByteRangeCache.defaultMaxCachedChunks
     ) {
         self.backend = backend
         self.nodeId = nodeId
         self.remotePath = remotePath
+        self.confinedRoot = confinedRoot
         self.chunkSize = max(4096, chunkSize)
         self.maxCachedChunks = max(2, maxCachedChunks)
         self.stateLock = OSAllocatedUnfairLock(
@@ -50,54 +74,162 @@ public final class RemoteByteRangeCache: @unchecked Sendable {
     }
 
     public func invalidate() {
-        let tasksToCancel: [Task<Data, Error>] = stateLock.withLock { st in
+        let (blockTasks, blockConts, sizeTask, sizeConts): (
+            [Task<Void, Never>],
+            [CheckedContinuation<Data, Error>],
+            Task<Void, Never>?,
+            [CheckedContinuation<UInt64, Error>]
+        ) = stateLock.withLock { st in
             st.invalidated = true
-            let tasks = Array(st.inFlight.values)
+            var bTasks: [Task<Void, Never>] = []
+            var bConts: [CheckedContinuation<Data, Error>] = []
+            for entry in st.inFlight.values {
+                entry.result = .failure(CancellationError())
+                bConts.append(contentsOf: entry.continuations.values)
+                entry.continuations.removeAll()
+                entry.pendingWaiters.removeAll()
+                if let t = entry.task { bTasks.append(t) }
+            }
             st.inFlight.removeAll()
+
+            var sTask: Task<Void, Never>?
+            var sConts: [CheckedContinuation<UInt64, Error>] = []
+            if let probe = st.inFlightSizeProbe {
+                probe.result = .failure(CancellationError())
+                sConts.append(contentsOf: probe.continuations.values)
+                probe.continuations.removeAll()
+                probe.pendingWaiters.removeAll()
+                sTask = probe.task
+                st.inFlightSizeProbe = nil
+            }
+
             st.chunks.removeAll()
             st.lruOrder.removeAll()
-            return tasks
+            return (bTasks, bConts, sTask, sConts)
         }
-        for t in tasksToCancel {
+
+        sizeTask?.cancel()
+        for t in blockTasks {
             t.cancel()
         }
+        for c in sizeConts {
+            c.resume(throwing: CancellationError())
+        }
+        for c in blockConts {
+            c.resume(throwing: CancellationError())
+        }
     }
 
-    /// Resolves total remote file size once (handling 0-byte files without repeated backend probes).
+    /// Resolves total remote file size once, coalescing concurrent callers and propagating cancellation
+    /// immediately to the cancelled caller (and cancelling the underlying RPC only once all waiters cancel).
     public func resolveTotalSize() async throws -> UInt64 {
-        let cached: UInt64? = stateLock.withLock { st in
-            st.hasResolvedTotalSize ? st.resolvedTotalSize : nil
+        try Task.checkCancellation()
+        let waiterId = UUID()
+        enum ProbeLookup {
+            case hit(UInt64)
+            case cancelled
+            case awaitEntry(InFlightEntry<UInt64>)
         }
-        if let cached { return cached }
 
-        let probe = try await backend.readFileRange(
-            nodeId: nodeId,
-            path: remotePath,
-            offset: 0,
-            length: UInt32(min(chunkSize, 64 * 1024))
-        )
-        stateLock.withLock { st in
-            st.resolvedTotalSize = probe.totalSize
-            st.hasResolvedTotalSize = true
-            if !st.invalidated && probe.eof {
-                st.chunks[0] = probe.data
-                st.lruOrder.removeAll { $0 == 0 }
-                st.lruOrder.append(0)
+        let lookup: ProbeLookup = stateLock.withLock { st in
+            if st.invalidated {
+                return .cancelled
+            }
+            if st.hasResolvedTotalSize {
+                return .hit(st.resolvedTotalSize)
+            }
+            if let existing = st.inFlightSizeProbe {
+                existing.pendingWaiters.insert(waiterId)
+                return .awaitEntry(existing)
+            }
+            let entry = InFlightEntry<UInt64>()
+            entry.pendingWaiters.insert(waiterId)
+            st.inFlightSizeProbe = entry
+            entry.task = Task<Void, Never> { [backend, nodeId, remotePath, confinedRoot, chunkSize] in
+                do {
+                    try Task.checkCancellation()
+                    let probe = try await backend.readFileRange(
+                        nodeId: nodeId,
+                        path: remotePath,
+                        offset: 0,
+                        length: UInt32(min(chunkSize, 64 * 1024)),
+                        confinedRoot: confinedRoot
+                    )
+                    self.completeSizeProbe(entry: entry, probe: probe, outcome: .success(probe.totalSize))
+                } catch {
+                    self.completeSizeProbe(entry: entry, probe: nil, outcome: .failure(error))
+                }
+            }
+            return .awaitEntry(entry)
+        }
+
+        switch lookup {
+        case .hit(let size):
+            return size
+        case .cancelled:
+            throw CancellationError()
+        case .awaitEntry(let entry):
+            return try await awaitCoalescedEntry(entry, waiterId: waiterId) { st in
+                if st.inFlightSizeProbe === entry {
+                    st.inFlightSizeProbe = nil
+                }
             }
         }
-        return probe.totalSize
     }
 
-    /// Fetches a single aligned chunk, coalescing concurrent callers for the same block and
-    /// looping through any short reads until the full chunk or EOF is reached.
+    private func completeSizeProbe(
+        entry: InFlightEntry<UInt64>,
+        probe: CoreReadFileResult?,
+        outcome: Result<UInt64, Error>
+    ) {
+        let waiters: [CheckedContinuation<UInt64, Error>] = stateLock.withLock { st in
+            if st.inFlightSizeProbe === entry {
+                st.inFlightSizeProbe = nil
+            }
+            if let probe, !st.invalidated {
+                if probe.totalSize > 0 || probe.eof {
+                    st.resolvedTotalSize = probe.totalSize
+                    st.hasResolvedTotalSize = true
+                }
+                if probe.eof && (!probe.data.isEmpty || probe.totalSize == 0) {
+                    st.chunks[0] = probe.data
+                    st.lruOrder.removeAll { $0 == 0 }
+                    st.lruOrder.append(0)
+                    while st.lruOrder.count > maxCachedChunks {
+                        let evicted = st.lruOrder.removeFirst()
+                        st.chunks.removeValue(forKey: evicted)
+                    }
+                }
+            }
+            guard entry.result == nil else { return [] }
+            entry.result = outcome
+            let conts = Array(entry.continuations.values)
+            entry.continuations.removeAll()
+            entry.pendingWaiters.removeAll()
+            entry.earlyCancelledWaiters.removeAll()
+            return conts
+        }
+        for c in waiters {
+            c.resume(with: outcome)
+        }
+    }
+
+    /// Fetches a single aligned chunk, coalescing concurrent callers for the same block,
+    /// propagating cancellation immediately per waiter (and cancelling the RPC only when all waiters
+    /// cancel), and looping through short reads.
     public func fetchAlignedBlock(blockIndex: UInt64) async throws -> Data {
+        try Task.checkCancellation()
+        let waiterId = UUID()
         enum Lookup {
             case hit(Data)
-            case join(Task<Data, Error>)
-            case start(Task<Data, Error>)
+            case cancelled
+            case awaitEntry(InFlightEntry<Data>)
         }
 
         let lookup: Lookup = stateLock.withLock { st in
+            if st.invalidated {
+                return .cancelled
+            }
             if let data = st.chunks[blockIndex] {
                 if let idx = st.lruOrder.firstIndex(of: blockIndex) {
                     st.lruOrder.remove(at: idx)
@@ -106,79 +238,168 @@ public final class RemoteByteRangeCache: @unchecked Sendable {
                 return .hit(data)
             }
             if let existing = st.inFlight[blockIndex] {
-                return .join(existing)
+                existing.pendingWaiters.insert(waiterId)
+                return .awaitEntry(existing)
             }
-            let fetchTask = Task<Data, Error> { [backend, nodeId, remotePath, chunkSize] in
-                let blockStart = blockIndex * chunkSize
-                var assembled = Data()
-                var offset = blockStart
-                var remaining = chunkSize
-                var latestTotal: UInt64 = 0
+            let entry = InFlightEntry<Data>()
+            entry.pendingWaiters.insert(waiterId)
+            st.inFlight[blockIndex] = entry
+            entry.task = Task<Void, Never> { [backend, nodeId, remotePath, confinedRoot, chunkSize] in
+                do {
+                    let blockStart = blockIndex * chunkSize
+                    var assembled = Data()
+                    var offset = blockStart
+                    var remaining = chunkSize
+                    var latestTotal: UInt64 = 0
+                    var sawEOF = false
 
-                while remaining > 0 {
-                    try Task.checkCancellation()
-                    let res = try await backend.readFileRange(
-                        nodeId: nodeId,
-                        path: remotePath,
-                        offset: offset,
-                        length: UInt32(min(remaining, UInt64(UInt32.max)))
+                    while remaining > 0 {
+                        try Task.checkCancellation()
+                        let res = try await backend.readFileRange(
+                            nodeId: nodeId,
+                            path: remotePath,
+                            offset: offset,
+                            length: UInt32(min(remaining, UInt64(UInt32.max))),
+                            confinedRoot: confinedRoot
+                        )
+                        latestTotal = max(latestTotal, res.totalSize)
+                        sawEOF = sawEOF || res.eof
+                        if res.data.isEmpty { break }
+                        if assembled.isEmpty {
+                            assembled.reserveCapacity(
+                                Int(min(chunkSize, max(UInt64(res.data.count), res.totalSize > blockStart ? res.totalSize - blockStart : 0)))
+                            )
+                        }
+                        assembled.append(res.data)
+                        let got = UInt64(res.data.count)
+                        offset += got
+                        if res.eof || got >= remaining || (res.totalSize > 0 && offset >= res.totalSize) {
+                            break
+                        }
+                        remaining -= got
+                    }
+
+                    // Only cache non-empty blocks or genuine 0-byte EOF at block 0 (never cache transient empty reads).
+                    let cacheable = !assembled.isEmpty || (blockStart == 0 && sawEOF && latestTotal == 0)
+                    self.completeBlockFetch(
+                        blockIndex: blockIndex,
+                        entry: entry,
+                        outcome: .success(assembled),
+                        totalSize: latestTotal,
+                        cacheable: cacheable
                     )
-                    latestTotal = max(latestTotal, res.totalSize)
-                    if res.data.isEmpty { break }
-                    if assembled.isEmpty {
-                        assembled.reserveCapacity(Int(min(chunkSize, max(UInt64(res.data.count), res.totalSize > blockStart ? res.totalSize - blockStart : 0))))
-                    }
-                    assembled.append(res.data)
-                    let got = UInt64(res.data.count)
-                    offset += got
-                    if res.eof || got >= remaining || (res.totalSize > 0 && offset >= res.totalSize) {
-                        break
-                    }
-                    remaining -= got
+                } catch {
+                    self.completeBlockFetch(
+                        blockIndex: blockIndex,
+                        entry: entry,
+                        outcome: .failure(error),
+                        totalSize: 0,
+                        cacheable: false
+                    )
                 }
-
-                // Store totalSize + chunk atomically before returning.
-                self.finishBlockFetch(blockIndex: blockIndex, data: assembled, totalSize: latestTotal)
-                return assembled
             }
-            st.inFlight[blockIndex] = fetchTask
-            return .start(fetchTask)
+            return .awaitEntry(entry)
         }
 
         switch lookup {
         case .hit(let data):
             return data
-        case .join(let task), .start(let task):
-            do {
-                return try await task.value
-            } catch {
-                stateLock.withLock { st in
-                    if st.inFlight[blockIndex] == task {
-                        st.inFlight.removeValue(forKey: blockIndex)
-                    }
+        case .cancelled:
+            throw CancellationError()
+        case .awaitEntry(let entry):
+            return try await awaitCoalescedEntry(entry, waiterId: waiterId) { st in
+                if st.inFlight[blockIndex] === entry {
+                    st.inFlight.removeValue(forKey: blockIndex)
                 }
-                throw error
             }
         }
     }
 
-    private func finishBlockFetch(blockIndex: UInt64, data: Data, totalSize: UInt64) {
-        stateLock.withLock { st in
-            st.inFlight.removeValue(forKey: blockIndex)
-            if totalSize > 0 || !st.hasResolvedTotalSize {
-                st.resolvedTotalSize = totalSize
-                st.hasResolvedTotalSize = true
+    private func awaitCoalescedEntry<Value: Sendable>(
+        _ entry: InFlightEntry<Value>,
+        waiterId: UUID,
+        detachOnAllCancelled: @escaping @Sendable (inout State) -> Void
+    ) async throws -> Value {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Value, Error>) in
+                let immediate: Result<Value, Error>? = stateLock.withLock { st in
+                    if entry.earlyCancelledWaiters.remove(waiterId) != nil {
+                        return .failure(CancellationError())
+                    }
+                    if let finished = entry.result {
+                        entry.pendingWaiters.remove(waiterId)
+                        return finished
+                    }
+                    if st.invalidated {
+                        entry.pendingWaiters.remove(waiterId)
+                        return .failure(CancellationError())
+                    }
+                    entry.continuations[waiterId] = cont
+                    return nil
+                }
+                if let immediate {
+                    cont.resume(with: immediate)
+                }
             }
-            guard !st.invalidated else { return }
-            st.chunks[blockIndex] = data
-            if let idx = st.lruOrder.firstIndex(of: blockIndex) {
-                st.lruOrder.remove(at: idx)
+        } onCancel: {
+            let (contToFail, taskToCancel): (CheckedContinuation<Value, Error>?, Task<Void, Never>?) = stateLock.withLock { st in
+                guard entry.pendingWaiters.remove(waiterId) != nil else {
+                    return (nil, nil)
+                }
+                let parked = entry.continuations.removeValue(forKey: waiterId)
+                if parked == nil {
+                    entry.earlyCancelledWaiters.insert(waiterId)
+                }
+                if entry.pendingWaiters.isEmpty && entry.result == nil {
+                    detachOnAllCancelled(&st)
+                    entry.result = .failure(CancellationError())
+                    return (parked, entry.task)
+                }
+                return (parked, nil)
             }
-            st.lruOrder.append(blockIndex)
-            while st.lruOrder.count > maxCachedChunks {
-                let evicted = st.lruOrder.removeFirst()
-                st.chunks.removeValue(forKey: evicted)
+            contToFail?.resume(throwing: CancellationError())
+            taskToCancel?.cancel()
+        }
+    }
+
+    private func completeBlockFetch(
+        blockIndex: UInt64,
+        entry: InFlightEntry<Data>,
+        outcome: Result<Data, Error>,
+        totalSize: UInt64,
+        cacheable: Bool
+    ) {
+        let waiters: [CheckedContinuation<Data, Error>] = stateLock.withLock { st in
+            if st.inFlight[blockIndex] === entry {
+                st.inFlight.removeValue(forKey: blockIndex)
             }
+            if case .success(let data) = outcome {
+                if totalSize > 0 || (cacheable && !st.hasResolvedTotalSize) {
+                    st.resolvedTotalSize = totalSize
+                    st.hasResolvedTotalSize = true
+                }
+                if !st.invalidated && cacheable {
+                    st.chunks[blockIndex] = data
+                    if let idx = st.lruOrder.firstIndex(of: blockIndex) {
+                        st.lruOrder.remove(at: idx)
+                    }
+                    st.lruOrder.append(blockIndex)
+                    while st.lruOrder.count > maxCachedChunks {
+                        let evicted = st.lruOrder.removeFirst()
+                        st.chunks.removeValue(forKey: evicted)
+                    }
+                }
+            }
+            guard entry.result == nil else { return [] }
+            entry.result = outcome
+            let conts = Array(entry.continuations.values)
+            entry.continuations.removeAll()
+            entry.pendingWaiters.removeAll()
+            entry.earlyCancelledWaiters.removeAll()
+            return conts
+        }
+        for c in waiters {
+            c.resume(with: outcome)
         }
     }
 

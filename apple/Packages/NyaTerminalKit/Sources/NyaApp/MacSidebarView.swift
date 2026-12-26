@@ -1,6 +1,7 @@
 #if os(macOS)
 import AppKit
 import NyaCore
+import os
 import SwiftUI
 
 private enum MacSidebarCoordSpace {
@@ -16,15 +17,19 @@ private struct SidebarFrameMapKey: PreferenceKey {
 }
 
 private extension View {
-    func trackSidebarFrame(_ key: String) -> some View {
-        background(
-            GeometryReader { geo in
-                Color.clear.preference(
-                    key: SidebarFrameMapKey.self,
-                    value: [key: geo.frame(in: .named(MacSidebarCoordSpace.content))]
-                )
+    /// Emits frame preferences ONLY while `active` is true (during long-press/drag) while keeping
+    /// the child's structural view identity completely invariant so active gestures never cancel.
+    func trackSidebarFrame(_ key: String, active: Bool) -> some View {
+        background {
+            if active {
+                GeometryReader { geo in
+                    Color.clear.preference(
+                        key: SidebarFrameMapKey.self,
+                        value: [key: geo.frame(in: .named(MacSidebarCoordSpace.content))]
+                    )
+                }
             }
-        )
+        }
     }
 }
 
@@ -34,6 +39,7 @@ private extension View {
 @Observable
 final class MacSidebarDragController {
     private(set) var activeItem: SidebarDragItem?
+    private(set) var isMeasuringFrames: Bool = false
     private(set) var previewTitle: String = ""
     private(set) var previewIcon: String = "terminal"
     private(set) var previewBadge: String?
@@ -42,11 +48,16 @@ final class MacSidebarDragController {
     private(set) var scopeHighlightKey: String?
     private(set) var indicatorLeadingInset: CGFloat = 10
 
+    private final class CleanupResources: @unchecked Sendable {
+        var cursorPushed: Bool = false
+        var escapeMonitor: Any?
+        var autoScrollTask: Task<Void, Never>?
+    }
+
     @ObservationIgnored var frames: [String: CGRect] = [:]
     @ObservationIgnored weak var scrollView: NSScrollView?
-    @ObservationIgnored private var cursorPushed: Bool = false
-    @ObservationIgnored private var escapeMonitor: Any?
-    @ObservationIgnored private var autoScrollTimer: Timer?
+    @ObservationIgnored private let cleanupBox = OSAllocatedUnfairLock(initialState: CleanupResources())
+    @ObservationIgnored private var measuringRefCount: Int = 0
     @ObservationIgnored private var autoScrollVelocity: CGFloat = 0
     @ObservationIgnored private var suppressTapUntil: Date = .distantPast
     @ObservationIgnored private(set) var gestureCancelled: Bool = false
@@ -54,6 +65,44 @@ final class MacSidebarDragController {
     @ObservationIgnored private var onCommitAction: ((SidebarDragItem, Int) -> Void)?
 
     var isDragging: Bool { activeItem != nil }
+
+    deinit {
+        let (monitor, scrollTask, hadCursor) = cleanupBox.withLock { res -> (Any?, Task<Void, Never>?, Bool) in
+            let m = res.escapeMonitor
+            let t = res.autoScrollTask
+            let c = res.cursorPushed
+            res.escapeMonitor = nil
+            res.autoScrollTask = nil
+            res.cursorPushed = false
+            return (m, t, c)
+        }
+        scrollTask?.cancel()
+        if let monitor {
+            DispatchQueue.main.async {
+                NSEvent.removeMonitor(monitor)
+            }
+        }
+        if hadCursor {
+            DispatchQueue.main.async {
+                NSCursor.pop()
+            }
+        }
+    }
+
+    func beginMeasuringFrames() {
+        measuringRefCount += 1
+        if !isMeasuringFrames {
+            isMeasuringFrames = true
+        }
+    }
+
+    func endMeasuringFrames() {
+        measuringRefCount = max(0, measuringRefCount - 1)
+        let targetState = measuringRefCount > 0 || isDragging
+        if isMeasuringFrames != targetState {
+            isMeasuringFrames = targetState
+        }
+    }
 
     func configure(
         slotResolver: @escaping (SidebarDragItem) -> [SidebarGeometrySlot],
@@ -110,9 +159,14 @@ final class MacSidebarDragController {
             indicatorLeadingInset = 36
         }
 
-        if !cursorPushed {
+        isMeasuringFrames = true
+        let pushedNow = cleanupBox.withLock { res -> Bool in
+            guard !res.cursorPushed else { return false }
+            res.cursorPushed = true
+            return true
+        }
+        if pushedNow {
             NSCursor.closedHand.push()
-            cursorPushed = true
         }
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
         installEscapeMonitor()
@@ -243,12 +297,16 @@ final class MacSidebarDragController {
     }
 
     private func startAutoScrollIfNeeded() {
-        guard autoScrollTimer == nil else { return }
-        autoScrollTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.stepAutoScroll()
+        let alreadyRunning = cleanupBox.withLock { $0.autoScrollTask != nil }
+        guard !alreadyRunning else { return }
+        let task = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(16))
+                guard !Task.isCancelled, let self else { break }
+                self.stepAutoScroll()
             }
         }
+        cleanupBox.withLock { $0.autoScrollTask = task }
     }
 
     private func stepAutoScroll() {
@@ -275,14 +333,18 @@ final class MacSidebarDragController {
     }
 
     private func stopAutoScroll() {
-        autoScrollTimer?.invalidate()
-        autoScrollTimer = nil
+        let task = cleanupBox.withLock { res -> Task<Void, Never>? in
+            let t = res.autoScrollTask
+            res.autoScrollTask = nil
+            return t
+        }
+        task?.cancel()
         autoScrollVelocity = 0
     }
 
     private func installEscapeMonitor() {
         removeEscapeMonitor()
-        escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.keyCode == 53 { // Escape
                 Task { @MainActor [weak self] in
                     self?.cancelDrag()
@@ -291,25 +353,38 @@ final class MacSidebarDragController {
             }
             return event
         }
+        cleanupBox.withLock { $0.escapeMonitor = monitor }
     }
 
     private func removeEscapeMonitor() {
-        if let monitor = escapeMonitor {
+        let monitor = cleanupBox.withLock { res -> Any? in
+            let m = res.escapeMonitor
+            res.escapeMonitor = nil
+            return m
+        }
+        if let monitor {
             NSEvent.removeMonitor(monitor)
-            escapeMonitor = nil
         }
     }
 
     private func teardownDrag(suppressTap: Bool) {
         stopAutoScroll()
         removeEscapeMonitor()
-        if cursorPushed {
+        let shouldPop = cleanupBox.withLock { res -> Bool in
+            guard res.cursorPushed else { return false }
+            res.cursorPushed = false
+            return true
+        }
+        if shouldPop {
             NSCursor.pop()
-            cursorPushed = false
         }
         activeItem = nil
         target = nil
         scopeHighlightKey = nil
+        let stillMeasuring = measuringRefCount > 0
+        if isMeasuringFrames != stillMeasuring {
+            isMeasuringFrames = stillMeasuring
+        }
         if suppressTap {
             suppressTapUntil = Date().addingTimeInterval(0.18)
         }
@@ -387,7 +462,7 @@ struct MacSidebarView: View {
                     }
                 })
                 .overlay(alignment: .topLeading) {
-                    dragOverlay
+                    MacSidebarDragOverlay(drag: drag)
                 }
                 .coordinateSpace(name: MacSidebarCoordSpace.content)
                 .onPreferenceChange(SidebarFrameMapKey.self) { nextFrames in
@@ -404,6 +479,10 @@ struct MacSidebarView: View {
             }
             .onAppear {
                 wireDragController()
+            }
+            .onDisappear {
+                hoverState.clear()
+                drag.cancelDrag()
             }
 
             if !store.relayURL.isEmpty, !store.relayConnected {
@@ -531,7 +610,7 @@ struct MacSidebarView: View {
                     Task { await store.cancelRemoteNodeUpgrade(node.nodeId) }
                 }
             )
-            .trackSidebarFrame("header:host:\(node.nodeId)")
+            .trackSidebarFrame("header:host:\(node.nodeId)", active: drag.isMeasuringFrames)
             .modifier(MacLongPressDragModifier(
                 enabled: allHostsCount >= 2,
                 drag: drag,
@@ -573,13 +652,13 @@ struct MacSidebarView: View {
                             )
                         }
                     }
-                    .trackSidebarFrame("scope:host:\(node.nodeId)")
+                    .trackSidebarFrame("scope:host:\(node.nodeId)", active: drag.isMeasuringFrames)
                 }
             }
         }
         .padding(.top, isFirst ? 0 : 6)
         .opacity(dimmed ? 0.35 : 1.0)
-        .trackSidebarFrame("block:host:\(node.nodeId)")
+        .trackSidebarFrame("block:host:\(node.nodeId)", active: drag.isMeasuringFrames)
     }
 
     @ViewBuilder
@@ -595,7 +674,7 @@ struct MacSidebarView: View {
             switch entry {
             case .single(let win):
                 macWindowRow(node: node, win: win, groupedUnderDirectory: false)
-                    .trackSidebarFrame("header:entry:\(entry.id)")
+                    .trackSidebarFrame("header:entry:\(entry.id)", active: drag.isMeasuringFrames)
                     .modifier(MacLongPressDragModifier(
                         enabled: canDragEntry,
                         drag: drag,
@@ -627,7 +706,7 @@ struct MacSidebarView: View {
                     onNewWindowInDir: { onCreateWindow(node.nodeId, dirPath) },
                     onShowFilesInDir: { onOpenDirectoryInFiles(node.nodeId, dirPath) }
                 )
-                .trackSidebarFrame("header:entry:\(entry.id)")
+                .trackSidebarFrame("header:entry:\(entry.id)", active: drag.isMeasuringFrames)
                 .modifier(MacLongPressDragModifier(
                     enabled: canDragEntry,
                     drag: drag,
@@ -651,7 +730,7 @@ struct MacSidebarView: View {
 
                             macWindowRow(node: node, win: win, groupedUnderDirectory: true)
                                 .opacity(childDimmed ? 0.35 : 1.0)
-                                .trackSidebarFrame("row:win:\(node.nodeId):\(win.windowId)")
+                                .trackSidebarFrame("row:win:\(node.nodeId):\(win.windowId)", active: drag.isMeasuringFrames)
                                 .modifier(MacLongPressDragModifier(
                                     enabled: node.connected && groupWins.count >= 2,
                                     drag: drag,
@@ -667,12 +746,12 @@ struct MacSidebarView: View {
                                 ))
                         }
                     }
-                    .trackSidebarFrame("scope:dir:\(groupId)")
+                    .trackSidebarFrame("scope:dir:\(groupId)", active: drag.isMeasuringFrames)
                 }
             }
         }
         .opacity(dimmed ? 0.35 : 1.0)
-        .trackSidebarFrame("block:entry:\(entry.id)")
+        .trackSidebarFrame("block:entry:\(entry.id)", active: drag.isMeasuringFrames)
     }
 
     @ViewBuilder
@@ -712,11 +791,20 @@ struct MacSidebarView: View {
         )
     }
 
-    @ViewBuilder
-    private var dragOverlay: some View {
+    private func highestPriorityDotColor(in wins: [CoreWindowInfo]) -> Color? {
+        guard let st = highestPriorityDotState(in: wins) else { return nil }
+        return sidebarDotColor(for: st)
+    }
+}
+
+/// Dedicated child view observing pointer Y and drop-target changes during drag so 120Hz mouse
+/// motion re-renders ONLY the floating overlay instead of the entire sidebar and its `GeometryReader`s.
+private struct MacSidebarDragOverlay: View {
+    let drag: MacSidebarDragController
+
+    var body: some View {
         if drag.isDragging {
             ZStack(alignment: .topLeading) {
-                // 1. Subtle rounded scope border showing the exact allowed drop container
                 if let rect = drag.scopeHighlightRect, rect.width > 0, rect.height > 0 {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 1)
@@ -728,7 +816,6 @@ struct MacSidebarView: View {
                         .offset(x: 6, y: rect.minY - 2)
                 }
 
-                // 2. Crisp accent insertion line at the exact drop slot inside the allowed scope
                 if let target = drag.target, !target.isNoOp {
                     HStack(spacing: 0) {
                         Circle()
@@ -745,7 +832,6 @@ struct MacSidebarView: View {
                     .offset(y: CGFloat(target.indicatorY) - 3.5)
                 }
 
-                // 3. Floating lifted preview pill tracking pointer Y
                 HStack(spacing: 6) {
                     Image(systemName: drag.previewIcon)
                         .font(.system(size: 11, weight: .semibold))
@@ -780,11 +866,6 @@ struct MacSidebarView: View {
             .allowsHitTesting(false)
             .animation(.easeOut(duration: 0.08), value: drag.target?.insertBefore)
         }
-    }
-
-    private func highestPriorityDotColor(in wins: [CoreWindowInfo]) -> Color? {
-        guard let st = highestPriorityDotState(in: wins) else { return nil }
-        return sidebarDotColor(for: st)
     }
 }
 
@@ -841,7 +922,11 @@ private struct MacLongPressDragModifier: ViewModifier {
                         }
                 )
                 .onChange(of: gestureAlive) { wasAlive, nowAlive in
-                    if wasAlive && !nowAlive {
+                    if nowAlive && !wasAlive {
+                        // Ref-counted measurement so overlapping press/release transitions between
+                        // rows never unmount `GeometryReader`s mid-long-press.
+                        drag.beginMeasuringFrames()
+                    } else if wasAlive && !nowAlive {
                         // Safety net: if SwiftUI cancels the gesture mid-drag (without firing onEnded),
                         // clean up drag state & cursor on the next main-queue tick.
                         DispatchQueue.main.async {
@@ -849,6 +934,7 @@ private struct MacLongPressDragModifier: ViewModifier {
                                 drag.cancelDrag()
                                 drag.resetGestureCancellation()
                             }
+                            drag.endMeasuringFrames()
                         }
                     }
                 }
@@ -879,10 +965,11 @@ private struct MacMachineRowView: View {
     let onUpgradePushFile: () -> Void
     let onCancelUpgrade: () -> Void
 
+    @State private var isLocalHovered: Bool = false
     private var rowKey: String { "node:\(node.nodeId)" }
 
     var body: some View {
-        let isHovered = !isDraggingAny && hoverState.hoveredId == rowKey
+        let isHovered = !isDraggingAny && isLocalHovered
 
         HStack(spacing: 4) {
             Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
@@ -930,7 +1017,7 @@ private struct MacMachineRowView: View {
                 .help("New Window on \(node.displayName)")
             }
 
-            machineStatusDot
+            SidebarMachineStatusDot(connected: node.connected, online: node.online)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
@@ -943,7 +1030,20 @@ private struct MacMachineRowView: View {
         .padding(.horizontal, 8)
         .contentShape(Rectangle())
         .onTapGesture(perform: onToggleExpand)
-        .onHover { hoverState.setHovered(rowKey, inside: $0) }
+        .onHover { inside in
+            if inside {
+                hoverState.claim(rowKey) { isLocalHovered = false }
+            } else {
+                hoverState.release(rowKey)
+            }
+            if isLocalHovered != inside { isLocalHovered = inside }
+        }
+        .onChange(of: hoverState.clearGeneration) { _, _ in
+            if isLocalHovered { isLocalHovered = false }
+        }
+        .onDisappear {
+            hoverState.release(rowKey)
+        }
         .help(tooltip)
         .contextMenu {
             if node.connected {
@@ -954,35 +1054,18 @@ private struct MacMachineRowView: View {
             if node.isHost && node.connected {
                 Divider()
                 if isUpgrading {
-                    Button("Cancel Daemon Upgrade", role: .destructive, action: onCancelUpgrade)
+                    Button(SidebarHostUpgradeMenuLabels.cancelUpgrade, role: .destructive, action: onCancelUpgrade)
                 } else {
-                    Button("Update Daemon") { onUpgrade(false) }
-                    Menu("Advanced Upgrade…") {
-                        Button("Force Reinstall") { onUpgrade(true) }
-                        Button("Relay via This Mac (E2EE)") { onUpgradePush(false) }
-                        Button("Push Local Binary / Archive…", action: onUpgradePushFile)
+                    Button(SidebarHostUpgradeMenuLabels.updateDaemon) { onUpgrade(false) }
+                    Menu(SidebarHostUpgradeMenuLabels.advancedTitle) {
+                        Button(SidebarHostUpgradeMenuLabels.forceReinstall) { onUpgrade(true) }
+                        Button(SidebarHostUpgradeMenuLabels.relayViaThisDevice) { onUpgradePush(false) }
+                        Button(SidebarHostUpgradeMenuLabels.pushLocalBinary, action: onUpgradePushFile)
                     }
                 }
             }
             Divider()
             Button("Edit Labels…", action: onEditLabels)
-        }
-    }
-
-    @ViewBuilder
-    private var machineStatusDot: some View {
-        if node.connected {
-            Circle()
-                .fill(Color.green.opacity(0.9))
-                .frame(width: 6.5, height: 6.5)
-        } else if node.online {
-            Circle()
-                .fill(Color.orange)
-                .frame(width: 6.5, height: 6.5)
-        } else {
-            Image(systemName: "minus.circle")
-                .font(.system(size: 10))
-                .foregroundStyle(.tertiary)
         }
     }
 }
@@ -1001,8 +1084,10 @@ private struct MacDirectoryGroupRowView: View {
     let onNewWindowInDir: () -> Void
     let onShowFilesInDir: () -> Void
 
+    @State private var isLocalHovered: Bool = false
+
     var body: some View {
-        let isHovered = !isDraggingAny && hoverState.hoveredId == groupId
+        let isHovered = !isDraggingAny && isLocalHovered
 
         HStack(spacing: 4) {
             Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
@@ -1055,7 +1140,20 @@ private struct MacDirectoryGroupRowView: View {
         .padding(.horizontal, 8)
         .contentShape(Rectangle())
         .onTapGesture(perform: onToggleExpand)
-        .onHover { hoverState.setHovered(groupId, inside: $0) }
+        .onHover { inside in
+            if inside {
+                hoverState.claim(groupId) { isLocalHovered = false }
+            } else {
+                hoverState.release(groupId)
+            }
+            if isLocalHovered != inside { isLocalHovered = inside }
+        }
+        .onChange(of: hoverState.clearGeneration) { _, _ in
+            if isLocalHovered { isLocalHovered = false }
+        }
+        .onDisappear {
+            hoverState.release(groupId)
+        }
         .help("\(compactDisplayPath(path) ?? path) (\(count))")
         .contextMenu {
             if connected {
@@ -1082,94 +1180,21 @@ private struct MacWindowRowView: View {
     let onNewWindowInDir: () -> Void
     let onClose: () -> Void
 
+    @State private var isLocalHovered: Bool = false
     private var rowKey: String { "win:\(node.nodeId):\(win.windowId)" }
 
     var body: some View {
-        let isHovered = !isDraggingAny && hoverState.hoveredId == rowKey
+        let isHovered = !isDraggingAny && isLocalHovered
         let isPinned = win.labels[LabelKey.pinned] == "true"
         let rowOpacity: Double = win.exited ? 0.50 : (node.connected ? 1.0 : 0.55)
 
-        VStack(alignment: .leading, spacing: 1.5) {
-            if let dirLine = lines.directoryLine {
-                HStack(spacing: 0) {
-                    stateLeadingDot(lines.dotState)
-                        .frame(width: 15, alignment: .leading)
-
-                    Text(dirLine)
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.84))
-                        .lineLimit(1)
-
-                    if isPinned {
-                        Spacer(minLength: 4)
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 8))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-
-                if let branch = lines.branchLine {
-                    branchLabel(branch)
-                        .padding(.leading, 15)
-                }
-
-                if let title = lines.titleLine {
-                    Text(title)
-                        .font(.subheadline)
-                        .foregroundStyle(isSelected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .padding(.leading, 15)
-                }
-            } else if let branch = lines.branchLine {
-                HStack(spacing: 0) {
-                    stateLeadingDot(lines.dotState)
-                        .frame(width: 15, alignment: .leading)
-
-                    branchLabel(branch)
-
-                    if isPinned {
-                        Spacer(minLength: 4)
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 8))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-
-                if let title = lines.titleLine {
-                    Text(title)
-                        .font(.subheadline)
-                        .foregroundStyle(isSelected ? AnyShapeStyle(Color.primary) : AnyShapeStyle(Color.primary.opacity(0.78)))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .padding(.leading, 15)
-                }
-            } else if let title = lines.titleLine {
-                HStack(spacing: 0) {
-                    stateLeadingDot(lines.dotState)
-                        .frame(width: 15, alignment: .leading)
-
-                    Text(title)
-                        .font(.subheadline)
-                        .foregroundStyle(isSelected ? AnyShapeStyle(Color.primary) : AnyShapeStyle(Color.primary.opacity(0.78)))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    if isPinned {
-                        Spacer(minLength: 4)
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 8))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-            }
-
-            if let bar = sidebarProgressSpec(for: win) {
-                SidebarMicroProgressBar(spec: bar)
-                    .padding(.leading, 15)
-                    .padding(.top, 2)
-            }
-        }
+        SidebarWindowRowContent(
+            lines: lines,
+            isSelected: isSelected,
+            isPinned: isPinned,
+            progressSpec: sidebarProgressSpec(for: win),
+            style: .macOS
+        )
         .padding(.leading, groupedUnderDirectory ? 32 : 20)
         .padding(.trailing, 8)
         .padding(.vertical, 4)
@@ -1183,7 +1208,20 @@ private struct MacWindowRowView: View {
         .padding(.horizontal, 8)
         .contentShape(Rectangle())
         .onTapGesture(perform: onSelect)
-        .onHover { hoverState.setHovered(rowKey, inside: $0) }
+        .onHover { inside in
+            if inside {
+                hoverState.claim(rowKey) { isLocalHovered = false }
+            } else {
+                hoverState.release(rowKey)
+            }
+            if isLocalHovered != inside { isLocalHovered = inside }
+        }
+        .onChange(of: hoverState.clearGeneration) { _, _ in
+            if isLocalHovered { isLocalHovered = false }
+        }
+        .onDisappear {
+            hoverState.release(rowKey)
+        }
         .help(tooltip)
         .contextMenu {
             Button("Rename…", action: onRename)
@@ -1195,26 +1233,6 @@ private struct MacWindowRowView: View {
             Divider()
             Button("Close Window", role: .destructive, action: onClose)
         }
-    }
-
-    @ViewBuilder
-    private func stateLeadingDot(_ state: SidebarAgentDotState) -> some View {
-        Circle()
-            .fill(sidebarDotColor(for: state))
-            .frame(width: 7, height: 7)
-    }
-
-    @ViewBuilder
-    private func branchLabel(_ branch: String) -> some View {
-        HStack(spacing: 3) {
-            Image(systemName: "arrow.triangle.branch")
-                .font(.system(size: 9, weight: .medium))
-            Text(branch)
-                .font(.caption.monospaced())
-                .lineLimit(1)
-                .truncationMode(.middle)
-        }
-        .foregroundStyle(.secondary.opacity(0.85))
     }
 }
 #endif

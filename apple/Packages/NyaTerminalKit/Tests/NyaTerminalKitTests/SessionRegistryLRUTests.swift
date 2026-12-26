@@ -10,10 +10,16 @@ final class SessionRegistryLRUTests: XCTestCase {
         WindowSelection(nodeId: node, windowId: "w\(idx)")
     }
 
-    func testDefaultCapacityIsTenAndEvictsLeastRecentlyUsedSessions() {
+    func testDefaultCapacityEvictsLeastRecentlyUsedSessions() {
         let store = FleetStore()
         let registry = AppSessionRegistry()
-        XCTAssertEqual(registry.maxCachedSessions, 10)
+        let expectedCap = AppSessionRegistry.defaultMaxCachedSessions
+        #if os(iOS)
+        XCTAssertEqual(expectedCap, 4)
+        #else
+        XCTAssertEqual(expectedCap, 10)
+        #endif
+        XCTAssertEqual(registry.maxCachedSessions, expectedCap)
 
         var evictedOrder: [WindowSelection] = []
         registry.onEvictSession = { selection, _ in
@@ -23,23 +29,23 @@ final class SessionRegistryLRUTests: XCTestCase {
         weak var firstSessionRef: GhosttyWindowSession?
         weak var secondSessionRef: GhosttyWindowSession?
 
-        for i in 1...12 {
+        for i in 1...(expectedCap + 2) {
             let s = sel(i)
             let created = registry.session(for: s, store: store) { _, _ in }
             registry.setActiveSelection(s)
             if i == 1 { firstSessionRef = created }
             if i == 2 { secondSessionRef = created }
-            XCTAssertLessThanOrEqual(registry.sessions.count, 10)
+            XCTAssertLessThanOrEqual(registry.sessions.count, expectedCap)
         }
 
         XCTAssertEqual(evictedOrder, [sel(1), sel(2)])
-        XCTAssertEqual(registry.sessions.count, 10)
-        XCTAssertEqual(registry.lruOrder, (3...12).map { sel($0) })
+        XCTAssertEqual(registry.sessions.count, expectedCap)
+        XCTAssertEqual(registry.lruOrder, (3...(expectedCap + 2)).map { sel($0) })
         XCTAssertEqual(Set(registry.sessions.keys), Set(registry.lruOrder))
         XCTAssertNil(registry.currentSession(for: sel(1)))
         XCTAssertNil(registry.currentSession(for: sel(2)))
         XCTAssertNotNil(registry.currentSession(for: sel(3)))
-        XCTAssertNotNil(registry.currentSession(for: sel(12)))
+        XCTAssertNotNil(registry.currentSession(for: sel(expectedCap + 2)))
 
         // Evicted sessions should be released promptly with no retain cycles.
         XCTAssertNil(firstSessionRef, "Evicted session w1 should be deallocated")
@@ -200,5 +206,34 @@ final class SessionRegistryLRUTests: XCTestCase {
         XCTAssertFalse(s1.isActiveInUI)
         XCTAssertTrue(s2.isActiveInUI)
         XCTAssertFalse(s3.isActiveInUI)
+    }
+
+    func testReattachAllDefersInactiveSessionsAndMemoryWarningEvictsInactive() {
+        let store = FleetStore()
+        let registry = AppSessionRegistry(maxCachedSessions: 4)
+
+        var reattached: [WindowSelection] = []
+        registry.onReattachSession = { reattached.append($0) }
+
+        _ = registry.session(for: sel(1), store: store) { _, _ in }
+        registry.setActiveSelection(sel(1))
+        _ = registry.session(for: sel(2), store: store) { _, _ in }
+        registry.setActiveSelection(sel(2))
+        _ = registry.session(for: sel(3), store: store) { _, _ in }
+        // w2 remains active; w1 and w3 are inactive cached sessions on host-1.
+
+        registry.reattachAll(onNode: "host-1")
+        XCTAssertEqual(reattached, [sel(2)], "Only the active visible session should reattach immediately")
+        XCTAssertEqual(registry.pendingReattachSelections, [sel(1), sel(3)])
+
+        // Switching to w1 triggers its lazy reattach once and removes it from pending.
+        registry.setActiveSelection(sel(1))
+        XCTAssertEqual(reattached, [sel(2), sel(1)])
+        XCTAssertEqual(registry.pendingReattachSelections, [sel(3)])
+
+        // Memory warning evicts all inactive sessions (w2, w3) while keeping active w1 intact.
+        registry.handleMemoryWarning()
+        XCTAssertEqual(Set(registry.sessions.keys), [sel(1)])
+        XCTAssertTrue(registry.pendingReattachSelections.isEmpty)
     }
 }

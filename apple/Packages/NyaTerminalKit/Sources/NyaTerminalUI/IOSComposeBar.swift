@@ -15,7 +15,8 @@ import UIKit
 /// - While focused, a row of quick terminal keys (`esc`, `⇧⇥`, `⌃C`, arrows, `↵`) sits under the
 ///   box and sends straight to the terminal.
 public struct IOSComposeBar: View {
-    @ObservedObject private var session: GhosttyWindowSession
+    private let session: GhosttyWindowSession
+    @Bindable private var composeState: TerminalComposeState
     private let heightHold: TerminalHeightHold
     private let target: String?
 
@@ -32,6 +33,7 @@ public struct IOSComposeBar: View {
         target: String? = nil
     ) {
         self.session = session
+        self._composeState = Bindable(wrappedValue: session.composeState)
         self.heightHold = heightHold
         self.target = target
     }
@@ -44,7 +46,7 @@ public struct IOSComposeBar: View {
                 bar
             }
         }
-        .onChange(of: session.composeRequestCount) { _, _ in
+        .onChange(of: composeState.composeRequestCount) { _, _ in
             isFocused = true
         }
         .onChange(of: isFocused) { _, focused in
@@ -68,7 +70,7 @@ public struct IOSComposeBar: View {
     /// When the terminal has direct software-keyboard focus, stand aside so only the terminal's
     /// accessory bar sits above the keyboard.
     private var standsAside: Bool {
-        session.isDirectKeyboardActive && !hasHardwareKeyboard
+        composeState.isDirectKeyboardActive && !hasHardwareKeyboard
     }
 
     private var bar: some View {
@@ -100,9 +102,10 @@ public struct IOSComposeBar: View {
 
     private var field: some View {
         ComposeTextView(
-            text: $session.composeDraft,
+            text: $composeState.draft,
             isFocused: $isFocused,
             isComposing: $isComposing,
+            composeState: composeState,
             maxLines: isExpanded ? nil : (isFocused ? Self.collapsedLines : 1),
             accessibilityLabel: placeholder,
             heightHold: heightHold,
@@ -119,7 +122,7 @@ public struct IOSComposeBar: View {
         )
         .frame(maxHeight: isExpanded ? .infinity : nil)
         .overlay(alignment: .topLeading) {
-            if session.composeDraft.isEmpty, !isComposing {
+            if composeState.draft.isEmpty, !isComposing {
                 Text(verbatim: placeholder)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -131,7 +134,7 @@ public struct IOSComposeBar: View {
         }
         .overlay {
             if !isFocused {
-                collapsedDraft(session.composeDraft)
+                collapsedDraft(composeState.draft)
             }
         }
         .background(Color(uiColor: .systemBackground), in: Self.fieldShape)
@@ -188,7 +191,7 @@ public struct IOSComposeBar: View {
 
     /// Tap sends with Return; long press offers Send and Press Return or Insert Without Return.
     private var sendButton: some View {
-        let canSend = session.draftCanBeSent
+        let canSend = composeState.canSend || isComposing
         return Menu {
             Button {
                 send(pressingReturn: true)
@@ -270,8 +273,12 @@ public struct IOSComposeBar: View {
     }
 
     private func send(pressingReturn: Bool) {
+        // Commit any open CJK/IME composition before reading and sending the draft.
+        composeState.commitMarkedTextBeforeSend()
+        isComposing = false
         session.claimControl()
         guard session.sendComposedDraft(pressingReturn: pressingReturn) else { return }
+        composeState.clearTextViewImmediately()
         isExpanded = false
         // Dismiss software keyboard after send so the terminal gets its full screen back.
         // With a hardware keyboard attached, nothing is covering the terminal.
@@ -353,6 +360,7 @@ struct ComposeTextView: UIViewRepresentable {
     @Binding var text: String
     @Binding var isFocused: Bool
     @Binding var isComposing: Bool
+    let composeState: TerminalComposeState
     let maxLines: Int?
     let accessibilityLabel: String
     let heightHold: TerminalHeightHold
@@ -403,6 +411,23 @@ struct ComposeTextView: UIViewRepresentable {
         context.coordinator.parent = self
         view.accessibilityLabel = accessibilityLabel
         view.heightHold = heightHold
+        composeState.onCommitMarkedText = { [weak view] in
+            guard let view else { return nil }
+            if view.markedTextRange != nil {
+                view.unmarkText()
+            }
+            return view.text
+        }
+        composeState.onClearTextViewImmediately = { [weak view] in
+            guard let view else { return }
+            if view.markedTextRange != nil {
+                view.unmarkText()
+            }
+            if view.text != "" {
+                view.text = ""
+                view.textDidChange()
+            }
+        }
         view.onSend = { context.coordinator.parent.onSend() }
         view.onLeave = { context.coordinator.parent.onLeave() }
         view.onCanSmartPaste = { context.coordinator.parent.onCanSmartPaste() }
@@ -598,6 +623,10 @@ final class ComposeUITextView: UITextView {
     }
 
     override func paste(_ sender: Any?) {
+        // Commit any in-progress IME composition so pasted content never clobbers marked text.
+        if markedTextRange != nil {
+            unmarkText()
+        }
         if onSmartPaste() {
             return
         }
@@ -607,6 +636,9 @@ final class ComposeUITextView: UITextView {
     /// Inserts space-separated remote paths at the current caret/selection with clean spacing.
     func insertPastedPaths(_ paths: String) {
         guard !paths.isEmpty else { return }
+        if markedTextRange != nil {
+            unmarkText()
+        }
         let current = text ?? ""
         let nsCurrent = current as NSString
         let range = selectedRange
@@ -645,7 +677,12 @@ final class ComposeUITextView: UITextView {
         return existing + (needsSpace ? " " : "") + paths
     }
 
-    @objc private func sendCommand() { onSend() }
+    @objc private func sendCommand() {
+        if markedTextRange != nil {
+            unmarkText()
+        }
+        onSend()
+    }
     @objc private func leaveCommand() { onLeave() }
 }
 #endif

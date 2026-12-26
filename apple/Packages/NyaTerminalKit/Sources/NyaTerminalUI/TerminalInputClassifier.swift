@@ -594,6 +594,34 @@ public struct TerminalScrollPreservationState: Sendable {
         return targetRow
     }
 
+    /// Computes the target restore row without discarding `pendingRestoreDistanceFromBottom` until
+    /// `commitRestoreApplied(forGeneration:targetRow:)` confirms `scrollToRow` succeeded.
+    /// If `scrollToRow` returns `false` (for example while the surface is offscreen/unmounted),
+    /// `pendingRestoreDistanceFromBottom` stays latched for retry on next scrollbar/mount update.
+    public mutating func peekRestoreTargetRow(forGeneration generation: UInt64? = nil) -> (generation: UInt64, targetRow: UInt64)? {
+        if let generation, generation != snapshotGeneration {
+            return nil
+        }
+        guard let restoreDist = pendingRestoreDistanceFromBottom else { return nil }
+        let maxOffset = lastTotal > lastLen ? lastTotal - lastLen : 0
+        guard maxOffset > 0 else { return nil }
+        let targetRow = maxOffset > restoreDist ? maxOffset - restoreDist : 0
+        return (snapshotGeneration, targetRow)
+    }
+
+    public mutating func commitRestoreApplied(forGeneration generation: UInt64, targetRow: UInt64) {
+        guard generation == snapshotGeneration else { return }
+        isAwaitingSnapshotDrain = false
+        pendingRestoreDistanceFromBottom = nil
+        let maxOffset = lastTotal > lastLen ? lastTotal - lastLen : 0
+        distanceFromBottom = maxOffset > targetRow ? maxOffset - targetRow : 0
+    }
+
+    public mutating func finishSnapshotDrainWithoutClearingPending(forGeneration generation: UInt64) {
+        guard generation == snapshotGeneration else { return }
+        isAwaitingSnapshotDrain = false
+    }
+
     public mutating func cancelPendingRestore() {
         pendingRestoreDistanceFromBottom = nil
         isAwaitingSnapshotDrain = false

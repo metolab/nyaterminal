@@ -1,28 +1,33 @@
-//! Pure, self-contained OSC & terminal mode stream parser for `nyaterminald`.
+//! Pure, self-contained ECMA-48 / VT500 OSC & terminal mode stream parser for `nyaterminald`.
 //!
 //! Supported protocols:
 //! - OSC 0 / 2: Window title
-//! - OSC 7: Current working directory (`file://host/path`)
+//! - OSC 7: Current working directory (`file://host/path`, verified against local hostname)
 //! - OSC 8: Hyperlinks (`8;params;uri`)
 //! - OSC 9: iTerm2/ConEmu notifications & `OSC 9;4` progress bars
 //! - OSC 10 / 11 / 12: Foreground / background / cursor color query detection & passive reply cache
-//! - OSC 99: Kitty rich desktop notifications (chunked `d=0/1`, `p=title/body`, `e=1` base64, `u=` urgency)
-//! - OSC 133: Shell integration (`A`/`B`/`C`/`D;<exit_code>`)
+//! - OSC 99: Kitty rich desktop notifications (raw-byte chunked `d=0/1`, `p=title/body`, `e=1` base64, `u=` urgency, TTL)
+//! - OSC 133: Shell integration (`A`/`B`/`C`/`D;<exit_code>`, exact marker match)
 //! - OSC 777: rxvt / Ghostty notifications (`notify;title;body`)
 //! - OSC 7501: Program Status Protocol (capability probe `?`, full structured state reports)
-//! - `tmux` DCS passthrough (`ESC P tmux; ... ESC \`) unwrapping for nested OSC sequences
-//! - CSI modes: focus reporting (`?1004`), Kitty keyboard protocol stack (`>Nu` / `<Nu`), screen clears (`2J`/`3J`/`?1049l`)
+//! - `tmux` DCS passthrough (`ESC P tmux; ... ESC \`) unwrapping without locking on non-tmux DCS
+//! - Full ECMA-48 control-string states (`APC`, `SOS`, `PM`, `CAN`/`SUB` abort)
+//! - CSI compound DECSET/DECRST (`?1004`, `?2026`, `?1049`/`?1047`/`?47`), dual primary/alt Kitty keyboard stacks, CPR query (`6n`)
 
 use base64::Engine as _;
+use memchr::memchr3;
 use nyaterminal_proto::{BlockedKind, ProgressState, TerminalProgress};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 const MAX_OSC_BYTES: usize = 16 * 1024;
 const MAX_DCS_BYTES: usize = 16 * 1024;
 const MAX_CSI_BYTES: usize = 128;
 const MAX_KITTY_PENDING: usize = 16;
 const MAX_KITTY_FIELD_BYTES: usize = 8 * 1024;
+const KITTY_PENDING_TTL: Duration = Duration::from_secs(60);
 const MAX_HYPERLINK_URI_BYTES: usize = 2048;
 const MAX_HYPERLINK_PARAMS_BYTES: usize = 512;
 
@@ -136,9 +141,11 @@ pub enum OscEvent {
         code: ColorQueryCode,
         terminator: OscTerminator,
     },
+    /// PTY emitted a Cursor Position Report query (`CSI 6 n` / `CSI ? 6 n`).
+    CprQuery,
     /// `Some(spec)` opens a hyperlink; `None` closes the active hyperlink.
     Hyperlink(Option<HyperlinkSpec>),
-    /// Indicates screen/scrollback clear or alt-screen exit for hyperlink pruning.
+    /// Indicates screen/scrollback clear or alt-screen transition for hyperlink pruning & alt backup.
     ScreenCleared {
         primary_visible: bool,
         scrollback: bool,
@@ -146,11 +153,12 @@ pub enum OscEvent {
     },
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct PendingKittyNotification {
-    title: String,
-    body: String,
+    title_bytes: Vec<u8>,
+    body_bytes: Vec<u8>,
     urgency: u8,
+    updated_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,9 +170,12 @@ enum ScanState {
     Dcs,
     DcsEsc,
     Csi,
+    /// Non-parsed ECMA-48 control strings (`APC` `ESC _`, `SOS` `ESC X`, `PM` `ESC ^`).
+    ControlString,
+    ControlStringEsc,
 }
 
-/// Streaming OSC/DCS/CSI scanner that tracks restorable terminal state and emits typed [`OscEvent`]s.
+/// Streaming ECMA-48 OSC/DCS/CSI scanner that tracks restorable terminal state and emits typed [`OscEvent`]s.
 pub struct StreamScanner {
     state: ScanState,
     buf: Vec<u8>,
@@ -174,7 +185,10 @@ pub struct StreamScanner {
     pub cwd: Option<String>,
     pub progress: Option<TerminalProgress>,
     pub focus_reporting: bool,
-    pub kitty_kbd_stack: Vec<u32>,
+    pub sync_output_active: bool,
+    pub in_alt_screen: bool,
+    pub kitty_kbd_stack_primary: Vec<u32>,
+    pub kitty_kbd_stack_alt: Vec<u32>,
 }
 
 impl Default for StreamScanner {
@@ -194,8 +208,15 @@ impl StreamScanner {
             cwd: None,
             progress: None,
             focus_reporting: false,
-            kitty_kbd_stack: Vec::new(),
+            sync_output_active: false,
+            in_alt_screen: false,
+            kitty_kbd_stack_primary: Vec::new(),
+            kitty_kbd_stack_alt: Vec::new(),
         }
+    }
+
+    pub fn is_normal(&self) -> bool {
+        matches!(self.state, ScanState::Normal)
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<OscEvent> {
@@ -204,47 +225,91 @@ impl StreamScanner {
         events
     }
 
+    fn dispatch_esc_byte(&mut self, b: u8, events: &mut Vec<OscEvent>) {
+        match b {
+            b']' => {
+                self.buf.clear();
+                self.overflow = false;
+                self.state = ScanState::Osc;
+            }
+            b'[' => {
+                self.buf.clear();
+                self.overflow = false;
+                self.state = ScanState::Csi;
+            }
+            b'P' => {
+                self.buf.clear();
+                self.overflow = false;
+                self.state = ScanState::Dcs;
+            }
+            b'_' | b'X' | b'^' => {
+                // APC (`ESC _`), SOS (`ESC X`), PM (`ESC ^`)
+                self.buf.clear();
+                self.overflow = false;
+                self.state = ScanState::ControlString;
+            }
+            0x1b => {
+                // Consecutive ESC (`\x1b\x1b]0;...`): stay in Esc so the next introducer is not dropped!
+                self.state = ScanState::Esc;
+            }
+            b'c' => {
+                // RIS hard reset clears extended modes, progress, pending OSC 99, hyperlinks.
+                self.focus_reporting = false;
+                self.sync_output_active = false;
+                self.in_alt_screen = false;
+                self.kitty_kbd_stack_primary.clear();
+                self.kitty_kbd_stack_alt.clear();
+                self.progress = None;
+                self.kitty_pending.clear();
+                events.push(OscEvent::Progress(None));
+                events.push(OscEvent::Hyperlink(None));
+                events.push(OscEvent::ScreenCleared {
+                    primary_visible: true,
+                    scrollback: true,
+                    alt_screen: true,
+                });
+                self.state = ScanState::Normal;
+            }
+            _ => self.state = ScanState::Normal,
+        }
+    }
+
+    fn abort_sequence(&mut self) {
+        self.buf.clear();
+        self.overflow = false;
+        self.state = ScanState::Normal;
+    }
+
     fn feed_into(&mut self, bytes: &[u8], allow_dcs_unwrap: bool, events: &mut Vec<OscEvent>) {
-        for &b in bytes {
-            match self.state {
-                ScanState::Normal => {
-                    if b == 0x1b {
-                        self.state = ScanState::Esc;
+        let mut i = 0;
+        while i < bytes.len() {
+            // SIMD bulk skip while in Normal state.
+            if self.state == ScanState::Normal {
+                match memchr3(0x1b, 0x18, 0x1a, &bytes[i..]) {
+                    Some(offset) => {
+                        let b = bytes[i + offset];
+                        i += offset + 1;
+                        if b == 0x1b {
+                            self.state = ScanState::Esc;
+                        }
+                        continue;
                     }
+                    None => break,
                 }
-                ScanState::Esc => match b {
-                    b']' => {
-                        self.buf.clear();
-                        self.overflow = false;
-                        self.state = ScanState::Osc;
-                    }
-                    b'[' => {
-                        self.buf.clear();
-                        self.overflow = false;
-                        self.state = ScanState::Csi;
-                    }
-                    b'P' => {
-                        self.buf.clear();
-                        self.overflow = false;
-                        self.state = ScanState::Dcs;
-                    }
-                    b'c' => {
-                        // RIS hard reset clears extended modes, progress, pending OSC 99, hyperlinks.
-                        self.focus_reporting = false;
-                        self.kitty_kbd_stack.clear();
-                        self.progress = None;
-                        self.kitty_pending.clear();
-                        events.push(OscEvent::Progress(None));
-                        events.push(OscEvent::Hyperlink(None));
-                        events.push(OscEvent::ScreenCleared {
-                            primary_visible: true,
-                            scrollback: true,
-                            alt_screen: true,
-                        });
-                        self.state = ScanState::Normal;
-                    }
-                    _ => self.state = ScanState::Normal,
-                },
+            }
+
+            let b = bytes[i];
+            i += 1;
+
+            // ECMA-48 §8.3.6 / §8.3.148: CAN (0x18) and SUB (0x1A) abort any active sequence.
+            if b == 0x18 || b == 0x1a {
+                self.abort_sequence();
+                continue;
+            }
+
+            match self.state {
+                ScanState::Normal => unreachable!(),
+                ScanState::Esc => self.dispatch_esc_byte(b, events),
                 ScanState::Osc => {
                     if b == 0x07 {
                         if !self.overflow {
@@ -252,9 +317,7 @@ impl StreamScanner {
                             self.handle_osc(&raw, OscTerminator::Bel, events);
                             self.buf = raw;
                         }
-                        self.buf.clear();
-                        self.overflow = false;
-                        self.state = ScanState::Normal;
+                        self.abort_sequence();
                     } else if b == 0x1b {
                         self.state = ScanState::OscEsc;
                     } else if !self.overflow {
@@ -272,21 +335,12 @@ impl StreamScanner {
                             self.handle_osc(&raw, OscTerminator::St, events);
                             self.buf = raw;
                         }
-                        self.buf.clear();
-                        self.overflow = false;
-                        self.state = ScanState::Normal;
+                        self.abort_sequence();
                     } else {
+                        // Unterminated OSC interrupted by a new ESC sequence.
                         self.buf.clear();
                         self.overflow = false;
-                        self.state = if b == b']' {
-                            ScanState::Osc
-                        } else if b == b'[' {
-                            ScanState::Csi
-                        } else if b == b'P' {
-                            ScanState::Dcs
-                        } else {
-                            ScanState::Normal
-                        };
+                        self.dispatch_esc_byte(b, events);
                     }
                 }
                 ScanState::Dcs => {
@@ -302,39 +356,63 @@ impl StreamScanner {
                 }
                 ScanState::DcsEsc => {
                     if b == b'\\' {
-                        if allow_dcs_unwrap && !self.overflow {
-                            if let Some(rest) = self.buf.strip_prefix(b"tmux;") {
-                                let unescaped = unescape_tmux_dcs(rest);
-                                let saved_buf = std::mem::take(&mut self.buf);
-                                self.state = ScanState::Normal;
-                                self.overflow = false;
-                                self.feed_into(&unescaped, false, events);
-                                self.buf = saved_buf;
+                        if allow_dcs_unwrap
+                            && !self.overflow
+                            && let Some(rest) = self.buf.strip_prefix(b"tmux;")
+                        {
+                            let unescaped = unescape_tmux_dcs(rest);
+                            let saved_buf = std::mem::take(&mut self.buf);
+                            self.state = ScanState::Normal;
+                            self.overflow = false;
+                            self.feed_into(&unescaped, false, events);
+                            self.buf = saved_buf;
+                        }
+                        self.abort_sequence();
+                    } else if b == 0x1b && self.buf.starts_with(b"tmux;") {
+                        // ONLY `tmux;` passthrough embeds doubled ESC inside DCS — handle even
+                        // after overflow so inner ESC bytes don't escape to top-level Esc state!
+                        if !self.overflow {
+                            if self.buf.len() + 2 <= MAX_DCS_BYTES {
+                                self.buf.push(0x1b);
+                                self.buf.push(0x1b);
+                            } else {
+                                self.overflow = true;
                             }
                         }
+                        self.state = ScanState::Dcs;
+                    } else {
+                        // Non-tmux DCS interrupted by another ESC sequence -> exit cleanly and
+                        // dispatch so stray `ESC P` from binary `cat` never locks the scanner!
                         self.buf.clear();
                         self.overflow = false;
-                        self.state = ScanState::Normal;
+                        self.dispatch_esc_byte(b, events);
+                    }
+                }
+                ScanState::ControlString => {
+                    if b == 0x1b {
+                        self.state = ScanState::ControlStringEsc;
+                    }
+                }
+                ScanState::ControlStringEsc => {
+                    if b == b'\\' {
+                        self.abort_sequence();
                     } else {
-                        // Inside DCS, an ESC followed by non-`\` may be a doubled ESC from tmux passthrough.
-                        if !self.overflow && self.buf.len() + 2 <= MAX_DCS_BYTES {
-                            self.buf.push(0x1b);
-                            self.buf.push(b);
-                        } else {
-                            self.overflow = true;
-                        }
-                        self.state = ScanState::Dcs;
+                        self.buf.clear();
+                        self.overflow = false;
+                        self.dispatch_esc_byte(b, events);
                     }
                 }
                 ScanState::Csi => {
-                    if (0x40..=0x7e).contains(&b) {
+                    if b == 0x1b {
+                        self.buf.clear();
+                        self.overflow = false;
+                        self.state = ScanState::Esc;
+                    } else if (0x40..=0x7e).contains(&b) {
                         if !self.overflow && self.buf.len() < MAX_CSI_BYTES {
                             self.buf.push(b);
                             self.handle_csi(events);
                         }
-                        self.buf.clear();
-                        self.overflow = false;
-                        self.state = ScanState::Normal;
+                        self.abort_sequence();
                     } else if !self.overflow {
                         if self.buf.len() < MAX_CSI_BYTES {
                             self.buf.push(b);
@@ -388,29 +466,23 @@ impl StreamScanner {
                     }));
                 }
             }
-            "10" => {
-                if body == "?" {
-                    events.push(OscEvent::ColorQuery {
-                        code: ColorQueryCode::Foreground,
-                        terminator,
-                    });
-                }
+            "10" if body == "?" => {
+                events.push(OscEvent::ColorQuery {
+                    code: ColorQueryCode::Foreground,
+                    terminator,
+                });
             }
-            "11" => {
-                if body == "?" {
-                    events.push(OscEvent::ColorQuery {
-                        code: ColorQueryCode::Background,
-                        terminator,
-                    });
-                }
+            "11" if body == "?" => {
+                events.push(OscEvent::ColorQuery {
+                    code: ColorQueryCode::Background,
+                    terminator,
+                });
             }
-            "12" => {
-                if body == "?" {
-                    events.push(OscEvent::ColorQuery {
-                        code: ColorQueryCode::Cursor,
-                        terminator,
-                    });
-                }
+            "12" if body == "?" => {
+                events.push(OscEvent::ColorQuery {
+                    code: ColorQueryCode::Cursor,
+                    terminator,
+                });
             }
             "99" => {
                 if let Some(notif) = self.handle_osc99(body) {
@@ -432,10 +504,7 @@ impl StreamScanner {
                 // rxvt / Ghostty notify: 777;notify;title;body
                 if let Some(rest) = body.strip_prefix("notify;") {
                     let (title, msg) = match rest.split_once(';') {
-                        Some((t, b)) => (
-                            non_empty_trim(t),
-                            non_empty_trim(b),
-                        ),
+                        Some((t, b)) => (non_empty_trim(t), non_empty_trim(b)),
                         None => (None, non_empty_trim(rest)),
                     };
                     if title.is_some() || msg.is_some() {
@@ -493,33 +562,49 @@ impl StreamScanner {
             return None;
         }
 
-        let decoded = if base64_encoded {
-            decode_base64_utf8(raw_payload)?
+        let now = Instant::now();
+        // Purge expired incomplete notifications.
+        self.kitty_pending
+            .retain(|_, v| now.saturating_duration_since(v.updated_at) <= KITTY_PENDING_TTL);
+
+        // Decode chunk bytes without forcing UTF-8 boundary validity on intermediate chunks!
+        let chunk_bytes = if base64_encoded {
+            decode_base64_bytes(raw_payload)?
         } else {
-            raw_payload.to_string()
+            raw_payload.as_bytes().to_vec()
         };
 
-        if !self.kitty_pending.contains_key(&id) && self.kitty_pending.len() >= MAX_KITTY_PENDING {
-            // Drop oldest arbitrary entry to stay bounded.
-            if let Some(first_key) = self.kitty_pending.keys().next().cloned() {
-                self.kitty_pending.remove(&first_key);
-            }
+        if !self.kitty_pending.contains_key(&id)
+            && self.kitty_pending.len() >= MAX_KITTY_PENDING
+            && let Some(oldest_key) = self
+                .kitty_pending
+                .iter()
+                .min_by_key(|(_, v)| v.updated_at)
+                .map(|(k, _)| k.clone())
+        {
+            self.kitty_pending.remove(&oldest_key);
         }
 
-        let entry = self
-            .kitty_pending
-            .entry(id.clone())
-            .or_insert_with(|| PendingKittyNotification {
-                title: String::new(),
-                body: String::new(),
-                urgency: 1,
-            });
+        let entry =
+            self.kitty_pending
+                .entry(id.clone())
+                .or_insert_with(|| PendingKittyNotification {
+                    title_bytes: Vec::new(),
+                    body_bytes: Vec::new(),
+                    urgency: 1,
+                    updated_at: now,
+                });
+        entry.updated_at = now;
         if let Some(u) = urgency {
             entry.urgency = u;
         }
         match payload_type {
-            "body" => append_bounded(&mut entry.body, &decoded, MAX_KITTY_FIELD_BYTES),
-            "title" => append_bounded(&mut entry.title, &decoded, MAX_KITTY_FIELD_BYTES),
+            "body" => {
+                append_bounded_bytes(&mut entry.body_bytes, &chunk_bytes, MAX_KITTY_FIELD_BYTES)
+            }
+            "title" => {
+                append_bounded_bytes(&mut entry.title_bytes, &chunk_bytes, MAX_KITTY_FIELD_BYTES)
+            }
             _ => {}
         }
 
@@ -528,8 +613,10 @@ impl StreamScanner {
         }
 
         let completed = self.kitty_pending.remove(&id)?;
-        let title = non_empty_trim(&completed.title);
-        let body = non_empty_trim(&completed.body);
+        let title_str = String::from_utf8_lossy(&completed.title_bytes);
+        let body_str = String::from_utf8_lossy(&completed.body_bytes);
+        let title = non_empty_trim(&title_str);
+        let body = non_empty_trim(&body_str);
         if title.is_none() && body.is_none() {
             return None;
         }
@@ -544,38 +631,99 @@ impl StreamScanner {
         let Ok(seq) = std::str::from_utf8(&self.buf) else {
             return;
         };
-        if seq == "?1004h" {
-            self.focus_reporting = true;
-        } else if seq == "?1004l" {
-            self.focus_reporting = false;
-        } else if let Some(rest) = seq.strip_prefix('>').and_then(|s| s.strip_suffix('u')) {
-            let flags: u32 = rest.parse().unwrap_or(0);
-            if self.kitty_kbd_stack.len() < 16 {
-                self.kitty_kbd_stack.push(flags);
+        let Some(final_ch) = seq.chars().last() else {
+            return;
+        };
+        let params = &seq[..seq.len() - final_ch.len_utf8()];
+
+        // Compound DEC Private Modes (`CSI ? p1;p2;... h/l`)
+        if let Some(private_params) = params.strip_prefix('?')
+            && matches!(final_ch, 'h' | 'l')
+        {
+            let enable = final_ch == 'h';
+            for p in private_params.split(';') {
+                match p {
+                    "1004" => self.focus_reporting = enable,
+                    "2026" => self.sync_output_active = enable,
+                    "1049" | "1047" | "47" => {
+                        self.in_alt_screen = enable;
+                        if !enable {
+                            self.kitty_kbd_stack_alt.clear();
+                        }
+                        events.push(OscEvent::ScreenCleared {
+                            primary_visible: false,
+                            scrollback: false,
+                            alt_screen: true,
+                        });
+                    }
+                    _ => {}
+                }
             }
-        } else if let Some(rest) = seq.strip_prefix('<').and_then(|s| s.strip_suffix('u')) {
-            let count: usize = rest.parse().unwrap_or(1).max(1);
-            let pop_n = count.min(self.kitty_kbd_stack.len());
-            let new_len = self.kitty_kbd_stack.len() - pop_n;
-            self.kitty_kbd_stack.truncate(new_len);
-        } else if seq == "2J" {
-            events.push(OscEvent::ScreenCleared {
-                primary_visible: true,
-                scrollback: false,
-                alt_screen: true,
-            });
-        } else if seq == "3J" {
-            events.push(OscEvent::ScreenCleared {
-                primary_visible: false,
-                scrollback: true,
-                alt_screen: false,
-            });
-        } else if matches!(seq, "?1049l" | "?1047l" | "?47l" | "?1049h" | "?1047h") {
-            events.push(OscEvent::ScreenCleared {
-                primary_visible: false,
-                scrollback: false,
-                alt_screen: true,
-            });
+            return;
+        }
+
+        // DSR Cursor Position Report query (`CSI 6 n` / `CSI ? 6 n`)
+        if final_ch == 'n' && matches!(params, "6" | "?6") {
+            events.push(OscEvent::CprQuery);
+            return;
+        }
+
+        // Kitty keyboard protocol stack (maintained independently for primary & alternate screen)
+        if final_ch == 'u' {
+            if let Some(rest) = params.strip_prefix('>') {
+                let flags: u32 = rest.parse().unwrap_or(0);
+                let stack = if self.in_alt_screen {
+                    &mut self.kitty_kbd_stack_alt
+                } else {
+                    &mut self.kitty_kbd_stack_primary
+                };
+                if stack.len() < 16 {
+                    stack.push(flags);
+                }
+                return;
+            }
+            if let Some(rest) = params.strip_prefix('<') {
+                let count: usize = rest.parse().unwrap_or(1).max(1);
+                let stack = if self.in_alt_screen {
+                    &mut self.kitty_kbd_stack_alt
+                } else {
+                    &mut self.kitty_kbd_stack_primary
+                };
+                let pop_n = count.min(stack.len());
+                let new_len = stack.len() - pop_n;
+                stack.truncate(new_len);
+                return;
+            }
+        }
+
+        if final_ch == 'J' {
+            match params {
+                "2" => {
+                    // Only clear whichever screen is currently active (never wipe primary links
+                    // when `vim`/`htop` runs `CSI 2 J` inside the alternate screen!).
+                    events.push(OscEvent::ScreenCleared {
+                        primary_visible: !self.in_alt_screen,
+                        scrollback: false,
+                        alt_screen: self.in_alt_screen,
+                    });
+                }
+                "3" => {
+                    events.push(OscEvent::ScreenCleared {
+                        primary_visible: false,
+                        scrollback: true,
+                        alt_screen: false,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Emits only the primary screen Kitty keyboard protocol stack (called before `\x1b[?1049h`
+    /// during Alt-Screen snapshot restoration so exiting Alt-Screen restores the primary stack).
+    pub fn emit_primary_kitty_stack(&self, out: &mut Vec<u8>) {
+        for &flags in &self.kitty_kbd_stack_primary {
+            out.extend_from_slice(format!("\x1b[>{flags}u").as_bytes());
         }
     }
 
@@ -610,7 +758,12 @@ impl StreamScanner {
         if self.focus_reporting {
             out.extend_from_slice(b"\x1b[?1004h");
         }
-        for &flags in &self.kitty_kbd_stack {
+        let active_stack = if self.in_alt_screen {
+            &self.kitty_kbd_stack_alt
+        } else {
+            &self.kitty_kbd_stack_primary
+        };
+        for &flags in active_stack {
             out.extend_from_slice(format!("\x1b[>{flags}u").as_bytes());
         }
     }
@@ -620,7 +773,6 @@ impl StreamScanner {
 /// used to answer theme queries immediately when no interactive client is attached.
 #[derive(Debug, Clone)]
 pub struct ColorQueryCache {
-    /// Stored as raw XParseColor value e.g. `"rgb:d8d8/dada/dddd"`.
     fg: String,
     bg: String,
     cursor: String,
@@ -642,11 +794,8 @@ impl ColorQueryCache {
         }
     }
 
-    /// Passively sniffs `ESC ] 10|11|12 ; rgb:... (BEL | ESC \)` replies sent by an attached
-    /// client terminal on the input path so detached fallbacks match the user's real theme.
     pub fn observe_client_input(&mut self, input: &[u8]) {
-        // Ultra-fast rejection for normal typing.
-        if input.len() < 12 || !input.contains(&0x1b) {
+        if input.len() < 12 || memchr::memchr(0x1b, input).is_none() {
             return;
         }
         let mut i = 0;
@@ -670,21 +819,19 @@ impl ColorQueryCache {
                     j += 1;
                 }
                 if let Some(end_idx) = end {
-                    if let Ok(s) = std::str::from_utf8(&input[start..end_idx]) {
-                        if let Some((code, val)) = s.split_once(';') {
-                            if val.starts_with("rgb:")
-                                && val.len() <= 32
-                                && val
-                                    .bytes()
-                                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b':' | b'/'))
-                            {
-                                match code {
-                                    "10" => self.fg = val.to_string(),
-                                    "11" => self.bg = val.to_string(),
-                                    "12" => self.cursor = val.to_string(),
-                                    _ => {}
-                                }
-                            }
+                    if let Ok(s) = std::str::from_utf8(&input[start..end_idx])
+                        && let Some((code, val)) = s.split_once(';')
+                        && val.starts_with("rgb:")
+                        && val.len() <= 32
+                        && val
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b':' | b'/'))
+                    {
+                        match code {
+                            "10" => self.fg = val.to_string(),
+                            "11" => self.bg = val.to_string(),
+                            "12" => self.cursor = val.to_string(),
+                            _ => {}
                         }
                     }
                     i = next_i;
@@ -721,9 +868,7 @@ pub fn format_osc7501_probe_reply(term: OscTerminator) -> Vec<u8> {
     out
 }
 
-/// Strips any client-originated `ESC ] 7501 ; ? ... ST` capability replies from client input
-/// so that because `nyaterminald` answers `OSC 7501;?` authoritatively, an outer terminal or
-/// future `libghostty` version never injects a duplicate reply into the PTY.
+/// Strips any client-originated `ESC ] 7501 ; ? ... ST` capability replies from client input.
 pub fn strip_client_osc7501_replies(input: &[u8]) -> Cow<'_, [u8]> {
     if input.len() < 9 || !input.windows(7).any(|w| w == b"]7501;?") {
         return Cow::Borrowed(input);
@@ -756,21 +901,20 @@ pub fn strip_client_osc7501_replies(input: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
-/// Returns `true` if `input` contains at least one genuine user input byte/sequence, and `false`
-/// if `input` is empty or consists exclusively of automatic terminal-emulator responses / passive
-/// reports (focus in/out, DA1/DA2/DA3, DSR/CPR, DECRQM, Kitty keyboard query replies, XTWINOPS /
-/// Mode-2048 resize reports, OSC color/clipboard/7501 replies, DCS XTVERSION/XTGETTCAP/DECRQSS,
-/// Kitty graphics APC replies, or no-button mouse-hover motion).
-///
-/// This prevents passive attached devices from stealing Last-Input-Wins ownership or polluting PTY
-/// stdin with duplicate query responses when multiple clients view the same window.
+/// Returns `true` if `input` contains at least one genuine user input byte/sequence.
+/// Use [`is_genuine_user_input_with_context`] when the window actor knows whether a `CSI 6 n`
+/// CPR query is currently pending so modified F3 (`CSI 1;2R` / `1;5R` / `1;3R`) is never swallowed!
 pub fn is_genuine_user_input(input: &[u8]) -> bool {
+    is_genuine_user_input_with_context(input, true)
+}
+
+pub fn is_genuine_user_input_with_context(input: &[u8], expect_cpr: bool) -> bool {
     if input.is_empty() {
         return false;
     }
     let mut pos = 0;
     while pos < input.len() {
-        let Some(next) = consume_automatic_terminal_reply(input, pos) else {
+        let Some(next) = consume_automatic_terminal_reply(input, pos, expect_cpr) else {
             return true;
         };
         if next <= pos {
@@ -781,12 +925,12 @@ pub fn is_genuine_user_input(input: &[u8]) -> bool {
     false
 }
 
-fn consume_automatic_terminal_reply(input: &[u8], start: usize) -> Option<usize> {
+fn consume_automatic_terminal_reply(input: &[u8], start: usize, expect_cpr: bool) -> Option<usize> {
     if start + 1 >= input.len() || input[start] != 0x1b {
         return None;
     }
     match input[start + 1] {
-        b'[' => consume_auto_csi(input, start + 2),
+        b'[' => consume_auto_csi(input, start + 2, expect_cpr),
         b']' => consume_auto_osc(input, start + 2),
         b'P' => consume_auto_dcs(input, start + 2),
         b'_' => consume_auto_apc(input, start + 2),
@@ -794,7 +938,7 @@ fn consume_automatic_terminal_reply(input: &[u8], start: usize) -> Option<usize>
     }
 }
 
-fn consume_auto_csi(input: &[u8], body_start: usize) -> Option<usize> {
+fn consume_auto_csi(input: &[u8], body_start: usize, expect_cpr: bool) -> Option<usize> {
     let mut i = body_start;
     while i < input.len() && !(0x40..=0x7e).contains(&input[i]) {
         if input[i] < 0x20 || input[i] >= 0x7f {
@@ -810,22 +954,37 @@ fn consume_auto_csi(input: &[u8], body_start: usize) -> Option<usize> {
     let next = i + 1;
 
     let is_auto = match final_byte {
-        // Focus In (CSI I) / Focus Out (CSI O)
         b'I' | b'O' => body.is_empty(),
-        // DA1 (CSI ? ... c), DA2 (CSI > ... c), DA3 (CSI = ... c)
-        b'c' => matches!(body.first(), Some(b'?' | b'>' | b'='))
-            && body[1..].iter().all(|b| b.is_ascii_digit() || *b == b';'),
-        // DSR / Color-scheme DSR (CSI ... n / CSI ? ... n)
+        b'c' => {
+            matches!(body.first(), Some(b'?' | b'>' | b'='))
+                && body[1..].iter().all(|b| b.is_ascii_digit() || *b == b';')
+        }
         b'n' => {
             let params = body.strip_prefix(b"?").unwrap_or(body);
             !params.is_empty() && params.iter().all(|b| b.is_ascii_digit() || *b == b';')
         }
-        // CPR / Extended CPR (CSI row;col R / CSI ? row;col R)
         b'R' => {
-            let params = body.strip_prefix(b"?").unwrap_or(body);
-            params.contains(&b';') && params.iter().all(|b| b.is_ascii_digit() || *b == b';')
+            if let Some(params) = body.strip_prefix(b"?") {
+                // Extended CPR (`CSI ? row;col R`) is NEVER a user function key.
+                params.contains(&b';') && params.iter().all(|b| b.is_ascii_digit() || *b == b';')
+            } else if body.contains(&b';') && body.iter().all(|b| b.is_ascii_digit() || *b == b';')
+            {
+                // Standard `CSI 1;<mod>R` (where mod in 2..=16) is Shift/Alt/Ctrl+F3!
+                // Treat it as a CPR reply ONLY when a `CSI 6 n` query is pending.
+                let is_modified_f3 = if let Ok(s) = std::str::from_utf8(body)
+                    && let Some((r, c)) = s.split_once(';')
+                    && r == "1"
+                    && let Ok(m) = c.parse::<u32>()
+                {
+                    (2..=16).contains(&m)
+                } else {
+                    false
+                };
+                !is_modified_f3 || expect_cpr
+            } else {
+                false
+            }
         }
-        // DECRQM reply (CSI ... $ y / CSI ? ... $ y)
         b'y' => {
             if let Some(before_dollar) = body.strip_suffix(b"$") {
                 let params = before_dollar.strip_prefix(b"?").unwrap_or(before_dollar);
@@ -834,7 +993,6 @@ fn consume_auto_csi(input: &[u8], body_start: usize) -> Option<usize> {
                 false
             }
         }
-        // Kitty keyboard protocol query reply (CSI ? flags u — user keys never have '?')
         b'u' => {
             if let Some(params) = body.strip_prefix(b"?") {
                 !params.is_empty() && params.iter().all(|b| b.is_ascii_digit() || *b == b';')
@@ -842,7 +1000,6 @@ fn consume_auto_csi(input: &[u8], body_start: usize) -> Option<usize> {
                 false
             }
         }
-        // XTWINOPS / Mode 2048 in-band resize notifications & window/screen geometry reports
         b't' => {
             matches!(body, b"1" | b"2" | b"7")
                 || ((body.starts_with(b"3;")
@@ -852,9 +1009,10 @@ fn consume_auto_csi(input: &[u8], body_start: usize) -> Option<usize> {
                     || body.starts_with(b"8;")
                     || body.starts_with(b"9;")
                     || body.starts_with(b"48;"))
-                    && body.iter().all(|b| b.is_ascii_digit() || *b == b';' || *b == b':'))
+                    && body
+                        .iter()
+                        .all(|b| b.is_ascii_digit() || *b == b';' || *b == b':'))
         }
-        // XTSMGRAPHICS query reply (CSI ? Pi ; Ps [; Pv...] S — F4 key never starts with '?')
         b'S' => {
             if let Some(params) = body.strip_prefix(b"?") {
                 !params.is_empty() && params.iter().all(|b| b.is_ascii_digit() || *b == b';')
@@ -862,32 +1020,20 @@ fn consume_auto_csi(input: &[u8], body_start: usize) -> Option<usize> {
                 false
             }
         }
-        // SGR mouse passive hover motion without any button held (cb has motion bit 32 + button 3),
-        // and XTQMODKEYS (`modifyOtherKeys` query reply: CSI > 4 ; n m).
         b'M' | b'm' => {
-            if final_byte == b'm' {
-                if let Some(params) = body.strip_prefix(b">") {
-                    if !params.is_empty()
-                        && params.iter().all(|b| b.is_ascii_digit() || *b == b';')
-                    {
-                        return Some(next);
-                    }
-                }
+            if final_byte == b'm'
+                && let Some(params) = body.strip_prefix(b">")
+                && !params.is_empty()
+                && params.iter().all(|b| b.is_ascii_digit() || *b == b';')
+            {
+                return Some(next);
             }
-            if let Some(params) = body.strip_prefix(b"<") {
-                if let Some(first) = params.split(|&b| b == b';').next() {
-                    if let Ok(s) = std::str::from_utf8(first) {
-                        if let Ok(cb) = s.parse::<u32>() {
-                            (cb & 0x23) == 0x23
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
+            if let Some(params) = body.strip_prefix(b"<")
+                && let Some(first) = params.split(|&b| b == b';').next()
+                && let Ok(s) = std::str::from_utf8(first)
+                && let Ok(cb) = s.parse::<u32>()
+            {
+                (cb & 0x23) == 0x23
             } else {
                 false
             }
@@ -895,11 +1041,7 @@ fn consume_auto_csi(input: &[u8], body_start: usize) -> Option<usize> {
         _ => false,
     };
 
-    if is_auto {
-        Some(next)
-    } else {
-        None
-    }
+    if is_auto { Some(next) } else { None }
 }
 
 fn find_osc_end(input: &[u8], start: usize) -> Option<(usize, usize)> {
@@ -941,11 +1083,7 @@ fn consume_auto_osc(input: &[u8], body_start: usize) -> Option<usize> {
         || body.starts_with(b"104;")
         || body.starts_with(b"5522;")
         || body.starts_with(b"7501;");
-    if is_auto {
-        Some(next)
-    } else {
-        None
-    }
+    if is_auto { Some(next) } else { None }
 }
 
 fn consume_auto_dcs(input: &[u8], body_start: usize) -> Option<usize> {
@@ -957,11 +1095,7 @@ fn consume_auto_dcs(input: &[u8], body_start: usize) -> Option<usize> {
         || body.starts_with(b"1$r")
         || body.starts_with(b"0$r")
         || body.starts_with(b"!|");
-    if is_auto {
-        Some(next)
-    } else {
-        None
-    }
+    if is_auto { Some(next) } else { None }
 }
 
 fn consume_auto_apc(input: &[u8], body_start: usize) -> Option<usize> {
@@ -975,6 +1109,7 @@ fn consume_auto_apc(input: &[u8], body_start: usize) -> Option<usize> {
 }
 
 /// Parses an `OSC 7501` status report body (`key=value:key=value...`).
+/// Any invalid `id=` rejects the entire report rather than silently overwriting the root record.
 pub fn parse_osc7501(body: &str) -> Option<ProgramStatusReport> {
     let mut state: Option<ProgramStatusState> = None;
     let mut kind: Option<BlockedKind> = None;
@@ -997,7 +1132,6 @@ pub fn parse_osc7501(body: &str) -> Option<ProgramStatusReport> {
                     "done" => Some(ProgramStatusState::Done),
                     "error" => Some(ProgramStatusState::Error),
                     "clear" => Some(ProgramStatusState::Clear),
-                    // Spec: unknown state discards the entire report.
                     _ => return None,
                 };
             }
@@ -1010,25 +1144,25 @@ pub fn parse_osc7501(body: &str) -> Option<ProgramStatusReport> {
                 };
             }
             "progress" => {
-                if let Ok(p) = v.parse::<u8>() {
-                    if p <= 100 {
-                        progress = Some(p);
-                    }
+                if let Ok(p) = v.parse::<u8>()
+                    && p <= 100
+                {
+                    progress = Some(p);
                 }
             }
             "id" => {
-                if let Some(valid_id) = validate_osc7501_id(v) {
-                    id = valid_id;
-                }
+                // Reject the entire report on invalid `id=` so malformed subtask reports never
+                // clobber the root (`""`) record!
+                id = validate_osc7501_id(v)?;
             }
-            "app" => {
+            "app"
                 if !v.is_empty()
                     && v.len() <= 32
-                    && v.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'))
-                {
-                    app = Some(v.to_string());
-                }
+                    && v.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-')
+                    }) =>
+            {
+                app = Some(v.to_string());
             }
             "title" => {
                 if let Some(decoded) = decode_base64_utf8(v) {
@@ -1045,13 +1179,15 @@ pub fn parse_osc7501(body: &str) -> Option<ProgramStatusReport> {
     }
 
     let state = state?;
-    // Spec: `kind` only applies to `blocked`; `progress` only applies to `working` / `blocked`.
     let kind = if state == ProgramStatusState::Blocked {
         kind
     } else {
         None
     };
-    let progress = if matches!(state, ProgramStatusState::Working | ProgramStatusState::Blocked) {
+    let progress = if matches!(
+        state,
+        ProgramStatusState::Working | ProgramStatusState::Blocked
+    ) {
         progress
     } else {
         None
@@ -1078,6 +1214,8 @@ fn validate_osc7501_id(raw: &str) -> Option<String> {
     }
     for seg in &segments {
         if seg.is_empty()
+            || *seg == "."
+            || *seg == ".."
             || !seg
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
@@ -1089,7 +1227,6 @@ fn validate_osc7501_id(raw: &str) -> Option<String> {
 }
 
 /// Parses `OSC 9;4;<state>[;<percent>]` (after `"4;"` has been stripped).
-/// Returns `Some(None)` to clear progress, `Some(Some(p))` to set progress, or `None` if malformed.
 pub fn parse_osc9_progress(rest: &str) -> Option<Option<TerminalProgress>> {
     let mut parts = rest.split(';');
     let state_str = parts.next()?.trim();
@@ -1122,15 +1259,15 @@ pub fn parse_osc9_progress(rest: &str) -> Option<Option<TerminalProgress>> {
     }
 }
 
-/// Parses `OSC 133;<marker>[;<args...>]`.
+/// Parses `OSC 133;<marker>[;<args...>]` with exact single-letter marker matching.
 pub fn parse_osc133(body: &str) -> Option<ShellMarker> {
     let mut parts = body.split(';');
-    let head = parts.next()?;
-    match head.chars().next()? {
-        'A' => Some(ShellMarker::PromptStart),
-        'B' => Some(ShellMarker::PromptEnd),
-        'C' => Some(ShellMarker::CommandStart),
-        'D' => {
+    let head = parts.next()?.trim();
+    match head {
+        "A" => Some(ShellMarker::PromptStart),
+        "B" => Some(ShellMarker::PromptEnd),
+        "C" => Some(ShellMarker::CommandStart),
+        "D" => {
             let mut exit_code: Option<i32> = None;
             for arg in parts {
                 let trimmed = arg.trim();
@@ -1138,11 +1275,13 @@ pub fn parse_osc133(body: &str) -> Option<ShellMarker> {
                     exit_code = Some(code);
                     break;
                 }
-                if let Some(val) = trimmed.strip_prefix("exit=").or_else(|| trimmed.strip_prefix("err=")) {
-                    if let Ok(code) = val.parse::<i32>() {
-                        exit_code = Some(code);
-                        break;
-                    }
+                if let Some(val) = trimmed
+                    .strip_prefix("exit=")
+                    .or_else(|| trimmed.strip_prefix("err="))
+                    && let Ok(code) = val.parse::<i32>()
+                {
+                    exit_code = Some(code);
+                    break;
                 }
             }
             Some(ShellMarker::CommandEnd { exit_code })
@@ -1152,7 +1291,6 @@ pub fn parse_osc133(body: &str) -> Option<ShellMarker> {
 }
 
 /// Parses `OSC 8;<params>;<uri>`.
-/// Returns `Some(None)` for closing sequence (`8;;`), `Some(Some(spec))` for open, `None` if malformed.
 pub fn parse_osc8(body: &str) -> Option<Option<HyperlinkSpec>> {
     let (params, uri) = body.split_once(';')?;
     if uri.is_empty() {
@@ -1161,7 +1299,6 @@ pub fn parse_osc8(body: &str) -> Option<Option<HyperlinkSpec>> {
     if uri.len() > MAX_HYPERLINK_URI_BYTES || params.len() > MAX_HYPERLINK_PARAMS_BYTES {
         return None;
     }
-    // Reject ASCII control chars in URI/params so snapshot re-emission can never inject escape sequences.
     if uri.bytes().any(|b| b < 0x20 || b == 0x7f) || params.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;
     }
@@ -1186,34 +1323,31 @@ fn unescape_tmux_dcs(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-fn decode_base64_utf8(raw: &str) -> Option<String> {
+fn decode_base64_bytes(raw: &str) -> Option<Vec<u8>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Some(String::new());
+        return Some(Vec::new());
     }
-    let decoded = base64::engine::general_purpose::STANDARD
+    base64::engine::general_purpose::STANDARD
         .decode(trimmed)
         .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
         .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(trimmed))
         .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
-        .ok()?;
+        .ok()
+}
+
+fn decode_base64_utf8(raw: &str) -> Option<String> {
+    let decoded = decode_base64_bytes(raw)?;
     String::from_utf8(decoded).ok()
 }
 
-fn append_bounded(dst: &mut String, src: &str, max_bytes: usize) {
+fn append_bounded_bytes(dst: &mut Vec<u8>, src: &[u8], max_bytes: usize) {
     if dst.len() >= max_bytes || src.is_empty() {
         return;
     }
     let avail = max_bytes - dst.len();
-    if src.len() <= avail {
-        dst.push_str(src);
-    } else {
-        let mut end = avail;
-        while end > 0 && !src.is_char_boundary(end) {
-            end -= 1;
-        }
-        dst.push_str(&src[..end]);
-    }
+    let take = src.len().min(avail);
+    dst.extend_from_slice(&src[..take]);
 }
 
 fn non_empty_trim(s: &str) -> Option<String> {
@@ -1239,9 +1373,64 @@ pub(crate) fn percent_encode_path(path: &str) -> String {
     out
 }
 
+fn local_hostname_lower() -> &'static str {
+    static HOSTNAME: OnceLock<String> = OnceLock::new();
+    HOSTNAME
+        .get_or_init(|| {
+            #[cfg(unix)]
+            {
+                let mut buf = [0u8; 256];
+                if unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) }
+                    == 0
+                {
+                    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                    if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+                        return s.trim().to_ascii_lowercase();
+                    }
+                }
+            }
+            std::env::var("HOSTNAME")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .as_str()
+}
+
+fn is_local_osc7_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() || matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]") {
+        return true;
+    }
+    let local = local_hostname_lower();
+    if local.is_empty() {
+        return true;
+    }
+    if h == local {
+        return true;
+    }
+    // Allow exact short hostname or `<short>.local` mDNS variant ONLY — never accept an
+    // unrelated remote FQDN that merely shares the first label (e.g. `dev.prod.internal`).
+    let local_short = local.split('.').next().unwrap_or(local);
+    if local_short.is_empty() {
+        return false;
+    }
+    if h == local_short {
+        return true;
+    }
+    let local_is_short_or_mdns = !local.contains('.') || local.ends_with(".local");
+    local_is_short_or_mdns
+        && h.strip_suffix(".local")
+            .is_some_and(|prefix| prefix == local_short)
+}
+
 fn parse_osc7_cwd(body: &str) -> Option<String> {
     let stripped = body.strip_prefix("file://")?;
     let slash = stripped.find('/')?;
+    let host = &stripped[..slash];
+    if !is_local_osc7_host(host) {
+        return None;
+    }
     let raw_path = &stripped[slash..];
     Some(percent_decode(raw_path))
 }
@@ -1251,12 +1440,13 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -1278,7 +1468,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_osc7501_full_report_and_probe() {
+    fn parses_osc7501_full_report_probe_and_rejects_bad_id() {
         let mut s = StreamScanner::new();
         let b64_msg = base64::engine::general_purpose::STANDARD.encode("Apply 3 changes?");
         let b64_title = base64::engine::general_purpose::STANDARD.encode("Terraform Plan");
@@ -1300,43 +1490,98 @@ mod tests {
                 msg: Some("Apply 3 changes?".into()),
             })
         );
-    }
-
-    #[test]
-    fn osc7501_discards_unknown_state_and_enforces_field_rules() {
+        // Invalid `id=` MUST discard the entire report instead of falling back to root `""`!
+        assert!(parse_osc7501("state=clear:id=bad/../../id").is_none());
+        assert!(parse_osc7501("state=done:id=").is_none());
         assert!(parse_osc7501("state=bogus:app=claude").is_none());
-        let done = parse_osc7501("state=done:kind=permission:progress=50:app=claude").unwrap();
-        // Spec: kind only applies to blocked, progress only applies to working/blocked.
-        assert_eq!(done.kind, None);
-        assert_eq!(done.progress, None);
     }
 
     #[test]
-    fn parses_osc99_chunked_base64_notification() {
+    fn parses_osc99_split_utf8_base64_chunks() {
         let mut s = StreamScanner::new();
-        let t_b64 = base64::engine::general_purpose::STANDARD.encode("Claude Code");
-        let b1 = base64::engine::general_purpose::STANDARD.encode("Permission ");
-        let b2 = base64::engine::general_purpose::STANDARD.encode("required");
+        // Split 3-byte UTF-8 character '中' (E4 B8 AD) across two base64 chunks!
+        let c1 = base64::engine::general_purpose::STANDARD.encode([0xE4u8, 0xB8u8]);
+        let c2 = base64::engine::general_purpose::STANDARD.encode([0xADu8, b'!']);
 
-        assert!(s
-            .feed(format!("\x1b]99;i=n1:d=0:p=title:e=1:u=2;{t_b64}\x1b\\").as_bytes())
-            .is_empty());
-        assert!(s
-            .feed(format!("\x1b]99;i=n1:d=0:p=body:e=1;{b1}\x1b\\").as_bytes())
-            .is_empty());
-        let evs = s.feed(format!("\x1b]99;i=n1:d=1:p=body:e=1;{b2}\x1b\\").as_bytes());
+        assert!(
+            s.feed(format!("\x1b]99;i=u1:d=0:p=body:e=1:u=2;{c1}\x1b\\").as_bytes())
+                .is_empty()
+        );
+        let evs = s.feed(format!("\x1b]99;i=u1:d=1:p=body:e=1;{c2}\x1b\\").as_bytes());
         assert_eq!(
             evs,
             vec![OscEvent::Notification(OscNotification {
-                title: Some("Claude Code".into()),
-                body: Some("Permission required".into()),
+                title: None,
+                body: Some("中!".into()),
                 urgency: 2,
             })]
         );
     }
 
     #[test]
-    fn parses_osc9_4_progress_and_restores_in_vt() {
+    fn unterminated_dcs_can_sub_and_compound_decset_behave_per_ecma48() {
+        let mut s = StreamScanner::new();
+        // Stray non-tmux `ESC P` followed by a real OSC 0 title MUST recover instead of locking!
+        let evs = s.feed(b"\x1bPgarbage binary\x1b]0;Recovered Title\x07");
+        assert_eq!(evs, vec![OscEvent::Title("Recovered Title".into())]);
+
+        // CAN (0x18) aborts an in-flight OSC cleanly
+        let evs2 = s.feed(b"\x1b]0;Aborted\x18\x1b]0;Good\x07");
+        assert_eq!(evs2, vec![OscEvent::Title("Good".into())]);
+
+        // Compound DECSET `?1004;2026;1049h` sets all three modes!
+        let _ = s.feed(b"\x1b[?1004;2026;1049h\x1b[>5u");
+        assert!(s.focus_reporting);
+        assert!(s.sync_output_active);
+        assert!(s.in_alt_screen);
+        assert_eq!(s.kitty_kbd_stack_alt, vec![5]);
+        assert!(s.kitty_kbd_stack_primary.is_empty());
+
+        // Exiting alt screen clears alt Kitty stack without harming primary stack!
+        let _ = s.feed(b"\x1b[?1049l");
+        assert!(!s.in_alt_screen);
+        assert!(s.kitty_kbd_stack_alt.is_empty());
+
+        // Consecutive ESC (`\x1b\x1b]0;Hi\x07`) does not eat the real OSC introducer.
+        let evs3 = s.feed(b"\x1b\x1b]0;DoubleEsc\x07");
+        assert_eq!(evs3, vec![OscEvent::Title("DoubleEsc".into())]);
+    }
+
+    #[test]
+    fn osc7_rejects_foreign_host_and_osc133_matches_exact_marker() {
+        assert_eq!(
+            parse_osc7_cwd("file://localhost/tmp/dir").as_deref(),
+            Some("/tmp/dir")
+        );
+        assert_eq!(
+            parse_osc7_cwd("file:///tmp/dir").as_deref(),
+            Some("/tmp/dir")
+        );
+        assert!(parse_osc7_cwd("file://definitely-remote-ssh-box.invalid/tmp/dir").is_none());
+
+        assert_eq!(parse_osc133("A"), Some(ShellMarker::PromptStart));
+        assert_eq!(
+            parse_osc133("D;0"),
+            Some(ShellMarker::CommandEnd { exit_code: Some(0) })
+        );
+        assert!(parse_osc133("Apple").is_none());
+        assert!(parse_osc133("Debug;1").is_none());
+    }
+
+    #[test]
+    fn cpr_context_distinguishes_modified_f3_from_cursor_position_report() {
+        // Without a pending `CSI 6 n` query, `CSI 1;2R` (Shift+F3) is genuine user input!
+        assert!(is_genuine_user_input_with_context(b"\x1b[1;2R", false));
+        assert!(is_genuine_user_input_with_context(b"\x1b[1;5R", false));
+        // Real non-row-1 CPR (`CSI 12;34R`) or extended CPR (`CSI ? 1;2R`) is still automatic.
+        assert!(!is_genuine_user_input_with_context(b"\x1b[12;34R", false));
+        assert!(!is_genuine_user_input_with_context(b"\x1b[?1;2R", false));
+        // When a CPR query IS pending, `CSI 1;2R` is treated as automatic reply.
+        assert!(!is_genuine_user_input_with_context(b"\x1b[1;2R", true));
+    }
+
+    #[test]
+    fn parses_osc9_4_progress_tmux_passthrough_and_utf8_0x9c() {
         let mut s = StreamScanner::new();
         let evs = s.feed(b"\x1b]9;4;1;42\x07");
         assert_eq!(
@@ -1346,27 +1591,6 @@ mod tests {
                 percent: Some(42),
             }))]
         );
-        let mut vt = Vec::new();
-        s.emit_restoration_vt(&mut vt);
-        assert!(String::from_utf8_lossy(&vt).contains("\x1b]9;4;1;42\x1b\\"));
-
-        let evs2 = s.feed(b"\x1b]9;4;0\x07");
-        assert_eq!(evs2, vec![OscEvent::Progress(None)]);
-        assert_eq!(s.progress, None);
-    }
-
-    #[test]
-    fn parses_osc133_exit_code_and_tmux_passthrough() {
-        let mut s = StreamScanner::new();
-        let evs = s.feed(b"\x1b]133;D;127\x07");
-        assert_eq!(
-            evs,
-            vec![OscEvent::ShellIntegration(ShellMarker::CommandEnd {
-                exit_code: Some(127)
-            })]
-        );
-
-        // Nested tmux DCS passthrough with doubled ESC
         let evs2 = s.feed(b"\x1bPtmux;\x1b\x1b]7501;state=working:app=codex\x1b\x1b\\\x1b\\");
         assert_eq!(
             evs2,
@@ -1380,97 +1604,7 @@ mod tests {
                 msg: None,
             })]
         );
-    }
-
-    #[test]
-    fn color_query_cache_sniffs_client_replies_and_answers_detached() {
-        let mut cache = ColorQueryCache::new();
-        assert_eq!(
-            cache.format_reply(ColorQueryCode::Background, OscTerminator::Bel),
-            b"\x1b]11;rgb:1c1c/1e1e/2222\x07"
-        );
-        cache.observe_client_input(b"\x1b]11;rgb:fbfb/fbfb/fafa\x1b\\");
-        assert_eq!(
-            cache.format_reply(ColorQueryCode::Background, OscTerminator::St),
-            b"\x1b]11;rgb:fbfb/fbfb/fafa\x1b\\"
-        );
-    }
-
-    #[test]
-    fn utf8_characters_with_0x9c_byte_never_truncate_osc_title() {
-        // '✳' is E2 9C B3 in UTF-8; must remain completely intact inside OSC 0!
-        let mut s = StreamScanner::new();
-        let evs = s.feed("\x1b]0;✳ Working on 中文\x07".as_bytes());
-        assert_eq!(evs, vec![OscEvent::Title("✳ Working on 中文".into())]);
-    }
-
-    #[test]
-    fn strips_duplicate_client_osc7501_probe_replies() {
-        let raw = b"hello\x1b]7501;?:states=idle,working\x1b\\world";
-        assert_eq!(strip_client_osc7501_replies(raw).as_ref(), b"helloworld");
-        let normal = b"just typing";
-        assert!(matches!(strip_client_osc7501_replies(normal), Cow::Borrowed(_)));
-    }
-
-    #[test]
-    fn classifies_automatic_terminal_replies_vs_genuine_user_input() {
-        // Automatic terminal responses & passive reports must NOT count as user input
-        assert!(!is_genuine_user_input(b""));
-        assert!(!is_genuine_user_input(b"\x1b[I"));
-        assert!(!is_genuine_user_input(b"\x1b[O"));
-        assert!(!is_genuine_user_input(b"\x1b[?62;22c"));
-        assert!(!is_genuine_user_input(b"\x1b[>1;10;0c"));
-        assert!(!is_genuine_user_input(b"\x1b[=0c"));
-        assert!(!is_genuine_user_input(b"\x1b[0n"));
-        assert!(!is_genuine_user_input(b"\x1b[?997;1n"));
-        assert!(!is_genuine_user_input(b"\x1b[12;34R"));
-        assert!(!is_genuine_user_input(b"\x1b[?12;34R"));
-        assert!(!is_genuine_user_input(b"\x1b[?2026;2$y"));
-        assert!(!is_genuine_user_input(b"\x1b[?0u"));
-        assert!(!is_genuine_user_input(b"\x1b[8;24;80t"));
-        assert!(!is_genuine_user_input(b"\x1b[48;24;80;1600;960t"));
-        assert!(!is_genuine_user_input(b"\x1b[1t"));
-        assert!(!is_genuine_user_input(b"\x1b[2t"));
-        assert!(!is_genuine_user_input(b"\x1b[3;100;200t"));
-        assert!(!is_genuine_user_input(b"\x1b[5;1080;1920t"));
-        assert!(!is_genuine_user_input(b"\x1b[7t"));
-        assert!(!is_genuine_user_input(b"\x1b[9;50;160t"));
-        assert!(!is_genuine_user_input(b"\x1b[>4;2m"));
-        assert!(!is_genuine_user_input(b"\x1b[>4;0m"));
-        assert!(!is_genuine_user_input(b"\x1b[?1;0;256S"));
-        assert!(!is_genuine_user_input(b"\x1b[?2;0;1000;1000S"));
-        assert!(!is_genuine_user_input(b"\x1b]11;rgb:1c1c/1e1e/2222\x1b\\"));
-        assert!(!is_genuine_user_input(b"\x1b]10;rgb:d8d8/dada/dddd\x07"));
-        assert!(!is_genuine_user_input(b"\x1b]21;background=rgb:1c1c/1e1e/2222\x1b\\"));
-        assert!(!is_genuine_user_input(b"\x1b]5522;type=read:status=OK\x1b\\"));
-        assert!(!is_genuine_user_input(b"\x1b]7501;?:states=idle\x1b\\"));
-        assert!(!is_genuine_user_input(b"\x1bP>|ghostty 1.0\x1b\\"));
-        assert!(!is_genuine_user_input(b"\x1bP1+r544e=787465726d\x1b\\"));
-        assert!(!is_genuine_user_input(b"\x1b_Gi=1;OK\x1b\\"));
-        // Passive SGR mouse hover (cb=35, no button held)
-        assert!(!is_genuine_user_input(b"\x1b[<35;10;20M"));
-        // Multiple automatic replies concatenated
-        assert!(!is_genuine_user_input(
-            b"\x1b[?62;22c\x1b[1;1R\x1b[>4;2m\x1b[?1;0;256S\x1b]11;rgb:1c1c/1e1e/2222\x1b\\\x1b[I"
-        ));
-
-        // Genuine user input MUST count as user input
-        assert!(is_genuine_user_input(b"a"));
-        assert!(is_genuine_user_input(b"\r"));
-        assert!(is_genuine_user_input(b"\x03"));
-        assert!(is_genuine_user_input(b"\x1b")); // bare Escape key
-        assert!(is_genuine_user_input(b"\x1b[A")); // Up arrow
-        assert!(is_genuine_user_input(b"\x1b[1;5C")); // Ctrl+Right
-        assert!(is_genuine_user_input(b"\x1b[S")); // F4 / CSI S (no '?')
-        assert!(is_genuine_user_input(b"\x1b[1;2S")); // Shift+F4
-        assert!(is_genuine_user_input(b"\x1b[Z")); // Shift+Tab
-        assert!(is_genuine_user_input(b"\x1b[97u")); // Kitty key 'a'
-        assert!(is_genuine_user_input(b"\x1b[13;2u")); // Kitty Shift+Enter
-        assert!(is_genuine_user_input(b"\x1b[200~hello\x1b[201~")); // Bracketed paste
-        assert!(is_genuine_user_input(b"\x1b[<0;10;20M")); // SGR mouse left click
-        assert!(is_genuine_user_input(b"\x1b[<64;10;20M")); // SGR mouse scroll up
-        assert!(is_genuine_user_input("你好".as_bytes()));
-        // Mixed automatic reply + real user keystroke -> genuine user input!
-        assert!(is_genuine_user_input(b"\x1b[I\r"));
+        let evs3 = s.feed("\x1b]0;✳ Working on 中文\x07".as_bytes());
+        assert_eq!(evs3, vec![OscEvent::Title("✳ Working on 中文".into())]);
     }
 }

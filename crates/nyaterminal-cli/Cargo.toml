@@ -1,22 +1,24 @@
 [package]
 name = "nyaterminal-cli"
-version = "0.3.0"
+version = "0.4.0"
 edition.workspace = true
 
 [dependencies]
 nyaterminal-proto.workspace = true
 nyaterminal-crypto.workspace = true
-nyaterminal-transport.workspace = true
+nyaterminal-transport = { path = "../nyaterminal-transport", default-features = false, features = ["updates"] }
 nyaterminal-core.workspace = true
 tokio.workspace = true
 clap.workspace = true
-tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 qrcode.workspace = true
 crossterm.workspace = true
-dirs.workspace = true
 vt100.workspace = true
 rand.workspace = true
+ulid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

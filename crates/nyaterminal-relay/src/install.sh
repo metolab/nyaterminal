@@ -8,7 +8,10 @@ RELAY_URL=__NYATERMINAL_RELAY_URL__
 DEFAULT_UPDATE_SOURCE=__NYATERMINAL_UPDATE_SOURCE__
 GITHUB_REPO=__NYATERMINAL_GITHUB_REPO__
 CNB_REPO=__NYATERMINAL_CNB_REPO__
-DEFAULT_INSECURE=__NYATERMINAL_INSECURE__
+DEFAULT_RELAY_INSECURE=__NYATERMINAL_INSECURE__
+# Relay-verified (Ed25519) host release tables (`<platform> <tag> <filename> <sha256>`)
+BAKED_STABLE_MANIFEST=__NYATERMINAL_BAKED_STABLE__
+BAKED_BETA_MANIFEST=__NYATERMINAL_BAKED_BETA__
 
 JOIN_TOKEN="${NYATERMINAL_JOIN_TOKEN:-}"
 CHANNEL="${NYATERMINAL_CHANNEL:-stable}"
@@ -16,11 +19,14 @@ UPDATE_SOURCE="${NYATERMINAL_UPDATE_SOURCE:-$DEFAULT_UPDATE_SOURCE}"
 NODE_NAME="${NYATERMINAL_NAME:-}"
 INSTALL_DIR="${NYATERMINAL_INSTALL_DIR:-}"
 CONFIG_DIR="${NYATERMINAL_CONFIG_DIR:-}"
-INSECURE="${NYATERMINAL_INSECURE:-$DEFAULT_INSECURE}"
+# RELAY_INSECURE applies ONLY to talking to the Relay (never disables TLS verify for GitHub/CNB!)
+RELAY_INSECURE="${NYATERMINAL_INSECURE:-$DEFAULT_RELAY_INSECURE}"
 NO_SERVICE="${NYATERMINAL_NO_SERVICE:-0}"
 FORCE_BACKGROUND="${NYATERMINAL_BACKGROUND:-0}"
 FORCE_UPGRADE=0
 FORCE_REINSTALL="${NYATERMINAL_FORCE:-0}"
+PINNED_SHA256="${NYATERMINAL_SHA256:-}"
+ALLOW_UNVERIFIED_INDEX=0
 
 log() {
     printf '[nyaterminal] %s\n' "$*"
@@ -47,7 +53,7 @@ Usage:
     curl -fsSL "${RELAY_URL}/install.sh" | sh -s -- --upgrade
 
 Options:
-  --token <TOKEN>             Pre-authorized join token (or env NYATERMINAL_JOIN_TOKEN)
+  --token <TOKEN>             Pre-authorized join token (prefer env NYATERMINAL_JOIN_TOKEN)
   --upgrade                   Upgrade an existing nyaterminald installation without re-enrolling
   --force                     Allow reinstalling the same version during --upgrade
   --channel <stable|beta>     Release channel (default: stable)
@@ -55,7 +61,9 @@ Options:
   --name <NAME>               Override display name during fresh join
   --install-dir <DIR>         Binary install directory (default: /usr/local/bin or ~/.local/bin)
   --config-dir <DIR>          Daemon config directory override
-  --insecure                  Skip TLS certificate verification (dev / self-signed relay)
+  --insecure                  Skip TLS certificate verification for self-signed Relay / custom mirror only
+  --sha256 <HEX>              Pin expected 64-hex SHA-256 of the downloaded archive
+  --allow-unverified-index    Allow unverified mirror channel index if Relay has no baked Ed25519 manifest
   --background                Run as a detached supervised background daemon (skip systemd/launchd)
   --no-service                Skip service manager setup and automatic background start
   -h, --help                  Show this help message
@@ -94,8 +102,17 @@ while [ $# -gt 0 ]; do
             CONFIG_DIR="$2"
             shift 2
             ;;
+        --sha256)
+            [ $# -ge 2 ] || die "--sha256 requires a value"
+            PINNED_SHA256="$2"
+            shift 2
+            ;;
+        --allow-unverified-index)
+            ALLOW_UNVERIFIED_INDEX=1
+            shift
+            ;;
         --insecure)
-            INSECURE=1
+            RELAY_INSECURE=1
             shift
             ;;
         --upgrade)
@@ -128,6 +145,25 @@ case "$CHANNEL" in
     stable|beta) ;;
     *) die "Unsupported channel '${CHANNEL}' (expected 'stable' or 'beta')" ;;
 esac
+
+# Validate optional pinned SHA-256 format
+if [ -n "$PINNED_SHA256" ]; then
+    PINNED_SHA256="$(printf '%s' "$PINNED_SHA256" | tr 'A-Z' 'a-z')"
+    case "$PINNED_SHA256" in
+        *[!0-9a-f]*) die "Invalid --sha256 value (must be 64 hex characters)" ;;
+    esac
+    if [ "${#PINNED_SHA256}" -ne 64 ]; then
+        die "Invalid --sha256 length (expected 64 hex characters)"
+    fi
+fi
+
+# Reject embedded newlines in paths used for unit/plist/init.sh generation
+reject_newline() {
+    case "$1" in
+        *"
+"*) die "Path/value must not contain newline characters" ;;
+    esac
+}
 
 need_cmd() {
     command -v "$1" >/dev/null 2>&1 || die "Required command '$1' not found in PATH"
@@ -167,6 +203,7 @@ if [ -z "${HOME:-}" ]; then
     [ -n "${HOME:-}" ] || HOME="/tmp"
     export HOME
 fi
+reject_newline "$HOME"
 
 # Resolve installation directory
 if [ -z "$INSTALL_DIR" ]; then
@@ -178,6 +215,8 @@ if [ -z "$INSTALL_DIR" ]; then
         INSTALL_DIR="${HOME}/.local/bin"
     fi
 fi
+reject_newline "$INSTALL_DIR"
+[ -z "$CONFIG_DIR" ] || reject_newline "$CONFIG_DIR"
 BIN_PATH="${INSTALL_DIR}/nyaterminald"
 
 # Resolve effective config directory (matches Rust `dirs::config_dir()/nyaterminal`)
@@ -215,7 +254,7 @@ if [ "$FORCE_UPGRADE" -eq 1 ] || { [ -z "$JOIN_TOKEN" ] && { [ "$DAEMON_RUNNING"
     fi
     log "Delegating upgrade to '${BIN_PATH} self-update' (Ed25519 verified, zero-downtime)..."
     set -- self-update --channel "$CHANNEL" --source "$UPDATE_SOURCE"
-    if [ "$INSECURE" = "1" ]; then
+    if [ "$RELAY_INSECURE" = "1" ]; then
         set -- "$@" --insecure
     fi
     if [ "$FORCE_REINSTALL" = "1" ]; then
@@ -229,14 +268,17 @@ if [ -z "$JOIN_TOKEN" ]; then
     die "Missing NYATERMINAL_JOIN_TOKEN. Generate a pre-authorized install command in your Relay Admin UI (${RELAY_URL}), or pass --upgrade on an already-configured host."
 fi
 
-curl_fetch() {
-    url="$1"
-    out="$2"
-    timeout="${3:-60}"
-    if [ "$INSECURE" = "1" ]; then
-        curl -fsSLk --connect-timeout 8 --max-time "$timeout" "$url" -o "$out"
+# Public mirrors (github/cnb) ALWAYS enforce strict TLS certificate verification.
+# Only custom self-hosted mirrors honor RELAY_INSECURE=1.
+curl_fetch_mirror() {
+    cand="$1"
+    url="$2"
+    out="$3"
+    timeout="${4:-60}"
+    if [ "$cand" = "custom" ] && [ "$RELAY_INSECURE" = "1" ]; then
+        curl -fsSLk --connect-timeout 8 --max-time "$timeout" "$url" -o "$out" </dev/null
     else
-        curl -fsSL --connect-timeout 8 --max-time "$timeout" "$url" -o "$out"
+        curl -fsSL --connect-timeout 8 --max-time "$timeout" "$url" -o "$out" </dev/null
     fi
 }
 
@@ -244,7 +286,9 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/nyaterminal-install.XXXXXX")"
 cleanup() {
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Resolve candidate mirror list (GitHub + CNB, or custom base URL)
 resolve_channel_and_download() {
@@ -253,6 +297,17 @@ resolve_channel_and_download() {
     RESOLVED_FILENAME=""
     RESOLVED_SHA=""
     RESOLVED_ASSET_URL=""
+    TRUST_MODE="unverified"
+
+    baked_table="$BAKED_STABLE_MANIFEST"
+    if [ "$CHANNEL" = "beta" ]; then
+        baked_table="$BAKED_BETA_MANIFEST"
+    fi
+
+    baked_line=""
+    if [ -n "$baked_table" ]; then
+        baked_line="$(printf '%s\n' "$baked_table" | awk -v p="$PLATFORM" '$1 == p { print $2, $3, $4; exit }' || true)"
+    fi
 
     case "$UPDATE_SOURCE" in
         github|gh)
@@ -272,6 +327,40 @@ resolve_channel_and_download() {
             ;;
     esac
 
+    # Fast, secure path: use Relay's Ed25519-verified baked manifest!
+    if [ -n "$baked_line" ]; then
+        RESOLVED_TAG="$(printf '%s' "$baked_line" | awk '{print $1}')"
+        RESOLVED_FILENAME="$(printf '%s' "$baked_line" | awk '{print $2}')"
+        RESOLVED_SHA="$(printf '%s' "$baked_line" | awk '{print $3}')"
+        validate_safe_token "release tag" "$RESOLVED_TAG"
+        validate_safe_token "release filename" "$RESOLVED_FILENAME"
+        TRUST_MODE="relay-ed25519"
+        if [ -n "$PINNED_SHA256" ]; then
+            RESOLVED_SHA="$PINNED_SHA256"
+            TRUST_MODE="pinned-sha256"
+        fi
+        for cand in $CANDIDATES; do
+            case "$cand" in
+                github) rel_base="https://github.com/${GITHUB_REPO}/releases/download" ;;
+                cnb) rel_base="https://cnb.cool/${CNB_REPO}/-/releases/download" ;;
+                custom) rel_base="${UPDATE_SOURCE%/}/releases/download" ;;
+            esac
+            RESOLVED_ASSET_URL="${rel_base}/${RESOLVED_TAG}/${RESOLVED_FILENAME}"
+            log "Downloading ${RESOLVED_ASSET_URL} (verified via ${TRUST_MODE})..."
+            if curl_fetch_mirror "$cand" "$RESOLVED_ASSET_URL" "$ARCHIVE_FILE" 180; then
+                return 0
+            fi
+            warn "Download failed from ${cand}; trying fallback if configured..."
+        done
+        die "Failed to download ${RESOLVED_FILENAME} from configured update source(s): ${UPDATE_SOURCE}"
+    fi
+
+    # Cold/offline relay without prefetched Ed25519 manifest: FAIL CLOSED unless --sha256
+    # or explicit --allow-unverified-index was passed!
+    if [ -z "$PINNED_SHA256" ] && [ "$ALLOW_UNVERIFIED_INDEX" -ne 1 ]; then
+        die "Relay has no cached Ed25519-verified host manifest for '${CHANNEL}/${PLATFORM}'. Wait ~15s for the relay to finish prefetching manifests, or re-run with --sha256 <EXPECTED_64HEX> (or --allow-unverified-index to bypass signature verification)."
+    fi
+
     for cand in $CANDIDATES; do
         case "$cand" in
             github)
@@ -290,7 +379,7 @@ resolve_channel_and_download() {
         esac
 
         log "Fetching host channel index (${CHANNEL}) from ${cand}..."
-        if ! curl_fetch "$idx_url" "$index_file" 15 2>/dev/null; then
+        if ! curl_fetch_mirror "$cand" "$idx_url" "$index_file" 15 2>/dev/null; then
             warn "Channel index unavailable from ${cand}; trying fallback if configured..."
             continue
         fi
@@ -304,16 +393,36 @@ resolve_channel_and_download() {
         RESOLVED_TAG="$(printf '%s' "$line" | awk '{print $1}')"
         RESOLVED_FILENAME="$(printf '%s' "$line" | awk '{print $2}')"
         RESOLVED_SHA="$(printf '%s' "$line" | awk '{print $3}')"
+        validate_safe_token "release tag" "$RESOLVED_TAG"
+        validate_safe_token "release filename" "$RESOLVED_FILENAME"
+        if [ -n "$PINNED_SHA256" ]; then
+            RESOLVED_SHA="$PINNED_SHA256"
+            TRUST_MODE="pinned-sha256"
+        else
+            warn "Proceeding with unverified mirror index (--allow-unverified-index)."
+            TRUST_MODE="unverified-index"
+        fi
         RESOLVED_ASSET_URL="${rel_base}/${RESOLVED_TAG}/${RESOLVED_FILENAME}"
 
         log "Downloading ${RESOLVED_ASSET_URL}..."
-        if curl_fetch "$RESOLVED_ASSET_URL" "${TMP_DIR}/${RESOLVED_FILENAME}" 180; then
+        if curl_fetch_mirror "$cand" "$RESOLVED_ASSET_URL" "$ARCHIVE_FILE" 180; then
             return 0
         fi
         warn "Download failed from ${cand}; trying fallback if configured..."
     done
 
     die "Failed to fetch nyaterminald release from configured update source(s): ${UPDATE_SOURCE}"
+}
+
+validate_safe_token() {
+    label="$1"
+    val="$2"
+    if [ -z "$val" ] || [ "$val" = "." ] || [ "$val" = ".." ]; then
+        die "Refusing unsafe ${label}: '${val}'"
+    fi
+    if ! printf '%s' "$val" | grep -Eq '^[A-Za-z0-9._+-]+$'; then
+        die "Refusing unsafe ${label}: '${val}'"
+    fi
 }
 
 verify_sha256() {
@@ -330,22 +439,42 @@ verify_sha256() {
     fi
     expected_lc="$(printf '%s' "$expected" | tr 'A-Z' 'a-z')"
     actual_lc="$(printf '%s' "$actual" | tr 'A-Z' 'a-z')"
+    if ! printf '%s' "$expected_lc" | grep -Eq '^[0-9a-f]{64}$'; then
+        die "Invalid expected SHA-256 checksum for ${RESOLVED_FILENAME}: '${expected_lc}'"
+    fi
+    if ! printf '%s' "$actual_lc" | grep -Eq '^[0-9a-f]{64}$'; then
+        die "Invalid computed SHA-256 checksum for ${RESOLVED_FILENAME}: '${actual_lc}'"
+    fi
     if [ "$expected_lc" != "$actual_lc" ]; then
         die "SHA-256 verification failed for ${RESOLVED_FILENAME}! expected=${expected_lc} actual=${actual_lc}"
     fi
 }
 
+shell_sq() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+systemd_quote() {
+    escaped="$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g; s/\$/$$/g')"
+    printf '"%s"' "$escaped"
+}
+
+xml_escape() {
+    printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g; s/'"'"'/\&apos;/g'
+}
+
+ARCHIVE_FILE="${TMP_DIR}/release.tar.gz"
 log "Fresh install | Platform: ${PLATFORM} | Channel: ${CHANNEL} | Source: ${UPDATE_SOURCE}"
 resolve_channel_and_download
-verify_sha256 "${TMP_DIR}/${RESOLVED_FILENAME}" "$RESOLVED_SHA"
-log "SHA-256 checksum verified (${RESOLVED_SHA})."
+verify_sha256 "$ARCHIVE_FILE" "$RESOLVED_SHA"
+log "SHA-256 checksum verified (${RESOLVED_SHA}, trust=${TRUST_MODE})."
 
-tar -xzf "${TMP_DIR}/${RESOLVED_FILENAME}" -C "$TMP_DIR"
+tar -xzf "$ARCHIVE_FILE" -C "$TMP_DIR"
 EXTRACTED_BIN=""
 if [ -f "${TMP_DIR}/nyaterminald" ]; then
     EXTRACTED_BIN="${TMP_DIR}/nyaterminald"
 else
-    EXTRACTED_BIN="$(find "$TMP_DIR" -maxdepth 3 -type f -name nyaterminald | head -n 1 || true)"
+    EXTRACTED_BIN="$(find "$TMP_DIR" -type f -name nyaterminald 2>/dev/null | head -n 1 || true)"
 fi
 [ -n "$EXTRACTED_BIN" ] && [ -f "$EXTRACTED_BIN" ] || die "Archive did not contain a 'nyaterminald' binary"
 
@@ -353,9 +482,13 @@ mkdir -p "$INSTALL_DIR"
 STAGED_BIN="${BIN_PATH}.new.$$"
 cp "$EXTRACTED_BIN" "$STAGED_BIN"
 chmod 0755 "$STAGED_BIN"
+if ! NEW_VERSION="$("$STAGED_BIN" --version 2>/dev/null)"; then
+    rm -f "$STAGED_BIN"
+    die "Downloaded nyaterminald binary failed --version pre-flight check (incompatible platform or corrupted)"
+fi
 mv -f "$STAGED_BIN" "$BIN_PATH"
 
-NEW_VERSION="$("$BIN_PATH" --version 2>/dev/null || printf 'nyaterminald %s' "$RESOLVED_TAG")"
+[ -n "$NEW_VERSION" ] || NEW_VERSION="nyaterminald ${RESOLVED_TAG}"
 log "Installed ${NEW_VERSION} -> ${BIN_PATH}"
 
 install_container_autostart_hook() {
@@ -363,9 +496,9 @@ install_container_autostart_hook() {
     if [ ! -f "$init_file" ] || [ ! -w "$init_file" ]; then
         return 1
     fi
-    start_cmd="\"${BIN_PATH}\""
+    start_cmd="$(shell_sq "$BIN_PATH")"
     if [ -n "$CONFIG_DIR" ]; then
-        start_cmd="${start_cmd} --config-dir \"${CONFIG_DIR}\""
+        start_cmd="${start_cmd} --config-dir $(shell_sq "$CONFIG_DIR")"
     fi
     start_cmd="${start_cmd} serve --daemon --supervise >/dev/null 2>&1 || true"
     begin_mark="# >>> nyaterminald autostart >>>"
@@ -396,9 +529,9 @@ start_detached_background() {
     log "Starting detached background daemon with crash-recovery supervisor..."
     run_daemon serve --daemon --supervise
     if ! install_container_autostart_hook; then
-        cmd_hint="${BIN_PATH} serve --daemon --supervise"
+        cmd_hint="$(shell_sq "$BIN_PATH") serve --daemon --supervise"
         if [ -n "$CONFIG_DIR" ]; then
-            cmd_hint="${BIN_PATH} --config-dir ${CONFIG_DIR} serve --daemon --supervise"
+            cmd_hint="$(shell_sq "$BIN_PATH") --config-dir $(shell_sq "$CONFIG_DIR") serve --daemon --supervise"
         fi
         log "Container/non-systemd tip: to auto-start after container recreation, add to your entrypoint: ${cmd_hint}"
     fi
@@ -416,7 +549,10 @@ has_active_service_manager() {
             return 0
         fi
     elif [ "$OS" = "darwin" ] && command -v launchctl >/dev/null 2>&1; then
-        return 0
+        uid="$(id -u)"
+        if launchctl print "gui/${uid}" >/dev/null 2>&1; then
+            return 0
+        fi
     fi
     return 1
 }
@@ -428,9 +564,9 @@ install_or_restart_service() {
     fi
 
     if [ "$FORCE_BACKGROUND" != "1" ] && [ "$OS" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
-        exec_cmd="\"${BIN_PATH}\""
+        exec_cmd="$(systemd_quote "$BIN_PATH")"
         if [ -n "$CONFIG_DIR" ]; then
-            exec_cmd="\"${BIN_PATH}\" --config-dir \"${CONFIG_DIR}\""
+            exec_cmd="${exec_cmd} --config-dir $(systemd_quote "$CONFIG_DIR")"
         fi
         if [ "$(id -u)" -eq 0 ] && [ -d /run/systemd/system ]; then
             unit_path="/etc/systemd/system/nyaterminald.service"
@@ -446,6 +582,7 @@ User=root
 ExecStart=${exec_cmd} serve
 Restart=always
 RestartSec=3
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
@@ -469,6 +606,7 @@ Type=simple
 ExecStart=${exec_cmd} serve
 Restart=always
 RestartSec=3
+LimitNOFILE=65536
 
 [Install]
 WantedBy=default.target
@@ -483,15 +621,20 @@ EOF
             return 0
         fi
     elif [ "$FORCE_BACKGROUND" != "1" ] && [ "$OS" = "darwin" ] && command -v launchctl >/dev/null 2>&1; then
-        plist_dir="${HOME}/Library/LaunchAgents"
-        plist_path="${plist_dir}/moe.lyn.nyaterminald.plist"
-        mkdir -p "$plist_dir" "${HOME}/Library/Logs"
-        cfg_xml=""
-        if [ -n "$CONFIG_DIR" ]; then
-            cfg_xml="        <string>--config-dir</string>
-        <string>${CONFIG_DIR}</string>"
-        fi
-        cat > "$plist_path" <<EOF
+        uid="$(id -u)"
+        if launchctl print "gui/${uid}" >/dev/null 2>&1; then
+            plist_dir="${HOME}/Library/LaunchAgents"
+            plist_path="${plist_dir}/moe.lyn.nyaterminald.plist"
+            mkdir -p "$plist_dir" "${HOME}/Library/Logs"
+            bin_xml="$(xml_escape "$BIN_PATH")"
+            home_xml="$(xml_escape "$HOME")"
+            cfg_xml=""
+            if [ -n "$CONFIG_DIR" ]; then
+                cfg_escaped="$(xml_escape "$CONFIG_DIR")"
+                cfg_xml="        <string>--config-dir</string>
+        <string>${cfg_escaped}</string>"
+            fi
+            cat > "$plist_path" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -500,7 +643,7 @@ EOF
     <string>moe.lyn.nyaterminald</string>
     <key>ProgramArguments</key>
     <array>
-        <string>${BIN_PATH}</string>
+        <string>${bin_xml}</string>
 ${cfg_xml}
         <string>serve</string>
     </array>
@@ -510,32 +653,42 @@ ${cfg_xml}
     <true/>
     <key>LimitLoadToSessionType</key>
     <string>Aqua</string>
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
     <key>StandardOutPath</key>
-    <string>${HOME}/Library/Logs/nyaterminald.log</string>
+    <string>${home_xml}/Library/Logs/nyaterminald.log</string>
     <key>StandardErrorPath</key>
-    <string>${HOME}/Library/Logs/nyaterminald.log</string>
+    <string>${home_xml}/Library/Logs/nyaterminald.log</string>
 </dict>
 </plist>
 EOF
-        uid="$(id -u)"
-        launchctl bootout "gui/${uid}" "$plist_path" >/dev/null 2>&1 || true
-        launchctl bootstrap "gui/${uid}" "$plist_path"
-        log "macOS LaunchAgent active (${plist_path})."
-        return 0
+            launchctl bootout "gui/${uid}" "$plist_path" >/dev/null 2>&1 || true
+            if launchctl bootstrap "gui/${uid}" "$plist_path"; then
+                log "macOS LaunchAgent active (${plist_path})."
+                return 0
+            fi
+            warn "launchctl bootstrap failed; falling back to supervised background daemon."
+        else
+            warn "No active macOS Aqua GUI session detected (headless SSH); falling back to supervised background daemon."
+        fi
     fi
 
     start_detached_background
 }
 
 log "Authorizing node with relay ${RELAY_URL}..."
-set -- join "$RELAY_URL" --token "$JOIN_TOKEN"
+set -- join "$RELAY_URL"
 if [ -n "$NODE_NAME" ]; then
     set -- "$@" --name "$NODE_NAME"
 fi
-if [ "$INSECURE" = "1" ]; then
+if [ "$RELAY_INSECURE" = "1" ]; then
     set -- "$@" --insecure
 fi
-run_daemon "$@"
+# Pass join token via environment variable rather than argv to avoid `ps` exposure.
+NYATERMINAL_JOIN_TOKEN="$JOIN_TOKEN" run_daemon "$@"
 JOIN_TOKEN=""
 unset NYATERMINAL_JOIN_TOKEN 2>/dev/null || true
 

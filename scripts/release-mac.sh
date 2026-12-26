@@ -3,14 +3,14 @@
 #
 # Usage:
 #   ./scripts/release-mac.sh [--sign-mode auto|developer-id|local] [--skip-rust] [--skip-notarize]
-#                            [--skip-upload] [--notes FILE] [--sparkle-key FILE]
+#                            [--skip-upload] [--allow-dirty] [--notes FILE] [--sparkle-key FILE]
 #
 # Signing modes:
-#   auto          Uses Developer ID + Apple Notarization if a "Developer ID Application" cert is
-#                 installed in Keychain (or USE_CLOUD_DEVELOPER_ID=1 with ASC API key); otherwise
-#                 falls back to local Keychain signing (skipping notarization).
+#   auto          Automatically unlocks & mounts $MAC_SIGNING_KEYCHAIN (if set in release.env) to
+#                 locate "Developer ID Application"; falls back to `local` ONLY when --skip-upload
+#                 is set (public GitHub releases strictly require Developer ID signing).
 #   developer-id  Requires Developer ID Application signing + Apple Notarization (for public release).
-#   local         Signs with local Apple Development cert in Keychain (fast local distribution/testing).
+#   local         Signs with local Apple Development cert in Keychain (local testing only; upload blocked).
 #
 # Outputs are written to apple/build/release/mac/ (gitignored):
 #   - NyaTerminalNext-<ver>-arm64.zip   (Sparkle 2 auto-update archive)
@@ -22,7 +22,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 ASC_ENV_FILE="${ASC_ENV_FILE:-$HOME/Code/apple-sign/release.env}"
-if [ -z "${ASC_KEY_PATH:-}" ] && [ -f "$ASC_ENV_FILE" ]; then
+if [ -f "$ASC_ENV_FILE" ]; then
     # shellcheck disable=SC1090
     source "$ASC_ENV_FILE"
 fi
@@ -32,6 +32,7 @@ SIGN_MODE="auto"
 SKIP_RUST=0
 SKIP_NOTARIZE=0
 SKIP_UPLOAD=0
+ALLOW_DIRTY=0
 NOTES_FILE=""
 SPARKLE_KEY_FILE="${SPARKLE_ED_KEY_FILE:-$ROOT/.local/sparkle-eddsa-private.key}"
 
@@ -53,6 +54,10 @@ while (( $# )); do
             SKIP_UPLOAD=1
             shift
             ;;
+        --allow-dirty)
+            ALLOW_DIRTY=1
+            shift
+            ;;
         --notes)
             NOTES_FILE="$2"
             shift 2
@@ -62,7 +67,7 @@ while (( $# )); do
             shift 2
             ;;
         -h|--help)
-            sed -n '2,20p' "$0"
+            sed -n '2,22p' "$0"
             exit 0
             ;;
         *)
@@ -86,8 +91,53 @@ if [ ! -f "$SPARKLE_KEY_FILE" ]; then
     exit 1
 fi
 
+# Auto-unlock & temporarily mount $MAC_SIGNING_KEYCHAIN into the user keychain search list,
+# restoring the exact original keychain list and locking the signing keychain on exit/signals.
+ORIG_KEYCHAINS=()
+MOUNTED_SIGNING_KEYCHAIN=0
+SIGNING_KEYCHAIN_WAS_ORIGINALLY_MOUNTED=0
+cleanup_keychains() {
+    if [ "$MOUNTED_SIGNING_KEYCHAIN" -eq 1 ]; then
+        if [ "${#ORIG_KEYCHAINS[@]}" -gt 0 ]; then
+            security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" >/dev/null 2>&1 || true
+        fi
+        if [ "$SIGNING_KEYCHAIN_WAS_ORIGINALLY_MOUNTED" -eq 0 ] && [ -n "${MAC_SIGNING_KEYCHAIN:-}" ]; then
+            security lock-keychain "$MAC_SIGNING_KEYCHAIN" >/dev/null 2>&1 || true
+        fi
+    fi
+}
+trap cleanup_keychains EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+if [ -n "${MAC_SIGNING_KEYCHAIN:-}" ] && [ -f "$MAC_SIGNING_KEYCHAIN" ]; then
+    KC_PASS="${MAC_SIGNING_KEYCHAIN_PASSWORD:-}"
+    if [ -z "$KC_PASS" ] && [ -n "${MAC_SIGNING_KEYCHAIN_PASSWORD_FILE:-}" ] && [ -f "$MAC_SIGNING_KEYCHAIN_PASSWORD_FILE" ]; then
+        KC_PASS="$(tr -d '\r\n' < "$MAC_SIGNING_KEYCHAIN_PASSWORD_FILE")"
+    fi
+    if [ -n "$KC_PASS" ]; then
+        echo "==> Unlocking & temporarily mounting signing keychain: $(basename "$MAC_SIGNING_KEYCHAIN")..."
+        while IFS= read -r kc; do
+            kc_clean="$(printf '%s' "$kc" | sed -E 's/^[[:space:]]*"?//; s/"?[[:space:]]*$//')"
+            if [ -n "$kc_clean" ]; then
+                ORIG_KEYCHAINS+=("$kc_clean")
+                if [ "$kc_clean" = "$MAC_SIGNING_KEYCHAIN" ]; then
+                    SIGNING_KEYCHAIN_WAS_ORIGINALLY_MOUNTED=1
+                fi
+            fi
+        done < <(security list-keychains -d user)
+        security unlock-keychain -p "$KC_PASS" "$MAC_SIGNING_KEYCHAIN"
+        security list-keychains -d user -s "$MAC_SIGNING_KEYCHAIN" ${ORIG_KEYCHAINS[@]+"${ORIG_KEYCHAINS[@]}"}
+        MOUNTED_SIGNING_KEYCHAIN=1
+    else
+        echo "WARN: MAC_SIGNING_KEYCHAIN is set but no password/password file found; searching existing keychains." >&2
+    fi
+fi
+
 HAS_DEV_ID=0
-if security find-identity -v -p codesigning | grep -q "Developer ID Application"; then
+CODESIGN_IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+if printf '%s\n' "$CODESIGN_IDENTITIES" | grep -F "Developer ID Application" >/dev/null; then
     HAS_DEV_ID=1
 fi
 
@@ -101,7 +151,13 @@ if [ "$EFFECTIVE_MODE" = "auto" ]; then
     fi
 fi
 
-# Read version & build from apple/project.yml (NyaTerminalMac target)
+if [ "$EFFECTIVE_MODE" = "local" ] && [ "$SKIP_UPLOAD" -eq 0 ]; then
+    echo "ERROR: refusing to publish a public GitHub release in 'local' signing mode." >&2
+    echo "Ensure Developer ID Application cert is unlocked (MAC_SIGNING_KEYCHAIN) or pass --skip-upload." >&2
+    exit 1
+fi
+
+# Read version, build & public EdDSA key from apple/project.yml (NyaTerminalMac target)
 MAC_VER="$(awk '
     /^  NyaTerminalMac:/ { in_mac=1; next }
     in_mac && /^  [A-Za-z]/ { in_mac=0 }
@@ -112,11 +168,45 @@ MAC_BUILD="$(awk '
     in_mac && /^  [A-Za-z]/ { in_mac=0 }
     in_mac && /CURRENT_PROJECT_VERSION:/ { gsub(/[[:space:]"]/, "", $2); print $2; exit }
 ' apple/project.yml)"
-if [ -z "$MAC_VER" ] || [ -z "$MAC_BUILD" ]; then
-    echo "ERROR: could not read NyaTerminalMac MARKETING_VERSION / CURRENT_PROJECT_VERSION from apple/project.yml" >&2
+SUPUBLIC_ED_KEY="$(awk '
+    /^  NyaTerminalMac:/ { in_mac=1; next }
+    in_mac && /^  [A-Za-z]/ { in_mac=0 }
+    in_mac && /SUPublicEDKey:/ { gsub(/[[:space:]"]/, "", $2); print $2; exit }
+' apple/project.yml)"
+if [ -z "$MAC_VER" ] || [ -z "$MAC_BUILD" ] || [ -z "$SUPUBLIC_ED_KEY" ]; then
+    echo "ERROR: could not read NyaTerminalMac MARKETING_VERSION / CURRENT_PROJECT_VERSION / SUPublicEDKey from apple/project.yml" >&2
     exit 1
 fi
 TAG="mac-v${MAC_VER}"
+
+# Preflight release integrity checks before building & uploading publicly.
+if [ "$SKIP_UPLOAD" -eq 0 ]; then
+    if [ "$ALLOW_DIRTY" -eq 0 ]; then
+        if ! git diff --quiet || ! git diff --cached --quiet; then
+            echo "ERROR: working tree has uncommitted changes. Commit or stash before public release (or pass --allow-dirty)." >&2
+            exit 1
+        fi
+    fi
+
+    HEAD_SHA="$(git rev-parse HEAD)"
+    if git rev-parse "refs/tags/${TAG}" >/dev/null 2>&1; then
+        TAG_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+        if [ "$TAG_SHA" != "$HEAD_SHA" ]; then
+            echo "ERROR: existing git tag '${TAG}' points to ${TAG_SHA:0:12}, not HEAD (${HEAD_SHA:0:12})." >&2
+            exit 1
+        fi
+    fi
+
+    if [ -x "$ROOT/scripts/build-preview-assets.sh" ]; then
+        echo "==> Verifying PreviewWeb bundle freshness..."
+        "$ROOT/scripts/build-preview-assets.sh"
+        if ! git diff --quiet -- apple/Packages/NyaTerminalKit/Sources/NyaFilesUI/Resources/PreviewWeb; then
+            echo "ERROR: PreviewWeb assets are out of date; rebuild & commit PreviewWeb before releasing." >&2
+            exit 1
+        fi
+    fi
+fi
+
 echo "==> Preparing NyaTerminalMac v${MAC_VER} (build ${MAC_BUILD}, tag ${TAG}, sign_mode=${EFFECTIVE_MODE})..."
 
 XCF="apple/Packages/NyaTerminalKit/Frameworks/NyaTerminalCoreFFI.xcframework"
@@ -275,6 +365,38 @@ if [ -z "$ED_SIG" ]; then
     exit 1
 fi
 
+# Independently verify the EdDSA signature against the app's bundled SUPublicEDKey
+# using native macOS Apple CryptoKit (no dependency on OpenSSL 3 vs stock LibreSSL).
+echo "==> Verifying Sparkle EdDSA signature against SUPublicEDKey..."
+swift - "$ZIP_PATH" "$SUPUBLIC_ED_KEY" "$ED_SIG" <<'SWIFT'
+import CryptoKit
+import Foundation
+
+guard CommandLine.arguments.count == 4 else {
+    fputs("ERROR: expected <zip_path> <pub_b64> <sig_b64>\n", stderr)
+    exit(2)
+}
+let zipPath = CommandLine.arguments[1]
+let pubB64 = CommandLine.arguments[2]
+let sigB64 = CommandLine.arguments[3]
+
+guard let pubRaw = Data(base64Encoded: pubB64), pubRaw.count == 32 else {
+    fputs("ERROR: invalid SUPublicEDKey base64 or length\n", stderr)
+    exit(1)
+}
+guard let sigRaw = Data(base64Encoded: sigB64), sigRaw.count == 64 else {
+    fputs("ERROR: invalid Sparkle edSignature base64 or length\n", stderr)
+    exit(1)
+}
+let key = try Curve25519.Signing.PublicKey(rawRepresentation: pubRaw)
+let payload = try Data(contentsOf: URL(fileURLWithPath: zipPath), options: .mappedIfSafe)
+guard key.isValidSignature(sigRaw, for: payload) else {
+    fputs("ERROR: Sparkle EdDSA signature verification FAILED against SUPublicEDKey!\n", stderr)
+    exit(1)
+}
+print("EdDSA signature verified cleanly against SUPublicEDKey (CryptoKit).")
+SWIFT
+
 NOTES_TEXT=""
 if [ -n "$NOTES_FILE" ] && [ -f "$NOTES_FILE" ]; then
     NOTES_TEXT="$(cat "$NOTES_FILE")"
@@ -320,6 +442,8 @@ git push origin "refs/tags/${TAG}"
 
 if gh release view "$TAG" >/dev/null 2>&1; then
     gh release upload "$TAG" "$ZIP_PATH" "$DMG_PATH" "$META_PATH" --clobber
+    echo "==> Existing release updated via --clobber; explicitly dispatching publish-mac-channel.yml..."
+    gh workflow run publish-mac-channel.yml -f "tag=${TAG}"
 else
     PRE_FLAG=()
     case "$MAC_VER" in

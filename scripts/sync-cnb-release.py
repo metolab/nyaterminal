@@ -2,12 +2,13 @@
 """
 Reconcile-before-push one-way mirror from GitHub Releases + `channels` branch to cnb.cool.
 
-Guarantees zero 404 races and automatic self-healing:
-1. Scans the checked-out `channels` directory (host/relay/cli JSON manifests + mac appcast-cnb.xml)
-   to find every release tag currently referenced on CNB.
-2. For each referenced tag (plus any explicit --tag), ensures the git tag exists on CNB, ensures
-   the CNB Release exists, and uploads any missing or size-mismatched signed assets directly from
-   local cache or GitHub Releases via CNB OpenAPI (`asset-upload-url` -> PUT -> `verify_url`).
+Guarantees zero 404 races, integrity verification, and automatic self-healing:
+1. Scans the checked-out `channels` directory (host/relay JSON manifests + mac appcast-cnb.xml)
+   to find every release tag currently referenced on CNB and their expected SHA-256 digests.
+2. For each referenced tag (plus any explicit --tag), ensures the git tag exists on CNB using
+   `http.extraheader` auth (never embedding secrets in git URLs), ensures the CNB Release exists,
+   verifies SHA-256 integrity of downloaded/local assets, and streams missing/mismatched assets to
+   CNB OpenAPI (`asset-upload-url` -> streaming PUT -> `verify_url`).
 3. ONLY after every referenced release asset is verified present on CNB does it push the `channels`
    branch to CNB.
 
@@ -17,10 +18,13 @@ Zero external dependencies (Python 3 stdlib only).
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import http.client
 import json
 import os
 import re
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -35,6 +39,28 @@ from typing import Any
 CNB_API_BASE = "https://api.cnb.cool"
 GH_API_BASE = "https://api.github.com"
 CNB_RELEASE_URL_RE = re.compile(r"/-/releases/download/([^/]+)/([^/?#]+)")
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def cnb_git_env(token: str) -> dict[str, str]:
+    """Pass CNB HTTP Basic credentials via GIT_CONFIG_* env vars (never in CLI args or git URL)."""
+    basic = base64.b64encode(f"cnb:{token}".encode("utf-8")).decode("ascii")
+    env = dict(os.environ)
+    env["GIT_CONFIG_COUNT"] = "1"
+    env["GIT_CONFIG_KEY_0"] = "http.https://cnb.cool/.extraheader"
+    env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {basic}"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
 
 
 def http_json(
@@ -88,23 +114,26 @@ def cnb_headers(token: str) -> dict[str, str]:
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.cnb.api+json",
         "Content-Type": "application/json",
-        "User-Agent": "nyaterminal-cnb-sync/1.0",
+        "User-Agent": "nyaterminal-cnb-sync/1.1",
     }
 
 
 def gh_headers(gh_token: str | None) -> dict[str, str]:
     h = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "nyaterminal-cnb-sync/1.0",
+        "User-Agent": "nyaterminal-cnb-sync/1.1",
     }
     if gh_token:
         h["Authorization"] = f"Bearer {gh_token}"
     return h
 
 
-def collect_referenced_tags(channels_dir: Path) -> list[str]:
+def collect_referenced_tags_and_digests(
+    channels_dir: Path,
+) -> tuple[list[str], dict[str, dict[str, str]]]:
     tags: list[str] = []
     seen: set[str] = set()
+    digests_by_tag: dict[str, dict[str, str]] = {}
 
     def add(tag: str) -> None:
         t = tag.strip()
@@ -114,13 +143,20 @@ def collect_referenced_tags(channels_dir: Path) -> list[str]:
 
     v1 = channels_dir / "v1"
     if not v1.is_dir():
-        return tags
+        return tags, digests_by_tag
 
     for json_file in sorted(v1.glob("*/*.json")):
         try:
             data = json.loads(json_file.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data.get("tag"):
-                add(str(data["tag"]))
+                tag = str(data["tag"]).strip()
+                add(tag)
+                assets = data.get("assets")
+                if isinstance(assets, dict):
+                    tag_map = digests_by_tag.setdefault(tag, {})
+                    for info in assets.values():
+                        if isinstance(info, dict) and info.get("filename") and info.get("sha256"):
+                            tag_map[str(info["filename"])] = str(info["sha256"]).lower()
         except Exception as e:
             print(f"WARN: failed to parse {json_file}: {e}", file=sys.stderr)
 
@@ -136,12 +172,13 @@ def collect_referenced_tags(channels_dir: Path) -> list[str]:
         except Exception as e:
             print(f"WARN: failed to parse {appcast_cnb}: {e}", file=sys.stderr)
 
-    return tags
+    return tags, digests_by_tag
 
 
 def ensure_cnb_tag(repo_dir: Path, cnb_repo: str, token: str, tag: str, dry_run: bool) -> None:
-    remote_url = f"https://cnb:{token}@cnb.cool/{cnb_repo}.git"
-    # Check whether local repo has the tag; if not, fetch it from origin first.
+    remote_url = f"https://cnb.cool/{cnb_repo}.git"
+    env = cnb_git_env(token)
+
     res = subprocess.run(
         ["git", "-C", str(repo_dir), "rev-parse", "--verify", f"refs/tags/{tag}"],
         capture_output=True,
@@ -165,11 +202,11 @@ def ensure_cnb_tag(repo_dir: Path, cnb_repo: str, token: str, tag: str, dry_run:
         print(f"[dry-run] would ensure git tag {tag} ({local_commit_sha[:12]}) on cnb.cool/{cnb_repo}")
         return
 
-    # Check if tag already exists on CNB (CNB may peel annotated tags to lightweight tags).
     ls_proc = subprocess.run(
         ["git", "-C", str(repo_dir), "ls-remote", remote_url, f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"],
         capture_output=True,
         text=True,
+        env=env,
     )
     if ls_proc.returncode == 0:
         remote_shas = {
@@ -181,12 +218,11 @@ def ensure_cnb_tag(repo_dir: Path, cnb_repo: str, token: str, tag: str, dry_run:
             print(f"Git tag {tag} already synced on cnb.cool/{cnb_repo} ({local_commit_sha[:12]})")
             return
 
-    # Push the peeled commit ref so CNB always stores a consistent target without annotated-tag mismatches.
-    # Never print remote_url (contains token).
     proc = subprocess.run(
         ["git", "-C", str(repo_dir), "push", "--force", remote_url, f"{local_commit_sha}:refs/tags/{tag}"],
         capture_output=True,
         text=True,
+        env=env,
     )
     if proc.returncode != 0:
         sanitized = proc.stderr.replace(token, "***")
@@ -237,6 +273,102 @@ def get_or_create_cnb_release(
     return data
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strips Authorization header when following cross-host redirects (e.g. GitHub -> CDN)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is None:
+            return None
+        old_host = urllib.parse.urlsplit(req.full_url).netloc.lower()
+        new_host = urllib.parse.urlsplit(newurl).netloc.lower()
+        if old_host != new_host:
+            redirected.remove_header("Authorization")
+            redirected.headers.pop("Authorization", None)
+            redirected.unredirected_hdrs.pop("Authorization", None)
+        return redirected
+
+
+_SAFE_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+
+
+def stream_put_file(upload_url: str, file_path: Path, size: int, asset_name: str) -> None:
+    """Streams file bytes in 64 KiB chunks to HTTPS pre-signed COS URL without buffering entire file in RAM."""
+    ssl_ctx = ssl.create_default_context()
+
+    for attempt in range(1, 4):
+        current_url = upload_url
+        try:
+            for _hop in range(4):
+                parsed = urllib.parse.urlsplit(current_url)
+                if parsed.scheme != "https" or not parsed.hostname:
+                    raise RuntimeError(
+                        f"refusing non-HTTPS pre-signed upload URL for {asset_name}"
+                    )
+                target = parsed.path or "/"
+                if parsed.query:
+                    target += "?" + parsed.query
+
+                conn = http.client.HTTPSConnection(
+                    parsed.hostname,
+                    parsed.port or 443,
+                    timeout=300,
+                    context=ssl_ctx,
+                )
+                try:
+                    conn.putrequest("PUT", target)
+                    conn.putheader("Content-Type", "application/octet-stream")
+                    conn.putheader("Content-Length", str(size))
+                    conn.endheaders()
+
+                    bytes_sent = 0
+                    with file_path.open("rb") as f:
+                        while True:
+                            chunk = f.read(65536)
+                            if not chunk:
+                                break
+                            conn.send(chunk)
+                            bytes_sent += len(chunk)
+
+                    if bytes_sent != size:
+                        raise RuntimeError(
+                            f"file size changed while streaming {asset_name}: sent={bytes_sent} expected={size}"
+                        )
+
+                    resp = conn.getresponse()
+                    resp.read()
+                    if resp.status in (200, 201, 204):
+                        return
+                    if resp.status in (307, 308):
+                        loc = resp.getheader("Location")
+                        if not loc:
+                            raise RuntimeError(
+                                f"PUT asset {asset_name} redirect HTTP {resp.status} missing Location"
+                            )
+                        current_url = urllib.parse.urljoin(current_url, loc)
+                        continue
+                    if resp.status in (429, 500, 502, 503, 504) and attempt < 3:
+                        time.sleep(attempt * 2)
+                        break
+                    raise RuntimeError(f"PUT asset {asset_name} failed: HTTP {resp.status}")
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            else:
+                raise RuntimeError(f"PUT asset {asset_name} exceeded redirect limit")
+        except (http.client.HTTPException, TimeoutError, OSError) as e:
+            if attempt < 3:
+                print(
+                    f"  [retry {attempt}/3] transient streaming PUT error for {asset_name}: {e}",
+                    file=sys.stderr,
+                )
+                time.sleep(attempt * 2)
+                continue
+            raise RuntimeError(f"PUT asset {asset_name} failed: {e}") from None
+
+
 def upload_asset_to_cnb(
     cnb_repo: str,
     token: str,
@@ -264,37 +396,8 @@ def upload_asset_to_cnb(
     upload_url = str(info["upload_url"])
     verify_url = info.get("verify_url")
 
-    # Step 2: PUT file bytes to pre-signed COS URL (never log upload_url!).
-    raw_bytes = file_path.read_bytes()
-    for attempt in range(1, 4):
-        put_req = urllib.request.Request(
-            upload_url,
-            data=raw_bytes,
-            headers={
-                "Content-Type": "application/octet-stream",
-                "Content-Length": str(len(raw_bytes)),
-            },
-            method="PUT",
-        )
-        try:
-            with urllib.request.urlopen(put_req, timeout=300) as resp:
-                if resp.status not in (200, 201, 204):
-                    raise RuntimeError(f"PUT asset {asset_name} returned HTTP {resp.status}")
-            break
-        except urllib.error.HTTPError as e:
-            if e.code in (429, 500, 502, 503, 504) and attempt < 3:
-                time.sleep(attempt * 2)
-                continue
-            raise RuntimeError(f"PUT asset {asset_name} failed: HTTP {e.code}") from None
-        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
-            if attempt < 3:
-                print(
-                    f"  [retry {attempt}/3] transient PUT error for {asset_name}: {e}",
-                    file=sys.stderr,
-                )
-                time.sleep(attempt * 2)
-                continue
-            raise RuntimeError(f"PUT asset {asset_name} failed: {e}") from None
+    # Step 2: Stream file bytes to pre-signed COS URL (never log upload_url!).
+    stream_put_file(upload_url, file_path, size, asset_name)
 
     # Step 3: Call verify_url to commit the asset on CNB.
     if verify_url:
@@ -311,13 +414,13 @@ def upload_asset_to_cnb(
 
 
 def download_github_asset(url: str, dest: Path, gh_token: str | None) -> None:
-    headers = {"User-Agent": "nyaterminal-cnb-sync/1.0"}
+    headers = {"User-Agent": "nyaterminal-cnb-sync/1.1"}
     if gh_token:
         headers["Authorization"] = f"Bearer {gh_token}"
     for attempt in range(1, 4):
         req = urllib.request.Request(url, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=300) as resp, dest.open("wb") as out:
+            with _SAFE_OPENER.open(req, timeout=300) as resp, dest.open("wb") as out:
                 while True:
                     chunk = resp.read(65536)
                     if not chunk:
@@ -332,6 +435,28 @@ def download_github_asset(url: str, dest: Path, gh_token: str | None) -> None:
             raise
 
 
+def parse_sha256sums(path: Path) -> dict[str, str]:
+    digests: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and len(parts[0]) == 64:
+            digests[parts[1].lstrip("*")] = parts[0].lower()
+    return digests
+
+
+def merge_sha256sums_strict(
+    tag: str, signed_digests: dict[str, str], sums_path: Path
+) -> None:
+    """Cross-checks SHA256SUMS.txt against signed manifest digests without ever overwriting signed entries."""
+    for fname, sha in parse_sha256sums(sums_path).items():
+        if fname in signed_digests and signed_digests[fname] != sha:
+            raise RuntimeError(
+                f"SHA256SUMS.txt conflicts with signed channel manifest for {tag}/{fname}: "
+                f"manifest={signed_digests[fname]} sums={sha}"
+            )
+        signed_digests.setdefault(fname, sha)
+
+
 def reconcile_tag(
     repo_dir: Path,
     gh_repo: str,
@@ -339,8 +464,10 @@ def reconcile_tag(
     cnb_token: str,
     gh_token: str | None,
     tag: str,
+    expected_digests: dict[str, str],
     local_assets_tag: str | None,
     local_assets_dir: Path | None,
+    force_reupload: bool,
     dry_run: bool,
 ) -> None:
     print(f"==> Reconciling release tag: {tag}")
@@ -362,12 +489,28 @@ def reconcile_tag(
             existing_assets[str(a["name"])] = int(a.get("size") or 0)
 
     gh_assets = gh_rel.get("assets") or []
+    digests = dict(expected_digests)
+
     with tempfile.TemporaryDirectory() as td:
         tmp_dir = Path(td)
+
+        # Cross-check SHA256SUMS.txt against Ed25519-signed channel manifests (never overwrite signed hashes).
+        if local_assets_dir and local_assets_tag == tag and (local_assets_dir / "SHA256SUMS.txt").is_file():
+            merge_sha256sums_strict(tag, digests, local_assets_dir / "SHA256SUMS.txt")
+        else:
+            for asset in gh_assets:
+                if str(asset.get("name") or "") == "SHA256SUMS.txt" and not dry_run:
+                    sums_path = tmp_dir / "SHA256SUMS.txt"
+                    download_github_asset(str(asset["browser_download_url"]), sums_path, gh_token)
+                    merge_sha256sums_strict(tag, digests, sums_path)
+                    break
+
         for asset in gh_assets:
             name = str(asset["name"])
             size = int(asset.get("size") or 0)
-            if existing_assets.get(name) == size and size > 0:
+            # For historical releases, skip already-mirrored assets matching size; for explicit
+            # or active releases (e.g. after --clobber), always re-verify and upload cleanly.
+            if not force_reupload and existing_assets.get(name) == size and size > 0:
                 print(f"  [ok] {name} ({size} bytes) already mirrored on CNB")
                 continue
 
@@ -386,6 +529,15 @@ def reconcile_tag(
                 else:
                     src_path.write_bytes(b"")
 
+            if not dry_run and name in digests:
+                actual_sha = sha256_file(src_path)
+                expected_sha = digests[name]
+                if actual_sha != expected_sha:
+                    raise RuntimeError(
+                        f"SHA-256 mismatch for {tag}/{name}: expected={expected_sha} actual={actual_sha}"
+                    )
+                print(f"  [verified sha256] {name} ({actual_sha[:12]}...)")
+
             upload_asset_to_cnb(cnb_repo, cnb_token, release_id, name, src_path, dry_run)
 
 
@@ -393,7 +545,6 @@ def push_channels_branch_to_cnb(channels_dir: Path, cnb_repo: str, token: str, d
     if dry_run:
         print(f"[dry-run] would push `channels` branch to cnb.cool/{cnb_repo}")
         return
-    # Git rejects pushing a shallow clone to a remote that lacks the shallow boundary.
     if (channels_dir / ".git" / "shallow").is_file():
         unshallow = subprocess.run(
             ["git", "-C", str(channels_dir), "fetch", "--unshallow"],
@@ -402,11 +553,12 @@ def push_channels_branch_to_cnb(channels_dir: Path, cnb_repo: str, token: str, d
         )
         if unshallow.returncode != 0:
             raise RuntimeError(f"failed to unshallow channels clone: {unshallow.stderr}")
-    remote_url = f"https://cnb:{token}@cnb.cool/{cnb_repo}.git"
+    remote_url = f"https://cnb.cool/{cnb_repo}.git"
     proc = subprocess.run(
         ["git", "-C", str(channels_dir), "push", "--force", remote_url, "HEAD:refs/heads/channels"],
         capture_output=True,
         text=True,
+        env=cnb_git_env(token),
     )
     if proc.returncode != 0:
         sanitized = proc.stderr.replace(token, "***")
@@ -433,6 +585,11 @@ def main() -> None:
     parser.add_argument("--local-assets-tag", default="", help="Tag matching --local-assets-dir")
     parser.add_argument("--local-assets-dir", default="", help="Optional local assets dir to avoid re-downloading")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--require-token",
+        action="store_true",
+        help="Fail with exit code 1 if CNB_TOKEN is missing (use in strict scheduled sync workflows)",
+    )
     parser.add_argument("--check-anonymous", default="", help="Verify anonymous raw access for path under channels/")
     args = parser.parse_args()
 
@@ -442,6 +599,9 @@ def main() -> None:
 
     cnb_token = (os.environ.get("CNB_TOKEN") or "").strip()
     if not cnb_token and not args.dry_run:
+        if args.require_token:
+            print("ERROR: CNB_TOKEN is required but not set.", file=sys.stderr)
+            sys.exit(1)
         print("CNB_TOKEN is not set; skipping CNB mirror sync.", file=sys.stderr)
         sys.exit(0)
     gh_token = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip() or None
@@ -450,9 +610,13 @@ def main() -> None:
     channels_dir = Path(args.channels_dir) if args.channels_dir else None
     local_dir = Path(args.local_assets_dir) if args.local_assets_dir else None
 
+    explicit_tags = {t for t in args.tag if t}
     tags: list[str] = []
+    digests_by_tag: dict[str, dict[str, str]] = {}
     if channels_dir and channels_dir.is_dir():
-        tags.extend(collect_referenced_tags(channels_dir))
+        ref_tags, ref_digests = collect_referenced_tags_and_digests(channels_dir)
+        tags.extend(ref_tags)
+        digests_by_tag.update(ref_digests)
     for t in args.tag:
         if t and t not in tags:
             tags.append(t)
@@ -469,8 +633,10 @@ def main() -> None:
             cnb_token=cnb_token,
             gh_token=gh_token,
             tag=tag,
+            expected_digests=digests_by_tag.get(tag, {}),
             local_assets_tag=args.local_assets_tag or None,
             local_assets_dir=local_dir,
+            force_reupload=(tag in explicit_tags or args.local_assets_tag == tag),
             dry_run=args.dry_run,
         )
 

@@ -1,4 +1,5 @@
 import Foundation
+@testable import NyaApp
 @testable import NyaCore
 @testable import NyaTerminalUI
 import XCTest
@@ -53,6 +54,11 @@ final class RemoteOpenURLTests: XCTestCase {
             "https://example.com:0/path",
             "https://example.com:70000/path",
             "https://example.com/" + String(repeating: "a", count: RemoteOpenURLRequest.maxURLBytes),
+            "https://example.com/\u{202E}gpj.exe",
+            "https://example.com/\u{200B}hidden",
+            "https://example.com/\u{FEFF}bom",
+            "https://аррӏе.com/login",
+            "https://[not-an-ipv6]/auth",
         ]
         for raw in badInputs {
             XCTAssertNil(
@@ -60,6 +66,49 @@ final class RemoteOpenURLTests: XCTestCase {
                 "expected remote URL to be rejected: \(raw)"
             )
         }
+
+        // Valid ASCII Punycode hostname is accepted cleanly.
+        let puny = RemoteOpenURLRequest.parse("https://xn--80ak6aa92e.com/login")
+        XCTAssertEqual(puny?.displayHost, "xn--80ak6aa92e.com")
+    }
+
+    @MainActor
+    func testSettingsApproveURLSameOriginValidation() {
+        // Matching origins with wss->https and ws->http normalization + default port equivalence.
+        XCTAssertNotNil(SettingsWindowView.validatedSameOriginApproveURL(
+            "https://relay.example.com/enroll?code=ABC",
+            relayURL: "wss://relay.example.com"
+        ))
+        XCTAssertNotNil(SettingsWindowView.validatedSameOriginApproveURL(
+            "https://relay.example.com:443/enroll",
+            relayURL: "https://relay.example.com"
+        ))
+        XCTAssertNotNil(SettingsWindowView.validatedSameOriginApproveURL(
+            "http://127.0.0.1:8080/enroll",
+            relayURL: "ws://127.0.0.1:8080/ws"
+        ))
+
+        // Cross-origin, scheme downgrade, port mismatch, userinfo, and non-HTTP schemes rejected.
+        XCTAssertNil(SettingsWindowView.validatedSameOriginApproveURL(
+            "https://evil.example.com/enroll",
+            relayURL: "https://relay.example.com"
+        ))
+        XCTAssertNil(SettingsWindowView.validatedSameOriginApproveURL(
+            "http://relay.example.com/enroll",
+            relayURL: "https://relay.example.com"
+        ))
+        XCTAssertNil(SettingsWindowView.validatedSameOriginApproveURL(
+            "https://relay.example.com:8443/enroll",
+            relayURL: "https://relay.example.com"
+        ))
+        XCTAssertNil(SettingsWindowView.validatedSameOriginApproveURL(
+            "https://relay.example.com@evil.com/enroll",
+            relayURL: "https://relay.example.com"
+        ))
+        XCTAssertNil(SettingsWindowView.validatedSameOriginApproveURL(
+            "file:///etc/passwd",
+            relayURL: "https://relay.example.com"
+        ))
     }
 
     func testQueueFIFOEnforcesDedupeCapAndExpiration() {

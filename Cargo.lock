@@ -178,19 +178,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-compat"
-version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3293517e7da05b02ea72ba703bf2acc2906a53b2addf2c08fb65de7a90530891"
-dependencies = [
- "futures-core",
- "futures-io",
- "once_cell",
- "pin-project-lite",
- "tokio",
-]
-
-[[package]]
 name = "atomic-polyfill"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -241,7 +228,7 @@ dependencies = [
  "sha1",
  "sync_wrapper",
  "tokio",
- "tokio-tungstenite 0.29.0",
+ "tokio-tungstenite",
  "tower",
  "tower-layer",
  "tower-service",
@@ -617,16 +604,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
 dependencies = [
  "rustversion",
-]
-
-[[package]]
-name = "core-foundation"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6"
-dependencies = [
- "core-foundation-sys",
- "libc",
 ]
 
 [[package]]
@@ -1412,15 +1389,11 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "slab",
  "socket2",
  "sync_wrapper",
- "system-configuration",
  "tokio",
- "tower-layer",
  "tower-service",
  "tracing",
- "windows-registry",
 ]
 
 [[package]]
@@ -1835,12 +1808,12 @@ dependencies = [
 
 [[package]]
 name = "nyaterminal-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
  "crossterm",
- "dirs",
+ "libc",
  "nyaterminal-core",
  "nyaterminal-crypto",
  "nyaterminal-proto",
@@ -1850,8 +1823,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tracing",
  "tracing-subscriber",
+ "ulid",
  "vt100",
 ]
 
@@ -1866,13 +1839,16 @@ dependencies = [
  "nyaterminal-crypto",
  "nyaterminal-proto",
  "nyaterminal-transport",
+ "parking_lot",
+ "rand 0.8.8",
  "reqwest",
- "serde",
- "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
+ "tracing-subscriber",
+ "ulid",
  "uniffi",
 ]
 
@@ -1883,23 +1859,26 @@ dependencies = [
  "blake3",
  "ed25519-dalek",
  "hex",
+ "libc",
  "nyaterminal-proto",
+ "parking_lot",
  "rand 0.8.8",
  "serde",
  "serde_json",
  "snow",
- "subtle",
  "thiserror 2.0.21",
+ "tracing",
+ "ulid",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
 name = "nyaterminal-e2e"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "base64 0.22.1",
- "chrono",
+ "futures",
  "hex",
  "libc",
  "nyaterminal-core",
@@ -1914,6 +1893,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tokio-tungstenite",
  "vt100",
 ]
 
@@ -1921,18 +1901,15 @@ dependencies = [
 name = "nyaterminal-proto"
 version = "0.0.0"
 dependencies = [
- "bytes",
- "hex",
  "postcard",
  "serde",
- "serde_json",
  "thiserror 2.0.21",
  "ulid",
 ]
 
 [[package]]
 name = "nyaterminal-relay"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1947,11 +1924,13 @@ dependencies = [
  "hex",
  "hyper",
  "hyper-util",
+ "ipnet",
  "mime_guess",
  "nyaterminal-crypto",
  "nyaterminal-proto",
  "nyaterminal-transport",
  "p256",
+ "parking_lot",
  "rand 0.8.8",
  "reqwest",
  "rusqlite",
@@ -1964,64 +1943,67 @@ dependencies = [
  "tar",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
- "tower-http",
  "tracing",
  "tracing-subscriber",
  "ulid",
+ "url",
 ]
 
 [[package]]
 name = "nyaterminal-transport"
 version = "0.0.0"
 dependencies = [
- "bytes",
  "chrono",
  "futures",
  "hex",
  "if-addrs",
+ "libc",
  "nyaterminal-crypto",
  "nyaterminal-proto",
+ "parking_lot",
  "rand 0.8.8",
  "rcgen",
  "reqwest",
  "rustls",
- "serde",
- "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "thiserror 2.0.21",
  "tokio",
- "tokio-rustls",
- "tokio-tungstenite 0.26.2",
+ "tokio-tungstenite",
+ "tokio-util",
  "tracing",
- "webpki-roots 0.26.11",
+ "ulid",
+ "url",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
 name = "nyaterminald"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
- "bytes",
  "chrono",
  "ciborium",
  "clap",
  "dirs",
  "flate2",
- "futures",
  "hex",
  "libc",
+ "memchr",
  "nyaterminal-crypto",
  "nyaterminal-proto",
  "nyaterminal-transport",
+ "parking_lot",
  "portable-pty",
  "reqwest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tar",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "ulid",
@@ -3094,27 +3076,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "system-configuration"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "501336eb7ba9e417300a6a0fa985721065467aa83a6dcf0422a8e43e4c0328fa"
-dependencies = [
- "bitflags 2.13.2",
- "core-foundation",
- "system-configuration-sys",
-]
-
-[[package]]
-name = "system-configuration-sys"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4"
-dependencies = [
- "core-foundation-sys",
- "libc",
-]
-
-[[package]]
 name = "tar"
 version = "0.4.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3237,7 +3198,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -3268,9 +3228,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-tungstenite"
-version = "0.26.2"
+version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a9daff607c6d2bf6c16fd681ccb7eecc83e4e2cdc1ca067ffaadfca5de7f084"
+checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
 dependencies = [
  "futures-util",
  "log",
@@ -3278,20 +3238,8 @@ dependencies = [
  "rustls-pki-types",
  "tokio",
  "tokio-rustls",
- "tungstenite 0.26.2",
+ "tungstenite",
  "webpki-roots 0.26.11",
-]
-
-[[package]]
-name = "tokio-tungstenite"
-version = "0.29.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
-dependencies = [
- "futures-util",
- "log",
- "tokio",
- "tungstenite 0.29.0",
 ]
 
 [[package]]
@@ -3348,7 +3296,6 @@ dependencies = [
  "tower",
  "tower-layer",
  "tower-service",
- "tracing",
  "url",
 ]
 
@@ -3433,25 +3380,6 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tungstenite"
-version = "0.26.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4793cb5e56680ecbb1d843515b23b6de9a75eb04b66643e256a396d43be33c13"
-dependencies = [
- "bytes",
- "data-encoding",
- "http",
- "httparse",
- "log",
- "rand 0.9.5",
- "rustls",
- "rustls-pki-types",
- "sha1",
- "thiserror 2.0.21",
- "utf-8",
-]
-
-[[package]]
-name = "tungstenite"
 version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c01152af293afb9c7c2a57e4b559c5620b421f6d133261c60dd2d0cdb38e6b8"
@@ -3462,6 +3390,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.5",
+ "rustls",
+ "rustls-pki-types",
  "sha1",
  "thiserror 2.0.21",
 ]
@@ -3563,7 +3493,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bc7687007d2546c454d8ae609b105daceb88175477dac280707ad6d95bcd6f1f"
 dependencies = [
  "anyhow",
- "async-compat",
  "bytes",
  "log",
  "once_cell",
@@ -3654,12 +3583,6 @@ dependencies = [
  "percent-encoding",
  "serde",
 ]
-
-[[package]]
-name = "utf-8"
-version = "0.7.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09cc8ee72d2a9becf2f2febe0205bbed8fc6615b7cb429ad062dc7b7ddd036a9"
 
 [[package]]
 name = "utf8_iter"
@@ -3910,8 +3833,8 @@ dependencies = [
  "windows-implement",
  "windows-interface",
  "windows-link 0.2.1",
- "windows-result 0.4.1",
- "windows-strings 0.5.1",
+ "windows-result",
+ "windows-strings",
 ]
 
 [[package]]
@@ -3949,17 +3872,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
 
 [[package]]
-name = "windows-registry"
-version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12fbe4d85e19fcacc2735a3585205c4fb144b6a434db14d4c17919f2caca2ae7"
-dependencies = [
- "windows-link 0.101.0",
- "windows-result 0.101.0",
- "windows-strings 0.101.0",
-]
-
-[[package]]
 name = "windows-result"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3969,30 +3881,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "windows-result"
-version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a02baed928b12dbc90e3a37d1504af179d275e13427510f6bcded0607c9251a7"
-dependencies = [
- "windows-link 0.101.0",
-]
-
-[[package]]
 name = "windows-strings"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091"
 dependencies = [
  "windows-link 0.2.1",
-]
-
-[[package]]
-name = "windows-strings"
-version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3301e29c2a308301e0e84fe4242684b1310864f3e15aba65b4ae41f1a44f7f95"
-dependencies = [
- "windows-link 0.101.0",
 ]
 
 [[package]]

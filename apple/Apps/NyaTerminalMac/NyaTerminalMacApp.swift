@@ -3,9 +3,7 @@ import NyaApp
 import NyaCore
 import NyaFilesUI
 import NyaTerminalUI
-import os
 import SwiftUI
-import UserNotifications
 
 @objc private protocol FileTableRefreshAction {
     func refreshFiles(_ sender: Any?)
@@ -19,20 +17,37 @@ final class MenuState: ObservableObject {
     @Published var sidebarShown: Bool = true
     @Published var filesShown: Bool = false
     @Published var windowCount: Int = 0
+    @Published var isMainWindowKey: Bool = true
 
     func sync(from store: FleetStore) {
-        hasConnectedNode = store.nodes.contains(where: { $0.connected })
-        hasAnyNode = !store.nodes.isEmpty
-        hasSelection = store.selection != nil
-        sidebarShown = store.sidebarShown
-        filesShown = store.filesShown
-        windowCount = store.flatOrderedWindows().count
+        let nextConnected = store.nodes.contains(where: { $0.connected })
+        let nextAny = !store.nodes.isEmpty
+        let nextSelection = store.selection != nil
+        let nextSidebar = store.sidebarShown
+        let nextFiles = store.filesShown
+        let nextCount = store.flatOrderedWindows().count
+
+        if hasConnectedNode != nextConnected { hasConnectedNode = nextConnected }
+        if hasAnyNode != nextAny { hasAnyNode = nextAny }
+        if hasSelection != nextSelection { hasSelection = nextSelection }
+        if sidebarShown != nextSidebar { sidebarShown = nextSidebar }
+        if filesShown != nextFiles { filesShown = nextFiles }
+        if windowCount != nextCount { windowCount = nextCount }
+    }
+
+    func syncKeyWindow() {
+        let nextMainKey = (NSApp.keyWindow?.identifier == NyaTheme.mainWindowIdentifier)
+            || (NSApp.keyWindow == nil)
+        if isMainWindowKey != nextMainKey {
+            isMainWindowKey = nextMainKey
+        }
     }
 }
 
+@MainActor
 final class MacAppDelegate: NSObject, NSApplicationDelegate {
     var onReopenMainWindow: (() -> Void)?
-    let notifier = MacAgentNotifier()
+    let notifier = AgentNotificationCoordinator()
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         // Ensure AppKit never hijacks ⌘T for native window tabbing.
@@ -60,9 +75,10 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
 struct NyaTerminalMacApp: App {
     @NSApplicationDelegateAdaptor(MacAppDelegate.self) private var appDelegate
     @State private var store = FleetStore()
-    @State private var registry = AppSessionRegistry()
+    @State private var registry = AppSessionRegistry(maxCachedSessions: AppSessionRegistry.defaultMaxCachedSessions)
     @StateObject private var menuState = MenuState()
     @StateObject private var updaterBridge: AppUpdateBridge
+    @State private var hasInitializedApp = false
     private let updater: MacUpdateController
     @Environment(\.openWindow) private var openWindow
 
@@ -84,19 +100,73 @@ struct NyaTerminalMacApp: App {
                 appDelegate.onReopenMainWindow = { [openWindow] in
                     openWindow(id: "main")
                 }
-                updater.attach(store: store)
-                wireNotifications()
-                menuState.sync(from: store)
-                if ProcessInfo.processInfo.environment["NYATERMINAL_MAC_SMOKE_TEST"] == "1" {
-                    Task { @MainActor in
-                        await MacSmokeTestRunner.run(store: store, registry: registry)
+                if !hasInitializedApp {
+                    hasInitializedApp = true
+                    updater.attach(store: store)
+                    wireNotifications()
+                    #if DEBUG
+                    if ProcessInfo.processInfo.environment["NYATERMINAL_MAC_SMOKE_TEST"] == "1" {
+                        Task { @MainActor in
+                            await MacSmokeTestRunner.run(store: store, registry: registry)
+                        }
                     }
+                    #endif
+                }
+                menuState.sync(from: store)
+                // Only sync foreground state in `.onAppear` if the main window has already been
+                // stamped by `SeamlessWindowChrome`; otherwise `mainWindowDidConfigureNotification`
+                // will sync it synchronously as soon as the window attaches.
+                if NSApp.windows.contains(where: { $0.identifier == NyaTheme.mainWindowIdentifier }) {
+                    menuState.syncKeyWindow()
+                    syncMainWindowForegroundState()
+                }
+            }
+            .onOpenURL { url in
+                if AgentNotificationCoordinator.handleDeepLink(url, store: store) {
+                    ensureMainWindowVisible()
                 }
             }
             .onChange(of: store.nodes) { _, _ in menuState.sync(from: store) }
             .onChange(of: store.selection) { _, _ in menuState.sync(from: store) }
             .onChange(of: store.sidebarShown) { _, _ in menuState.sync(from: store) }
             .onChange(of: store.filesShown) { _, _ in menuState.sync(from: store) }
+            .onReceive(NotificationCenter.default.publisher(for: NyaTheme.mainWindowDidConfigureNotification)) { _ in
+                menuState.syncKeyWindow()
+                syncMainWindowForegroundState()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                menuState.syncKeyWindow()
+                syncMainWindowForegroundState()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+                menuState.syncKeyWindow()
+                syncMainWindowForegroundState()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+                menuState.syncKeyWindow()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+                guard let win = note.object as? NSWindow,
+                      win.identifier == NyaTheme.mainWindowIdentifier else { return }
+                registry.setAppForeground(false)
+                menuState.syncKeyWindow()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { note in
+                guard let win = note.object as? NSWindow,
+                      win.identifier == NyaTheme.mainWindowIdentifier else { return }
+                registry.setAppForeground(false)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didDeminiaturizeNotification)) { note in
+                guard let win = note.object as? NSWindow,
+                      win.identifier == NyaTheme.mainWindowIdentifier else { return }
+                syncMainWindowForegroundState()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didHideNotification)) { _ in
+                registry.setAppForeground(false)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didUnhideNotification)) { _ in
+                syncMainWindowForegroundState()
+            }
         }
         .defaultSize(width: 1040, height: 760)
         .windowToolbarStyle(.unifiedCompact(showsTitle: false))
@@ -169,7 +239,7 @@ struct NyaTerminalMacApp: App {
                     store.showRenameSheet = true
                 }
                 .keyboardShortcut("r", modifiers: .command)
-                .disabled(!menuState.hasSelection && !menuState.filesShown)
+                .disabled((!menuState.hasSelection && !menuState.filesShown) || !menuState.isMainWindowKey)
 
                 Divider()
 
@@ -213,18 +283,21 @@ struct NyaTerminalMacApp: App {
                     store.preferences.changeFontSize(by: 1)
                 }
                 .keyboardShortcut("+", modifiers: .command)
+                .disabled(!menuState.isMainWindowKey)
 
                 Button("Smaller Font") {
                     guard NSApp.keyWindow?.identifier == NyaTheme.mainWindowIdentifier else { return }
                     store.preferences.changeFontSize(by: -1)
                 }
                 .keyboardShortcut("-", modifiers: .command)
+                .disabled(!menuState.isMainWindowKey)
 
                 Button("Reset Font Size") {
                     guard NSApp.keyWindow?.identifier == NyaTheme.mainWindowIdentifier else { return }
                     store.preferences.resetFontSize()
                 }
                 .keyboardShortcut("0", modifiers: .command)
+                .disabled(!menuState.isMainWindowKey)
 
                 Divider()
 
@@ -233,7 +306,7 @@ struct NyaTerminalMacApp: App {
                     registry.currentSession(for: store.selection)?.pasteClipboardFileOrImage()
                 }
                 .keyboardShortcut("v", modifiers: [.shift, .command])
-                .disabled(!menuState.hasSelection)
+                .disabled(!menuState.hasSelection || !menuState.isMainWindowKey)
             }
         }
 
@@ -246,6 +319,16 @@ struct NyaTerminalMacApp: App {
         .defaultPosition(.center)
         .windowToolbarStyle(.unified)
         .windowResizability(.contentMinSize)
+    }
+
+    private func syncMainWindowForegroundState() {
+        guard let mainWin = NSApp.windows.first(where: { $0.identifier == NyaTheme.mainWindowIdentifier }) else {
+            // Avoid forcing `isAppForeground = false` before `SeamlessWindowChrome` stamps the
+            // initial main window on cold launch.
+            return
+        }
+        let mainVisible = !NSApp.isHidden && mainWin.isVisible && !mainWin.isMiniaturized
+        registry.setAppForeground(mainVisible)
     }
 
     private func ensureMainWindowVisible() {
@@ -313,7 +396,7 @@ struct NyaTerminalMacApp: App {
                     }
                     mainWin.makeKeyAndOrderFront(nil)
                 }
-                store.selectWindow(WindowSelection(nodeId: nodeId, windowId: windowId))
+                store.selectWindowOrDefer(WindowSelection(nodeId: nodeId, windowId: windowId))
                 NSApp.activate(ignoringOtherApps: true)
                 notifier.withdraw(nodeId: nodeId, windowId: windowId)
             }
@@ -348,265 +431,68 @@ struct NyaTerminalMacApp: App {
     }
 
     private func smartClose() {
-        // 1. Dismiss active SwiftUI sheets cleanly instead of beeping or killing a terminal.
+        // 1. Handle active sheets attached to the main window via SwiftUI state / cancelOperation
+        //    BEFORE calling AppKit `endSheet` so SwiftUI `.sheet(isPresented:)` bindings (like
+        //    `showQuickSwitcher` or `labelEditorTarget`) never wedge open.
+        if let keyWin = NSApp.keyWindow {
+            if let parent = keyWin.sheetParent {
+                if parent.identifier == NyaTheme.mainWindowIdentifier {
+                    if store.showQuickSwitcher {
+                        store.showQuickSwitcher = false
+                        return
+                    }
+                    if !(keyWin is NSSavePanel),
+                       NSApp.sendAction(#selector(NSResponder.cancelOperation(_:)), to: nil, from: nil)
+                    {
+                        return
+                    }
+                }
+                parent.endSheet(keyWin)
+                return
+            }
+            // Prioritize closing the active key window when it is a secondary window
+            // (e.g., Settings or Floating Preview) so ⌘W on Settings never closes a background preview.
+            if keyWin.identifier == NyaTheme.previewWindowIdentifier
+                || keyWin.identifier != NyaTheme.mainWindowIdentifier
+            {
+                keyWin.performClose(nil)
+                return
+            }
+        }
+
+        // 2. Dismiss active SwiftUI overlay state on the main window cleanly.
         if store.showQuickSwitcher {
             store.showQuickSwitcher = false
             return
         }
-        if store.fileJump != nil {
-            store.fileJump = nil
-            return
-        }
-        if store.showRenameSheet {
-            store.showRenameSheet = false
-            return
-        }
 
-        // 2. Close active Built-in Floating Preview panel if open.
-        if let previewWin = NSApp.windows.first(where: {
-            $0.identifier == NyaTheme.previewWindowIdentifier && $0.isVisible
-        }) {
-            previewWin.performClose(nil)
-            return
-        }
-
-        // 3. Close secondary windows / AppKit sheets normally (by stable identifier, not title).
+        // 3. When main window is key: close focused Files panel if user is inside Files,
+        //    otherwise close the selected terminal window (or empty main window).
         if let keyWin = NSApp.keyWindow {
-            if let parent = keyWin.sheetParent {
-                parent.endSheet(keyWin)
-                return
-            }
-            if keyWin.identifier != NyaTheme.mainWindowIdentifier {
-                keyWin.performClose(nil)
-                return
-            }
-            // If focused inside the Files table or an inline Files panel text field (filter/go-to-path),
-            // close the Files panel rather than destroying the running shell.
             if (keyWin.firstResponder is NSTableView || keyWin.firstResponder is NSTextView), store.filesShown {
                 store.filesShown = false
                 return
             }
-            // If there is no selected terminal window, close the empty main window normally.
             guard let sel = store.selection else {
                 keyWin.performClose(nil)
                 return
             }
             registry.detachAndRemove(sel)
             Task { try? await store.closeWindow(nodeId: sel.nodeId, windowId: sel.windowId) }
-        }
-    }
-}
-
-// MARK: - Native macOS Notification Delegate
-
-final class MacAgentNotifier: NSObject, UNUserNotificationCenterDelegate {
-    private static let logger = Logger(
-        subsystem: Bundle.main.bundleIdentifier ?? "moe.lyn.nyaterminal.v2",
-        category: "notifications"
-    )
-
-    private let stateLock = NSLock()
-    private var onSelectWindow: ((String, String) -> Void)?
-    private var pendingSelection: (String, String)?
-
-    private static var isRunningInAppBundle: Bool {
-        Bundle.main.bundleURL.pathExtension == "app"
-    }
-
-    private static var isSmokeTest: Bool {
-        ProcessInfo.processInfo.environment["NYATERMINAL_MAC_SMOKE_TEST"] == "1"
-    }
-
-    func setSelectWindowHandler(_ handler: @escaping (String, String) -> Void) {
-        let pending: (String, String)?
-        stateLock.lock()
-        onSelectWindow = handler
-        pending = pendingSelection
-        pendingSelection = nil
-        stateLock.unlock()
-        if let pending {
-            handler(pending.0, pending.1)
-        }
-    }
-
-    func registerDelegate() {
-        // Avoid crashing if launched as a raw executable outside an .app bundle during CLI tests
-        guard Self.isRunningInAppBundle else { return }
-        UNUserNotificationCenter.current().delegate = self
-    }
-
-    func requestAuthorizationIfNeeded() {
-        guard Self.isRunningInAppBundle, !Self.isSmokeTest else { return }
-        let center = UNUserNotificationCenter.current()
-        center.delegate = self
-        center.getNotificationSettings { settings in
-            guard settings.authorizationStatus == .notDetermined else { return }
-            center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
-                if let error {
-                    Self.logger.error("Notification authorization error: \(error.localizedDescription, privacy: .public)")
-                } else {
-                    Self.logger.info("Notification authorization prompt completed: granted=\(granted)")
-                }
-            }
-        }
-    }
-
-    func post(alert: CoreAgentAlert, withSound: Bool) {
-        guard Self.isRunningInAppBundle, !Self.isSmokeTest else { return }
-        let center = UNUserNotificationCenter.current()
-        center.delegate = self
-        let formatted = AgentNotificationPolicy.format(alert)
-
-        center.getNotificationSettings { settings in
-            switch settings.authorizationStatus {
-            case .notDetermined:
-                center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
-                    if let error {
-                        Self.logger.error("Notification authorization error before post: \(error.localizedDescription, privacy: .public)")
-                        return
-                    }
-                    guard granted else {
-                        Self.logger.warning("Agent notification skipped: user declined macOS notification permission")
-                        return
-                    }
-                    Self.deliver(center: center, alert: alert, formatted: formatted, withSound: withSound)
-                }
-            case .denied:
-                Self.logger.warning("Agent notification skipped: macOS notifications are disabled in System Settings")
-            case .authorized, .provisional, .ephemeral:
-                Self.deliver(center: center, alert: alert, formatted: formatted, withSound: withSound)
-            @unknown default:
-                Self.deliver(center: center, alert: alert, formatted: formatted, withSound: withSound)
-            }
-        }
-    }
-
-    func withdraw(nodeId: String, windowId: String) {
-        guard Self.isRunningInAppBundle else { return }
-        let center = UNUserNotificationCenter.current()
-        let threadId = AgentNotificationPolicy.threadIdentifier(nodeId: nodeId, windowId: windowId)
-        center.getDeliveredNotifications { delivered in
-            let ids = delivered
-                .map(\.request)
-                .filter { Self.matchesWindow($0, nodeId: nodeId, windowId: windowId, threadId: threadId) }
-                .map(\.identifier)
-            if !ids.isEmpty {
-                center.removeDeliveredNotifications(withIdentifiers: ids)
-            }
-        }
-        center.getPendingNotificationRequests { pending in
-            let ids = pending
-                .filter { Self.matchesWindow($0, nodeId: nodeId, windowId: windowId, threadId: threadId) }
-                .map(\.identifier)
-            if !ids.isEmpty {
-                center.removePendingNotificationRequests(withIdentifiers: ids)
-            }
-        }
-    }
-
-    private static func deliver(
-        center: UNUserNotificationCenter,
-        alert: CoreAgentAlert,
-        formatted: FormattedAgentNotification,
-        withSound: Bool
-    ) {
-        let content = UNMutableNotificationContent()
-        content.title = formatted.title
-        content.body = formatted.body
-        content.threadIdentifier = formatted.threadIdentifier
-        content.interruptionLevel = .active
-        if withSound {
-            content.sound = .default
-        }
-        content.userInfo = [
-            "node_id": alert.nodeId,
-            "window_id": alert.windowId,
-        ]
-        // Use a fresh unique identifier for every alert while clearing any prior delivered
-        // notification for the same window so macOS always presents a fresh banner + sound
-        // instead of silently updating an existing delivered item in place.
-        let req = UNNotificationRequest(
-            identifier: AgentNotificationPolicy.requestIdentifier(
-                nodeId: alert.nodeId,
-                windowId: alert.windowId
-            ),
-            content: content,
-            trigger: nil
-        )
-        center.getDeliveredNotifications { delivered in
-            let staleIds = delivered
-                .map(\.request)
-                .filter {
-                    Self.matchesWindow(
-                        $0,
-                        nodeId: alert.nodeId,
-                        windowId: alert.windowId,
-                        threadId: formatted.threadIdentifier
-                    )
-                }
-                .map(\.identifier)
-            if !staleIds.isEmpty {
-                center.removeDeliveredNotifications(withIdentifiers: staleIds)
-            }
-            center.add(req) { error in
-                if let error {
-                    Self.logger.error("Failed to post agent notification: \(error.localizedDescription, privacy: .public)")
-                }
-            }
-        }
-    }
-
-    private static func matchesWindow(
-        _ request: UNNotificationRequest,
-        nodeId: String,
-        windowId: String,
-        threadId: String
-    ) -> Bool {
-        let info = request.content.userInfo
-        if let nid = info["node_id"] as? String, let wid = info["window_id"] as? String {
-            return nid == nodeId && wid == windowId
-        }
-        return request.identifier == threadId
-            || request.identifier.hasPrefix("\(threadId).")
-            || request.content.threadIdentifier == threadId
-    }
-
-    func userNotificationCenter(
-        _ center: UNUserNotificationCenter,
-        willPresent notification: UNNotification,
-        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
-    ) {
-        let options: UNNotificationPresentationOptions = notification.request.content.sound != nil
-            ? [.banner, .list, .sound]
-            : [.banner, .list]
-        completionHandler(options)
-    }
-
-    func userNotificationCenter(
-        _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse,
-        withCompletionHandler completionHandler: @escaping () -> Void
-    ) {
-        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else {
-            completionHandler()
             return
         }
-        let info = response.notification.request.content.userInfo
-        if let nid = info["node_id"] as? String, let wid = info["window_id"] as? String {
-            let handler: ((String, String) -> Void)?
-            stateLock.lock()
-            handler = onSelectWindow
-            if handler == nil {
-                pendingSelection = (nid, wid)
-            }
-            stateLock.unlock()
-            handler?(nid, wid)
+
+        // 4. Fallback if no key window is active: close any visible floating preview panel.
+        if let previewWin = NSApp.windows.first(where: {
+            $0.identifier == NyaTheme.previewWindowIdentifier && $0.isVisible
+        }) {
+            previewWin.performClose(nil)
         }
-        completionHandler()
     }
 }
 
-// MARK: - Live End-to-End macOS GUI Smoke Runner (gated on NYATERMINAL_MAC_SMOKE_TEST=1)
+#if DEBUG
+// MARK: - Live End-to-End macOS GUI Smoke Runner (DEBUG-only, gated on NYATERMINAL_MAC_SMOKE_TEST=1)
 
 @MainActor
 enum MacSmokeTestRunner {
@@ -807,3 +693,4 @@ enum MacSmokeTestRunner {
         return condition()
     }
 }
+#endif

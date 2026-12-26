@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import os
 import ImageIO
 import NyaCore
 @testable import NyaFilesUI
@@ -143,15 +144,15 @@ final class RichPreviewInfraTests: XCTestCase {
 
         XCTAssertEqual(
             handler.resolveURL(URL(string: "nya-fs://\(htmlToken)/index.html")!),
-            .file(nodeId: "host-a", remotePath: "/srv/site/index.html")
+            .file(nodeId: "host-a", remotePath: "/srv/site/index.html", confinedRoot: "/srv/site")
         )
         XCTAssertEqual(
             handler.resolveURL(URL(string: "nya-fs://\(htmlToken)/assets/app.js")!),
-            .file(nodeId: "host-a", remotePath: "/srv/site/assets/app.js")
+            .file(nodeId: "host-a", remotePath: "/srv/site/assets/app.js", confinedRoot: "/srv/site")
         )
         XCTAssertEqual(
             handler.resolveURL(URL(string: "nya-fs://\(htmlToken)/sub/")!),
-            .file(nodeId: "host-a", remotePath: "/srv/site/sub/index.html")
+            .file(nodeId: "host-a", remotePath: "/srv/site/sub/index.html", confinedRoot: "/srv/site")
         )
         // Percent-encoded traversal must be blocked with 403
         XCTAssertEqual(
@@ -162,7 +163,7 @@ final class RichPreviewInfraTests: XCTestCase {
             handler.resolveURL(URL(string: "nya-fs://\(htmlToken)/sub/%2e%2e/%2e%2e/.ssh/id_rsa")!),
             .forbidden
         )
-        // Sensitive credential dot-paths inside mounted directory must be blocked with 403
+        // Sensitive credential/key/history paths inside mounted directory must be blocked with 403
         XCTAssertEqual(
             handler.resolveURL(URL(string: "nya-fs://\(htmlToken)/.ssh/id_rsa")!),
             .forbidden
@@ -179,6 +180,44 @@ final class RichPreviewInfraTests: XCTestCase {
             handler.resolveURL(URL(string: "nya-fs://\(htmlToken)/.git/config")!),
             .forbidden
         )
+        XCTAssertEqual(
+            handler.resolveURL(URL(string: "nya-fs://\(htmlToken)/.zsh_history")!),
+            .forbidden
+        )
+        XCTAssertEqual(
+            handler.resolveURL(URL(string: "nya-fs://\(htmlToken)/certs/server.pem")!),
+            .forbidden
+        )
+
+        // Root `/` directory mounts must refuse directory-wide same-origin reads
+        let rootToken = handler.registerScope(
+            nodeId: "host-a",
+            rootDirectory: "/",
+            allowDirectoryAccess: true
+        )
+        XCTAssertEqual(
+            handler.resolveURL(URL(string: "nya-fs://\(rootToken)/etc/passwd")!),
+            .forbidden
+        )
+
+        // Relative `.` directory mount must work without false 403, while blocking `~/...` escapes
+        let dotToken = handler.registerScope(
+            nodeId: "host-a",
+            rootDirectory: ".",
+            allowDirectoryAccess: true
+        )
+        XCTAssertEqual(
+            handler.resolveURL(URL(string: "nya-fs://\(dotToken)/index.html")!),
+            .file(nodeId: "host-a", remotePath: "index.html", confinedRoot: ".")
+        )
+        XCTAssertEqual(
+            handler.resolveURL(URL(string: "nya-fs://\(dotToken)/~/secret.txt")!),
+            .forbidden
+        )
+        XCTAssertEqual(
+            handler.resolveURL(URL(string: "nya-fs://\(dotToken)/~")!),
+            .forbidden
+        )
 
         // 2. Remote tilde root must remain lexical without touching local macOS CWD
         let tildeToken = handler.registerScope(
@@ -188,19 +227,23 @@ final class RichPreviewInfraTests: XCTestCase {
         )
         XCTAssertEqual(
             handler.resolveURL(URL(string: "nya-fs://\(tildeToken)/chart.js")!),
-            .file(nodeId: "host-a", remotePath: "~/reports/chart.js")
+            .file(nodeId: "host-a", remotePath: "~/reports/chart.js", confinedRoot: "~/reports")
         )
 
-        // 3. Markdown grant-only mount blocks direct directory reads while permitting static grants
+        // 3. Markdown grant-only mount blocks direct directory reads AND sensitive grants
         let mdToken = handler.registerScope(
             nodeId: "host-a",
             rootDirectory: "/repo/docs",
             allowDirectoryAccess: false,
-            explicitGrants: ["g1": "/repo/assets/logo.svg"]
+            explicitGrants: ["g1": "/repo/assets/logo.svg", "gbad": "/Users/me/.ssh/id_rsa"]
         )
         XCTAssertEqual(
             handler.resolveURL(URL(string: "nya-fs://\(mdToken)/__grant__/g1/logo.svg")!),
-            .file(nodeId: "host-a", remotePath: "/repo/assets/logo.svg")
+            .file(nodeId: "host-a", remotePath: "/repo/assets/logo.svg", confinedRoot: nil)
+        )
+        XCTAssertEqual(
+            handler.resolveURL(URL(string: "nya-fs://\(mdToken)/__grant__/gbad/id_rsa")!),
+            .forbidden
         )
         XCTAssertEqual(
             handler.resolveURL(URL(string: "nya-fs://\(mdToken)/__grant__/g999/other.png")!),
@@ -228,12 +271,15 @@ final class RichPreviewInfraTests: XCTestCase {
 
     func testMarkdownAssetExtractorHandlesEdgeCasesEntitiesEscapesAndTrailingBackslash() {
         let md = """
-        ![Hero](./img/hero.png "Title")
+        ![Local PNG](./img/hero.png "Title")
         ![Spaced](<./my photo.jpg>)
         ![Escaped](./img\\(1\\).png)
         ![Parent SVG](../assets/arch.svg)
         ![Absolute](/tmp/chart.png)
         ![Tilde](~/Desktop/shot.webp)
+        ![Secret](~/.ssh/id_rsa)
+        ![Env](./.env)
+        Inline code `<img src="./inline-code-ignored.png">` should be ignored.
         ![Video](./clips/demo.mp4)
         ![External](https://example.com/badge.svg)
         ![Tel](tel:+123456)
@@ -255,6 +301,7 @@ final class RichPreviewInfraTests: XCTestCase {
         ```
         """
 
+        // Default secure extraction blocks absolute, tilde, sensitive, non-media, and inline-code paths
         let extracted = MarkdownAssetExtractor.extract(
             markdown: md,
             documentDirectory: "/repo/docs",
@@ -266,8 +313,10 @@ final class RichPreviewInfraTests: XCTestCase {
         XCTAssertTrue(grantedPaths.contains("/repo/docs/my photo.jpg"))
         XCTAssertTrue(grantedPaths.contains("/repo/docs/img(1).png"))
         XCTAssertTrue(grantedPaths.contains("/repo/assets/arch.svg"))
-        XCTAssertTrue(grantedPaths.contains("/tmp/chart.png"))
-        XCTAssertTrue(grantedPaths.contains("~/Desktop/shot.webp"))
+        XCTAssertFalse(grantedPaths.contains("/tmp/chart.png"), "Absolute paths must be blocked by default")
+        XCTAssertFalse(grantedPaths.contains("~/Desktop/shot.webp"), "Tilde paths must be blocked by default")
+        XCTAssertFalse(grantedPaths.contains { $0.contains("id_rsa") || $0.contains(".env") })
+        XCTAssertFalse(grantedPaths.contains { $0.contains("inline-code-ignored") })
         XCTAssertTrue(grantedPaths.contains("/repo/docs/clips/demo.mp4"))
         XCTAssertTrue(grantedPaths.contains("/repo/docs/brand/logo.gif"))
         XCTAssertTrue(grantedPaths.contains("/repo/docs/a&b.png"))
@@ -276,6 +325,18 @@ final class RichPreviewInfraTests: XCTestCase {
         XCTAssertTrue(grantedPaths.contains("/repo/dark.png"))
         XCTAssertTrue(grantedPaths.contains("/repo/dark@2x.png"))
         XCTAssertTrue(grantedPaths.contains("/repo/light.png"))
+
+        // Explicit opt-in permits safe absolute/tilde media while still blocking sensitive/non-media paths
+        let optIn = MarkdownAssetExtractor.extract(
+            markdown: md,
+            documentDirectory: "/repo/docs",
+            scopeToken: "tok123",
+            allowAbsoluteAndTildePaths: true
+        )
+        let optInPaths = Set(optIn.grants.values)
+        XCTAssertTrue(optInPaths.contains("/tmp/chart.png"))
+        XCTAssertTrue(optInPaths.contains("~/Desktop/shot.webp"))
+        XCTAssertFalse(optInPaths.contains { $0.contains("id_rsa") || $0.contains(".env") })
 
         // External, unknown schemes, data URI, and fenced code examples must NOT be granted
         XCTAssertFalse(grantedPaths.contains { $0.contains("should-not-be-granted") })
@@ -290,10 +351,146 @@ final class RichPreviewInfraTests: XCTestCase {
         XCTAssertTrue(videoURL?.hasSuffix("/demo.mp4") == true)
 
         // Trailing backslash inside truncated image destination must NEVER crash (C3 regression)
-        let truncated1 = MarkdownAssetExtractor.extract(markdown: "![a](b\\", documentDirectory: "/repo", scopeToken: "tok")
-        XCTAssertEqual(truncated1.grants.count, 1)
+        // and non-media / corrupted extensions like `png\` must be rejected by the allowlist.
+        let truncated1 = MarkdownAssetExtractor.extract(markdown: "![a](b.png\\", documentDirectory: "/repo", scopeToken: "tok")
+        XCTAssertEqual(truncated1.grants.count, 0)
+        let escapedValid = MarkdownAssetExtractor.extract(markdown: "![a](b\\.png)", documentDirectory: "/repo", scopeToken: "tok")
+        XCTAssertEqual(escapedValid.grants.count, 1)
         let truncated2 = MarkdownAssetExtractor.extract(markdown: "![a\\](<b\\", documentDirectory: "/repo", scopeToken: "tok")
         XCTAssertEqual(truncated2.grants.count, 0)
+
+        // Unmatched single backtick must not suppress subsequent double-backtick inline code spans
+        let backtickMix = MarkdownAssetExtractor.extract(
+            markdown: "odd ` tick then ``![ignored](./nope.png)`` and ![real](./ok.png)",
+            documentDirectory: "/repo",
+            scopeToken: "tok"
+        )
+        XCTAssertEqual(Set(backtickMix.grants.values), ["/repo/ok.png"])
+    }
+
+    func testRemoteByteRangeCacheWaiterCancellationErrorRecoveryAndTransientEmptyRead() async throws {
+        final class ControlledRangeBackend: FileBackendProtocol, @unchecked Sendable {
+            private struct State {
+                var mode: Int = 0
+                var calls: Int = 0
+                var fetchStarted: CheckedContinuation<Void, Never>?
+                var didStartFetch: Bool = false
+                var releaseFetch: CheckedContinuation<Void, Never>?
+                var didReleaseFetch: Bool = false
+            }
+            private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+            var calls: Int { lock.withLock { $0.calls } }
+            func setMode(_ m: Int) { lock.withLock { $0.mode = m } }
+
+            func waitForFetchStart() async {
+                await withCheckedContinuation { cont in
+                    let already: Bool = lock.withLock { st in
+                        if st.didStartFetch { return true }
+                        st.fetchStarted = cont
+                        return false
+                    }
+                    if already { cont.resume() }
+                }
+            }
+
+            func releaseBlockedFetch() {
+                let cont: CheckedContinuation<Void, Never>? = lock.withLock { st in
+                    st.didReleaseFetch = true
+                    let c = st.releaseFetch
+                    st.releaseFetch = nil
+                    return c
+                }
+                cont?.resume()
+            }
+
+            func listDir(nodeId: String, path: String) async throws -> CoreListDirResult {
+                CoreListDirResult(requestedPath: path, resolvedPath: path, exists: true, entries: [], truncated: false)
+            }
+            func listDirBlocking(nodeId: String, path: String) throws -> CoreListDirResult {
+                CoreListDirResult(requestedPath: path, resolvedPath: path, exists: true, entries: [], truncated: false)
+            }
+            func readFileRange(nodeId: String, path: String, offset: UInt64, length: UInt32, confinedRoot: String?) async throws -> CoreReadFileResult {
+                let m: Int = lock.withLock { st in st.calls += 1; return st.mode }
+                switch m {
+                case 0:
+                    // Transient empty read (eof=false, totalSize=0) must NOT poison totalSize to 0
+                    return CoreReadFileResult(path: path, offset: offset, totalSize: 0, data: Data(), eof: false)
+                case 1:
+                    // Throw transient error; failed in-flight entry must be evicted immediately
+                    throw NSError(domain: "Test", code: 42)
+                default:
+                    let startCont: CheckedContinuation<Void, Never>? = lock.withLock { st in
+                        st.didStartFetch = true
+                        let c = st.fetchStarted
+                        st.fetchStarted = nil
+                        return c
+                    }
+                    startCont?.resume()
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                        let alreadyReleased: Bool = lock.withLock { st in
+                            if st.didReleaseFetch { return true }
+                            st.releaseFetch = cont
+                            return false
+                        }
+                        if alreadyReleased { cont.resume() }
+                    }
+                    let payload = Data("HELLO_WORLD".utf8)
+                    return CoreReadFileResult(path: path, offset: 0, totalSize: UInt64(payload.count), data: payload, eof: true)
+                }
+            }
+            func readFileRange(nodeId: String, path: String, offset: UInt64, length: UInt32) async throws -> CoreReadFileResult {
+                try await readFileRange(nodeId: nodeId, path: path, offset: offset, length: length, confinedRoot: nil)
+            }
+            func uploadFile(nodeId: String, localPath: String, remotePath: String, policy: String) async throws -> CoreUploadResult {
+                CoreUploadResult(finalPath: remotePath, bytesWritten: 0, skipped: false)
+            }
+            func uploadBytes(nodeId: String, data: Data, fileName: String, remotePath: String, policy: String) async throws -> CoreUploadResult {
+                CoreUploadResult(finalPath: remotePath, bytesWritten: 0, skipped: false)
+            }
+            func downloadFile(nodeId: String, remotePath: String, localPath: String, trackTransfer: Bool) async throws -> UInt64 { 0 }
+            func downloadFileBlocking(nodeId: String, remotePath: String, localPath: String, trackTransfer: Bool) throws -> UInt64 { 0 }
+        }
+
+        let backend = ControlledRangeBackend()
+        let cache = RemoteByteRangeCache(backend: backend, nodeId: "h", remotePath: "/f.bin", chunkSize: 4096)
+
+        // 1. Transient empty block must not poison resolvedTotalSize = 0
+        let emptyBlock = try await cache.fetchAlignedBlock(blockIndex: 0)
+        XCTAssertTrue(emptyBlock.isEmpty)
+
+        // 2. Failing fetch must clear inFlight immediately so next attempt succeeds
+        backend.setMode(1)
+        do {
+            _ = try await cache.fetchAlignedBlock(blockIndex: 0)
+            XCTFail("Expected error")
+        } catch {
+            // Expected
+        }
+
+        // 3. Deterministic co-waiter cancellation: Waiter A cancels IMMEDIATELY while RPC is still
+        // blocked, and Waiter B still completes cleanly on the single shared RPC once released!
+        backend.setMode(2)
+        let callsBefore = backend.calls
+        let waiterA = Task { try await cache.fetchAlignedBlock(blockIndex: 0) }
+        await backend.waitForFetchStart()
+        let waiterB = Task { try await cache.fetchAlignedBlock(blockIndex: 0) }
+        // Give Waiter B a brief turn to join the in-flight entry before cancelling Waiter A
+        try await Task.sleep(nanoseconds: 20_000_000)
+        waiterA.cancel()
+
+        do {
+            _ = try await waiterA.value
+            XCTFail("Waiter A should cancel immediately before RPC finishes")
+        } catch is CancellationError {
+            // Expected — returned immediately without waiting for releaseBlockedFetch()!
+        }
+
+        backend.releaseBlockedFetch()
+        let dataB = try await waiterB.value
+        XCTAssertEqual(dataB, Data("HELLO_WORLD".utf8))
+        XCTAssertEqual(backend.calls, callsBefore + 1, "Coalesced waiters must issue only 1 backend RPC")
+        let total = try await cache.resolveTotalSize()
+        XCTAssertEqual(total, 11)
     }
 
     func testHTMLAndMarkdownClassification() {
@@ -381,7 +578,29 @@ final class RichPreviewWebViewIntegrationTests: XCTestCase {
             return false
         }
 
-        // 1. HTML + relative CSS + relative JS + relative PNG load over `nya-fs://`
+        // 0. Secure default: HTML JavaScript MUST be disabled by default until user opts in!
+        XCTAssertFalse(session.htmlJavaScriptEnabled, "HTML preview must disable JS by default")
+        try await waitUntil(timeoutSec: 8.0) { [weak session] in
+            guard let wv = session?.activeWebController?.webView else { return false }
+            let val = try? await wv.callAsyncJavaScript(
+                """
+                var st = document.getElementById('js-status');
+                var img = document.getElementById('logo');
+                var h1 = document.getElementById('title');
+                if (!st || !img || !h1) return false;
+                return st.textContent === 'static-only'
+                  && img.complete && img.naturalWidth === 32
+                  && getComputedStyle(h1).color === 'rgb(220, 40, 60)';
+                """,
+                arguments: [:],
+                in: nil,
+                contentWorld: .defaultClient
+            )
+            return (val as? Bool) == true
+        }
+
+        // 1. After explicit user opt-in, HTML + relative CSS + relative JS + relative PNG run cleanly
+        session.htmlJavaScriptEnabled = true
         try await waitUntil(timeoutSec: 8.0) { [weak session] in
             guard let wv = session?.activeWebController?.webView else { return false }
             let val = try? await wv.evaluateJavaScript("""

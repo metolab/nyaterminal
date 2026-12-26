@@ -23,6 +23,7 @@ public struct FileBrowserView: View {
     @State private var goToPathInput: String = ""
     #if !os(macOS)
     @State private var shareFileURL: URL?
+    @State private var isSelectingIOS: Bool = false
     #endif
     @FocusState private var filterFocused: Bool
     @FocusState private var goToPathFocused: Bool
@@ -68,6 +69,20 @@ public struct FileBrowserView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
                 .background(.orange.opacity(0.12))
+            }
+
+            if model.isTruncated {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.circle")
+                    Text("Large folder truncated to first \(model.rawEntries.count) items")
+                        .font(.caption2)
+                        .lineLimit(1)
+                    Spacer()
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(.blue.opacity(0.10))
             }
 
             if let err = model.errorMessage {
@@ -146,54 +161,66 @@ public struct FileBrowserView: View {
         )
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    showUploadPicker = true
-                } label: {
-                    Image(systemName: "square.and.arrow.up")
-                }
-                .accessibilityLabel("Upload Files")
-
-                Menu {
+                if isSelectingIOS {
+                    Button("Done") {
+                        isSelectingIOS = false
+                        model.selection.removeAll()
+                    }
+                } else {
                     Button {
                         showUploadPicker = true
                     } label: {
-                        Label("Upload Files…", systemImage: "square.and.arrow.up")
+                        Image(systemName: "square.and.arrow.up")
                     }
-                    if model.canPasteFromClipboard() {
+                    .accessibilityLabel("Upload Files")
+
+                    Menu {
                         Button {
-                            model.pasteFromClipboard()
+                            isSelectingIOS = true
                         } label: {
-                            Label(model.pasteClipboardActionTitle(), systemImage: "doc.on.clipboard")
+                            Label("Select Multiple", systemImage: "checkmark.circle")
                         }
-                    }
-                    Button {
-                        openGoToPath()
+                        Button {
+                            showUploadPicker = true
+                        } label: {
+                            Label("Upload Files…", systemImage: "square.and.arrow.up")
+                        }
+                        if model.canPasteFromClipboard() {
+                            Button {
+                                model.pasteFromClipboard()
+                            } label: {
+                                Label(model.pasteClipboardActionTitle(), systemImage: "doc.on.clipboard")
+                            }
+                        }
+                        Button {
+                            openGoToPath()
+                        } label: {
+                            Label("Go to Path…", systemImage: "folder.badge.questionmark")
+                        }
+                        Button {
+                            model.clipboardService.copyText(model.resolvedPath)
+                            model.showToast("Copied folder path")
+                        } label: {
+                            Label("Copy Current Path", systemImage: "link")
+                        }
+                        Button {
+                            model.refresh()
+                        } label: {
+                            Label("Refresh", systemImage: "arrow.clockwise")
+                        }
+                        Divider()
+                        Picker("Sort By", selection: $model.sort.key) {
+                            Text("Name").tag(FileSortKey.name)
+                            Text("Date Modified").tag(FileSortKey.modified)
+                            Text("Size").tag(FileSortKey.size)
+                        }
+                        Toggle("Ascending", isOn: $model.sort.ascending)
+                        Toggle("Show Hidden Files", isOn: $model.showHidden)
                     } label: {
-                        Label("Go to Path…", systemImage: "folder.badge.questionmark")
+                        Image(systemName: "ellipsis.circle")
                     }
-                    Button {
-                        model.clipboardService.copyText(model.resolvedPath)
-                        model.showToast("Copied folder path")
-                    } label: {
-                        Label("Copy Current Path", systemImage: "link")
-                    }
-                    Button {
-                        model.refresh()
-                    } label: {
-                        Label("Refresh", systemImage: "arrow.clockwise")
-                    }
-                    Divider()
-                    Picker("Sort By", selection: $model.sort.key) {
-                        Text("Name").tag(FileSortKey.name)
-                        Text("Date Modified").tag(FileSortKey.modified)
-                        Text("Size").tag(FileSortKey.size)
-                    }
-                    Toggle("Ascending", isOn: $model.sort.ascending)
-                    Toggle("Show Hidden Files", isOn: $model.showHidden)
-                } label: {
-                    Image(systemName: "ellipsis.circle")
+                    .accessibilityLabel("File Browser Options")
                 }
-                .accessibilityLabel("File Browser Options")
             }
         }
         .sheet(isPresented: Binding(
@@ -380,95 +407,142 @@ public struct FileBrowserView: View {
 
     #if !os(macOS)
     private var iOSFileList: some View {
-        List(model.rows) { row in
-            Button {
-                model.open(row)
-            } label: {
-                HStack(spacing: 12) {
-                    FileIcon(name: row.name, kind: row.iconKind)
-                        .frame(width: 26, height: 26)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(row.name)
-                            .font(.body)
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Text(iOSRowSubtitle(row))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 6)
-                    if row.isDirectory {
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .padding(.vertical, 2)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+        VStack(spacing: 0) {
+            List(model.rows) { row in
+                let isSelected = model.selection.contains(row.id)
                 Button {
-                    model.onInsertPathsInTerminal?([row.path])
-                } label: {
-                    Label("Insert", systemImage: "terminal")
-                }
-                .tint(.green)
-            }
-            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                Button {
-                    model.copyPaths([row])
-                } label: {
-                    Label("Copy Path", systemImage: "link")
-                }
-                .tint(.indigo)
-                if !row.isDirectory {
-                    Button {
-                        model.preview(row)
-                    } label: {
-                        Label("Preview", systemImage: "eye")
-                    }
-                    .tint(.blue)
-                }
-            }
-            .contextMenu {
-                if row.isDirectory {
-                    Button {
+                    if isSelectingIOS {
+                        if isSelected {
+                            model.selection.remove(row.id)
+                        } else {
+                            model.selection.insert(row.id)
+                        }
+                    } else {
                         model.open(row)
-                    } label: {
-                        Label("Open Folder", systemImage: "folder")
                     }
-                } else {
-                    Button {
-                        model.preview(row)
-                    } label: {
-                        Label("Preview", systemImage: "eye")
+                } label: {
+                    HStack(spacing: 12) {
+                        if isSelectingIOS {
+                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                                .font(.title3)
+                        }
+                        FileIcon(name: row.name, kind: row.iconKind)
+                            .frame(width: 26, height: 26)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(row.name)
+                                .font(.body)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text(iOSRowSubtitle(row))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 6)
+                        if !isSelectingIOS && row.isDirectory {
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
                     }
-                    Button {
-                        shareRowIOS(row)
-                    } label: {
-                        Label("Share / Save…", systemImage: "square.and.arrow.up")
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                    if !isSelectingIOS {
+                        Button {
+                            model.onInsertPathsInTerminal?([row.path])
+                        } label: {
+                            Label("Insert", systemImage: "terminal")
+                        }
+                        .tint(.green)
                     }
                 }
-                Button {
-                    model.onInsertPathsInTerminal?([row.path])
-                } label: {
-                    Label("Insert Path in Terminal", systemImage: "terminal")
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    if !isSelectingIOS {
+                        Button {
+                            model.copyPaths([row])
+                        } label: {
+                            Label("Copy Path", systemImage: "link")
+                        }
+                        .tint(.indigo)
+                        if !row.isDirectory {
+                            Button {
+                                model.preview(row)
+                            } label: {
+                                Label("Preview", systemImage: "eye")
+                            }
+                            .tint(.blue)
+                        }
+                    }
                 }
-                Button {
-                    model.copyPaths([row])
-                } label: {
-                    Label("Copy Path", systemImage: "link")
+                .contextMenu {
+                    if row.isDirectory {
+                        Button {
+                            model.open(row)
+                        } label: {
+                            Label("Open Folder", systemImage: "folder")
+                        }
+                    } else {
+                        Button {
+                            model.preview(row)
+                        } label: {
+                            Label("Preview", systemImage: "eye")
+                        }
+                        Button {
+                            shareRowIOS(row)
+                        } label: {
+                            Label("Share / Save…", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                    Button {
+                        model.onInsertPathsInTerminal?([row.path])
+                    } label: {
+                        Label("Insert Path in Terminal", systemImage: "terminal")
+                    }
+                    Button {
+                        model.copyPaths([row])
+                    } label: {
+                        Label("Copy Path", systemImage: "link")
+                    }
                 }
             }
+            .listStyle(.plain)
+            .refreshable {
+                await model.refreshAndWait()
+            }
+            .environment(\.defaultMinListRowHeight, 48)
+
+            if isSelectingIOS && !model.selection.isEmpty {
+                Divider()
+                HStack(spacing: 16) {
+                    Button {
+                        model.copySelectedPaths()
+                        isSelectingIOS = false
+                        model.selection.removeAll()
+                    } label: {
+                        Label("Copy Paths", systemImage: "link")
+                    }
+                    Spacer()
+                    if model.onInsertPathsInTerminal != nil {
+                        Button {
+                            model.insertPathsInTerminal(model.selectedRows)
+                            isSelectingIOS = false
+                            model.selection.removeAll()
+                        } label: {
+                            Label("Insert in Terminal", systemImage: "terminal")
+                        }
+                    }
+                }
+                .font(.subheadline.weight(.medium))
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.bar)
+            }
         }
-        .listStyle(.plain)
-        .refreshable {
-            model.refresh()
-        }
-        .environment(\.defaultMinListRowHeight, 48)
     }
 
     private func iOSRowSubtitle(_ row: FileRowItem) -> String {

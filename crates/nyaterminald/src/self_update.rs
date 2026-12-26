@@ -9,32 +9,36 @@
 
 use crate::daemon::UpgradeRequest;
 use crate::upgrade::{
-    compare_semver, install_verified_binary, is_dir_writable, managed_versions_dir,
-    normalize_version_str, policy_allows_upgrade, resolve_stable_exe_path, verify_candidate_binary,
-    InstalledBinaryPlan,
+    InstalledBinaryPlan, compare_semver, install_verified_binary, is_dir_writable,
+    managed_versions_dir, normalize_version_str, policy_allows_upgrade, resolve_stable_exe_path,
+    verify_candidate_binary,
 };
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use nyaterminal_crypto::{effective_trusted_release_pubkeys, verify_channel_manifest};
 use nyaterminal_proto::{
-    current_arch, current_os_name, AutoUpgradePolicy, DaemonUpgradeProgress, HostEvent,
-    HostRuntimeInfo, ProtoError, StartUpgradeRequest, StartUpgradeResponse, UpdateChannel,
-    UpdateSource, UpgradeArchiveFormat, UpgradeErrorCode, UpgradeSource, UpgradeStage,
-    PROTOCOL_VERSION,
+    AutoUpgradePolicy, DaemonUpgradeProgress, HostEvent, HostRuntimeInfo,
+    MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION, ProtoError, RollbackNotice,
+    StartUpgradeRequest, StartUpgradeResponse, UpdateChannel, UpdateSource, UpgradeArchiveFormat,
+    UpgradeErrorCode, UpgradeSource, UpgradeStage, current_arch, current_os_name,
 };
 use nyaterminal_transport::{
-    download_verified_asset_to_file, fetch_verified_manifest, sha256_file_hex, UpdateFetchError,
+    UpdateFetchError, download_verified_asset_to_file, fetch_verified_manifest,
+    sha256_file_hex_async,
 };
+use parking_lot::Mutex as SyncMutex;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{Mutex, broadcast, mpsc};
 use tracing::{info, warn};
 
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MAX_UPGRADE_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 pub const MAX_UPGRADE_BINARY_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+const MAX_DECOMPRESSED_STREAM_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB gzip-bomb cap
 
 #[derive(Debug, Clone)]
 pub struct SelfUpdateRuntimeConfig {
@@ -47,6 +51,10 @@ pub struct SelfUpdateRuntimeConfig {
     pub trusted_release_pubkeys: Vec<String>,
     pub auto_upgrade: AutoUpgradePolicy,
     pub auto_upgrade_interval_secs: u64,
+    /// Must be explicitly enabled in `nyaterminald.json` to permit `allow_unsigned: true` pushes.
+    pub allow_unsigned_push: bool,
+    /// Present when this process booted via automatic startup rollback from a failed hot upgrade.
+    pub last_rollback: Option<RollbackNotice>,
 }
 
 impl Default for SelfUpdateRuntimeConfig {
@@ -61,6 +69,8 @@ impl Default for SelfUpdateRuntimeConfig {
             trusted_release_pubkeys: Vec::new(),
             auto_upgrade: AutoUpgradePolicy::Off,
             auto_upgrade_interval_secs: 6 * 3600,
+            allow_unsigned_push: false,
+            last_rollback: None,
         }
     }
 }
@@ -91,6 +101,7 @@ pub struct UpgradeController {
     upgrade_tx: mpsc::Sender<UpgradeRequest>,
     events_tx: broadcast::Sender<HostEvent>,
     state: Arc<Mutex<UpgradeJobState>>,
+    staged_uploads: Arc<SyncMutex<HashMap<(u64, u64), PathBuf>>>,
 }
 
 impl UpgradeController {
@@ -105,11 +116,16 @@ impl UpgradeController {
             upgrade_tx,
             events_tx,
             state: Arc::new(Mutex::new(UpgradeJobState::default())),
+            staged_uploads: Arc::new(SyncMutex::new(HashMap::new())),
         }
     }
 
     pub fn config(&self) -> &SelfUpdateRuntimeConfig {
         &self.cfg
+    }
+
+    pub fn last_rollback(&self) -> Option<RollbackNotice> {
+        self.cfg.last_rollback.clone()
     }
 
     pub fn staging_root(&self) -> PathBuf {
@@ -150,9 +166,11 @@ impl UpgradeController {
     }
 
     /// Allocates a secure, daemon-owned staging path inside `<config_dir>/upgrade-staging/`
-    /// for Client E2EE Push chunked uploads.
+    /// for Client E2EE Push chunked uploads and tracks it under `(sub_id, transfer_id)` so
+    /// abandoned transfers are cleaned up when the client disconnects.
     pub fn prepare_staged_upload_path(
         &self,
+        sub_id: u64,
         transfer_id: u64,
         filename: &str,
         total_size: u64,
@@ -189,9 +207,62 @@ impl UpgradeController {
             let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
         }
 
-        let dir = root.join(format!("push-{transfer_id}-{}", ulid::Ulid::new()));
+        let dir = root.join(format!("push-{sub_id}-{transfer_id}-{}", ulid::Ulid::new()));
         std::fs::create_dir_all(&dir).map_err(|e| ProtoError::Internal(e.to_string()))?;
-        Ok(dir.join(safe_name))
+        let full = dir.join(safe_name);
+        if let Some(prev) = self
+            .staged_uploads
+            .lock()
+            .insert((sub_id, transfer_id), full.clone())
+        {
+            self.remove_staged_upload_dir(&prev);
+        }
+        Ok(full)
+    }
+
+    pub fn peek_staged_upload_path(&self, sub_id: u64, transfer_id: u64) -> Option<PathBuf> {
+        self.staged_uploads
+            .lock()
+            .get(&(sub_id, transfer_id))
+            .cloned()
+    }
+
+    pub fn take_staged_upload_path(&self, sub_id: u64, transfer_id: u64) -> Option<PathBuf> {
+        self.staged_uploads.lock().remove(&(sub_id, transfer_id))
+    }
+
+    pub fn discard_staged_upload_path(&self, sub_id: u64, transfer_id: u64) {
+        if let Some(p) = self.staged_uploads.lock().remove(&(sub_id, transfer_id)) {
+            self.remove_staged_upload_dir(&p);
+        }
+    }
+
+    pub fn cleanup_session_staged_uploads(&self, sub_id: u64) {
+        let abandoned: Vec<PathBuf> = {
+            let mut map = self.staged_uploads.lock();
+            let keys: Vec<(u64, u64)> = map
+                .keys()
+                .filter(|&&(sid, _)| sid == sub_id)
+                .copied()
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        };
+        for p in abandoned {
+            self.remove_staged_upload_dir(&p);
+        }
+    }
+
+    fn remove_staged_upload_dir(&self, staged_file: &Path) {
+        let Ok(root) = std::fs::canonicalize(self.staging_root()) else {
+            return;
+        };
+        if let Some(parent) = staged_file.parent()
+            && let Ok(canon_parent) = std::fs::canonicalize(parent)
+            && canon_parent.starts_with(&root)
+            && canon_parent != root
+        {
+            let _ = std::fs::remove_dir_all(canon_parent);
+        }
     }
 
     pub async fn cancel_upgrade(&self) -> Result<(), ProtoError> {
@@ -213,6 +284,15 @@ impl UpgradeController {
     pub async fn start_upgrade(
         &self,
         req: StartUpgradeRequest,
+    ) -> Result<StartUpgradeResponse, ProtoError> {
+        self.start_upgrade_with_opts(req, None, None).await
+    }
+
+    pub async fn start_upgrade_with_opts(
+        &self,
+        req: StartUpgradeRequest,
+        insecure_override: Option<bool>,
+        expected_channel_override: Option<UpdateChannel>,
     ) -> Result<StartUpgradeResponse, ProtoError> {
         let job_id = ulid::Ulid::new().to_string();
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -246,7 +326,15 @@ impl UpgradeController {
         let ctrl = self.clone();
         let jid = job_id.clone();
         tokio::spawn(async move {
-            let res = ctrl.run_upgrade_job(&jid, req, cancel_flag).await;
+            let res = ctrl
+                .run_upgrade_job(
+                    &jid,
+                    req,
+                    cancel_flag,
+                    insecure_override,
+                    expected_channel_override,
+                )
+                .await;
             match res {
                 Ok(plan) => {
                     ctrl.emit_progress(DaemonUpgradeProgress {
@@ -289,10 +377,7 @@ impl UpgradeController {
                     let prog = DaemonUpgradeProgress {
                         job_id: jid,
                         stage: UpgradeStage::Cancelled,
-                        target_version: st
-                            .progress
-                            .as_ref()
-                            .and_then(|p| p.target_version.clone()),
+                        target_version: st.progress.as_ref().and_then(|p| p.target_version.clone()),
                         downloaded_bytes: 0,
                         total_bytes: None,
                         message: Some("Upgrade cancelled".into()),
@@ -304,7 +389,10 @@ impl UpgradeController {
                     let _ = ctrl.events_tx.send(HostEvent::UpgradeProgress(prog));
                 }
                 Err(JobOutcome::Failed(code, err_msg)) => {
-                    warn!("daemon upgrade job {} failed ({:?}): {}", jid, code, err_msg);
+                    warn!(
+                        "daemon upgrade job {} failed ({:?}): {}",
+                        jid, code, err_msg
+                    );
                     ctrl.finish_error(&jid, code, &err_msg).await;
                 }
             }
@@ -320,10 +408,7 @@ impl UpgradeController {
     async fn emit_progress(&self, mut progress: DaemonUpgradeProgress) {
         let mut st = self.state.lock().await;
         if progress.target_version.is_none() {
-            progress.target_version = st
-                .progress
-                .as_ref()
-                .and_then(|p| p.target_version.clone());
+            progress.target_version = st.progress.as_ref().and_then(|p| p.target_version.clone());
         }
         st.progress = Some(progress.clone());
         drop(st);
@@ -341,10 +426,7 @@ impl UpgradeController {
         let prog = DaemonUpgradeProgress {
             job_id: job_id.to_string(),
             stage: UpgradeStage::Failed,
-            target_version: st
-                .progress
-                .as_ref()
-                .and_then(|p| p.target_version.clone()),
+            target_version: st.progress.as_ref().and_then(|p| p.target_version.clone()),
             downloaded_bytes: 0,
             total_bytes: None,
             message: None,
@@ -361,6 +443,8 @@ impl UpgradeController {
         job_id: &str,
         req: StartUpgradeRequest,
         cancel: Arc<AtomicBool>,
+        insecure_override: Option<bool>,
+        expected_channel_override: Option<UpdateChannel>,
     ) -> std::result::Result<InstalledBinaryPlan, JobOutcome> {
         let work_dir = self.temp_root().join(format!("job-{job_id}"));
         std::fs::create_dir_all(&work_dir)
@@ -369,6 +453,7 @@ impl UpgradeController {
 
         let trusted_keys = effective_trusted_release_pubkeys(&self.cfg.trusted_release_pubkeys);
         let user_agent = format!("nyaterminald/{DAEMON_VERSION}");
+        let effective_insecure = insecure_override.unwrap_or(self.cfg.insecure_skip_tls_verify);
 
         let (staged_bin, expected_version) = match req.source {
             UpgradeSource::Channel { channel, source } => {
@@ -380,7 +465,7 @@ impl UpgradeController {
                     &effective_source,
                     &trusted_keys,
                     &user_agent,
-                    self.cfg.insecure_skip_tls_verify,
+                    effective_insecure,
                 )
                 .await
                 .map_err(|e| JobOutcome::Failed(e.error_code(), e.to_string()))?;
@@ -437,30 +522,20 @@ impl UpgradeController {
                 })
                 .await;
 
-                let archive_path = work_dir.join(format!("nyaterminald-{target_norm}.tar.gz"));
+                let archive_path = work_dir.join("archive.tar.gz");
+                // Monotonic, bounded progress channel — never spawns per-chunk tasks or reorders updates.
+                let (prog_tx, mut prog_rx) = mpsc::channel::<(u64, Option<u64>)>(4);
+                let high_water = Arc::new(AtomicU64::new(0));
                 let ctrl_prog = self.clone();
                 let jid_prog = job_id.to_string();
                 let ver_prog = format!("v{target_norm}");
-
-                download_verified_asset_to_file(
-                    &bundle,
-                    &effective_source,
-                    current_os_name(),
-                    current_arch(),
-                    &archive_path,
-                    MAX_UPGRADE_ARCHIVE_BYTES,
-                    &user_agent,
-                    self.cfg.insecure_skip_tls_verify,
-                    &cancel,
-                    move |dl, total| {
-                        let c = ctrl_prog.clone();
-                        let j = jid_prog.clone();
-                        let v = ver_prog.clone();
-                        tokio::spawn(async move {
-                            c.emit_progress(DaemonUpgradeProgress {
-                                job_id: j,
+                let prog_task = tokio::spawn(async move {
+                    while let Some((dl, total)) = prog_rx.recv().await {
+                        ctrl_prog
+                            .emit_progress(DaemonUpgradeProgress {
+                                job_id: jid_prog.clone(),
                                 stage: UpgradeStage::Downloading,
-                                target_version: Some(v),
+                                target_version: Some(ver_prog.clone()),
                                 downloaded_bytes: dl,
                                 total_bytes: total,
                                 message: None,
@@ -468,11 +543,30 @@ impl UpgradeController {
                                 error_code: None,
                             })
                             .await;
-                        });
+                    }
+                });
+
+                let hw_cb = high_water.clone();
+                let dl_res = download_verified_asset_to_file(
+                    &bundle,
+                    &effective_source,
+                    current_os_name(),
+                    current_arch(),
+                    &archive_path,
+                    MAX_UPGRADE_ARCHIVE_BYTES,
+                    &user_agent,
+                    effective_insecure,
+                    &cancel,
+                    move |dl, total| {
+                        let prev = hw_cb.fetch_max(dl, Ordering::Relaxed);
+                        if dl >= prev {
+                            let _ = prog_tx.try_send((dl, total));
+                        }
                     },
                 )
-                .await
-                .map_err(|e| match e {
+                .await;
+                let _ = prog_task.await;
+                dl_res.map_err(|e| match e {
                     UpdateFetchError::Cancelled => JobOutcome::Cancelled,
                     other => JobOutcome::Failed(other.error_code(), other.to_string()),
                 })?;
@@ -492,9 +586,19 @@ impl UpgradeController {
                 .await;
 
                 let extracted = work_dir.join("nyaterminald");
-                extract_daemon_from_tar_gz(&archive_path, &extracted).map_err(|e| {
-                    JobOutcome::Failed(UpgradeErrorCode::InstallFailed, e.to_string())
-                })?;
+                let arch_c = archive_path.clone();
+                let ext_c = extracted.clone();
+                tokio::task::spawn_blocking(move || extract_daemon_from_tar_gz(&arch_c, &ext_c))
+                    .await
+                    .map_err(|e| {
+                        JobOutcome::Failed(
+                            UpgradeErrorCode::InstallFailed,
+                            format!("extract panicked: {e}"),
+                        )
+                    })?
+                    .map_err(|e| {
+                        JobOutcome::Failed(UpgradeErrorCode::InstallFailed, e.to_string())
+                    })?;
                 (extracted, Some(target_norm))
             }
             UpgradeSource::StagedPush {
@@ -505,7 +609,7 @@ impl UpgradeController {
                 expected_sha256,
                 allow_unsigned,
             } => {
-                // Strictly verify staged_path lives inside daemon's own staging root (no path traversal!).
+                // Strictly verify staged_path lives inside a subdirectory of daemon's own staging root!
                 let staging_root = std::fs::canonicalize(self.staging_root()).map_err(|e| {
                     JobOutcome::Failed(
                         UpgradeErrorCode::InstallFailed,
@@ -518,16 +622,21 @@ impl UpgradeController {
                         format!("staged upload '{}' not found: {e}", staged_path),
                     )
                 })?;
-                if !uploaded_path.starts_with(&staging_root) {
+                let uploaded_parent = uploaded_path.parent().ok_or_else(|| {
+                    JobOutcome::Failed(
+                        UpgradeErrorCode::SignatureInvalid,
+                        "invalid staged upload path".into(),
+                    )
+                })?;
+                if !uploaded_path.starts_with(&staging_root)
+                    || uploaded_parent == staging_root.as_path()
+                {
                     return Err(JobOutcome::Failed(
                         UpgradeErrorCode::SignatureInvalid,
-                        "rejected staged upload outside daemon upgrade staging directory".into(),
+                        "rejected staged upload outside daemon upgrade staging subdirectory".into(),
                     ));
                 }
-                let _staged_cleanup = uploaded_path
-                    .parent()
-                    .filter(|p| *p != staging_root.as_path())
-                    .map(|p| TempDirDropGuard(p.to_path_buf()));
+                let _staged_cleanup = TempDirDropGuard(uploaded_parent.to_path_buf());
 
                 self.emit_progress(DaemonUpgradeProgress {
                     job_id: job_id.to_string(),
@@ -541,9 +650,11 @@ impl UpgradeController {
                 })
                 .await;
 
-                let actual_sha = sha256_file_hex(&uploaded_path)
+                let actual_sha = sha256_file_hex_async(uploaded_path.clone())
+                    .await
                     .map_err(|e| JobOutcome::Failed(e.error_code(), e.to_string()))?;
-                let actual_size = std::fs::metadata(&uploaded_path)
+                let actual_size = tokio::fs::metadata(&uploaded_path)
+                    .await
                     .map(|m| m.len())
                     .map_err(|e| {
                         JobOutcome::Failed(UpgradeErrorCode::InstallFailed, e.to_string())
@@ -554,33 +665,40 @@ impl UpgradeController {
                     if actual_sha != exp_lc {
                         return Err(JobOutcome::Failed(
                             UpgradeErrorCode::ChecksumMismatch,
-                            format!("pushed artifact SHA-256 mismatch: expected {exp_lc}, got {actual_sha}"),
+                            format!(
+                                "pushed artifact SHA-256 mismatch: expected {exp_lc}, got {actual_sha}"
+                            ),
                         ));
                     }
                 }
 
                 let verified_ver = match (manifest_json.as_deref(), manifest_sig.as_deref()) {
                     (Some(m_bytes), Some(s_bytes)) => {
-                        // Accept either stable or beta channel for verified client-relayed pushes.
-                        let parsed_channel = serde_json::from_slice::<serde_json::Value>(m_bytes)
-                            .ok()
-                            .and_then(|v| {
-                                v.get("channel")
-                                    .and_then(|c| c.as_str())
-                                    .map(String::from)
-                            })
-                            .unwrap_or_else(|| "stable".into());
-                        if !matches!(parsed_channel.as_str(), "stable" | "beta") {
-                            return Err(JobOutcome::Failed(
-                                UpgradeErrorCode::SignatureInvalid,
-                                format!("invalid channel '{parsed_channel}' in pushed manifest"),
-                            ));
-                        }
+                        let expected_channel = if let Some(ch) = expected_channel_override {
+                            ch.as_str().to_string()
+                        } else {
+                            let parsed_channel =
+                                serde_json::from_slice::<serde_json::Value>(m_bytes)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("channel").and_then(|c| c.as_str()).map(String::from)
+                                    })
+                                    .unwrap_or_else(|| "stable".into());
+                            if !matches!(parsed_channel.as_str(), "stable" | "beta") {
+                                return Err(JobOutcome::Failed(
+                                    UpgradeErrorCode::SignatureInvalid,
+                                    format!(
+                                        "invalid channel '{parsed_channel}' in pushed manifest"
+                                    ),
+                                ));
+                            }
+                            parsed_channel
+                        };
                         let manifest = verify_channel_manifest(
                             m_bytes,
                             s_bytes,
                             "host",
-                            &parsed_channel,
+                            &expected_channel,
                             &trusted_keys,
                         )
                         .map_err(|e| {
@@ -622,11 +740,19 @@ impl UpgradeController {
                         }
                         Some(normalize_version_str(&manifest.version))
                     }
-                    _ if allow_unsigned => req.target_version.as_deref().map(normalize_version_str),
+                    _ if allow_unsigned => {
+                        if !self.cfg.allow_unsigned_push {
+                            return Err(JobOutcome::Failed(
+                                UpgradeErrorCode::SignatureInvalid,
+                                "unsigned push upgrades are disabled on this host (enable allow_unsigned_push in nyaterminald.json to permit local dev builds)".into(),
+                            ));
+                        }
+                        req.target_version.as_deref().map(normalize_version_str)
+                    }
                     _ => {
                         return Err(JobOutcome::Failed(
                             UpgradeErrorCode::SignatureInvalid,
-                            "pushed upgrade requires signed channel manifest (or explicit allow_unsigned for local dev builds)".into(),
+                            "pushed upgrade requires a signed channel manifest".into(),
                         ));
                     }
                 };
@@ -647,14 +773,36 @@ impl UpgradeController {
                             error_code: None,
                         })
                         .await;
-                        extract_daemon_from_tar_gz(&uploaded_path, &extracted).map_err(|e| {
+                        let up_c = uploaded_path.clone();
+                        let ext_c = extracted.clone();
+                        tokio::task::spawn_blocking(move || {
+                            extract_daemon_from_tar_gz(&up_c, &ext_c)
+                        })
+                        .await
+                        .map_err(|e| {
+                            JobOutcome::Failed(
+                                UpgradeErrorCode::InstallFailed,
+                                format!("extract panicked: {e}"),
+                            )
+                        })?
+                        .map_err(|e| {
                             JobOutcome::Failed(UpgradeErrorCode::InstallFailed, e.to_string())
                         })?;
                     }
                     UpgradeArchiveFormat::RawBinary => {
-                        copy_file_executable(&uploaded_path, &extracted).map_err(|e| {
-                            JobOutcome::Failed(UpgradeErrorCode::InstallFailed, e.to_string())
-                        })?;
+                        let up_c = uploaded_path.clone();
+                        let ext_c = extracted.clone();
+                        tokio::task::spawn_blocking(move || copy_file_executable(&up_c, &ext_c))
+                            .await
+                            .map_err(|e| {
+                                JobOutcome::Failed(
+                                    UpgradeErrorCode::InstallFailed,
+                                    format!("copy panicked: {e}"),
+                                )
+                            })?
+                            .map_err(|e| {
+                                JobOutcome::Failed(UpgradeErrorCode::InstallFailed, e.to_string())
+                            })?;
                     }
                 }
                 (extracted, verified_ver)
@@ -713,12 +861,18 @@ impl UpgradeController {
 
         let current_exe = resolve_stable_exe_path()
             .map_err(|e| JobOutcome::Failed(UpgradeErrorCode::InstallFailed, e.to_string()))?;
-        let plan = install_verified_binary(
-            &staged_bin,
-            &current_exe,
-            &self.cfg.config_dir,
-            &candidate_info.version,
-        )
+        let cfg_dir_c = self.cfg.config_dir.clone();
+        let ver_c = candidate_info.version.clone();
+        let plan = tokio::task::spawn_blocking(move || {
+            install_verified_binary(&staged_bin, &current_exe, &cfg_dir_c, &ver_c)
+        })
+        .await
+        .map_err(|e| {
+            JobOutcome::Failed(
+                UpgradeErrorCode::InstallFailed,
+                format!("install task panicked: {e}"),
+            )
+        })?
         .map_err(|e| JobOutcome::Failed(UpgradeErrorCode::InstallFailed, e.to_string()))?;
 
         info!(
@@ -766,9 +920,12 @@ impl UpgradeController {
         if !policy_allows_upgrade(self.cfg.auto_upgrade, DAEMON_VERSION, &target_norm) {
             return Ok(());
         }
-        if !bundle.manifest.is_protocol_compatible_with(PROTOCOL_VERSION) {
+        if !bundle
+            .manifest
+            .is_protocol_range_compatible(MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION)
+        {
             warn!(
-                "skipping auto-upgrade to v{target_norm}: protocol v{}..=v{} incompatible with running v{PROTOCOL_VERSION}",
+                "skipping auto-upgrade to v{target_norm}: protocol v{}..=v{} incompatible with running v{MIN_SUPPORTED_PROTOCOL_VERSION}..=v{PROTOCOL_VERSION}",
                 bundle.manifest.min_protocol_version, bundle.manifest.protocol_version
             );
             return Ok(());
@@ -865,7 +1022,7 @@ pub async fn download_and_install_local_self_update(
     std::fs::create_dir_all(&work_dir)?;
     let _cleanup = TempDirDropGuard(work_dir.clone());
 
-    let archive_path = work_dir.join(&asset.filename);
+    let archive_path = work_dir.join("archive.tar.gz");
     let cancel = AtomicBool::new(false);
     println!(
         "Downloading nyaterminald v{target_norm} via {} ({} bytes)...",
@@ -885,15 +1042,28 @@ pub async fn download_and_install_local_self_update(
         |_, _| {},
     )
     .await?;
-    println!("Verified Ed25519 manifest signature & SHA-256 ({}).", asset.sha256);
+    println!(
+        "Verified Ed25519 manifest signature & SHA-256 ({}).",
+        asset.sha256
+    );
 
     let extracted = work_dir.join("nyaterminald");
-    extract_daemon_from_tar_gz(&archive_path, &extracted)?;
+    let arch_c = archive_path.clone();
+    let ext_c = extracted.clone();
+    tokio::task::spawn_blocking(move || extract_daemon_from_tar_gz(&arch_c, &ext_c))
+        .await
+        .map_err(|e| anyhow!("extract panicked: {e}"))??;
     let info = verify_candidate_binary(&extracted, Some(&target_norm)).await?;
     println!("Pre-flight check passed: nyaterminald v{}", info.version);
 
     let current_exe = resolve_stable_exe_path()?;
-    let plan = install_verified_binary(&extracted, &current_exe, config_dir, &info.version)?;
+    let cfg_dir_c = config_dir.to_path_buf();
+    let ver_c = info.version.clone();
+    let plan = tokio::task::spawn_blocking(move || {
+        install_verified_binary(&extracted, &current_exe, &cfg_dir_c, &ver_c)
+    })
+    .await
+    .map_err(|e| anyhow!("install panicked: {e}"))??;
     println!(
         "Installed nyaterminald v{} -> {}{}",
         info.version,
@@ -936,10 +1106,10 @@ pub fn cleanup_upgrade_workdirs(config_dir: &Path) {
     }
 }
 
-/// Pure-Rust `.tar.gz` extractor for `nyaterminald` with strict path-traversal & size guards.
+/// Pure-Rust `.tar.gz` extractor for `nyaterminald` with strict path-traversal, gzip-bomb, & size guards.
 pub fn extract_daemon_from_tar_gz(archive_path: &Path, dest_bin: &Path) -> Result<()> {
     let file = std::fs::File::open(archive_path)?;
-    let gz = flate2::read::GzDecoder::new(file);
+    let gz = flate2::read::GzDecoder::new(file).take(MAX_DECOMPRESSED_STREAM_BYTES);
     let mut archive = tar::Archive::new(gz);
 
     for entry_res in archive.entries()? {
@@ -954,10 +1124,7 @@ pub fn extract_daemon_from_tar_gz(archive_path: &Path, dest_bin: &Path) -> Resul
                 Component::ParentDir | Component::RootDir | Component::Prefix(_)
             )
         }) {
-            return Err(anyhow!(
-                "rejected unsafe archive path '{}'",
-                path.display()
-            ));
+            return Err(anyhow!("rejected unsafe archive path '{}'", path.display()));
         }
         if path.file_name().and_then(|s| s.to_str()) != Some("nyaterminald") {
             continue;
@@ -1065,26 +1232,34 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             min_protocol_version: PROTOCOL_VERSION,
             published_at: "2026-12-20T00:00:00Z".into(),
+            release_seq: None,
             assets,
         };
         let bytes = serde_json::to_vec(&manifest).unwrap();
         let sig = sign_release_manifest(&sec, &bytes).unwrap();
 
         // Matches expected component + channel
-        let verified =
-            verify_channel_manifest(&bytes, sig.as_bytes(), "host", "beta", std::slice::from_ref(&pk))
-                .unwrap();
-        assert_eq!(verified.version, "0.3.1-beta.1");
-
-        // Rejects channel swap (beta fed to stable)
-        assert!(verify_channel_manifest(
+        let verified = verify_channel_manifest(
             &bytes,
             sig.as_bytes(),
             "host",
-            "stable",
-            std::slice::from_ref(&pk)
+            "beta",
+            std::slice::from_ref(&pk),
         )
-        .is_err());
+        .unwrap();
+        assert_eq!(verified.version, "0.3.1-beta.1");
+
+        // Rejects channel swap (beta fed to stable)
+        assert!(
+            verify_channel_manifest(
+                &bytes,
+                sig.as_bytes(),
+                "host",
+                "stable",
+                std::slice::from_ref(&pk)
+            )
+            .is_err()
+        );
 
         // Rejects component swap (host fed to relay)
         assert!(verify_channel_manifest(&bytes, sig.as_bytes(), "relay", "beta", &[pk]).is_err());

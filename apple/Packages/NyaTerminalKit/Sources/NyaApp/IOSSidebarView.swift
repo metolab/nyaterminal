@@ -142,11 +142,14 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
 
         private var layout: SidebarFlatLayout
         private var nodeById: [String: CoreNodeInfo] = [:]
+        private var orderedWindowsByNode: [String: [CoreWindowInfo]] = [:]
         private var windowBySel: [WindowSelection: CoreWindowInfo] = [:]
         private var folderInfoByKey: [String: (displayName: String, windows: [CoreWindowInfo])] = [:]
         private var rowFingerprints: [SidebarFlatLayout.Row: Int] = [:]
 
-        private var isDraggingOrDropping: Bool = false
+        private var isDragActive: Bool = false
+        private var isDropActive: Bool = false
+        private var isDraggingOrDropping: Bool { isDragActive || isDropActive }
         private var deferredParentSync: IOSSidebarTableRepresentable?
         private var hasAppliedInitialSnapshot: Bool = false
 
@@ -204,16 +207,20 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
             let nodes = parent.nodes
 
             var nextNodeById: [String: CoreNodeInfo] = [:]
+            var nextOrderedWindowsByNode: [String: [CoreWindowInfo]] = [:]
+            var nextEntriesByNode: [String: [SidebarDirectoryEntry]] = [:]
             var nextWindowBySel: [WindowSelection: CoreWindowInfo] = [:]
             var nextFolderInfo: [String: (String, [CoreWindowInfo])] = [:]
 
             for node in nodes {
                 nextNodeById[node.nodeId] = node
                 let wins = store.orderedWindows(for: node)
+                nextOrderedWindowsByNode[node.nodeId] = wins
                 for w in wins {
                     nextWindowBySel[WindowSelection(nodeId: node.nodeId, windowId: w.windowId)] = w
                 }
                 let entries = store.sidebarDirectoryEntries(for: node, filteredWindows: wins)
+                nextEntriesByNode[node.nodeId] = entries
                 for entry in entries {
                     if case .directoryGroup(let gid, _, let displayName, let groupWins) = entry {
                         nextFolderInfo[gid] = (displayName, groupWins)
@@ -223,13 +230,15 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
 
             let nextLayout = SidebarFlatLayout(
                 showRelayBanner: parent.showRelayBanner,
-                nodes: nodes,
+                orderedHosts: nodes,
+                entriesByNodeId: nextEntriesByNode,
                 isHostExpanded: { store.isExpanded($0) },
                 isDirectoryExpanded: { store.isDirectoryExpanded($0) },
                 hasUpgradeMessage: { _ in false }
             )
 
             self.nodeById = nextNodeById
+            self.orderedWindowsByNode = nextOrderedWindowsByNode
             self.windowBySel = nextWindowBySel
             self.folderInfoByKey = nextFolderInfo
             self.layout = nextLayout
@@ -276,7 +285,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                     h.combine(n.connected)
                     h.combine(store.isNodeOutdated(n))
                     h.combine(store.isNodeUpgrading(n))
-                    let wins = store.orderedWindows(for: n)
+                    let wins = orderedWindowsByNode[nid] ?? []
                     h.combine(highestPriorityDotState(in: wins))
                 }
             case .hostUpgradeStatus:
@@ -368,7 +377,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
 
             case .hostHeader(let nid):
                 guard let node = nodeById[nid] else { return }
-                let wins = store.orderedWindows(for: node)
+                let wins = orderedWindowsByNode[nid] ?? []
                 let expanded = store.isExpanded(nid)
                 let upgrading = store.isNodeUpgrading(node)
                 let outdated = store.isNodeOutdated(node)
@@ -419,7 +428,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                             .accessibilityLabel("New Window on \(node.displayName)")
                         }
 
-                        iosMachineStatusDot(node: node)
+                        SidebarMachineStatusDot(connected: node.connected, online: node.online)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -529,99 +538,13 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
             let isSelected = parent.selection == sel
 
             cell.contentConfiguration = UIHostingConfiguration {
-                VStack(alignment: .leading, spacing: 1.5) {
-                    if let dirLine = lines.directoryLine {
-                        HStack(spacing: 0) {
-                            Circle()
-                                .fill(sidebarDotColor(for: lines.dotState))
-                                .frame(width: 7, height: 7)
-                                .frame(width: 15, alignment: .leading)
-                            Text(dirLine)
-                                .font(.callout.weight(isSelected ? .semibold : .medium))
-                                .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.86))
-                                .lineLimit(1)
-                            if isPinned {
-                                Spacer(minLength: 4)
-                                Image(systemName: "pin.fill")
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(.tertiary)
-                            }
-                        }
-                        if let branch = lines.branchLine {
-                            HStack(spacing: 3) {
-                                Image(systemName: "arrow.triangle.branch")
-                                    .font(.system(size: 9, weight: .medium))
-                                Text(branch)
-                                    .font(.caption.monospaced())
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                            .foregroundStyle(.secondary.opacity(0.85))
-                            .padding(.leading, 15)
-                        }
-                        if let title = lines.titleLine {
-                            Text(title)
-                                .font(.footnote)
-                                .foregroundStyle(isSelected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                                .padding(.leading, 15)
-                        }
-                    } else if let branch = lines.branchLine {
-                        HStack(spacing: 0) {
-                            Circle()
-                                .fill(sidebarDotColor(for: lines.dotState))
-                                .frame(width: 7, height: 7)
-                                .frame(width: 15, alignment: .leading)
-                            HStack(spacing: 3) {
-                                Image(systemName: "arrow.triangle.branch")
-                                    .font(.system(size: 9, weight: .medium))
-                                Text(branch)
-                                    .font(.caption.monospaced())
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                            .foregroundStyle(.secondary.opacity(0.85))
-                            if isPinned {
-                                Spacer(minLength: 4)
-                                Image(systemName: "pin.fill")
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(.tertiary)
-                            }
-                        }
-                        if let title = lines.titleLine {
-                            Text(title)
-                                .font(.footnote)
-                                .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.80))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                                .padding(.leading, 15)
-                        }
-                    } else if let title = lines.titleLine {
-                        HStack(spacing: 0) {
-                            Circle()
-                                .fill(sidebarDotColor(for: lines.dotState))
-                                .frame(width: 7, height: 7)
-                                .frame(width: 15, alignment: .leading)
-                            Text(title)
-                                .font(.footnote.weight(isSelected ? .semibold : .regular))
-                                .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.82))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            if isPinned {
-                                Spacer(minLength: 4)
-                                Image(systemName: "pin.fill")
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(.tertiary)
-                            }
-                        }
-                    }
-                    if let bar = sidebarProgressSpec(for: win) {
-                        SidebarMicroProgressBar(spec: bar)
-                            .padding(.leading, 15)
-                            .padding(.top, 1)
-                    }
-                }
+                SidebarWindowRowContent(
+                    lines: lines,
+                    isSelected: isSelected,
+                    isPinned: isPinned,
+                    progressSpec: sidebarProgressSpec(for: win),
+                    style: .iOS
+                )
                 .padding(.leading, groupedUnderDirectory ? 38 : 22)
                 .padding(.vertical, 4)
                 .padding(.trailing, 4)
@@ -634,23 +557,6 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
             }
             .margins(.all, EdgeInsets(top: 1, leading: 12, bottom: 1, trailing: 16))
             .minSize(height: 0)
-        }
-
-        @ViewBuilder
-        private func iosMachineStatusDot(node: CoreNodeInfo) -> some View {
-            if node.connected {
-                Circle()
-                    .fill(Color.green.opacity(0.9))
-                    .frame(width: 6.5, height: 6.5)
-            } else if node.online {
-                Circle()
-                    .fill(Color.orange)
-                    .frame(width: 6.5, height: 6.5)
-            } else {
-                Image(systemName: "minus.circle")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
-            }
         }
 
         // MARK: - Refresh Control
@@ -788,7 +694,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                     if node.isHost && node.connected {
                         if upgrading {
                             items.append(UIAction(
-                                title: "Cancel Upgrade",
+                                title: SidebarHostUpgradeMenuLabels.cancelUpgrade,
                                 image: UIImage(systemName: "xmark.circle"),
                                 attributes: .destructive
                             ) { _ in
@@ -796,16 +702,16 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                             })
                         } else {
                             items.append(UIAction(
-                                title: "Update Daemon",
+                                title: SidebarHostUpgradeMenuLabels.updateDaemon,
                                 image: UIImage(systemName: "arrow.up.circle")
                             ) { _ in
                                 Task { await store.upgradeRemoteNode(node.nodeId) }
                             })
-                            let advancedMenu = UIMenu(title: "Advanced Upgrade", image: UIImage(systemName: "ellipsis.circle"), children: [
-                                UIAction(title: "Force Reinstall") { _ in
+                            let advancedMenu = UIMenu(title: SidebarHostUpgradeMenuLabels.advancedTitle, image: UIImage(systemName: "ellipsis.circle"), children: [
+                                UIAction(title: SidebarHostUpgradeMenuLabels.forceReinstall) { _ in
                                     Task { await store.upgradeRemoteNode(node.nodeId, force: true) }
                                 },
-                                UIAction(title: "Relay via This Device (E2EE)") { _ in
+                                UIAction(title: SidebarHostUpgradeMenuLabels.relayViaThisDevice) { _ in
                                     Task { await store.upgradeRemoteNodePush(node.nodeId) }
                                 },
                             ])
@@ -921,14 +827,27 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
         }
 
         func tableView(_ tableView: UITableView, dragSessionWillBegin session: UIDragSession) {
-            isDraggingOrDropping = true
+            isDragActive = true
         }
 
         func tableView(_ tableView: UITableView, dragSessionDidEnd session: UIDragSession) {
+            isDragActive = false
             finishDragIfIdle()
+            DispatchQueue.main.async { [weak self] in
+                self?.finishDragIfIdle()
+            }
         }
 
         // MARK: - UITableViewDropDelegate (Strict Scope Validation & Commit)
+
+        func tableView(_ tableView: UITableView, dropSessionDidEnter session: UIDropSession) {
+            isDropActive = true
+        }
+
+        func tableView(_ tableView: UITableView, dropSessionDidExit session: UIDropSession) {
+            isDropActive = false
+            finishDragIfIdle()
+        }
 
         func tableView(_ tableView: UITableView, canHandle session: UIDropSession) -> Bool {
             guard session.localDragSession != nil,
@@ -993,9 +912,10 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
             }
 
             UISelectionFeedbackGenerator().selectionChanged()
-            isDraggingOrDropping = false
+            // Apply the optimistic store order immediately while keeping `isDraggingOrDropping`
+            // synced cleanly until UIKit completes the drop animation and calls `dragSessionDidEnd`
+            // / `dropSessionDidEnd`, preventing concurrent snapshot races during drop landing.
             deferredParentSync = nil
-            // Immediately refresh our snapshot with the optimistic store order so the table animates smoothly.
             let updatedParent = IOSSidebarTableRepresentable(
                 store: store,
                 nodes: store.orderedHostNodes(),
@@ -1017,6 +937,11 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
             if let droppedRow = findRow(for: box.item),
                let landingIndexPath = dataSource?.indexPath(for: droppedRow) {
                 coordinator.drop(item.dragItem, toRowAt: landingIndexPath)
+            }
+            // Safety net: ensure deferred syncs flush on the next run-loop turn if UIKit already
+            // cleared drag/drop state before `dragSessionDidEnd` fires.
+            DispatchQueue.main.async { [weak self] in
+                self?.finishDragIfIdle()
             }
         }
 
@@ -1042,18 +967,21 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
         }
 
         func tableView(_ tableView: UITableView, dropSessionDidEnd session: UIDropSession) {
+            isDropActive = false
             finishDragIfIdle()
+            DispatchQueue.main.async { [weak self] in
+                self?.finishDragIfIdle()
+            }
         }
 
         private func finishDragIfIdle() {
-            guard let tableView else { return }
-            if !tableView.hasActiveDrag && !tableView.hasActiveDrop {
-                isDraggingOrDropping = false
-                if let pending = deferredParentSync {
-                    deferredParentSync = nil
-                    self.parent = pending
-                    rebuildAndApply(animated: true)
-                }
+            if let tableView, tableView.hasActiveDrag || tableView.hasActiveDrop {
+                return
+            }
+            if !isDragActive && !isDropActive, let pending = deferredParentSync {
+                deferredParentSync = nil
+                self.parent = pending
+                rebuildAndApply(animated: true)
             }
         }
     }

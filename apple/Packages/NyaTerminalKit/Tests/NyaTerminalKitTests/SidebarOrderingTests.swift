@@ -435,4 +435,50 @@ final class SidebarOrderingTests: XCTestCase {
         XCTAssertEqual(below?.indicatorY, 321.0)
         XCTAssertEqual(below?.isNoOp, false)
     }
+
+    // MARK: - 7. Extreme Numeric Order Overflow & Trap Guards
+
+    func testExtremeNumericOrderValuesNeverOverflowOrTrap() {
+        let extremeNodes = [
+            makeNode(id: "min", name: "Min", labels: [LabelKey.order: "\(Int64.min)"]),
+            makeNode(id: "max", name: "Max", labels: [LabelKey.order: "\(Int64.max)"]),
+            makeNode(id: "huge", name: "Huge", labels: [LabelKey.order: "1e30"]),
+            makeNode(id: "negHuge", name: "NegHuge", labels: [LabelKey.order: "-1e30"]),
+        ]
+        let reorderUpdates = SidebarOrderPlanner.planHostReorder(
+            nodes: extremeNodes,
+            movingNodeId: "huge",
+            toFinalIndex: 1
+        )
+        XCTAssertFalse(reorderUpdates.isEmpty)
+        let reordered = applyingNodeOrders(extremeNodes, updates: reorderUpdates)
+        XCTAssertEqual(canonicalOrderedNodes(reordered).count, 4)
+
+        // Pinning a window when siblings have extreme `-1e30` / `Int64.min` orders must never trap.
+        let w1 = makeWindow(id: "w1", cwd: "/work/a", labels: [LabelKey.order: "-1e30", LabelKey.dirOrder: "/work/a|-1e30"])
+        let w2 = makeWindow(id: "w2", cwd: "/work/a", labels: [LabelKey.order: "\(Int64.min)"])
+        let w3 = makeWindow(id: "w3", cwd: "/work/a", labels: [LabelKey.order: "1e30"])
+        let node = makeNode(id: "h1", name: "Host", windows: [w1, w2, w3])
+
+        let pinLabels = SidebarOrderPlanner.pinPromotionLabels(for: w3, in: node)
+        XCTAssertEqual(pinLabels[LabelKey.pinned], "true")
+        XCTAssertNotNil(pinLabels[LabelKey.order])
+
+        // Exact Int64 ordering + strict weak ordering transitivity across equal-Double buckets near Int64.min.
+        let x = OrderRankKey("\(Int64.min)")
+        let y = OrderRankKey("\(Int64.min + 1)")
+        let z = OrderRankKey("-9223372036854775807.5")
+        let bucket = [x, y, z]
+        for a in bucket {
+            XCTAssertFalse(a < a, "Irreflexivity violated for \(a)")
+            for b in bucket {
+                if a < b { XCTAssertFalse(b < a, "Asymmetry violated for \(a), \(b)") }
+                for c in bucket where a < b && b < c {
+                    XCTAssertTrue(a < c, "Transitivity violated for \(a) < \(b) < \(c)")
+                }
+            }
+        }
+        XCTAssertTrue(OrderRankKey("\(Int64.min)") < OrderRankKey("\(Int64.min + 100)"))
+        XCTAssertFalse(OrderRankKey("\(Int64.min + 100)") < OrderRankKey("\(Int64.min)"))
+    }
 }

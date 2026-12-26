@@ -39,7 +39,9 @@ public final class PreviewWebController: NSObject {
     public private(set) var isTextInputFocused: Bool = false
     public private(set) var isMediaControlFocused: Bool = false
     public private(set) var hasTextSelection: Bool = false
-    public var htmlJavaScriptEnabled: Bool = true
+    /// Disabled by default for defense-in-depth when previewing untrusted remote HTML; users can
+    /// opt in per session via the toolbar toggle or HTML security banner.
+    public var htmlJavaScriptEnabled: Bool = false
 
     // macOS web find bar state
     public var isFindBarVisible: Bool = false
@@ -63,10 +65,13 @@ public final class PreviewWebController: NSObject {
     @ObservationIgnored private var grantedURLToRemotePath: [String: String] = [:]
     @ObservationIgnored private var isMarkdownShellReady: Bool = false
     @ObservationIgnored private var isLoadingMarkdownShell: Bool = false
+    @ObservationIgnored private weak var activeShellNavigation: WKNavigation?
     @ObservationIgnored private var pendingMarkdownPayload: [String: Any]?
     @ObservationIgnored private var lastMarkdownPayload: [String: Any]?
     @ObservationIgnored private var lastMarkdownRenderKey: MarkdownRenderKey?
     @ObservationIgnored private var lastHTMLRenderKey: HTMLRenderKey?
+    @ObservationIgnored private var markdownExtractTask: Task<Void, Never>?
+    @ObservationIgnored private var markdownRenderGeneration: UInt64 = 0
 
     @ObservationIgnored private var progressObservation: NSKeyValueObservation?
     @ObservationIgnored private var loadingObservation: NSKeyValueObservation?
@@ -183,6 +188,7 @@ public final class PreviewWebController: NSObject {
     }
 
     deinit {
+        markdownExtractTask?.cancel()
         progressObservation?.invalidate()
         loadingObservation?.invalidate()
         backObservation?.invalidate()
@@ -250,45 +256,87 @@ public final class PreviewWebController: NSObject {
         configureCanvasBackground(forHTML: false)
         syncHistoryAvailability()
 
-        // Cancel in-flight requests from the previous scope cleanly before registering fresh read-only grants.
+        if switchedDocument || forceReload {
+            fileSchemeHandler.clearRangeCaches()
+        }
+
+        // Cancel in-flight requests and previous background asset extraction before registering fresh grants.
+        markdownExtractTask?.cancel()
+        markdownRenderGeneration &+= 1
+        let gen = markdownRenderGeneration
         if let prevToken = activeScopeToken {
             fileSchemeHandler.cancelTasks(forScopeToken: prevToken)
             fileSchemeHandler.unregisterScope(token: prevToken)
+            activeScopeToken = nil
         }
+
+        if needsShellLoad && !isLoadingMarkdownShell {
+            isMarkdownShellReady = false
+            isLoadingMarkdownShell = true
+            activeShellNavigation = webView.load(URLRequest(url: PreviewAppAssetSchemeHandler.markdownShellURL))
+        }
+
         let newToken = UUID().uuidString.lowercased()
-        let extracted = MarkdownAssetExtractor.extract(
-            markdown: markdown,
-            documentDirectory: documentDirectory,
-            scopeToken: newToken
-        )
-        let registeredToken = fileSchemeHandler.registerScope(
-            token: newToken,
-            nodeId: nodeId,
-            rootDirectory: documentDirectory,
-            allowDirectoryAccess: false,
-            explicitGrants: extracted.grants
-        )
-        activeScopeToken = registeredToken
-        grantedURLToRemotePath = extracted.grantedURLToRemotePath
+        let mdCopy = markdown
+        let dirCopy = documentDirectory
+        let nidCopy = nodeId
+        let fontCopy = fontFamily
+        let fontSizeVal = Double(fontSize)
 
-        let payload: [String: Any] = [
-            "markdown": markdown,
-            "isDark": isDark,
-            "fontSize": Double(fontSize),
-            "fontFamily": fontFamily,
-            "assetMap": extracted.assetMap,
-        ]
-        lastMarkdownPayload = payload
+        let finishWithExtraction: @MainActor (MarkdownAssetExtractor.ExtractionResult) -> Void = { [weak self] extracted in
+            guard let self, self.markdownRenderGeneration == gen, self.mode == .markdown else { return }
+            let registeredToken = self.fileSchemeHandler.registerScope(
+                token: newToken,
+                nodeId: nidCopy,
+                rootDirectory: dirCopy,
+                allowDirectoryAccess: false,
+                explicitGrants: extracted.grants
+            )
+            self.activeScopeToken = registeredToken
+            self.grantedURLToRemotePath = extracted.grantedURLToRemotePath
 
-        if isMarkdownShellReady && !needsShellLoad {
-            pendingMarkdownPayload = nil
-            invokeMarkdownRender(payload)
+            let payload: [String: Any] = [
+                "markdown": mdCopy,
+                "isDark": isDark,
+                "fontSize": fontSizeVal,
+                "fontFamily": fontCopy,
+                "assetMap": extracted.assetMap,
+            ]
+            self.lastMarkdownPayload = payload
+
+            if self.isMarkdownShellReady {
+                self.pendingMarkdownPayload = nil
+                self.invokeMarkdownRender(payload)
+            } else {
+                self.pendingMarkdownPayload = payload
+                if !self.isLoadingMarkdownShell {
+                    self.isLoadingMarkdownShell = true
+                    self.activeShellNavigation = self.webView.load(URLRequest(url: PreviewAppAssetSchemeHandler.markdownShellURL))
+                }
+            }
+        }
+
+        // Small documents extract in <0.1ms synchronously; large documents run off the main thread.
+        if markdown.utf8.count <= 32_768 {
+            let extracted = MarkdownAssetExtractor.extract(
+                markdown: mdCopy,
+                documentDirectory: dirCopy,
+                scopeToken: newToken
+            )
+            finishWithExtraction(extracted)
         } else {
-            pendingMarkdownPayload = payload
-            if !isLoadingMarkdownShell {
-                isMarkdownShellReady = false
-                isLoadingMarkdownShell = true
-                webView.load(URLRequest(url: PreviewAppAssetSchemeHandler.markdownShellURL))
+            markdownExtractTask = Task {
+                let extracted = await Task.detached(priority: .userInitiated) {
+                    MarkdownAssetExtractor.extract(
+                        markdown: mdCopy,
+                        documentDirectory: dirCopy,
+                        scopeToken: newToken
+                    )
+                }.value
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    finishWithExtraction(extracted)
+                }
             }
         }
     }
@@ -350,12 +398,15 @@ public final class PreviewWebController: NSObject {
         }
 
         let switchedDocument = (lastHTMLRenderKey?.path != path || lastHTMLRenderKey?.nodeId != nodeId || mode != .html)
+        markdownExtractTask?.cancel()
+        markdownRenderGeneration &+= 1
         mode = .html
         htmlJavaScriptEnabled = javaScriptEnabled
         currentNodeId = nodeId
         currentDocumentDirectory = documentDirectory
         isMarkdownShellReady = false
         isLoadingMarkdownShell = false
+        activeShellNavigation = nil
         pendingMarkdownPayload = nil
         lastMarkdownPayload = nil
         lastMarkdownRenderKey = nil
@@ -368,18 +419,37 @@ public final class PreviewWebController: NSObject {
             fileSchemeHandler.cancelTasks(forScopeToken: prevToken)
             fileSchemeHandler.unregisterScope(token: prevToken)
         }
-        if forceReload {
+        if switchedDocument || forceReload {
             fileSchemeHandler.clearRangeCaches()
         }
-        let token = fileSchemeHandler.registerScope(
-            nodeId: nodeId,
-            rootDirectory: documentDirectory,
-            allowDirectoryAccess: true
-        )
-        activeScopeToken = token
-        syncHistoryAvailability()
 
-        let entryURL = RemoteFileSchemeHandler.makeScopedFileURL(token: token, fileName: fileName)
+        let normalizedDir = RemoteFileSchemeHandler.normalizePOSIXPath(documentDirectory)
+        let allowDir = (normalizedDir != "/" && !RemoteFileSchemeHandler.isSensitivePath(normalizedDir))
+        let entryURL: URL
+        if allowDir {
+            let token = fileSchemeHandler.registerScope(
+                nodeId: nodeId,
+                rootDirectory: documentDirectory,
+                allowDirectoryAccess: true
+            )
+            activeScopeToken = token
+            entryURL = RemoteFileSchemeHandler.makeScopedFileURL(token: token, fileName: fileName)
+        } else {
+            // Root `/` or sensitive directory: isolate to ONLY the explicitly opened HTML file.
+            let token = fileSchemeHandler.registerScope(
+                nodeId: nodeId,
+                rootDirectory: documentDirectory,
+                allowDirectoryAccess: false,
+                explicitGrants: ["entry": path]
+            )
+            activeScopeToken = token
+            entryURL = RemoteFileSchemeHandler.makeGrantedAssetURL(
+                token: token,
+                grantId: "entry",
+                fileName: fileName.isEmpty ? "index.html" : fileName
+            )
+        }
+        syncHistoryAvailability()
         webView.load(URLRequest(url: entryURL))
     }
 
@@ -436,7 +506,7 @@ public final class PreviewWebController: NSObject {
             } else if !isLoadingMarkdownShell {
                 pendingMarkdownPayload = payload
                 isLoadingMarkdownShell = true
-                webView.load(URLRequest(url: PreviewAppAssetSchemeHandler.markdownShellURL))
+                activeShellNavigation = webView.load(URLRequest(url: PreviewAppAssetSchemeHandler.markdownShellURL))
             }
         }
     }
@@ -512,6 +582,8 @@ public final class PreviewWebController: NSObject {
 
     /// Immediately stops active video/audio streams, cancels remote fetches, and clears state on close.
     public func stopAndClear() {
+        markdownExtractTask?.cancel()
+        markdownRenderGeneration &+= 1
         fileSchemeHandler.cancelAllTasks()
         if let prev = activeScopeToken {
             fileSchemeHandler.unregisterScope(token: prev)
@@ -524,6 +596,7 @@ public final class PreviewWebController: NSObject {
         lastHTMLRenderKey = nil
         isMarkdownShellReady = false
         isLoadingMarkdownShell = false
+        activeShellNavigation = nil
         resetTransientInteractionState(resetZoomAndFind: true)
         mode = .idle
         syncHistoryAvailability()
@@ -604,6 +677,7 @@ public final class PreviewWebController: NSObject {
             switch type {
             case "ready":
                 isLoadingMarkdownShell = false
+                activeShellNavigation = nil
                 isMarkdownShellReady = true
                 if let pending = pendingMarkdownPayload {
                     pendingMarkdownPayload = nil
@@ -622,8 +696,13 @@ public final class PreviewWebController: NSObject {
             case "copyImage":
                 let src = (body["src"] as? String) ?? ""
                 let orig = (body["originalSrc"] as? String) ?? ""
-                // Strictly allow only pre-validated grant URLs for remote host file copying.
-                if let remotePath = grantedURLToRemotePath[src] {
+                // Strip optional `#fragment` / `?query` so granted SVG/image URLs like
+                // `nya-fs://tok/__grant__/g1/icon.svg#dark` still resolve cleanly.
+                let srcWithoutFragment = src.split(separator: "#", maxSplits: 1).first.map(String.init) ?? src
+                let srcBare = srcWithoutFragment.split(separator: "?", maxSplits: 1).first.map(String.init) ?? srcWithoutFragment
+                if let remotePath = grantedURLToRemotePath[src]
+                    ?? grantedURLToRemotePath[srcWithoutFragment]
+                    ?? grantedURLToRemotePath[srcBare] {
                     onCopyRemoteImage?(currentNodeId, remotePath)
                 } else if !orig.isEmpty,
                           let url = URL(string: orig),
@@ -669,9 +748,17 @@ extension PreviewWebController: WKNavigationDelegate, WKUIDelegate {
         let scheme = url.scheme?.lowercased() ?? ""
         let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
 
-        // Allow internal app shell and blank reset
-        if scheme == PreviewAppAssetSchemeHandler.scheme || scheme == "about" {
-            decisionHandler(.allow, preferences)
+        // Allow internal app shell ONLY when in Markdown mode and targeting the exact shell URL
+        // (prevents any untrusted link from navigating the shell to a 404 `nya-app://` path).
+        if scheme == PreviewAppAssetSchemeHandler.scheme {
+            let allowed = (mode == .markdown && url == PreviewAppAssetSchemeHandler.markdownShellURL)
+            decisionHandler(allowed ? .allow : .cancel, preferences)
+            return
+        }
+
+        // Allow blank reset only
+        if scheme == "about" {
+            decisionHandler(url.absoluteString == "about:blank" ? .allow : .cancel, preferences)
             return
         }
 
@@ -679,7 +766,7 @@ extension PreviewWebController: WKNavigationDelegate, WKUIDelegate {
         if scheme == RemoteFileSchemeHandler.scheme {
             if mode == .html {
                 if isMainFrame && navigationAction.navigationType == .linkActivated {
-                    if case .file(let nodeId, let remotePath) = fileSchemeHandler.resolveURL(url) {
+                    if case .file(let nodeId, let remotePath, _) = fileSchemeHandler.resolveURL(url) {
                         let ext = (remotePath as NSString).pathExtension.lowercased()
                         let rawPath = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? url.path
                         if ext == "html" || ext == "htm" || ext == "xhtml" || rawPath.hasSuffix("/") {
@@ -701,16 +788,12 @@ extension PreviewWebController: WKNavigationDelegate, WKUIDelegate {
         // External web / mailto links:
         // - Main-frame user link clicks open in the system browser; silent redirects (`window.location` /
         //   `<meta http-equiv="refresh">` / form submits) are blocked so preview never navigates off-origin.
-        // - Sub-frames (e.g., embedded iframes) are permitted inside HTML preview only.
+        // - Sub-frames are blocked by offline CSP + navigation policy.
         if scheme == "http" || scheme == "https" || scheme == "mailto" {
-            if isMainFrame {
-                if navigationAction.navigationType == .linkActivated {
-                    onOpenExternalURL?(url)
-                }
-                decisionHandler(.cancel, preferences)
-                return
+            if isMainFrame && navigationAction.navigationType == .linkActivated {
+                onOpenExternalURL?(url)
             }
-            decisionHandler(mode == .html ? .allow : .cancel, preferences)
+            decisionHandler(.cancel, preferences)
             return
         }
 
@@ -722,17 +805,47 @@ extension PreviewWebController: WKNavigationDelegate, WKUIDelegate {
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if navigation === activeShellNavigation {
+            activeShellNavigation = nil
+        }
+        syncHistoryAvailability()
+    }
+
+    public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
+        isLoading = false
+        if navigation === activeShellNavigation {
+            activeShellNavigation = nil
+            if mode == .markdown && !isMarkdownShellReady {
+                isLoadingMarkdownShell = false
+            }
+        }
+        syncHistoryAvailability()
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        didFailProvisionalNavigation navigation: WKNavigation!,
+        withError error: any Error
+    ) {
+        isLoading = false
+        if navigation === activeShellNavigation {
+            activeShellNavigation = nil
+            if mode == .markdown && !isMarkdownShellReady {
+                isLoadingMarkdownShell = false
+            }
+        }
         syncHistoryAvailability()
     }
 
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         isMarkdownShellReady = false
         isLoadingMarkdownShell = false
+        activeShellNavigation = nil
         resetTransientInteractionState(resetZoomAndFind: false)
         if mode == .markdown, let payload = lastMarkdownPayload {
             pendingMarkdownPayload = payload
             isLoadingMarkdownShell = true
-            webView.load(URLRequest(url: PreviewAppAssetSchemeHandler.markdownShellURL))
+            activeShellNavigation = webView.load(URLRequest(url: PreviewAppAssetSchemeHandler.markdownShellURL))
         } else if mode == .html {
             webView.reload()
         }
@@ -744,18 +857,25 @@ extension PreviewWebController: WKNavigationDelegate, WKUIDelegate {
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        if let url = navigationAction.request.url {
-            let scheme = url.scheme?.lowercased() ?? ""
-            if scheme == "http" || scheme == "https" || scheme == "mailto" {
-                onOpenExternalURL?(url)
-            } else if scheme == RemoteFileSchemeHandler.scheme,
-                      case .file(let nodeId, let remotePath) = fileSchemeHandler.resolveURL(url) {
-                let ext = (remotePath as NSString).pathExtension.lowercased()
-                if ext == "html" || ext == "htm" || ext == "xhtml" {
-                    webView.load(navigationAction.request)
-                } else {
-                    onOpenRemoteFile?(nodeId, remotePath)
-                }
+        // Match `decidePolicyFor` security gates: only explicit user link clicks may open external
+        // URLs (blocking JS `window.open(...)` exfiltration), and `nya-fs://` popups are strictly
+        // restricted to HTML preview mode.
+        guard navigationAction.navigationType == .linkActivated,
+              let url = navigationAction.request.url
+        else {
+            return nil
+        }
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "http" || scheme == "https" || scheme == "mailto" {
+            onOpenExternalURL?(url)
+        } else if mode == .html,
+                  scheme == RemoteFileSchemeHandler.scheme,
+                  case .file(let nodeId, let remotePath, _) = fileSchemeHandler.resolveURL(url) {
+            let ext = (remotePath as NSString).pathExtension.lowercased()
+            if ext == "html" || ext == "htm" || ext == "xhtml" {
+                webView.load(navigationAction.request)
+            } else {
+                onOpenRemoteFile?(nodeId, remotePath)
             }
         }
         return nil

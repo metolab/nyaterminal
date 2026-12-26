@@ -6,24 +6,59 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test-linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
           cache: 'npm'
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: |
+            web/package-lock.json
+            preview-web/package-lock.json
 
-      - name: Build React admin UI
-        run: cd web && npm ci && npm run build
+      - name: Test & build React admin UI (web/)
+        run: |
+          set -euo pipefail
+          cd web
+          npm ci
+          npm test
+          npm run build
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Test & verify PreviewWeb assets (preview-web/)
+        run: |
+          set -euo pipefail
+          cd preview-web
+          npm ci
+          npm run typecheck
+          npm test
+          cd ..
+          ./scripts/build-preview-assets.sh
+          git diff --exit-code apple/Packages/NyaTerminalKit/Sources/NyaFilesUI/Resources/PreviewWeb
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt,clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ci-linux
+
+      - name: Check Rust formatting & clippy (-D warnings)
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Validate install.sh POSIX syntax
         run: sh -n crates/nyaterminal-relay/src/install.sh
@@ -32,5 +67,47 @@ jobs:
         env:
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: |
-          cargo build -p nyaterminald -p nyaterminal-relay
+          set -euo pipefail
+          cargo build -p nyaterminald -p nyaterminal-relay -p nyaterminal-cli
           cargo test --workspace
+
+  security-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: cargo-audit
+
+      - name: Run cargo audit against Cargo.lock
+        run: |
+          set -euo pipefail
+          if ! command -v cargo-audit >/dev/null 2>&1; then
+            cargo install --locked cargo-audit
+          fi
+          cargo audit
+
+  test-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ci-macos
+
+      - name: Build macOS XCFramework & verify UniFFI bindings match committed Swift
+        run: |
+          set -euo pipefail
+          ./scripts/build-xcframework.sh debug --macos-only
+          git diff --exit-code apple/Packages/NyaTerminalKit/Sources/NyaCore/Generated/nyaterminal_core.swift
+
+      - name: Run NyaTerminalKit Swift tests
+        run: swift test --package-path apple/Packages/NyaTerminalKit

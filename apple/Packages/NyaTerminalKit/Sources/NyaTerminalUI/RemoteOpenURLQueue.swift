@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Action chosen by the user on a remote open-URL confirmation card.
@@ -52,8 +53,18 @@ public struct RemoteOpenURLRequest: Equatable, Sendable, Identifiable {
         guard !trimmed.isEmpty, trimmed.utf8.count <= maxURLBytes else {
             return nil
         }
-        for byte in trimmed.utf8 {
-            if byte < 0x20 || byte == 0x7F || byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D {
+        for scalar in trimmed.unicodeScalars {
+            let v = scalar.value
+            // Reject C0/C1 controls, ASCII & Unicode whitespace, DEL, BiDi overrides/isolates, and zero-width chars.
+            if v <= 0x20 || (v >= 0x7F && v <= 0x9F)
+                || scalar.properties.isWhitespace
+                || v == 0x00AD || v == 0x061C
+                || (v >= 0x200B && v <= 0x200F)
+                || (v >= 0x202A && v <= 0x202E)
+                || v == 0x2060
+                || (v >= 0x2066 && v <= 0x2069)
+                || v == 0xFEFF
+            {
                 return nil
             }
         }
@@ -92,12 +103,45 @@ public struct RemoteOpenURLRequest: Equatable, Sendable, Identifiable {
             return nil
         }
 
-        // Validate host structure (IPv6 literals or hostname).
+        // Validate host structure strictly against the raw authority BEFORE Foundation's
+        // `URLComponents.host` decodes Punycode into Unicode (preventing homograph spoofing):
+        // - IPv6 literals must parse via `inet_pton(AF_INET6, ...)` with balanced brackets.
+        // - Hostnames must be strictly ASCII (Punycode `xn--...` allowed; raw non-ASCII IDN rejected).
         let isIPv6 = authority.hasPrefix("[")
-        if !isIPv6 {
-            if rawHost.hasPrefix(".") || rawHost.hasSuffix(".") || rawHost.contains("..") {
+        let normalizedHost: String
+        if isIPv6 {
+            guard let closeIdx = authority.firstIndex(of: "]") else {
                 return nil
             }
+            let literal = String(authority[authority.index(after: authority.startIndex)..<closeIdx])
+            let afterBracket = authority[authority.index(after: closeIdx)...]
+            if !afterBracket.isEmpty && !afterBracket.hasPrefix(":") {
+                return nil
+            }
+            var addr6 = in6_addr()
+            guard literal.withCString({ inet_pton(AF_INET6, $0, &addr6) == 1 }) else {
+                return nil
+            }
+            normalizedHost = literal.lowercased()
+        } else {
+            let authorityHost = authority.split(separator: ":", maxSplits: 1).first.map(String.init) ?? ""
+            guard !authorityHost.isEmpty,
+                  !authorityHost.hasPrefix("."),
+                  !authorityHost.hasSuffix("."),
+                  !authorityHost.contains(".."),
+                  authorityHost.unicodeScalars.allSatisfy({ scalar in
+                      guard scalar.isASCII else { return false }
+                      let b = scalar.value
+                      return (b >= 0x30 && b <= 0x39) // 0-9
+                          || (b >= 0x41 && b <= 0x5A) // A-Z
+                          || (b >= 0x61 && b <= 0x7A) // a-z
+                          || b == 0x2D // -
+                          || b == 0x2E // .
+                  })
+            else {
+                return nil
+            }
+            normalizedHost = authorityHost.lowercased()
         }
         if let port = components.port, port <= 0 || port > 65535 {
             return nil
@@ -107,7 +151,6 @@ public struct RemoteOpenURLRequest: Equatable, Sendable, Identifiable {
             return nil
         }
 
-        let normalizedHost = rawHost.lowercased()
         let formattedHost = isIPv6 && !normalizedHost.hasPrefix("[")
             ? "[\(normalizedHost)]"
             : normalizedHost

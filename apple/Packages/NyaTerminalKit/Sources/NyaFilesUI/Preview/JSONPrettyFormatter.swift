@@ -37,8 +37,20 @@ public enum JSONPrettyFormatter {
         let rawByteCount = raw.utf8.count
         guard rawByteCount >= 2, rawByteCount <= maxFormattableBytes else { return nil }
 
-        let bytes = Array(raw.utf8)
+        if let result = raw.utf8.withContiguousStorageIfAvailable({ buf in
+            formatUTF8Buffer(buf)
+        }) {
+            return result
+        }
+        let fallback = Array(raw.utf8)
+        return fallback.withUnsafeBufferPointer { buf in
+            formatUTF8Buffer(buf)
+        }
+    }
+
+    private static func formatUTF8Buffer(_ bytes: UnsafeBufferPointer<UInt8>) -> Result? {
         let n = bytes.count
+        let rawByteCount = n
 
         // Skip optional UTF-8 BOM + leading ASCII whitespace.
         var start = 0
@@ -80,6 +92,7 @@ public enum JSONPrettyFormatter {
         var inString = false
         var escaped = false
         var formattedLineCount = 1
+        var justClosedTopLevel = false
         var i = start
 
         @inline(__always)
@@ -121,10 +134,19 @@ public enum JSONPrettyFormatter {
                 break
 
             case 0x22: // '"'
+                if justClosedTopLevel {
+                    guard appendNewlineAndIndent() else { return nil }
+                    justClosedTopLevel = false
+                }
                 inString = true
                 out.append(b)
 
             case 0x7B, 0x5B: // '{', '['
+                if justClosedTopLevel {
+                    // Preserve NDJSON / concatenated JSON top-level object separation!
+                    guard appendNewlineAndIndent() else { return nil }
+                    justClosedTopLevel = false
+                }
                 out.append(b)
                 // Keep empty `{}` and `[]` compact on one line.
                 var k = i + 1
@@ -133,6 +155,9 @@ public enum JSONPrettyFormatter {
                 if k < n && bytes[k] == closing {
                     out.append(closing)
                     i = k
+                    if indent == 0 {
+                        justClosedTopLevel = true
+                    }
                 } else {
                     indent += 1
                     guard appendNewlineAndIndent() else { return nil }
@@ -142,12 +167,17 @@ public enum JSONPrettyFormatter {
                 indent = max(0, indent - 1)
                 guard appendNewlineAndIndent() else { return nil }
                 out.append(b)
+                if indent == 0 {
+                    justClosedTopLevel = true
+                }
 
             case 0x2C: // ','
+                justClosedTopLevel = false
                 out.append(b)
                 guard appendNewlineAndIndent() else { return nil }
 
             case 0x3A: // ':'
+                justClosedTopLevel = false
                 guard out.count + 2 <= maxFormattedBytes else { return nil }
                 out.append(0x3A)
                 out.append(0x20)
@@ -157,6 +187,10 @@ public enum JSONPrettyFormatter {
                 // JSON5 single-quoted strings `'...'`, or arbitrary non-JSON text) so we never strip
                 // whitespace inside non-RFC-8259 files like `tsconfig.json`.
                 guard isJSONPrimitiveByte(b) else { return nil }
+                if justClosedTopLevel {
+                    guard appendNewlineAndIndent() else { return nil }
+                    justClosedTopLevel = false
+                }
                 out.append(b)
             }
 

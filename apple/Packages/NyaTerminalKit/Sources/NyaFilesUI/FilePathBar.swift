@@ -11,7 +11,6 @@ struct FilePathBar: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            #if os(macOS)
             barButton("files.back", help: "Back", action: model.goBack) {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 10.5, weight: .semibold))
@@ -23,7 +22,6 @@ struct FilePathBar: View {
                     .font(.system(size: 10.5, weight: .semibold))
             }
             .disabled(!model.canGoForward)
-            #endif
 
             barButton("files.up", help: "Enclosing Folder (⌘↑)", action: model.goUp) {
                 Image(systemName: "chevron.up")

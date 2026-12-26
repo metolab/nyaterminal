@@ -1,8 +1,9 @@
 import Foundation
 
-/// Static scanner that extracts local/relative/parent/absolute media references from Markdown
+/// Single-pass, UTF-8 streaming scanner that extracts safe relative media references from Markdown
 /// (standard image links, reference definitions, and raw HTML `src` / `poster` / `srcset`)
-/// and mints scoped, read-only `nya-fs://` asset grants for `RemoteFileSchemeHandler`.
+/// while skipping fenced code blocks and inline backtick code spans, and mints scoped, read-only
+/// `nya-fs://` asset grants for `RemoteFileSchemeHandler`.
 public enum MarkdownAssetExtractor {
     public struct ExtractionResult: Equatable, Sendable {
         /// Maps `grantId -> resolvedRemotePath` for `RemoteFileSchemeHandler.MountScope.explicitGrants`.
@@ -13,14 +14,28 @@ public enum MarkdownAssetExtractor {
         public let grantedURLToRemotePath: [String: String]
     }
 
-    /// Scans `markdown` (skipping fenced code blocks) and creates read-only grants for all local/remote-host
-    /// media paths referenced relative to `documentDirectory`.
+    /// Strict media-only extension allowlist for automatic Markdown asset grants so untrusted
+    /// Markdown can never trigger reads of arbitrary non-media files (e.g. `.env`, `id_rsa`, `/etc/passwd`).
+    public static let allowedMediaExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "avif", "bmp", "ico", "svg", "jp2", "jxl", "tif", "tiff",
+        "mp4", "m4v", "mov", "webm", "ogv", "mkv", "avi", "3gp",
+        "mp3", "m4a", "wav", "aac", "ogg", "opus", "flac", "aif", "aiff", "caf",
+        "vtt", "srt",
+    ]
+
+    /// Hard ceiling on total grants per document to prevent memory/RPC amplification from malicious Markdown.
+    public static let maxGrantsPerDocument: Int = 512
+
+    /// Scans `markdown` (skipping fenced code blocks and inline code spans) in O(N) time and
+    /// creates read-only grants for safe media paths referenced relative to `documentDirectory`.
+    /// By default, absolute (`/`) and tilde (`~/`) paths are blocked unless explicitly enabled.
     public static func extract(
         markdown: String,
         documentDirectory: String,
-        scopeToken: String
+        scopeToken: String,
+        allowAbsoluteAndTildePaths: Bool = false
     ) -> ExtractionResult {
-        let stripped = stripFencedCodeBlocks(markdown)
+        let stripped = stripCodeBlocksAndSpans(markdown)
         var rawRefs: [(raw: String, decoded: String)] = []
 
         // 1. Markdown image destination: `![alt](dest)` including `<path with spaces>` & escaped chars
@@ -47,12 +62,20 @@ public enum MarkdownAssetExtractor {
         for entry in rawRefs {
             let trimmed = entry.decoded.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, !hasExplicitURISchemeOrFragment(trimmed) else { continue }
-            guard let resolved = resolveRemotePath(trimmed, documentDirectory: documentDirectory) else { continue }
+            guard let resolved = resolveRemotePath(
+                trimmed,
+                documentDirectory: documentDirectory,
+                allowAbsoluteAndTildePaths: allowAbsoluteAndTildePaths
+            ) else { continue }
+
+            // Enforce media extension allowlist + sensitive-path denylist on every auto-granted asset!
+            guard isAllowedMediaAssetPath(resolved) else { continue }
 
             let grantURLString: String
             if let existing = pathToGrantURL[resolved] {
                 grantURLString = existing
             } else {
+                guard grants.count < maxGrantsPerDocument else { continue }
                 let grantId = "g\(nextId)"
                 nextId += 1
                 grants[grantId] = resolved
@@ -88,7 +111,26 @@ public enum MarkdownAssetExtractor {
         )
     }
 
-    public static func resolveRemotePath(_ rawRef: String, documentDirectory: String) -> String? {
+    public static func isAllowedMediaAssetPath(_ remotePath: String) -> Bool {
+        if RemoteFileSchemeHandler.isSensitivePath(remotePath) {
+            return false
+        }
+        // Block device/proc/sys pseudo-filesystems (e.g. `/dev/zero`, `/proc/self/...`).
+        if remotePath.hasPrefix("/dev/") || remotePath == "/dev"
+            || remotePath.hasPrefix("/proc/") || remotePath == "/proc"
+            || remotePath.hasPrefix("/sys/") || remotePath == "/sys" {
+            return false
+        }
+        let fileName = PreviewItem.lexicalLastPathComponent(of: remotePath)
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        return !ext.isEmpty && allowedMediaExtensions.contains(ext)
+    }
+
+    public static func resolveRemotePath(
+        _ rawRef: String,
+        documentDirectory: String,
+        allowAbsoluteAndTildePaths: Bool = true
+    ) -> String? {
         let trimmed = rawRef.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !hasExplicitURISchemeOrFragment(trimmed) else { return nil }
 
@@ -98,13 +140,22 @@ public enum MarkdownAssetExtractor {
         guard !unescaped.contains("\0") else { return nil }
 
         if unescaped.hasPrefix("~/") || unescaped == "~" {
+            guard allowAbsoluteAndTildePaths else { return nil }
             return RemoteFileSchemeHandler.normalizePOSIXPath(unescaped)
         }
         if unescaped.hasPrefix("/") {
+            guard allowAbsoluteAndTildePaths else { return nil }
             return RemoteFileSchemeHandler.normalizePOSIXPath(unescaped)
         }
         let baseDir = documentDirectory.isEmpty ? "/" : RemoteFileSchemeHandler.normalizePOSIXPath(documentDirectory)
-        let combined = baseDir == "/" ? ("/" + unescaped) : (baseDir + "/" + unescaped)
+        let combined: String
+        if baseDir == "/" {
+            combined = "/" + unescaped
+        } else if baseDir == "." {
+            combined = unescaped
+        } else {
+            combined = baseDir + "/" + unescaped
+        }
         return RemoteFileSchemeHandler.normalizePOSIXPath(combined)
     }
 
@@ -162,75 +213,210 @@ public enum MarkdownAssetExtractor {
             .replacingOccurrences(of: "&gt;", with: ">")
     }
 
-    private static func stripFencedCodeBlocks(_ markdown: String) -> String {
-        let lines = markdown.components(separatedBy: .newlines)
-        var out: [String] = []
-        out.reserveCapacity(lines.count)
-        var fenceChar: Character?
-        var fenceLen = 0
+    /// Single-pass O(N) UTF-8 stripper removing both fenced code blocks (```` ``` ```` / `~~~`)
+    /// and inline backtick code spans (`` `...` ``) without allocating intermediate `[String]` arrays.
+    private static func stripCodeBlocksAndSpans(_ markdown: String) -> String {
+        let result: String? = markdown.utf8.withContiguousStorageIfAvailable { buf in
+            stripCodeBlocksAndSpansUTF8(buf)
+        }
+        if let result { return result }
+        let copy = Array(markdown.utf8)
+        return copy.withUnsafeBufferPointer { stripCodeBlocksAndSpansUTF8($0) }
+    }
 
-        for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if let active = fenceChar {
-                if trimmed.count >= fenceLen && trimmed.allSatisfy({ $0 == active }) {
-                    fenceChar = nil
+    private static func stripCodeBlocksAndSpansUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> String {
+        let n = bytes.count
+        var out: [UInt8] = []
+        out.reserveCapacity(n)
+
+        var fenceByte: UInt8 = 0
+        var fenceLen = 0
+        var i = 0
+
+        while i < n {
+            // Find end of current line
+            var lineEnd = i
+            while lineEnd < n && bytes[lineEnd] != 0x0A {
+                lineEnd += 1
+            }
+            var contentEnd = lineEnd
+            if contentEnd > i && bytes[contentEnd - 1] == 0x0D {
+                contentEnd -= 1
+            }
+
+            // Trim leading spaces/tabs for fence check
+            var trimStart = i
+            while trimStart < contentEnd && (bytes[trimStart] == 0x20 || bytes[trimStart] == 0x09) {
+                trimStart += 1
+            }
+            var trimEnd = contentEnd
+            while trimEnd > trimStart && (bytes[trimEnd - 1] == 0x20 || bytes[trimEnd - 1] == 0x09) {
+                trimEnd -= 1
+            }
+
+            if fenceByte != 0 {
+                var allFence = (trimEnd - trimStart) >= fenceLen
+                if allFence {
+                    var p = trimStart
+                    while p < trimEnd {
+                        if bytes[p] != fenceByte { allFence = false; break }
+                        p += 1
+                    }
+                }
+                if allFence {
+                    fenceByte = 0
                     fenceLen = 0
                 }
+                i = (lineEnd < n) ? (lineEnd + 1) : n
                 continue
             }
-            if let first = trimmed.first, first == "`" || first == "~" {
+
+            if trimStart < trimEnd && (bytes[trimStart] == 0x60 /* ` */ || bytes[trimStart] == 0x7E /* ~ */) {
+                let first = bytes[trimStart]
                 var count = 0
-                for ch in trimmed {
-                    if ch == first { count += 1 } else { break }
+                var p = trimStart
+                while p < trimEnd && bytes[p] == first {
+                    count += 1
+                    p += 1
                 }
                 if count >= 3 {
-                    let rest = trimmed.dropFirst(count)
-                    if !(first == "`" && rest.contains("`")) {
-                        fenceChar = first
+                    var hasInfoBacktick = false
+                    if first == 0x60 {
+                        var q = p
+                        while q < trimEnd {
+                            if bytes[q] == 0x60 { hasInfoBacktick = true; break }
+                            q += 1
+                        }
+                    }
+                    if !hasInfoBacktick {
+                        fenceByte = first
                         fenceLen = count
+                        i = (lineEnd < n) ? (lineEnd + 1) : n
                         continue
                     }
                 }
             }
-            out.append(line)
+
+            // Strip inline backtick code spans on this line in O(lineLen)
+            var p = i
+            var noClosingSingleBacktick = false
+            while p < contentEnd {
+                if bytes[p] == 0x5C /* \ */ && p + 1 < contentEnd {
+                    out.append(bytes[p])
+                    out.append(bytes[p + 1])
+                    p += 2
+                    continue
+                }
+                if bytes[p] == 0x60 /* ` */ {
+                    var tickCount = 0
+                    var q = p
+                    while q < contentEnd && bytes[q] == 0x60 {
+                        tickCount += 1
+                        q += 1
+                    }
+                    if tickCount == 1 && noClosingSingleBacktick {
+                        out.append(0x60)
+                        p = q
+                        continue
+                    }
+                    // Scan for matching closing run of exact length `tickCount`
+                    var scan = q
+                    var matchedEnd = -1
+                    while scan < contentEnd {
+                        if bytes[scan] == 0x60 {
+                            var run = 0
+                            while scan + run < contentEnd && bytes[scan + run] == 0x60 {
+                                run += 1
+                            }
+                            if run == tickCount {
+                                matchedEnd = scan + run
+                                break
+                            }
+                            scan += run
+                        } else {
+                            scan += 1
+                        }
+                    }
+                    if matchedEnd >= 0 {
+                        out.append(0x20)
+                        p = matchedEnd
+                        continue
+                    } else if tickCount == 1 {
+                        noClosingSingleBacktick = true
+                    }
+                    // Unmatched backticks: emit literally
+                    while p < q {
+                        out.append(bytes[p])
+                        p += 1
+                    }
+                    continue
+                }
+                out.append(bytes[p])
+                p += 1
+            }
+            if lineEnd < n {
+                out.append(0x0A)
+            }
+            i = (lineEnd < n) ? (lineEnd + 1) : n
         }
-        return out.joined(separator: "\n")
+
+        return String(decoding: out, as: UTF8.self)
     }
 
+    /// Single-pass O(N) UTF-8 scanner for `![alt](dest)` image links (zero `Array(text)` 16x inflation,
+    /// zero O(N²) rescan on unclosed `![` brackets).
     private static func extractMarkdownImageDestinations(from text: String) -> [String] {
-        var results: [String] = []
-        let chars = Array(text)
-        let n = chars.count
-        var i = 0
+        if let fast = text.utf8.withContiguousStorageIfAvailable({ extractMarkdownImageDestinationsUTF8($0) }) {
+            return fast
+        }
+        let copy = Array(text.utf8)
+        return copy.withUnsafeBufferPointer { extractMarkdownImageDestinationsUTF8($0) }
+    }
 
-        while i < n - 3 {
-            if chars[i] == "!" && chars[i + 1] == "[" {
+    private static func extractMarkdownImageDestinationsUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> [String] {
+        var results: [String] = []
+        let n = bytes.count
+        var i = 0
+        // Cap alt-text scan length per `![` so pathological unclosed `![![![...` never degrades to O(N²).
+        let maxAltScanBytes = 2048
+
+        while i + 3 < n {
+            if bytes[i] == 0x21 /* ! */ && bytes[i + 1] == 0x5B /* [ */ {
                 var depth = 1
                 var j = i + 2
-                while j < n && depth > 0 {
-                    if chars[j] == "\\" {
+                let limit = min(n, j + maxAltScanBytes)
+                var hitBlankLine = false
+                while j < limit && depth > 0 {
+                    let b = bytes[j]
+                    if b == 0x5C /* \ */ {
                         j = min(j + 2, n)
                         continue
                     }
-                    if chars[j] == "[" { depth += 1 }
-                    else if chars[j] == "]" { depth -= 1 }
+                    if b == 0x0A && j + 1 < n && bytes[j + 1] == 0x0A {
+                        hitBlankLine = true
+                        break
+                    }
+                    if b == 0x5B { depth += 1 }
+                    else if b == 0x5D { depth -= 1 }
                     j += 1
                 }
-                if depth == 0 && j < n && chars[j] == "(" {
+                if !hitBlankLine && depth == 0 && j < n && bytes[j] == 0x28 /* ( */ {
                     var k = j + 1
-                    while k < n && (chars[k] == " " || chars[k] == "\t") { k += 1 }
-                    if k < n && chars[k] == "<" {
+                    while k < n && (bytes[k] == 0x20 || bytes[k] == 0x09) { k += 1 }
+                    if k < n && bytes[k] == 0x3C /* < */ {
                         let start = k + 1
                         var end = start
-                        while end < n && chars[end] != ">" && chars[end] != "\n" {
-                            if chars[end] == "\\" {
+                        while end < n && bytes[end] != 0x3E /* > */ && bytes[end] != 0x0A {
+                            if bytes[end] == 0x5C {
                                 end = min(end + 2, n)
                                 continue
                             }
                             end += 1
                         }
-                        if end < n && chars[end] == ">" {
-                            results.append(String(chars[start..<end]))
+                        if end < n && bytes[end] == 0x3E {
+                            if end > start {
+                                results.append(String(decoding: bytes[start..<end], as: UTF8.self))
+                            }
                             i = end + 1
                             continue
                         }
@@ -239,45 +425,48 @@ public enum MarkdownAssetExtractor {
                         var parenDepth = 0
                         var end = start
                         while end < n {
-                            let c = chars[end]
-                            if c == "\\" {
+                            let c = bytes[end]
+                            if c == 0x5C {
                                 end = min(end + 2, n)
                                 continue
                             }
-                            if c == "(" {
+                            if c == 0x28 {
                                 parenDepth += 1
-                            } else if c == ")" {
+                            } else if c == 0x29 {
                                 if parenDepth == 0 { break }
                                 parenDepth -= 1
-                            } else if c == " " || c == "\t" || c == "\n" {
+                            } else if c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D {
                                 break
                             }
                             end += 1
                         }
                         let clampedEnd = min(end, n)
                         if clampedEnd > start {
-                            results.append(String(chars[start..<clampedEnd]))
+                            results.append(String(decoding: bytes[start..<clampedEnd], as: UTF8.self))
                         }
                         i = max(i + 2, clampedEnd)
                         continue
                     }
                 }
+                i += 2
+                continue
             }
             i += 1
         }
         return results
     }
 
+    private static let refDefRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^[ \t]{0,3}\[[^\]]+\]:[ \t]*(?:<([^>\n]+)>|([^\s\n]+))"#,
+        options: [.anchorsMatchLines]
+    )
+
     private static func extractReferenceDefinitions(from text: String) -> [String] {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"^[ \t]{0,3}\[[^\]]+\]:[ \t]*(?:<([^>\n]+)>|([^\s\n]+))"#,
-            options: [.anchorsMatchLines]
-        ) else {
-            return []
-        }
+        guard let regex = refDefRegex else { return [] }
         let ns = text as NSString
         let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
         var results: [String] = []
+        results.reserveCapacity(matches.count)
         for m in matches {
             if m.range(at: 1).location != NSNotFound {
                 results.append(ns.substring(with: m.range(at: 1)))
@@ -288,16 +477,17 @@ public enum MarkdownAssetExtractor {
         return results
     }
 
+    private static let htmlMediaAttrRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\b(src|poster|srcset)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#,
+        options: [.caseInsensitive]
+    )
+
     private static func extractHTMLMediaAttributes(from text: String) -> [String] {
-        guard let attrRegex = try? NSRegularExpression(
-            pattern: #"\b(src|poster|srcset)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#,
-            options: [.caseInsensitive]
-        ) else {
-            return []
-        }
+        guard let attrRegex = htmlMediaAttrRegex else { return [] }
         let ns = text as NSString
         let matches = attrRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
         var results: [String] = []
+        results.reserveCapacity(matches.count)
         for m in matches {
             let attrName = ns.substring(with: m.range(at: 1)).lowercased()
             let rawVal: String

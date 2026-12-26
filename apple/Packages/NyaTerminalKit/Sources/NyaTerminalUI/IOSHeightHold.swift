@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ObjectiveC
+import os
 import SwiftUI
 
 #if canImport(GameController)
@@ -16,16 +17,24 @@ import UIKit
 /// While the hold is off, the view fills the container and that resting size is remembered.
 /// While the hold is on and the container becomes shorter at the same width (because the
 /// software keyboard, the compose bar's key row, multiline compose growth, or the expanded
-/// compose sheet took room), the view keeps its full resting height anchored at the container's
-/// bottom (`y = bounds.maxY - kept.height`) so its top translates out of sight while its bottom
-/// rows stay visible right above the compose bar / keyboard — with ZERO PTY resize.
+/// compose sheet took room), the view keeps its full resting height with ZERO PTY resize:
+/// - When `cursorBottomY` is provided (from `UITextInput.caretRect(for: beginningOfDocument)`),
+///   the view translates upward by only the minimum amount needed to keep the cursor visible
+///   above `bounds.maxY` (`0...maxShift`), so prompts near the top of a fresh terminal are never
+///   pushed off-screen.
+/// - When `cursorBottomY` is `nil`, the view anchors at the container's bottom
+///   (`y = bounds.maxY - kept.height`).
 /// A width change (such as device rotation) or a container at least as tall fills normally.
 public struct SteadyHeight: Sendable {
     public private(set) var kept: CGSize?
 
     public init() {}
 
-    public mutating func frame(in bounds: CGRect, holding: Bool) -> CGRect {
+    public mutating func frame(
+        in bounds: CGRect,
+        holding: Bool,
+        cursorBottomY: CGFloat? = nil
+    ) -> CGRect {
         guard holding else {
             if bounds.width > 0, bounds.height > 0 {
                 kept = bounds.size
@@ -35,9 +44,16 @@ public struct SteadyHeight: Sendable {
         guard let kept, kept.width == bounds.width, kept.height > bounds.height else {
             return bounds
         }
+        let maxShift = kept.height - bounds.height
+        let shift: CGFloat
+        if let cursorBottomY, cursorBottomY.isFinite, cursorBottomY > 0 {
+            shift = min(max(0, cursorBottomY - bounds.height), maxShift)
+        } else {
+            shift = maxShift
+        }
         return CGRect(
             x: bounds.minX,
-            y: bounds.maxY - kept.height,
+            y: bounds.minY - shift,
             width: bounds.width,
             height: kept.height
         )
@@ -132,12 +148,18 @@ public final class TerminalHeightHold: NSObject {
     /// on-screen software keyboard from an iPad hardware-keyboard ~55pt shortcut bar).
     static let softwareKeyboardMinHeight: CGFloat = 120
 
+    private struct FastPathCursorState: Sendable {
+        var isOn: Bool = false
+        var relayoutPending: Bool = false
+    }
+
     private let isWanted: @MainActor () -> Bool
     private var keyboardIsUp = false
     private var softwareKeyboardVisible = false
     private var composeWriters: Set<AnyHashable> = []
     private var surfaceWriters: Set<AnyHashable> = []
     private var wasOn = false
+    private let fastPathState = OSAllocatedUnfairLock(initialState: FastPathCursorState())
     private let containers = NSHashTable<UIView>.weakObjects()
 
     public init(isWanted: @escaping @MainActor () -> Bool = { !HardwareKeyboard.isAttached }) {
@@ -152,10 +174,30 @@ public final class TerminalHeightHold: NSObject {
         )
         center.addObserver(
             self,
+            selector: #selector(keyboardWillChangeFrame(_:)),
+            name: UIResponder.keyboardWillChangeFrameNotification,
+            object: nil
+        )
+        center.addObserver(
+            self,
             selector: #selector(keyboardDidHide(_:)),
             name: UIResponder.keyboardDidHideNotification,
             object: nil
         )
+        #if canImport(GameController)
+        center.addObserver(
+            self,
+            selector: #selector(hardwareKeyboardChanged(_:)),
+            name: .GCKeyboardDidConnect,
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(hardwareKeyboardChanged(_:)),
+            name: .GCKeyboardDidDisconnect,
+            object: nil
+        )
+        #endif
     }
 
     deinit {
@@ -203,8 +245,57 @@ public final class TerminalHeightHold: NSObject {
         containers.add(container)
     }
 
+    /// Lock-guarded, zero-allocation relayout hint safe to call from the C-ABI PTY pump thread:
+    /// does zero heap allocations and zero MainActor dispatches when the hold is off or a relayout
+    /// is already queued.
+    public nonisolated func notifyCursorMayHaveMovedFromBackground() {
+        let shouldDispatch = fastPathState.withLock { st -> Bool in
+            guard st.isOn, !st.relayoutPending else { return false }
+            st.relayoutPending = true
+            return true
+        }
+        guard shouldDispatch else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.drainScheduledCursorRelayout()
+        }
+    }
+
+    /// Coalesced relayout hint invoked on `@MainActor` when scrollbar state changes while active.
+    public func notifyCursorMayHaveMoved() {
+        let currentlyOn = isOn
+        fastPathState.withLock { $0.isOn = currentlyOn }
+        guard currentlyOn else { return }
+        let shouldDispatch = fastPathState.withLock { st -> Bool in
+            guard st.isOn, !st.relayoutPending else { return false }
+            st.relayoutPending = true
+            return true
+        }
+        guard shouldDispatch else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.drainScheduledCursorRelayout()
+        }
+    }
+
+    private func drainScheduledCursorRelayout() {
+        let stillOn = isOn
+        fastPathState.withLock { st in
+            st.isOn = stillOn
+            st.relayoutPending = false
+        }
+        guard stillOn else { return }
+        for container in containers.allObjects {
+            container.setNeedsLayout()
+        }
+    }
+
     private func reconsider() {
         let holds = isOn
+        fastPathState.withLock { st in
+            st.isOn = holds
+            if !holds {
+                st.relayoutPending = false
+            }
+        }
         guard holds != wasOn else { return }
         wasOn = holds
         for container in containers.allObjects {
@@ -214,10 +305,12 @@ public final class TerminalHeightHold: NSObject {
 
     @objc private func keyboardWillShow(_ notification: Notification) {
         keyboardIsUp = true
-        if let endFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
-           endFrame.height > Self.softwareKeyboardMinHeight {
-            softwareKeyboardVisible = true
-        }
+        updateSoftwareKeyboardVisibility(from: notification)
+        reconsider()
+    }
+
+    @objc private func keyboardWillChangeFrame(_ notification: Notification) {
+        updateSoftwareKeyboardVisibility(from: notification)
         reconsider()
     }
 
@@ -225,6 +318,31 @@ public final class TerminalHeightHold: NSObject {
         keyboardIsUp = false
         softwareKeyboardVisible = false
         reconsider()
+    }
+
+    @objc private func hardwareKeyboardChanged(_ notification: Notification) {
+        reconsider()
+    }
+
+    private func updateSoftwareKeyboardVisibility(from notification: Notification) {
+        guard let endFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else {
+            return
+        }
+        let screenHeight = UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.screen.bounds.height }
+            .first ?? UIScreen.main.bounds.height
+        let visibleOverlap = max(0, screenHeight - endFrame.minY)
+        let effectiveHeight = min(endFrame.height, visibleOverlap)
+        if effectiveHeight > Self.softwareKeyboardMinHeight {
+            keyboardIsUp = true
+            softwareKeyboardVisible = true
+        } else {
+            // Includes both fully hidden (<= 1pt) and iPad hardware-keyboard ~55pt shortcut bars.
+            softwareKeyboardVisible = false
+            if effectiveHeight <= 1 {
+                keyboardIsUp = false
+            }
+        }
     }
 }
 
@@ -350,7 +468,17 @@ final class IOSTerminalHostContainerView: UIView {
               let view = IOSHostContainers.hosted(by: self),
               view.superview === self
         else { return }
-        let frame = steady.frame(in: bounds, holding: hold.isOn)
+        let cursorBottomY: CGFloat? = {
+            guard hold.isOn, let textInput = view as? any UITextInput else { return nil }
+            let caret = textInput.caretRect(for: textInput.beginningOfDocument)
+            guard !caret.isNull, !caret.isInfinite, caret.height > 0, caret.minY > 0 else {
+                return nil
+            }
+            // In Ghostty's `UITerminalView`, `imePoint().y` (surfaced as `caret.minY`) reports
+            // the bottom Y coordinate of the active cursor cell in view points.
+            return caret.minY
+        }()
+        let frame = steady.frame(in: bounds, holding: hold.isOn, cursorBottomY: cursorBottomY)
         if view.frame != frame {
             view.frame = frame
         }

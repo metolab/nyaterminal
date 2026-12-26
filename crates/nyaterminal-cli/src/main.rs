@@ -1,27 +1,35 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use clap::{Parser, Subcommand};
 use nyaterminal_core::{
-    default_client_data_dir, load_or_create_client_identity, DownloadedReleaseBundle, FleetEngine,
-    FleetUpdate, TerminalStreamEvent,
+    DownloadedReleaseBundle, FleetEngine, FleetUpdate, TerminalStreamEvent,
+    default_client_data_dir, load_or_create_client_identity,
 };
-use nyaterminal_crypto::{generate_release_keypair, sign_release_manifest};
+use nyaterminal_crypto::{decode_32, generate_release_keypair, sign_release_manifest};
 use nyaterminal_proto::{
-    AgentStatus, ConflictPolicy, EnrollStatusKind, LabelPatch, NodeId, StartUpgradeRequest,
-    UpdateChannel, UpdateSource, UpgradeArchiveFormat, UpgradeErrorCode, UpgradeSource,
-    UpgradeStage, WindowId, LABEL_GROUP,
+    AgentStatus, ConflictPolicy, EnrollStatusKind, LABEL_GROUP, LabelPatch, NodeId,
+    StartUpgradeRequest, UpdateChannel, UpdateSource, UpgradeArchiveFormat, UpgradeErrorCode,
+    UpgradeSource, UpgradeStage, WindowId, normalize_version_str,
 };
-use qrcode::render::unicode;
+use nyaterminal_transport::TlsTrustMode;
 use qrcode::QrCode;
+use qrcode::render::unicode;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+const ENROLL_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
+const TERMINAL_RESET_MODES: &[u8] =
+    b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[?25h";
+
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct CliConfig {
     relay_url: Option<String>,
     insecure: bool,
+    pinned_cert_sha256: Option<String>,
+    custom_ca_pem: Option<String>,
 }
 
 #[derive(Parser)]
@@ -37,6 +45,12 @@ struct Cli {
     relay: Option<String>,
     #[arg(long, global = true, default_value_t = false)]
     insecure: bool,
+    /// Pin the relay TLS leaf certificate's 64-hex SHA-256 fingerprint.
+    #[arg(long, global = true)]
+    pinned_cert: Option<String>,
+    /// Path to a custom PEM root CA bundle for the relay TLS connection.
+    #[arg(long, global = true)]
+    ca_cert: Option<PathBuf>,
     #[arg(long, global = true)]
     local_socket: Option<PathBuf>,
 
@@ -77,18 +91,21 @@ enum Command {
         /// Disable automatic E2EE push fallback when host reports network unreachable.
         #[arg(long, default_value_t = false)]
         no_fallback: bool,
-        /// Push a local `nyaterminald` binary directly over E2EE (dev / unsigned).
+        /// Push a local `nyaterminald` binary directly over E2EE (requires `--allow-unsigned`).
         #[arg(long, conflicts_with_all = ["archive", "push", "all"])]
         binary: Option<PathBuf>,
         /// Push a local `.tar.gz` release archive directly over E2EE.
         #[arg(long, conflicts_with_all = ["binary", "push", "all"])]
         archive: Option<PathBuf>,
-        /// Optional signed manifest JSON (`stable.json`) to accompany `--archive`.
+        /// Signed manifest JSON (`stable.json`) to accompany `--archive` (must be paired with `--signature`).
         #[arg(long)]
         manifest: Option<PathBuf>,
-        /// Optional Ed25519 signature (`stable.json.sig`) to accompany `--manifest`.
+        /// Ed25519 signature (`stable.json.sig`) to accompany `--manifest`.
         #[arg(long)]
         signature: Option<PathBuf>,
+        /// Explicitly allow pushing an unsigned local `--binary` or `--archive` (host must also enable `allow_unsigned_push`).
+        #[arg(long, default_value_t = false)]
+        allow_unsigned: bool,
         /// Allow reinstalling the same version or downgrading.
         #[arg(long, default_value_t = false)]
         force: bool,
@@ -96,15 +113,21 @@ enum Command {
         #[arg(long, default_value_t = false)]
         no_wait: bool,
     },
-    /// Generate a fresh Ed25519 keypair for signing release `SHA256SUMS.txt` manifests.
+    /// Generate a fresh Ed25519 keypair for signing release manifests.
     ReleaseKeygen,
-    /// Sign a `SHA256SUMS.txt` manifest using an Ed25519 release signing seed.
+    /// Sign a release manifest using an Ed25519 signing seed.
     ReleaseSign {
-        /// Path to `SHA256SUMS.txt`.
+        /// Path to manifest file (`stable.json` / `SHA256SUMS.txt`).
         manifest: PathBuf,
-        /// 64-char hex Ed25519 secret seed (falls back to env `NYATERMINAL_RELEASE_SIGNING_KEY`).
+        /// 64-char hex Ed25519 secret seed (discouraged in CLI args; prefer `--key-file`, `--key-stdin`, or env `NYATERMINAL_RELEASE_SIGNING_KEY`).
         #[arg(long)]
         key_hex: Option<String>,
+        /// Read the 64-char hex Ed25519 secret seed from a private file.
+        #[arg(long, conflicts_with_all = ["key_hex", "key_stdin"])]
+        key_file: Option<PathBuf>,
+        /// Read the 64-char hex Ed25519 secret seed from standard input.
+        #[arg(long, default_value_t = false, conflicts_with_all = ["key_hex", "key_file"])]
+        key_stdin: bool,
         /// Output signature path (defaults to `<manifest>.sig`).
         #[arg(long)]
         out: Option<PathBuf>,
@@ -132,6 +155,9 @@ enum Command {
         node_id: String,
         local_path: PathBuf,
         remote_path: String,
+        /// Conflict handling policy (`overwrite`, `rename`, `skip`, `fail`).
+        #[arg(long, default_value = "overwrite")]
+        policy: String,
     },
     /// Download a remote file to a local path.
     Download {
@@ -154,7 +180,30 @@ enum Command {
     },
 }
 
-fn resolve_relay_settings(cli: &Cli, data_dir: &PathBuf) -> (Option<String>, bool) {
+fn build_tls_trust(insecure: bool, pin: Option<&str>, ca: Option<&str>) -> Result<TlsTrustMode> {
+    if let Some(pin_hex) = pin.map(str::trim).filter(|s| !s.is_empty()) {
+        let bytes =
+            decode_32(pin_hex).map_err(|e| anyhow!("invalid --pinned-cert SHA-256 hex: {e}"))?;
+        Ok(TlsTrustMode::PinnedSha256(bytes))
+    } else if let Some(ca_src) = ca.map(str::trim).filter(|s| !s.is_empty()) {
+        let pem = if ca_src.contains("BEGIN CERTIFICATE") {
+            ca_src.as_bytes().to_vec()
+        } else {
+            std::fs::read(ca_src)
+                .map_err(|e| anyhow!("failed reading --ca-cert '{ca_src}': {e}"))?
+        };
+        Ok(TlsTrustMode::CustomCaPem(pem))
+    } else if insecure {
+        Ok(TlsTrustMode::InsecureSkipCertOnly)
+    } else {
+        Ok(TlsTrustMode::DefaultRoots)
+    }
+}
+
+fn resolve_relay_settings(
+    cli: &Cli,
+    data_dir: &Path,
+) -> Result<(Option<String>, bool, TlsTrustMode)> {
     let cfg_path = data_dir.join("cli.json");
     let stored: CliConfig = std::fs::read_to_string(&cfg_path)
         .ok()
@@ -162,12 +211,48 @@ fn resolve_relay_settings(cli: &Cli, data_dir: &PathBuf) -> (Option<String>, boo
         .unwrap_or_default();
     let relay_url = cli.relay.clone().or(stored.relay_url);
     let insecure = cli.insecure || stored.insecure;
-    (relay_url, insecure)
+    let pin = cli.pinned_cert.clone().or(stored.pinned_cert_sha256);
+    let ca = cli
+        .ca_cert
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .or(stored.custom_ca_pem);
+
+    let trust = build_tls_trust(insecure, pin.as_deref(), ca.as_deref())?;
+    Ok((relay_url, insecure, trust))
+}
+
+fn save_cli_config_atomic(cfg_path: &Path, cfg: &CliConfig) -> Result<()> {
+    if let Some(parent) = cfg_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let payload = serde_json::to_string_pretty(cfg)?;
+    let tmp = cfg_path.with_extension(format!("tmp.{}", ulid::Ulid::new()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let res = (|| -> Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(payload.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, cfg_path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 async fn setup_engine(
     cli: &Cli,
-    data_dir: &PathBuf,
+    data_dir: &Path,
     target_node: Option<&str>,
 ) -> Result<FleetEngine> {
     let id = load_or_create_client_identity(data_dir)?;
@@ -177,10 +262,11 @@ async fn setup_engine(
         engine.connect_local_unix(sock, "Local Mac").await?;
     }
 
-    let (relay_url, insecure) = resolve_relay_settings(cli, data_dir);
+    let (relay_url, insecure, tls_trust) = resolve_relay_settings(cli, data_dir)?;
     if let Some(url) = relay_url {
-        engine.connect_relay_loop(url, insecure).await;
-        // Wait for relay auth + directory + requested host peer connection(s).
+        engine
+            .connect_relay_loop_with_trust(url, insecure, tls_trust)
+            .await;
         let mut dir_seen_at: Option<tokio::time::Instant> = None;
         for _ in 0..45 {
             let snap = engine.snapshot().await;
@@ -217,12 +303,33 @@ async fn setup_engine(
     Ok(engine)
 }
 
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+struct RawModeGuard;
+
+impl RawModeGuard {
+    fn enter() -> Result<Self> {
+        crossterm::terminal::enable_raw_mode()?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+        let mut out = std::io::stdout();
+        let _ = out.write_all(TERMINAL_RESET_MODES);
+        let _ = out.flush();
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "warn".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
         )
         .init();
 
@@ -236,14 +343,23 @@ async fn main() -> Result<()> {
             name,
             no_wait,
         } => {
+            let trust = build_tls_trust(
+                cli.insecure,
+                cli.pinned_cert.as_deref(),
+                cli.ca_cert
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .as_deref(),
+            )?;
             let id = load_or_create_client_identity(&data_dir)?;
             let engine = FleetEngine::new(id.clone(), env!("CARGO_PKG_VERSION"));
             let display = name.clone().unwrap_or_else(|| "nyaterminal-cli".into());
             let resp = engine
-                .start_enrollment(relay_url, &display, false, cli.insecure)
+                .start_enrollment_with_trust(relay_url, &display, false, &trust)
                 .await?;
             println!("Node ID:           {}", id.node_id());
             println!("Key Fingerprint:   {}", id.fingerprint());
+            println!("Dual Fingerprint:  {}", id.dual_fingerprint());
             println!("Verification Code: {}", resp.verification_code);
             println!("Enrollment ID:     {}", resp.enrollment_id);
             println!("Approve URL:       {}", resp.approve_url);
@@ -258,10 +374,17 @@ async fn main() -> Result<()> {
             if *no_wait {
                 return Ok(());
             }
+            let deadline = tokio::time::Instant::now() + ENROLL_WAIT_TIMEOUT;
             loop {
+                if tokio::time::Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "timed out waiting {}s for enrollment approval",
+                        ENROLL_WAIT_TIMEOUT.as_secs()
+                    );
+                }
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let st = engine
-                    .poll_enrollment(relay_url, &resp.enrollment_id, cli.insecure)
+                    .poll_enrollment_with_trust(relay_url, &resp.enrollment_id, &trust)
                     .await?;
                 match st.status {
                     EnrollStatusKind::Pending => continue,
@@ -269,11 +392,13 @@ async fn main() -> Result<()> {
                         let cfg = CliConfig {
                             relay_url: Some(relay_url.clone()),
                             insecure: cli.insecure,
+                            pinned_cert_sha256: cli.pinned_cert.clone(),
+                            custom_ca_pem: cli
+                                .ca_cert
+                                .as_ref()
+                                .map(|p| p.to_string_lossy().to_string()),
                         };
-                        std::fs::write(
-                            data_dir.join("cli.json"),
-                            serde_json::to_string_pretty(&cfg)?,
-                        )?;
+                        save_cli_config_atomic(&data_dir.join("cli.json"), &cfg)?;
                         println!("Approved and saved CLI relay config!");
                         return Ok(());
                     }
@@ -309,15 +434,24 @@ async fn main() -> Result<()> {
         }
         Command::HostInfo { node_id } => {
             let engine = setup_engine(&cli, &data_dir, Some(node_id)).await?;
-            let info = engine.get_host_info(&NodeId(node_id.clone())).await?;
+            let (info, last_rollback) = engine.get_host_info_v2(&NodeId(node_id.clone())).await?;
             println!("Node ID:              {node_id}");
-            println!("Version:              v{} (proto v{})", info.version, info.protocol_version);
+            println!(
+                "Version:              v{} (proto v{})",
+                info.version, info.protocol_version
+            );
             println!("Platform:             {}/{}", info.os, info.arch);
-            println!("PID / Generation:     {} (gen {})", info.pid, info.generation);
+            println!(
+                "PID / Generation:     {} (gen {})",
+                info.pid, info.generation
+            );
             println!("Executable:           {}", info.exe_path);
             println!("In-Place Writable:    {}", info.can_replace_exe);
             println!("Managed Versions Dir: {}", info.managed_versions_dir);
-            println!("Relay URL:            {}", info.relay_url.as_deref().unwrap_or("-"));
+            println!(
+                "Relay URL:            {}",
+                info.relay_url.as_deref().unwrap_or("-")
+            );
             println!("Auto-Upgrade Policy:  {:?}", info.auto_upgrade);
             println!(
                 "Update Channel/Src:   {} / {}",
@@ -327,7 +461,19 @@ async fn main() -> Result<()> {
             if let Some(upg) = info.active_upgrade {
                 println!(
                     "Active Upgrade:       job={} stage={:?} target={:?} msg={:?} err={:?} code={:?}",
-                    upg.job_id, upg.stage, upg.target_version, upg.message, upg.error, upg.error_code
+                    upg.job_id,
+                    upg.stage,
+                    upg.target_version,
+                    upg.message,
+                    upg.error,
+                    upg.error_code
+                );
+            }
+            if let Some(rb) = last_rollback {
+                println!(
+                    "Last Rollback:        from v{} ({})",
+                    rb.failed_version.as_deref().unwrap_or("unknown"),
+                    rb.reason
                 );
             }
         }
@@ -342,15 +488,30 @@ async fn main() -> Result<()> {
             archive,
             manifest,
             signature,
+            allow_unsigned,
             force,
             no_wait,
         } => {
             if !all && node_id.is_none() {
                 anyhow::bail!("specify a <node_id> or pass --all");
             }
+            if manifest.is_some() != signature.is_some() {
+                anyhow::bail!("--manifest and --signature must be specified together");
+            }
+            if binary.is_some() && !*allow_unsigned {
+                anyhow::bail!(
+                    "pushing a raw unsigned --binary requires explicitly passing --allow-unsigned"
+                );
+            }
+            if archive.is_some() && manifest.is_none() && !*allow_unsigned {
+                anyhow::bail!(
+                    "pushing --archive without --manifest + --signature requires --allow-unsigned"
+                );
+            }
+
             let eff_channel = UpdateChannel::parse_str(channel)?;
             let eff_source = UpdateSource::parse_str(source)?;
-            let (_relay_url, insecure) = resolve_relay_settings(&cli, &data_dir);
+            let (_relay_url, insecure, _) = resolve_relay_settings(&cli, &data_dir)?;
             let wait_target = if *all { None } else { node_id.as_deref() };
             let engine = setup_engine(&cli, &data_dir, wait_target).await?;
 
@@ -371,7 +532,8 @@ async fn main() -> Result<()> {
                 vec![NodeId(node_id.clone().unwrap())]
             };
 
-            let mut bundle_cache: HashMap<(String, String), DownloadedReleaseBundle> = HashMap::new();
+            let mut bundle_cache: HashMap<(String, String), DownloadedReleaseBundle> =
+                HashMap::new();
             let mut failures = Vec::new();
 
             for target_id in &targets {
@@ -385,8 +547,17 @@ async fn main() -> Result<()> {
                 };
                 println!(
                     "[{target_id}] current: v{} (gen {}, {}/{}, writable={})",
-                    before.version, before.generation, before.os, before.arch, before.can_replace_exe
+                    before.version,
+                    before.generation,
+                    before.os,
+                    before.arch,
+                    before.can_replace_exe
                 );
+
+                // Subscribe BEFORE issuing the start/push RPC so fast Failed/Handoff events
+                // are NEVER missed!
+                let mut updates_rx = engine.subscribe_updates();
+                let mut expected_target_ver: Option<String> = None;
 
                 let start_res = if let Some(bin_path) = binary {
                     println!(
@@ -408,7 +579,7 @@ async fn main() -> Result<()> {
                 } else if let Some(arch_path) = archive {
                     let m_bytes = manifest.as_ref().map(std::fs::read).transpose()?;
                     let s_bytes = signature.as_ref().map(std::fs::read).transpose()?;
-                    let allow_unsigned = m_bytes.is_none() || s_bytes.is_none();
+                    let unsigned = m_bytes.is_none() || s_bytes.is_none();
                     println!(
                         "[{target_id}] pushing local archive '{}' over E2EE...",
                         arch_path.display()
@@ -421,7 +592,7 @@ async fn main() -> Result<()> {
                             None,
                             m_bytes,
                             s_bytes,
-                            allow_unsigned,
+                            unsigned,
                             *force,
                         )
                         .await
@@ -456,10 +627,10 @@ async fn main() -> Result<()> {
                         }
                     }
                     let bundle = bundle_cache.get(&key).unwrap();
+                    expected_target_ver = Some(normalize_version_str(&bundle.version));
                     println!(
                         "[{target_id}] pushing {} ({} bytes) over E2EE...",
-                        bundle.asset_name,
-                        bundle.archive_bytes.len()
+                        bundle.asset_name, bundle.archive_size
                     );
                     engine
                         .push_release_bundle_and_upgrade_node(target_id, bundle, *force)
@@ -498,22 +669,26 @@ async fn main() -> Result<()> {
                     continue;
                 }
 
-                let mut attempted_fallback = *push || *no_fallback || binary.is_some() || archive.is_some();
+                let mut attempted_fallback =
+                    *push || *no_fallback || binary.is_some() || archive.is_some();
                 let mut succeeded = false;
 
                 loop {
-                    let mut updates_rx = engine.subscribe_updates();
                     let mut saw_handoff = false;
                     let mut failed_reason: Option<(Option<UpgradeErrorCode>, String)> = None;
                     let progress_deadline = tokio::time::Instant::now() + Duration::from_secs(180);
 
                     while tokio::time::Instant::now() < progress_deadline {
-                        match tokio::time::timeout(Duration::from_millis(400), updates_rx.recv()).await {
+                        match tokio::time::timeout(Duration::from_millis(400), updates_rx.recv())
+                            .await
+                        {
                             Ok(Ok(FleetUpdate::UpgradeProgress {
                                 node_id: ev_nid,
                                 progress,
-                            })) if &ev_nid == target_id && progress.job_id == active_job.job_id =>
-                            {
+                            })) if &ev_nid == target_id && progress.job_id == active_job.job_id => {
+                                if let Some(ref tv) = progress.target_version {
+                                    expected_target_ver = Some(normalize_version_str(tv));
+                                }
                                 match progress.stage {
                                     UpgradeStage::Downloading => {
                                         if let Some(tot) = progress.total_bytes {
@@ -534,7 +709,10 @@ async fn main() -> Result<()> {
                                     UpgradeStage::Handoff => {
                                         println!(
                                             "[{target_id}] handoff: {}",
-                                            progress.message.as_deref().unwrap_or("executing execve")
+                                            progress
+                                                .message
+                                                .as_deref()
+                                                .unwrap_or("executing execve")
                                         );
                                         saw_handoff = true;
                                         break;
@@ -564,40 +742,39 @@ async fn main() -> Result<()> {
                                     }
                                 }
                             }
-                            Ok(Ok(FleetUpdate::NodeReconnected(ev_nid))) if &ev_nid == target_id => {
-                                if let Ok(after) = engine.get_host_info(target_id).await {
-                                    if after.generation > before.generation
-                                        || after.version != before.version
-                                    {
-                                        saw_handoff = true;
-                                        break;
-                                    }
+                            Ok(Ok(FleetUpdate::NodeReconnected(ev_nid)))
+                                if &ev_nid == target_id =>
+                            {
+                                if let Ok((after, _)) = engine.get_host_info_v2(target_id).await
+                                    && (after.generation > before.generation
+                                        || after.version != before.version)
+                                {
+                                    saw_handoff = true;
+                                    break;
                                 }
                             }
                             Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
                             _ => {
-                                if let Some(active) = engine.upgrade_state(target_id).await {
-                                    if active.job_id == active_job.job_id {
-                                        if active.stage == UpgradeStage::Failed {
-                                            failed_reason = Some((
-                                                active.error_code,
-                                                active
-                                                    .error
-                                                    .unwrap_or_else(|| "upgrade failed".into()),
-                                            ));
-                                            break;
-                                        }
-                                        if active.stage == UpgradeStage::Cancelled {
-                                            failed_reason = Some((
-                                                Some(UpgradeErrorCode::Cancelled),
-                                                "upgrade cancelled".into(),
-                                            ));
-                                            break;
-                                        }
-                                        if active.stage == UpgradeStage::Handoff {
-                                            saw_handoff = true;
-                                            break;
-                                        }
+                                if let Some(active) = engine.upgrade_state(target_id).await
+                                    && active.job_id == active_job.job_id
+                                {
+                                    if active.stage == UpgradeStage::Failed {
+                                        failed_reason = Some((
+                                            active.error_code,
+                                            active.error.unwrap_or_else(|| "upgrade failed".into()),
+                                        ));
+                                        break;
+                                    }
+                                    if active.stage == UpgradeStage::Cancelled {
+                                        failed_reason = Some((
+                                            Some(UpgradeErrorCode::Cancelled),
+                                            "upgrade cancelled".into(),
+                                        ));
+                                        break;
+                                    }
+                                    if active.stage == UpgradeStage::Handoff {
+                                        saw_handoff = true;
+                                        break;
                                     }
                                 }
                             }
@@ -605,7 +782,8 @@ async fn main() -> Result<()> {
                     }
 
                     if let Some((code, reason)) = failed_reason {
-                        if code == Some(UpgradeErrorCode::NetworkUnreachable) && !attempted_fallback {
+                        if code == Some(UpgradeErrorCode::NetworkUnreachable) && !attempted_fallback
+                        {
                             attempted_fallback = true;
                             println!(
                                 "[{target_id}] host cannot reach update source ({reason}); automatically falling back to Client E2EE Push..."
@@ -627,17 +805,21 @@ async fn main() -> Result<()> {
                                         bundle_cache.insert(key.clone(), b);
                                     }
                                     Err(e) => {
-                                        eprintln!("[{target_id}] fallback client download failed: {e}");
+                                        eprintln!(
+                                            "[{target_id}] fallback client download failed: {e}"
+                                        );
                                         break;
                                     }
                                 }
                             }
                             let bundle = bundle_cache.get(&key).unwrap();
+                            expected_target_ver = Some(normalize_version_str(&bundle.version));
                             println!(
                                 "[{target_id}] pushing {} ({} bytes) over E2EE...",
-                                bundle.asset_name,
-                                bundle.archive_bytes.len()
+                                bundle.asset_name, bundle.archive_size
                             );
+                            // Re-subscribe before fallback push to avoid missing events.
+                            updates_rx = engine.subscribe_updates();
                             match engine
                                 .push_release_bundle_and_upgrade_node(target_id, bundle, *force)
                                 .await
@@ -661,36 +843,55 @@ async fn main() -> Result<()> {
                         break;
                     }
 
-                    // Wait for the upgraded daemon to reconnect and report incremented generation.
                     tokio::time::sleep(Duration::from_millis(600)).await;
                     let mut verified = None;
+                    let mut rolled_back = None;
                     let reconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
                     while tokio::time::Instant::now() < reconnect_deadline {
                         tokio::time::sleep(Duration::from_millis(600)).await;
-                        if let Ok(after) = engine.get_host_info(target_id).await {
-                            if after.generation > before.generation || after.version != before.version {
+                        if let Ok((after, last_rb)) = engine.get_host_info_v2(target_id).await
+                            && (after.generation > before.generation
+                                || after.version != before.version)
+                        {
+                            if let Some(rb) = last_rb {
+                                rolled_back = Some((after, rb));
+                            } else {
                                 verified = Some(after);
+                            }
+                            break;
+                        }
+                    }
+                    if let Some((after, rb)) = rolled_back {
+                        eprintln!(
+                            "[{target_id}] upgrade to v{} ROLLED BACK to v{} (gen {}): {}",
+                            rb.failed_version.as_deref().unwrap_or("unknown"),
+                            after.version,
+                            after.generation,
+                            rb.reason
+                        );
+                    } else if let Some(after) = verified {
+                        if let Some(ref exp_ver) = expected_target_ver {
+                            let got_norm = normalize_version_str(&after.version);
+                            if !exp_ver.is_empty() && got_norm != *exp_ver {
+                                eprintln!(
+                                    "[{target_id}] upgraded version mismatch: expected v{exp_ver}, host reports v{got_norm}"
+                                );
                                 break;
                             }
                         }
-                    }
-                    match verified {
-                        Some(after) => {
-                            println!(
-                                "[{target_id}] upgraded successfully: v{} -> v{} (pid={}, gen {} -> {})",
-                                before.version,
-                                after.version,
-                                after.pid,
-                                before.generation,
-                                after.generation
-                            );
-                            succeeded = true;
-                        }
-                        None => {
-                            eprintln!(
-                                "[{target_id}] handoff triggered, but timed out confirming reconnected host generation"
-                            );
-                        }
+                        println!(
+                            "[{target_id}] upgraded successfully: v{} -> v{} (pid={}, gen {} -> {})",
+                            before.version,
+                            after.version,
+                            after.pid,
+                            before.generation,
+                            after.generation
+                        );
+                        succeeded = true;
+                    } else {
+                        eprintln!(
+                            "[{target_id}] handoff triggered, but timed out confirming reconnected host generation"
+                        );
                     }
                     break;
                 }
@@ -709,24 +910,36 @@ async fn main() -> Result<()> {
             println!("Ed25519 Release Signing Keypair Generated:");
             println!("  Secret Seed (GitHub Secret NYATERMINAL_RELEASE_SIGNING_KEY):");
             println!("    {secret_hex}");
-            println!("  Public Key (nyaterminald.json trusted_release_pubkeys / BUILTIN_RELEASE_PUBKEYS):");
+            println!(
+                "  Public Key (nyaterminald.json trusted_release_pubkeys / BUILTIN_RELEASE_PUBKEYS):"
+            );
             println!("    {pubkey_hex}");
         }
         Command::ReleaseSign {
             manifest,
             key_hex,
+            key_file,
+            key_stdin,
             out,
         } => {
-            let secret = key_hex
-                .clone()
-                .or_else(|| std::env::var("NYATERMINAL_RELEASE_SIGNING_KEY").ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    anyhow!(
-                        "missing signing key: pass --key-hex <64-hex> or set NYATERMINAL_RELEASE_SIGNING_KEY"
-                    )
-                })?;
+            let secret = if let Some(kf) = key_file {
+                std::fs::read_to_string(kf)?.trim().to_string()
+            } else if *key_stdin {
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                buf.trim().to_string()
+            } else {
+                key_hex
+                    .clone()
+                    .or_else(|| std::env::var("NYATERMINAL_RELEASE_SIGNING_KEY").ok())
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default()
+            };
+            if secret.is_empty() {
+                anyhow::bail!(
+                    "missing signing key: pass --key-file <PATH>, --key-stdin, or set NYATERMINAL_RELEASE_SIGNING_KEY"
+                );
+            }
             let bytes = std::fs::read(manifest)?;
             let sig_text = sign_release_manifest(&secret, &bytes)?;
             let out_path = out
@@ -771,62 +984,126 @@ async fn main() -> Result<()> {
         Command::Attach { node_id, window_id } => {
             let engine = setup_engine(&cli, &data_dir, Some(node_id)).await?;
             let peer = engine.peer_for(&NodeId(node_id.clone())).await?;
+            let wid = WindowId(window_id.clone());
             let (cols, rows) = crossterm::terminal::size().unwrap_or((100, 30));
             let mut rx = peer
-                .attach_terminal(WindowId(window_id.clone()), cols, rows, None, None, false)
+                .attach_terminal(wid.clone(), cols, rows, None, None, true)
                 .await?;
 
-            crossterm::terminal::enable_raw_mode()?;
-            let wid = WindowId(window_id.clone());
+            // Install panic hook restoring terminal raw mode & modes even on panic!
+            let prev_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let _ = crossterm::terminal::disable_raw_mode();
+                let mut out = std::io::stdout();
+                let _ = out.write_all(TERMINAL_RESET_MODES);
+                let _ = out.flush();
+                prev_hook(info);
+            }));
+            let _raw_guard = RawModeGuard::enter()?;
+
+            let wid_in = wid.clone();
             let peer_in = peer.clone();
             let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
 
-            // Raw stdin thread (Ctrl-] = 0x1d detaches cleanly)
+            // Raw stdin thread (Ctrl-] = 0x1d detaches cleanly; retry on EINTR from SIGWINCH)
             std::thread::spawn(move || {
                 let mut stdin = std::io::stdin();
                 let mut buf = [0u8; 256];
-                while let Ok(n) = stdin.read(&mut buf) {
-                    if n == 0 {
-                        break;
+                loop {
+                    match stdin.read(&mut buf) {
+                        Ok(0) => {
+                            let _ = stop_tx.send(());
+                            break;
+                        }
+                        Ok(n) => {
+                            if buf[..n].contains(&0x1d) {
+                                let _ = stop_tx.send(());
+                                break;
+                            }
+                            let _ = peer_in.try_send_input(wid_in.clone(), buf[..n].to_vec());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            let _ = stop_tx.send(());
+                            break;
+                        }
                     }
-                    if buf[..n].contains(&0x1d) {
-                        let _ = stop_tx.send(());
-                        break;
-                    }
-                    let _ = peer_in.try_send_input(wid.clone(), buf[..n].to_vec());
                 }
             });
 
+            #[cfg(unix)]
+            let mut sigwinch =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
+            #[cfg(unix)]
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            #[cfg(unix)]
+            let mut sighup =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+
             let mut stdout = std::io::stdout();
+            let mut owed_credits = 0u32;
             loop {
                 tokio::select! {
                     _ = &mut stop_rx => break,
+                    _ = async {
+                        #[cfg(unix)]
+                        { sigterm.recv().await; }
+                        #[cfg(not(unix))]
+                        { std::future::pending::<()>().await; }
+                    } => break,
+                    _ = async {
+                        #[cfg(unix)]
+                        { sighup.recv().await; }
+                        #[cfg(not(unix))]
+                        { std::future::pending::<()>().await; }
+                    } => break,
+                    _ = async {
+                        #[cfg(unix)]
+                        { sigwinch.recv().await; }
+                        #[cfg(not(unix))]
+                        { std::future::pending::<()>().await; }
+                    } => {
+                        if let Ok((new_c, new_r)) = crossterm::terminal::size() {
+                            let _ = peer.send_resize(wid.clone(), new_c, new_r, true).await;
+                        }
+                    }
                     ev = rx.recv() => {
                         match ev {
-                            Some(TerminalStreamEvent::Snapshot { init_vt_bytes, .. }) => {
+                            Some(TerminalStreamEvent::Snapshot { init_vt_bytes, resync, .. }) => {
                                 let _ = stdout.write_all(&init_vt_bytes);
                                 let _ = stdout.flush();
+                                if resync {
+                                    owed_credits = owed_credits.saturating_add(1);
+                                }
                             }
                             Some(TerminalStreamEvent::Data { bytes, .. }) => {
                                 let _ = stdout.write_all(&bytes);
                                 let _ = stdout.flush();
+                                owed_credits = owed_credits.saturating_add(1);
                             }
                             Some(TerminalStreamEvent::Closed { .. }) | None => break,
                             _ => {}
                         }
+                        if owed_credits >= 16 {
+                            let _ = peer.send_credit(wid.clone(), owed_credits).await;
+                            owed_credits = 0;
+                        }
                     }
                 }
             }
-            let _ = crossterm::terminal::disable_raw_mode();
-            peer.detach_terminal(&WindowId(window_id.clone())).await;
+            drop(_raw_guard);
+            peer.detach_terminal(&wid).await;
             println!("\r\nDetached from {window_id}");
         }
         Command::Ls { node_id, path } => {
             let engine = setup_engine(&cli, &data_dir, Some(node_id)).await?;
-            let res = engine.list_dir(&NodeId(node_id.clone()), path.clone()).await?;
+            let (res, truncated) = engine
+                .list_dir_v2(&NodeId(node_id.clone()), path.clone(), 10_000)
+                .await?;
             println!(
-                "Requested: {} | Resolved: {} | Exists: {}",
-                res.requested_path, res.resolved_path, res.exists
+                "Requested: {} | Resolved: {} | Exists: {} | Truncated: {}",
+                res.requested_path, res.resolved_path, res.exists, truncated
             );
             for e in res.entries {
                 println!("  {:?}\t{:>10}\t{}", e.kind, e.size, e.name);
@@ -836,14 +1113,32 @@ async fn main() -> Result<()> {
             node_id,
             local_path,
             remote_path,
+            policy,
         } => {
+            let pol = match policy.to_ascii_lowercase().as_str() {
+                "overwrite" => ConflictPolicy::Overwrite,
+                "rename" => ConflictPolicy::Rename,
+                "skip" => ConflictPolicy::Skip,
+                "fail" => ConflictPolicy::Fail,
+                other => anyhow::bail!(
+                    "unknown conflict policy '{other}'; expected overwrite|rename|skip|fail"
+                ),
+            };
+            let meta = std::fs::metadata(local_path)?;
+            println!(
+                "Uploading '{}' ({} bytes) -> {}:{} (policy={policy})...",
+                local_path.display(),
+                meta.len(),
+                node_id,
+                remote_path
+            );
             let engine = setup_engine(&cli, &data_dir, Some(node_id)).await?;
             let res = engine
                 .upload_file(
                     &NodeId(node_id.clone()),
                     local_path,
                     remote_path.clone(),
-                    ConflictPolicy::Overwrite,
+                    pol,
                 )
                 .await?;
             println!(
@@ -874,7 +1169,11 @@ async fn main() -> Result<()> {
             let mut patch = LabelPatch::default();
             patch.set.insert(k.to_string(), v.to_string());
             let w = engine
-                .patch_window_labels(&NodeId(node_id.clone()), &WindowId(window_id.clone()), patch)
+                .patch_window_labels(
+                    &NodeId(node_id.clone()),
+                    &WindowId(window_id.clone()),
+                    patch,
+                )
                 .await?;
             println!("Updated labels: {:?}", w.labels);
         }
@@ -886,79 +1185,88 @@ async fn main() -> Result<()> {
             let nid = NodeId(node_id.clone());
             let peer = engine.peer_for(&nid).await?;
             println!(
-                "[1/6] Connected to {} via carrier={}",
+                "[1/6] Connected to {} via carrier={} (proto v{})",
                 nid,
-                peer.carrier().as_str()
+                peer.carrier().as_str(),
+                peer.negotiated_protocol_version()
             );
 
-            // 1. Create window with generic label
             let mut labels = BTreeMap::new();
             labels.insert(LABEL_GROUP.into(), "e2e-suite".into());
             let win = engine
                 .create_window(&nid, 90, 28, None, None, labels)
                 .await?;
-            println!("[2/6] Created persistent window {} (labels={:?})", win.window_id, win.labels);
-
-            // 2. Attach, run colored CJK + echo command, verify live stream
-            let mut rx = peer
-                .attach_terminal(win.window_id.clone(), 90, 28, None, None, true)
-                .await?;
-            let mut client_vt = vt100::Parser::new(
-                std::num::NonZeroU16::new(28).unwrap(),
-                std::num::NonZeroU16::new(90).unwrap(),
-                5000,
+            println!(
+                "[2/6] Created persistent window {} (labels={:?})",
+                win.window_id, win.labels
             );
 
-            let marker = format!("NYATERMINAL_E2E_OK_{}", rand::random::<u32>());
-            let cmd = format!("printf '\\033[32m{marker} 你好\\033[0m\\n'\n");
-            peer.send_input(win.window_id.clone(), cmd.into_bytes()).await?;
+            let tmp_local =
+                std::env::temp_dir().join(format!("nya-up-{}.bin", rand::random::<u32>()));
+            let tmp_down =
+                std::env::temp_dir().join(format!("nya-dn-{}.bin", rand::random::<u32>()));
+            let remote_tmp = format!("/tmp/nyaterminal-e2e-{}.bin", rand::random::<u32>());
 
-            let mut saw_marker = false;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-            while tokio::time::Instant::now() < deadline {
-                if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await
-                {
-                    match ev {
-                        TerminalStreamEvent::Snapshot { init_vt_bytes, .. } => {
-                            client_vt.process(&init_vt_bytes);
+            let test_res: Result<()> = async {
+                let mut rx = peer
+                    .attach_terminal(win.window_id.clone(), 90, 28, None, None, true)
+                    .await?;
+                let mut client_vt = vt100::Parser::new(
+                    std::num::NonZeroU16::new(28).unwrap(),
+                    std::num::NonZeroU16::new(90).unwrap(),
+                    5000,
+                );
+
+                let marker = format!("NYATERMINAL_E2E_OK_{}", rand::random::<u32>());
+                let cmd = format!("printf '\\033[32m{marker} 你好\\033[0m\\n'\n");
+                peer.send_input(win.window_id.clone(), cmd.into_bytes())
+                    .await?;
+
+                let mut saw_marker = false;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+                while tokio::time::Instant::now() < deadline {
+                    if let Ok(Some(ev)) =
+                        tokio::time::timeout(Duration::from_millis(250), rx.recv()).await
+                    {
+                        match ev {
+                            TerminalStreamEvent::Snapshot { init_vt_bytes, .. } => {
+                                client_vt.process(&init_vt_bytes);
+                            }
+                            TerminalStreamEvent::Data { bytes, .. } => {
+                                client_vt.process(&bytes);
+                            }
+                            _ => {}
                         }
-                        TerminalStreamEvent::Data { bytes, .. } => {
-                            client_vt.process(&bytes);
+                        if client_vt.screen().contents().contains(&marker) {
+                            saw_marker = true;
+                            break;
                         }
-                        _ => {}
-                    }
-                    if client_vt.screen().contents().contains(&marker) {
-                        saw_marker = true;
-                        break;
                     }
                 }
-            }
-            anyhow::ensure!(saw_marker, "did not observe terminal output marker");
-            println!("[3/6] Verified live E2EE terminal I/O + ANSI + CJK output");
+                anyhow::ensure!(saw_marker, "did not observe terminal output marker");
+                println!("[3/6] Verified live E2EE terminal I/O + ANSI + CJK output");
 
-            // 3. Detach and cold re-attach -> verify persistence & exact snapshot restoration!
-            peer.detach_terminal(&win.window_id).await;
-            drop(rx);
-            let mut rx2 = peer
-                .attach_terminal(win.window_id.clone(), 110, 32, None, None, true)
-                .await?;
-            let mut client_vt2 = vt100::Parser::new(
-                std::num::NonZeroU16::new(32).unwrap(),
-                std::num::NonZeroU16::new(110).unwrap(),
-                5000,
-            );
-            let mut snap_ok = false;
-            let deadline2 = tokio::time::Instant::now() + Duration::from_secs(4);
-            while tokio::time::Instant::now() < deadline2 {
-                if let Ok(Some(ev)) =
-                    tokio::time::timeout(Duration::from_millis(250), rx2.recv()).await
-                {
-                    if let TerminalStreamEvent::Snapshot {
-                        init_vt_bytes,
-                        cols,
-                        rows,
-                        ..
-                    } = ev
+                peer.detach_terminal(&win.window_id).await;
+                drop(rx);
+                let mut rx2 = peer
+                    .attach_terminal(win.window_id.clone(), 110, 32, None, None, true)
+                    .await?;
+                let mut client_vt2 = vt100::Parser::new(
+                    std::num::NonZeroU16::new(32).unwrap(),
+                    std::num::NonZeroU16::new(110).unwrap(),
+                    5000,
+                );
+                let mut snap_ok = false;
+                let deadline2 = tokio::time::Instant::now() + Duration::from_secs(4);
+                while tokio::time::Instant::now() < deadline2 {
+                    if let Ok(Some(ev)) =
+                        tokio::time::timeout(Duration::from_millis(250), rx2.recv()).await
+                        && let TerminalStreamEvent::Snapshot {
+                            init_vt_bytes,
+                            cols,
+                            rows,
+                            ..
+                        } = ev
                     {
                         anyhow::ensure!(cols == 110 && rows == 32, "resize on attach mismatch");
                         client_vt2.process(&init_vt_bytes);
@@ -968,68 +1276,84 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-            }
-            anyhow::ensure!(snap_ok, "cold re-attach snapshot did not preserve screen marker");
-            println!("[4/6] Verified detach/re-attach persistence + Active-Writer-Wins resize (110x32)");
+                anyhow::ensure!(
+                    snap_ok,
+                    "cold re-attach snapshot did not preserve screen marker"
+                );
+                println!(
+                    "[4/6] Verified detach/re-attach persistence + Active-Writer-Wins resize (110x32)"
+                );
 
-            // 4. Test L1 Agent state hook (`nyaterminald report`) & cross-client acknowledge
-            let mut updates = engine.subscribe_updates();
-            let report_cmd = format!(
-                "{remote_daemon_bin} report --state done --agent 'Claude Code' --summary 'E2E finished'\n"
-            );
-            peer.send_input(win.window_id.clone(), report_cmd.into_bytes())
-                .await?;
-            let mut got_alert = false;
-            let alert_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            while tokio::time::Instant::now() < alert_deadline {
-                if let Ok(Ok(nyaterminal_core::FleetUpdate::AgentAlert(a))) =
-                    tokio::time::timeout(Duration::from_millis(300), updates.recv()).await
-                {
-                    if a.window_id == win.window_id && a.status == AgentStatus::Done {
+                let mut updates = engine.subscribe_updates();
+                let quoted_bin = shell_single_quote(remote_daemon_bin);
+                let report_cmd = format!(
+                    "{quoted_bin} report --state done --agent 'Claude Code' --summary 'E2E finished'\n"
+                );
+                peer.send_input(win.window_id.clone(), report_cmd.into_bytes())
+                    .await?;
+                let mut got_alert = false;
+                let alert_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while tokio::time::Instant::now() < alert_deadline {
+                    if let Ok(Ok(FleetUpdate::AgentAlert(a))) =
+                        tokio::time::timeout(Duration::from_millis(300), updates.recv()).await
+                        && a.window_id == win.window_id
+                        && a.status == AgentStatus::Done
+                    {
                         got_alert = true;
                         break;
                     }
                 }
+                anyhow::ensure!(got_alert, "did not receive L1 AgentAlert from remote PTY");
+                engine.acknowledge_agent(&nid, &win.window_id).await?;
+                println!("[5/6] Verified L1 Agent hook notification + cross-client acknowledge");
+
+                let payload: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+                std::fs::write(&tmp_local, &payload)?;
+
+                let up = engine
+                    .upload_file(
+                        &nid,
+                        &tmp_local,
+                        remote_tmp.clone(),
+                        ConflictPolicy::Overwrite,
+                    )
+                    .await?;
+                anyhow::ensure!(up.bytes_written == payload.len() as u64);
+
+                let slice = engine
+                    .read_file_range(&nid, remote_tmp.clone(), 100, 256)
+                    .await?;
+                anyhow::ensure!(slice.data == payload[100..356]);
+
+                let dn_bytes = engine
+                    .download_file(&nid, remote_tmp.clone(), &tmp_down)
+                    .await?;
+                anyhow::ensure!(dn_bytes == payload.len() as u64);
+                anyhow::ensure!(std::fs::read(&tmp_down)? == payload);
+
+                let missing = engine
+                    .list_dir(&nid, "/tmp/this-path-does-not-exist-999999/file.rs".into())
+                    .await?;
+                anyhow::ensure!(!missing.exists && missing.resolved_path == "/tmp");
+                println!(
+                    "[6/6] Verified native File RPC (40KB upload/range/download byte-exact + nearest-parent resolve)"
+                );
+                Ok(())
             }
-            anyhow::ensure!(got_alert, "did not receive L1 AgentAlert from remote PTY");
-            engine.acknowledge_agent(&nid, &win.window_id).await?;
-            println!("[5/6] Verified L1 Agent hook notification + cross-client acknowledge");
+            .await;
 
-            // 5. Test Native File RPC (Upload + ReadFileRange + Download + Nonexistent parent fallback)
-            let tmp_local = std::env::temp_dir().join(format!("nya-up-{}.bin", rand::random::<u32>()));
-            let tmp_down = std::env::temp_dir().join(format!("nya-dn-{}.bin", rand::random::<u32>()));
-            let payload: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
-            std::fs::write(&tmp_local, &payload)?;
-            let remote_tmp = format!("/tmp/nyaterminal-e2e-{}.bin", rand::random::<u32>());
-
-            let up = engine
-                .upload_file(&nid, &tmp_local, remote_tmp.clone(), ConflictPolicy::Overwrite)
-                .await?;
-            anyhow::ensure!(up.bytes_written == payload.len() as u64);
-
-            let slice = engine.read_file_range(&nid, remote_tmp.clone(), 100, 256).await?;
-            anyhow::ensure!(slice.data == payload[100..356]);
-
-            let dn_bytes = engine
-                .download_file(&nid, remote_tmp.clone(), &tmp_down)
-                .await?;
-            anyhow::ensure!(dn_bytes == payload.len() as u64);
-            anyhow::ensure!(std::fs::read(&tmp_down)? == payload);
-
-            let missing = engine
-                .list_dir(&nid, "/tmp/this-path-does-not-exist-999999/file.rs".into())
-                .await?;
-            anyhow::ensure!(!missing.exists && missing.resolved_path == "/tmp");
-
-            let _ = std::fs::remove_file(tmp_local);
-            let _ = std::fs::remove_file(tmp_down);
-            peer.send_input(win.window_id.clone(), format!("rm -f {remote_tmp}\n").into_bytes())
-                .await?;
+            // Guaranteed cleanup on both success and failure!
+            let _ = std::fs::remove_file(&tmp_local);
+            let _ = std::fs::remove_file(&tmp_down);
+            let rm_cmd = format!("rm -f {}\n", shell_single_quote(&remote_tmp));
+            let _ = peer
+                .send_input(win.window_id.clone(), rm_cmd.into_bytes())
+                .await;
             tokio::time::sleep(Duration::from_millis(150)).await;
-            println!("[6/6] Verified native File RPC (40KB upload/range/download byte-exact + nearest-parent resolve)");
-
             peer.detach_terminal(&win.window_id).await;
-            engine.close_window(&nid, &win.window_id).await?;
+            let _ = engine.close_window(&nid, &win.window_id).await;
+
+            test_res?;
             println!("ALL 6 E2E VERIFICATION CHECKS PASSED!");
         }
     }

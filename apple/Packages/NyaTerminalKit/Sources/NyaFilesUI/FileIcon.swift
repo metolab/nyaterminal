@@ -30,6 +30,7 @@ public enum FileTypes {
         let kindText: String
     }
 
+    private static let maxCacheEntries = 512
     private static let metadataCache = OSAllocatedUnfairLock<[String: MetadataEntry]>(initialState: [:])
 
     #if canImport(AppKit)
@@ -44,6 +45,9 @@ public enum FileTypes {
         let ut = type(of: name, kind: kind)
         let img = NSWorkspace.shared.icon(for: ut)
         img.size = NSSize(width: 16, height: 16)
+        if iconCache.count >= maxCacheEntries {
+            iconCache.removeAll(keepingCapacity: true)
+        }
         iconCache[cacheKey] = img
         return img
     }
@@ -101,7 +105,12 @@ public enum FileTypes {
             utType: ut,
             kindText: ut.localizedDescription ?? (kind == .folder ? "Folder" : "Document")
         )
-        metadataCache.withLock { $0[key] = entry }
+        metadataCache.withLock { cache in
+            if cache.count >= maxCacheEntries {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[key] = entry
+        }
         return entry
     }
 

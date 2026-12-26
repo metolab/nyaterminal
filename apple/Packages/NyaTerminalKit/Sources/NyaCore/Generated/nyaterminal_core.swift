@@ -578,86 +578,124 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 
+/**
+ * UniFFI 0.28 Client handle.
+ *
+ * NOTE: Intentionally does NOT use `#[uniffi::export(async_runtime = "tokio")]` (which pulls in
+ * `async_compat` and spawns a second single-thread runtime). Instead, every `pub async fn`
+ * explicitly dispatches onto `self.rt.spawn(...)`, keeping a single Multi-Thread Tokio Runtime
+ * across the entire process with zero Swift Concurrency / GCD thread starvation.
+ */
 public protocol NyaTerminalClientProtocol : AnyObject {
     
-    func acknowledgeAgent(nodeId: String, windowId: String) throws 
+    func acknowledgeAgent(nodeId: String, windowId: String) async throws 
     
-    func attachTerminal(nodeId: String, windowId: String, cols: UInt16, rows: UInt16, takeControl: Bool, resumeEpoch: UInt64?, lastSeq: UInt64?) throws  -> UInt64
+    func attachTerminal(nodeId: String, windowId: String, cols: UInt16, rows: UInt16, takeControl: Bool, resumeEpoch: UInt64?, lastSeq: UInt64?) async throws  -> UInt64
     
-    func cancelRemoteUpgrade(nodeId: String) throws 
+    func cancelRemoteUpgrade(nodeId: String) async throws 
     
-    func closeWindow(nodeId: String, windowId: String) throws 
+    func closeWindow(nodeId: String, windowId: String) async throws 
     
-    func connectRelay(relayUrl: String, insecure: Bool) 
+    func connectRelay(relayUrl: String, insecure: Bool) async 
     
-    func createWindow(nodeId: String, cols: UInt16, rows: UInt16, cwd: String?, labels: [String: String]) throws  -> CoreWindowInfo
+    func connectRelayWithTls(relayUrl: String, insecure: Bool, pinnedCertSha256: String?, customCaPem: String?) async 
     
-    func detachTerminal(streamToken: UInt64) 
+    func createDir(nodeId: String, path: String) async throws 
     
-    func downloadFile(nodeId: String, remotePath: String, localPath: String) throws  -> UInt64
+    func createWindow(nodeId: String, cols: UInt16, rows: UInt16, cwd: String?, labels: [String: String]) async throws  -> CoreWindowInfo
     
-    func fetchHostChannelManifest(channel: String, source: String, insecure: Bool) throws  -> CoreHostChannelManifest
+    func detachTerminal(streamToken: UInt64) async 
     
-    func fetchRelayVersion(relayUrl: String, insecure: Bool) throws  -> CoreRelayVersionInfo
+    func downloadFile(nodeId: String, remotePath: String, localPath: String) async throws  -> UInt64
+    
+    func downloadFileBlocking(nodeId: String, remotePath: String, localPath: String) throws  -> UInt64
+    
+    func dualFingerprint()  -> String
+    
+    func exportCoreLogs()  -> String
+    
+    func fetchHostChannelManifest(channel: String, source: String, insecure: Bool) async throws  -> CoreHostChannelManifest
+    
+    func fetchRelayVersion(relayUrl: String, insecure: Bool) async throws  -> CoreRelayVersionInfo
+    
+    func fetchRelayVersionWithTls(relayUrl: String, insecure: Bool, pinnedCertSha256: String?, customCaPem: String?) async throws  -> CoreRelayVersionInfo
     
     func fingerprint()  -> String
     
-    func getHostInfo(nodeId: String) throws  -> CoreHostRuntimeInfo
+    func getHostInfo(nodeId: String) async throws  -> CoreHostRuntimeInfo
     
-    func listDir(nodeId: String, path: String) throws  -> CoreListDirResult
+    func listDir(nodeId: String, path: String) async throws  -> CoreListDirResult
+    
+    func listDirBlocking(nodeId: String, path: String) throws  -> CoreListDirResult
     
     func nodeId()  -> String
     
-    func patchNodeLabels(nodeId: String, set: [String: String], remove: [String]) throws 
+    func patchNodeLabels(nodeId: String, set: [String: String], remove: [String]) async throws 
     
-    func patchWindowLabels(nodeId: String, windowId: String, set: [String: String], remove: [String]) throws  -> CoreWindowInfo
+    func patchWindowLabels(nodeId: String, windowId: String, set: [String: String], remove: [String]) async throws  -> CoreWindowInfo
     
-    func pokeConnectivity() 
+    func pokeConnectivity() async 
     
-    func pollEnrollment(relayUrl: String, enrollmentId: String, insecure: Bool) throws  -> String
+    func pollEnrollment(relayUrl: String, enrollmentId: String, insecure: Bool) async throws  -> String
+    
+    func pollEnrollmentWithTls(relayUrl: String, enrollmentId: String, insecure: Bool, pinnedCertSha256: String?, customCaPem: String?) async throws  -> String
     
     func protocolVersion()  -> UInt16
     
-    func readFileRange(nodeId: String, path: String, offset: UInt64, length: UInt32) throws  -> CoreReadFileResult
+    func readFileRange(nodeId: String, path: String, offset: UInt64, length: UInt32, confinedRoot: String?) async throws  -> CoreReadFileResult
     
-    func reloadNode(nodeId: String) throws 
+    func reloadNode(nodeId: String) async throws 
     
-    func resizeTerminal(streamToken: UInt64, cols: UInt16, rows: UInt16, takeControl: Bool) throws 
+    func resizeTerminal(streamToken: UInt64, cols: UInt16, rows: UInt16, takeControl: Bool) async throws 
+    
+    func setLogCallback(callback: CoreLogCallback?) 
     
     func setSuspended(suspended: Bool) 
     
-    func snapshot()  -> CoreFleetSnapshot
+    func shutdown() 
     
-    func startEnrollment(relayUrl: String, displayName: String, insecure: Bool) throws  -> CoreEnrollmentTicket
+    func snapshot() async  -> CoreFleetSnapshot
+    
+    func startEnrollment(relayUrl: String, displayName: String, insecure: Bool) async throws  -> CoreEnrollmentTicket
+    
+    func startEnrollmentWithTls(relayUrl: String, displayName: String, insecure: Bool, pinnedCertSha256: String?, customCaPem: String?) async throws  -> CoreEnrollmentTicket
     
     /**
-     * Subscribes to fleet updates on a dedicated non-Tokio OS thread so Swift callbacks can
-     * safely call back into UniFFI (`rt.block_on`) without panicking or starving the Tokio pool.
+     * Subscribes to fleet updates on a dedicated non-Tokio OS thread so Swift callbacks never
+     * contend with or starve the Tokio worker pool.
      */
     func subscribeEvents(callback: FleetEventCallback) 
     
     /**
      * Triggers direct channel upgrade on a remote Host (`UpgradeSource::Channel`).
      */
-    func upgradeRemoteDaemon(nodeId: String, channel: String, source: String?, force: Bool) throws  -> String
+    func upgradeRemoteDaemon(nodeId: String, channel: String, source: String?, force: Bool) async throws  -> String
     
     /**
      * Offline/intranet fallback: downloads verified release archive + signed manifest on this
      * Client and pushes over E2EE to the remote daemon, then triggers zero-downtime hot upgrade.
      */
-    func upgradeRemoteDaemonPush(nodeId: String, channel: String, source: String, insecure: Bool, force: Bool) throws  -> String
+    func upgradeRemoteDaemonPush(nodeId: String, channel: String, source: String, insecure: Bool, force: Bool) async throws  -> String
     
     /**
      * Developer option: pushes a local binary or `.tar.gz` archive from disk over E2EE.
      */
-    func upgradeRemoteDaemonPushFile(nodeId: String, localPath: String, isArchive: Bool, force: Bool) throws  -> String
+    func upgradeRemoteDaemonPushFile(nodeId: String, localPath: String, isArchive: Bool, force: Bool) async throws  -> String
     
-    func uploadBytes(nodeId: String, data: Data, remotePath: String, policy: String) throws  -> CoreUploadResult
+    func uploadBytes(nodeId: String, data: Data, remotePath: String, policy: String) async throws  -> CoreUploadResult
     
-    func uploadFile(nodeId: String, localPath: String, remotePath: String, policy: String) throws  -> CoreUploadResult
+    func uploadFile(nodeId: String, localPath: String, remotePath: String, policy: String) async throws  -> CoreUploadResult
     
 }
 
+/**
+ * UniFFI 0.28 Client handle.
+ *
+ * NOTE: Intentionally does NOT use `#[uniffi::export(async_runtime = "tokio")]` (which pulls in
+ * `async_compat` and spawns a second single-thread runtime). Instead, every `pub async fn`
+ * explicitly dispatches onto `self.rt.spawn(...)`, keeping a single Multi-Thread Tokio Runtime
+ * across the entire process with zero Swift Concurrency / GCD thread starvation.
+ */
 open class NyaTerminalClient:
     NyaTerminalClientProtocol {
     fileprivate let pointer: UnsafeMutableRawPointer!
@@ -717,73 +755,182 @@ public convenience init(dataDir: String, clientVersion: String)throws  {
     
 
     
-open func acknowledgeAgent(nodeId: String, windowId: String)throws  {try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_acknowledge_agent(self.uniffiClonePointer(),
-        FfiConverterString.lower(nodeId),
-        FfiConverterString.lower(windowId),$0
-    )
-}
+open func acknowledgeAgent(nodeId: String, windowId: String)async throws  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_acknowledge_agent(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(windowId)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_void,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_void,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
 }
     
-open func attachTerminal(nodeId: String, windowId: String, cols: UInt16, rows: UInt16, takeControl: Bool, resumeEpoch: UInt64?, lastSeq: UInt64?)throws  -> UInt64 {
+open func attachTerminal(nodeId: String, windowId: String, cols: UInt16, rows: UInt16, takeControl: Bool, resumeEpoch: UInt64?, lastSeq: UInt64?)async throws  -> UInt64 {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_attach_terminal(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(windowId),FfiConverterUInt16.lower(cols),FfiConverterUInt16.lower(rows),FfiConverterBool.lower(takeControl),FfiConverterOptionUInt64.lower(resumeEpoch),FfiConverterOptionUInt64.lower(lastSeq)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_u64,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_u64,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_u64,
+            liftFunc: FfiConverterUInt64.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
+open func cancelRemoteUpgrade(nodeId: String)async throws  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_cancel_remote_upgrade(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_void,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_void,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
+open func closeWindow(nodeId: String, windowId: String)async throws  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_close_window(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(windowId)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_void,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_void,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
+open func connectRelay(relayUrl: String, insecure: Bool)async  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_connect_relay(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(relayUrl),FfiConverterBool.lower(insecure)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_void,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_void,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
+open func connectRelayWithTls(relayUrl: String, insecure: Bool, pinnedCertSha256: String?, customCaPem: String?)async  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_connect_relay_with_tls(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(relayUrl),FfiConverterBool.lower(insecure),FfiConverterOptionString.lower(pinnedCertSha256),FfiConverterOptionString.lower(customCaPem)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_void,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_void,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
+open func createDir(nodeId: String, path: String)async throws  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_create_dir(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(path)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_void,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_void,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
+open func createWindow(nodeId: String, cols: UInt16, rows: UInt16, cwd: String?, labels: [String: String])async throws  -> CoreWindowInfo {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_create_window(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterUInt16.lower(cols),FfiConverterUInt16.lower(rows),FfiConverterOptionString.lower(cwd),FfiConverterDictionaryStringString.lower(labels)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCoreWindowInfo.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
+open func detachTerminal(streamToken: UInt64)async  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_detach_terminal(
+                    self.uniffiClonePointer(),
+                    FfiConverterUInt64.lower(streamToken)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_void,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_void,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
+open func downloadFile(nodeId: String, remotePath: String, localPath: String)async throws  -> UInt64 {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_download_file(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(remotePath),FfiConverterString.lower(localPath)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_u64,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_u64,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_u64,
+            liftFunc: FfiConverterUInt64.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
+open func downloadFileBlocking(nodeId: String, remotePath: String, localPath: String)throws  -> UInt64 {
     return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_attach_terminal(self.uniffiClonePointer(),
-        FfiConverterString.lower(nodeId),
-        FfiConverterString.lower(windowId),
-        FfiConverterUInt16.lower(cols),
-        FfiConverterUInt16.lower(rows),
-        FfiConverterBool.lower(takeControl),
-        FfiConverterOptionUInt64.lower(resumeEpoch),
-        FfiConverterOptionUInt64.lower(lastSeq),$0
-    )
-})
-}
-    
-open func cancelRemoteUpgrade(nodeId: String)throws  {try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_cancel_remote_upgrade(self.uniffiClonePointer(),
-        FfiConverterString.lower(nodeId),$0
-    )
-}
-}
-    
-open func closeWindow(nodeId: String, windowId: String)throws  {try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_close_window(self.uniffiClonePointer(),
-        FfiConverterString.lower(nodeId),
-        FfiConverterString.lower(windowId),$0
-    )
-}
-}
-    
-open func connectRelay(relayUrl: String, insecure: Bool) {try! rustCall() {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_connect_relay(self.uniffiClonePointer(),
-        FfiConverterString.lower(relayUrl),
-        FfiConverterBool.lower(insecure),$0
-    )
-}
-}
-    
-open func createWindow(nodeId: String, cols: UInt16, rows: UInt16, cwd: String?, labels: [String: String])throws  -> CoreWindowInfo {
-    return try  FfiConverterTypeCoreWindowInfo.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_create_window(self.uniffiClonePointer(),
-        FfiConverterString.lower(nodeId),
-        FfiConverterUInt16.lower(cols),
-        FfiConverterUInt16.lower(rows),
-        FfiConverterOptionString.lower(cwd),
-        FfiConverterDictionaryStringString.lower(labels),$0
-    )
-})
-}
-    
-open func detachTerminal(streamToken: UInt64) {try! rustCall() {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_detach_terminal(self.uniffiClonePointer(),
-        FfiConverterUInt64.lower(streamToken),$0
-    )
-}
-}
-    
-open func downloadFile(nodeId: String, remotePath: String, localPath: String)throws  -> UInt64 {
-    return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_download_file(self.uniffiClonePointer(),
+    uniffi_nyaterminal_core_fn_method_nyaterminalclient_download_file_blocking(self.uniffiClonePointer(),
         FfiConverterString.lower(nodeId),
         FfiConverterString.lower(remotePath),
         FfiConverterString.lower(localPath),$0
@@ -791,23 +938,69 @@ open func downloadFile(nodeId: String, remotePath: String, localPath: String)thr
 })
 }
     
-open func fetchHostChannelManifest(channel: String, source: String, insecure: Bool)throws  -> CoreHostChannelManifest {
-    return try  FfiConverterTypeCoreHostChannelManifest.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_fetch_host_channel_manifest(self.uniffiClonePointer(),
-        FfiConverterString.lower(channel),
-        FfiConverterString.lower(source),
-        FfiConverterBool.lower(insecure),$0
+open func dualFingerprint() -> String {
+    return try!  FfiConverterString.lift(try! rustCall() {
+    uniffi_nyaterminal_core_fn_method_nyaterminalclient_dual_fingerprint(self.uniffiClonePointer(),$0
     )
 })
 }
     
-open func fetchRelayVersion(relayUrl: String, insecure: Bool)throws  -> CoreRelayVersionInfo {
-    return try  FfiConverterTypeCoreRelayVersionInfo.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_fetch_relay_version(self.uniffiClonePointer(),
-        FfiConverterString.lower(relayUrl),
-        FfiConverterBool.lower(insecure),$0
+open func exportCoreLogs() -> String {
+    return try!  FfiConverterString.lift(try! rustCall() {
+    uniffi_nyaterminal_core_fn_method_nyaterminalclient_export_core_logs(self.uniffiClonePointer(),$0
     )
 })
+}
+    
+open func fetchHostChannelManifest(channel: String, source: String, insecure: Bool)async throws  -> CoreHostChannelManifest {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_fetch_host_channel_manifest(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(channel),FfiConverterString.lower(source),FfiConverterBool.lower(insecure)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCoreHostChannelManifest.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
+open func fetchRelayVersion(relayUrl: String, insecure: Bool)async throws  -> CoreRelayVersionInfo {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_fetch_relay_version(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(relayUrl),FfiConverterBool.lower(insecure)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCoreRelayVersionInfo.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
+open func fetchRelayVersionWithTls(relayUrl: String, insecure: Bool, pinnedCertSha256: String?, customCaPem: String?)async throws  -> CoreRelayVersionInfo {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_fetch_relay_version_with_tls(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(relayUrl),FfiConverterBool.lower(insecure),FfiConverterOptionString.lower(pinnedCertSha256),FfiConverterOptionString.lower(customCaPem)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCoreRelayVersionInfo.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
 }
     
 open func fingerprint() -> String {
@@ -817,17 +1010,43 @@ open func fingerprint() -> String {
 })
 }
     
-open func getHostInfo(nodeId: String)throws  -> CoreHostRuntimeInfo {
-    return try  FfiConverterTypeCoreHostRuntimeInfo.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_get_host_info(self.uniffiClonePointer(),
-        FfiConverterString.lower(nodeId),$0
-    )
-})
+open func getHostInfo(nodeId: String)async throws  -> CoreHostRuntimeInfo {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_get_host_info(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCoreHostRuntimeInfo.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
 }
     
-open func listDir(nodeId: String, path: String)throws  -> CoreListDirResult {
+open func listDir(nodeId: String, path: String)async throws  -> CoreListDirResult {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_list_dir(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(path)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCoreListDirResult.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
+open func listDirBlocking(nodeId: String, path: String)throws  -> CoreListDirResult {
     return try  FfiConverterTypeCoreListDirResult.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_list_dir(self.uniffiClonePointer(),
+    uniffi_nyaterminal_core_fn_method_nyaterminalclient_list_dir_blocking(self.uniffiClonePointer(),
         FfiConverterString.lower(nodeId),
         FfiConverterString.lower(path),$0
     )
@@ -841,40 +1060,90 @@ open func nodeId() -> String {
 })
 }
     
-open func patchNodeLabels(nodeId: String, set: [String: String], remove: [String])throws  {try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_patch_node_labels(self.uniffiClonePointer(),
-        FfiConverterString.lower(nodeId),
-        FfiConverterDictionaryStringString.lower(set),
-        FfiConverterSequenceString.lower(remove),$0
-    )
-}
-}
-    
-open func patchWindowLabels(nodeId: String, windowId: String, set: [String: String], remove: [String])throws  -> CoreWindowInfo {
-    return try  FfiConverterTypeCoreWindowInfo.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_patch_window_labels(self.uniffiClonePointer(),
-        FfiConverterString.lower(nodeId),
-        FfiConverterString.lower(windowId),
-        FfiConverterDictionaryStringString.lower(set),
-        FfiConverterSequenceString.lower(remove),$0
-    )
-})
+open func patchNodeLabels(nodeId: String, set: [String: String], remove: [String])async throws  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_patch_node_labels(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterDictionaryStringString.lower(set),FfiConverterSequenceString.lower(remove)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_void,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_void,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
 }
     
-open func pokeConnectivity() {try! rustCall() {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_poke_connectivity(self.uniffiClonePointer(),$0
-    )
-}
+open func patchWindowLabels(nodeId: String, windowId: String, set: [String: String], remove: [String])async throws  -> CoreWindowInfo {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_patch_window_labels(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(windowId),FfiConverterDictionaryStringString.lower(set),FfiConverterSequenceString.lower(remove)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCoreWindowInfo.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
 }
     
-open func pollEnrollment(relayUrl: String, enrollmentId: String, insecure: Bool)throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_poll_enrollment(self.uniffiClonePointer(),
-        FfiConverterString.lower(relayUrl),
-        FfiConverterString.lower(enrollmentId),
-        FfiConverterBool.lower(insecure),$0
-    )
-})
+open func pokeConnectivity()async  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_poke_connectivity(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_void,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_void,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
+open func pollEnrollment(relayUrl: String, enrollmentId: String, insecure: Bool)async throws  -> String {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_poll_enrollment(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(relayUrl),FfiConverterString.lower(enrollmentId),FfiConverterBool.lower(insecure)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
+open func pollEnrollmentWithTls(relayUrl: String, enrollmentId: String, insecure: Bool, pinnedCertSha256: String?, customCaPem: String?)async throws  -> String {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_poll_enrollment_with_tls(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(relayUrl),FfiConverterString.lower(enrollmentId),FfiConverterBool.lower(insecure),FfiConverterOptionString.lower(pinnedCertSha256),FfiConverterOptionString.lower(customCaPem)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
 }
     
 open func protocolVersion() -> UInt16 {
@@ -884,30 +1153,60 @@ open func protocolVersion() -> UInt16 {
 })
 }
     
-open func readFileRange(nodeId: String, path: String, offset: UInt64, length: UInt32)throws  -> CoreReadFileResult {
-    return try  FfiConverterTypeCoreReadFileResult.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_read_file_range(self.uniffiClonePointer(),
-        FfiConverterString.lower(nodeId),
-        FfiConverterString.lower(path),
-        FfiConverterUInt64.lower(offset),
-        FfiConverterUInt32.lower(length),$0
-    )
-})
+open func readFileRange(nodeId: String, path: String, offset: UInt64, length: UInt32, confinedRoot: String?)async throws  -> CoreReadFileResult {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_read_file_range(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(path),FfiConverterUInt64.lower(offset),FfiConverterUInt32.lower(length),FfiConverterOptionString.lower(confinedRoot)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCoreReadFileResult.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
 }
     
-open func reloadNode(nodeId: String)throws  {try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_reload_node(self.uniffiClonePointer(),
-        FfiConverterString.lower(nodeId),$0
-    )
-}
+open func reloadNode(nodeId: String)async throws  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_reload_node(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_void,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_void,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
 }
     
-open func resizeTerminal(streamToken: UInt64, cols: UInt16, rows: UInt16, takeControl: Bool)throws  {try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_resize_terminal(self.uniffiClonePointer(),
-        FfiConverterUInt64.lower(streamToken),
-        FfiConverterUInt16.lower(cols),
-        FfiConverterUInt16.lower(rows),
-        FfiConverterBool.lower(takeControl),$0
+open func resizeTerminal(streamToken: UInt64, cols: UInt16, rows: UInt16, takeControl: Bool)async throws  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_resize_terminal(
+                    self.uniffiClonePointer(),
+                    FfiConverterUInt64.lower(streamToken),FfiConverterUInt16.lower(cols),FfiConverterUInt16.lower(rows),FfiConverterBool.lower(takeControl)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_void,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_void,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
+open func setLogCallback(callback: CoreLogCallback?) {try! rustCall() {
+    uniffi_nyaterminal_core_fn_method_nyaterminalclient_set_log_callback(self.uniffiClonePointer(),
+        FfiConverterOptionCallbackInterfaceCoreLogCallback.lower(callback),$0
     )
 }
 }
@@ -919,26 +1218,67 @@ open func setSuspended(suspended: Bool) {try! rustCall() {
 }
 }
     
-open func snapshot() -> CoreFleetSnapshot {
-    return try!  FfiConverterTypeCoreFleetSnapshot.lift(try! rustCall() {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_snapshot(self.uniffiClonePointer(),$0
+open func shutdown() {try! rustCall() {
+    uniffi_nyaterminal_core_fn_method_nyaterminalclient_shutdown(self.uniffiClonePointer(),$0
     )
-})
+}
 }
     
-open func startEnrollment(relayUrl: String, displayName: String, insecure: Bool)throws  -> CoreEnrollmentTicket {
-    return try  FfiConverterTypeCoreEnrollmentTicket.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_start_enrollment(self.uniffiClonePointer(),
-        FfiConverterString.lower(relayUrl),
-        FfiConverterString.lower(displayName),
-        FfiConverterBool.lower(insecure),$0
-    )
-})
+open func snapshot()async  -> CoreFleetSnapshot {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_snapshot(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCoreFleetSnapshot.lift,
+            errorHandler: nil
+            
+        )
+}
+    
+open func startEnrollment(relayUrl: String, displayName: String, insecure: Bool)async throws  -> CoreEnrollmentTicket {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_start_enrollment(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(relayUrl),FfiConverterString.lower(displayName),FfiConverterBool.lower(insecure)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCoreEnrollmentTicket.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
+open func startEnrollmentWithTls(relayUrl: String, displayName: String, insecure: Bool, pinnedCertSha256: String?, customCaPem: String?)async throws  -> CoreEnrollmentTicket {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_start_enrollment_with_tls(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(relayUrl),FfiConverterString.lower(displayName),FfiConverterBool.lower(insecure),FfiConverterOptionString.lower(pinnedCertSha256),FfiConverterOptionString.lower(customCaPem)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCoreEnrollmentTicket.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
 }
     
     /**
-     * Subscribes to fleet updates on a dedicated non-Tokio OS thread so Swift callbacks can
-     * safely call back into UniFFI (`rt.block_on`) without panicking or starving the Tokio pool.
+     * Subscribes to fleet updates on a dedicated non-Tokio OS thread so Swift callbacks never
+     * contend with or starve the Tokio worker pool.
      */
 open func subscribeEvents(callback: FleetEventCallback) {try! rustCall() {
     uniffi_nyaterminal_core_fn_method_nyaterminalclient_subscribe_events(self.uniffiClonePointer(),
@@ -950,67 +1290,96 @@ open func subscribeEvents(callback: FleetEventCallback) {try! rustCall() {
     /**
      * Triggers direct channel upgrade on a remote Host (`UpgradeSource::Channel`).
      */
-open func upgradeRemoteDaemon(nodeId: String, channel: String, source: String?, force: Bool)throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_upgrade_remote_daemon(self.uniffiClonePointer(),
-        FfiConverterString.lower(nodeId),
-        FfiConverterString.lower(channel),
-        FfiConverterOptionString.lower(source),
-        FfiConverterBool.lower(force),$0
-    )
-})
+open func upgradeRemoteDaemon(nodeId: String, channel: String, source: String?, force: Bool)async throws  -> String {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_upgrade_remote_daemon(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(channel),FfiConverterOptionString.lower(source),FfiConverterBool.lower(force)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
 }
     
     /**
      * Offline/intranet fallback: downloads verified release archive + signed manifest on this
      * Client and pushes over E2EE to the remote daemon, then triggers zero-downtime hot upgrade.
      */
-open func upgradeRemoteDaemonPush(nodeId: String, channel: String, source: String, insecure: Bool, force: Bool)throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_upgrade_remote_daemon_push(self.uniffiClonePointer(),
-        FfiConverterString.lower(nodeId),
-        FfiConverterString.lower(channel),
-        FfiConverterString.lower(source),
-        FfiConverterBool.lower(insecure),
-        FfiConverterBool.lower(force),$0
-    )
-})
+open func upgradeRemoteDaemonPush(nodeId: String, channel: String, source: String, insecure: Bool, force: Bool)async throws  -> String {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_upgrade_remote_daemon_push(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(channel),FfiConverterString.lower(source),FfiConverterBool.lower(insecure),FfiConverterBool.lower(force)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
 }
     
     /**
      * Developer option: pushes a local binary or `.tar.gz` archive from disk over E2EE.
      */
-open func upgradeRemoteDaemonPushFile(nodeId: String, localPath: String, isArchive: Bool, force: Bool)throws  -> String {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_upgrade_remote_daemon_push_file(self.uniffiClonePointer(),
-        FfiConverterString.lower(nodeId),
-        FfiConverterString.lower(localPath),
-        FfiConverterBool.lower(isArchive),
-        FfiConverterBool.lower(force),$0
-    )
-})
+open func upgradeRemoteDaemonPushFile(nodeId: String, localPath: String, isArchive: Bool, force: Bool)async throws  -> String {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_upgrade_remote_daemon_push_file(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(localPath),FfiConverterBool.lower(isArchive),FfiConverterBool.lower(force)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
 }
     
-open func uploadBytes(nodeId: String, data: Data, remotePath: String, policy: String)throws  -> CoreUploadResult {
-    return try  FfiConverterTypeCoreUploadResult.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_upload_bytes(self.uniffiClonePointer(),
-        FfiConverterString.lower(nodeId),
-        FfiConverterData.lower(data),
-        FfiConverterString.lower(remotePath),
-        FfiConverterString.lower(policy),$0
-    )
-})
+open func uploadBytes(nodeId: String, data: Data, remotePath: String, policy: String)async throws  -> CoreUploadResult {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_upload_bytes(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterData.lower(data),FfiConverterString.lower(remotePath),FfiConverterString.lower(policy)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCoreUploadResult.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
 }
     
-open func uploadFile(nodeId: String, localPath: String, remotePath: String, policy: String)throws  -> CoreUploadResult {
-    return try  FfiConverterTypeCoreUploadResult.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_nyaterminal_core_fn_method_nyaterminalclient_upload_file(self.uniffiClonePointer(),
-        FfiConverterString.lower(nodeId),
-        FfiConverterString.lower(localPath),
-        FfiConverterString.lower(remotePath),
-        FfiConverterString.lower(policy),$0
-    )
-})
+open func uploadFile(nodeId: String, localPath: String, remotePath: String, policy: String)async throws  -> CoreUploadResult {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_upload_file(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(localPath),FfiConverterString.lower(remotePath),FfiConverterString.lower(policy)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCoreUploadResult.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
 }
     
 
@@ -1599,6 +1968,7 @@ public func FfiConverterTypeCoreFileEntry_lower(_ value: CoreFileEntry) -> RustB
 
 
 public struct CoreFleetSnapshot {
+    public var snapshotVersion: UInt64
     public var localNodeId: String
     public var relayConnected: Bool
     public var relayCarrier: String?
@@ -1606,7 +1976,8 @@ public struct CoreFleetSnapshot {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(localNodeId: String, relayConnected: Bool, relayCarrier: String?, nodes: [CoreNodeInfo]) {
+    public init(snapshotVersion: UInt64, localNodeId: String, relayConnected: Bool, relayCarrier: String?, nodes: [CoreNodeInfo]) {
+        self.snapshotVersion = snapshotVersion
         self.localNodeId = localNodeId
         self.relayConnected = relayConnected
         self.relayCarrier = relayCarrier
@@ -1618,6 +1989,9 @@ public struct CoreFleetSnapshot {
 
 extension CoreFleetSnapshot: Equatable, Hashable {
     public static func ==(lhs: CoreFleetSnapshot, rhs: CoreFleetSnapshot) -> Bool {
+        if lhs.snapshotVersion != rhs.snapshotVersion {
+            return false
+        }
         if lhs.localNodeId != rhs.localNodeId {
             return false
         }
@@ -1634,6 +2008,7 @@ extension CoreFleetSnapshot: Equatable, Hashable {
     }
 
     public func hash(into hasher: inout Hasher) {
+        hasher.combine(snapshotVersion)
         hasher.combine(localNodeId)
         hasher.combine(relayConnected)
         hasher.combine(relayCarrier)
@@ -1649,6 +2024,7 @@ public struct FfiConverterTypeCoreFleetSnapshot: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CoreFleetSnapshot {
         return
             try CoreFleetSnapshot(
+                snapshotVersion: FfiConverterUInt64.read(from: &buf), 
                 localNodeId: FfiConverterString.read(from: &buf), 
                 relayConnected: FfiConverterBool.read(from: &buf), 
                 relayCarrier: FfiConverterOptionString.read(from: &buf), 
@@ -1657,6 +2033,7 @@ public struct FfiConverterTypeCoreFleetSnapshot: FfiConverterRustBuffer {
     }
 
     public static func write(_ value: CoreFleetSnapshot, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.snapshotVersion, into: &buf)
         FfiConverterString.write(value.localNodeId, into: &buf)
         FfiConverterBool.write(value.relayConnected, into: &buf)
         FfiConverterOptionString.write(value.relayCarrier, into: &buf)
@@ -1808,10 +2185,11 @@ public struct CoreHostRuntimeInfo {
     public var updateChannel: String
     public var updateSource: String
     public var activeUpgrade: CoreDaemonUpgradeProgress?
+    public var lastRollback: CoreRollbackNotice?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(version: String, protocolVersion: UInt16, os: String, arch: String, pid: UInt32, generation: UInt64, exePath: String, canReplaceExe: Bool, managedVersionsDir: String, relayUrl: String?, updateChannel: String, updateSource: String, activeUpgrade: CoreDaemonUpgradeProgress?) {
+    public init(version: String, protocolVersion: UInt16, os: String, arch: String, pid: UInt32, generation: UInt64, exePath: String, canReplaceExe: Bool, managedVersionsDir: String, relayUrl: String?, updateChannel: String, updateSource: String, activeUpgrade: CoreDaemonUpgradeProgress?, lastRollback: CoreRollbackNotice?) {
         self.version = version
         self.protocolVersion = protocolVersion
         self.os = os
@@ -1825,6 +2203,7 @@ public struct CoreHostRuntimeInfo {
         self.updateChannel = updateChannel
         self.updateSource = updateSource
         self.activeUpgrade = activeUpgrade
+        self.lastRollback = lastRollback
     }
 }
 
@@ -1871,6 +2250,9 @@ extension CoreHostRuntimeInfo: Equatable, Hashable {
         if lhs.activeUpgrade != rhs.activeUpgrade {
             return false
         }
+        if lhs.lastRollback != rhs.lastRollback {
+            return false
+        }
         return true
     }
 
@@ -1888,6 +2270,7 @@ extension CoreHostRuntimeInfo: Equatable, Hashable {
         hasher.combine(updateChannel)
         hasher.combine(updateSource)
         hasher.combine(activeUpgrade)
+        hasher.combine(lastRollback)
     }
 }
 
@@ -1911,7 +2294,8 @@ public struct FfiConverterTypeCoreHostRuntimeInfo: FfiConverterRustBuffer {
                 relayUrl: FfiConverterOptionString.read(from: &buf), 
                 updateChannel: FfiConverterString.read(from: &buf), 
                 updateSource: FfiConverterString.read(from: &buf), 
-                activeUpgrade: FfiConverterOptionTypeCoreDaemonUpgradeProgress.read(from: &buf)
+                activeUpgrade: FfiConverterOptionTypeCoreDaemonUpgradeProgress.read(from: &buf), 
+                lastRollback: FfiConverterOptionTypeCoreRollbackNotice.read(from: &buf)
         )
     }
 
@@ -1929,6 +2313,7 @@ public struct FfiConverterTypeCoreHostRuntimeInfo: FfiConverterRustBuffer {
         FfiConverterString.write(value.updateChannel, into: &buf)
         FfiConverterString.write(value.updateSource, into: &buf)
         FfiConverterOptionTypeCoreDaemonUpgradeProgress.write(value.activeUpgrade, into: &buf)
+        FfiConverterOptionTypeCoreRollbackNotice.write(value.lastRollback, into: &buf)
     }
 }
 
@@ -1953,14 +2338,16 @@ public struct CoreListDirResult {
     public var resolvedPath: String
     public var exists: Bool
     public var entries: [CoreFileEntry]
+    public var truncated: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(requestedPath: String, resolvedPath: String, exists: Bool, entries: [CoreFileEntry]) {
+    public init(requestedPath: String, resolvedPath: String, exists: Bool, entries: [CoreFileEntry], truncated: Bool) {
         self.requestedPath = requestedPath
         self.resolvedPath = resolvedPath
         self.exists = exists
         self.entries = entries
+        self.truncated = truncated
     }
 }
 
@@ -1980,6 +2367,9 @@ extension CoreListDirResult: Equatable, Hashable {
         if lhs.entries != rhs.entries {
             return false
         }
+        if lhs.truncated != rhs.truncated {
+            return false
+        }
         return true
     }
 
@@ -1988,6 +2378,7 @@ extension CoreListDirResult: Equatable, Hashable {
         hasher.combine(resolvedPath)
         hasher.combine(exists)
         hasher.combine(entries)
+        hasher.combine(truncated)
     }
 }
 
@@ -2002,7 +2393,8 @@ public struct FfiConverterTypeCoreListDirResult: FfiConverterRustBuffer {
                 requestedPath: FfiConverterString.read(from: &buf), 
                 resolvedPath: FfiConverterString.read(from: &buf), 
                 exists: FfiConverterBool.read(from: &buf), 
-                entries: FfiConverterSequenceTypeCoreFileEntry.read(from: &buf)
+                entries: FfiConverterSequenceTypeCoreFileEntry.read(from: &buf), 
+                truncated: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -2011,6 +2403,7 @@ public struct FfiConverterTypeCoreListDirResult: FfiConverterRustBuffer {
         FfiConverterString.write(value.resolvedPath, into: &buf)
         FfiConverterBool.write(value.exists, into: &buf)
         FfiConverterSequenceTypeCoreFileEntry.write(value.entries, into: &buf)
+        FfiConverterBool.write(value.truncated, into: &buf)
     }
 }
 
@@ -2372,6 +2765,80 @@ public func FfiConverterTypeCoreRelayVersionInfo_lower(_ value: CoreRelayVersion
 }
 
 
+public struct CoreRollbackNotice {
+    public var failedVersion: String?
+    public var reason: String
+    public var rolledBackAt: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(failedVersion: String?, reason: String, rolledBackAt: Int64) {
+        self.failedVersion = failedVersion
+        self.reason = reason
+        self.rolledBackAt = rolledBackAt
+    }
+}
+
+
+
+extension CoreRollbackNotice: Equatable, Hashable {
+    public static func ==(lhs: CoreRollbackNotice, rhs: CoreRollbackNotice) -> Bool {
+        if lhs.failedVersion != rhs.failedVersion {
+            return false
+        }
+        if lhs.reason != rhs.reason {
+            return false
+        }
+        if lhs.rolledBackAt != rhs.rolledBackAt {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(failedVersion)
+        hasher.combine(reason)
+        hasher.combine(rolledBackAt)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCoreRollbackNotice: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CoreRollbackNotice {
+        return
+            try CoreRollbackNotice(
+                failedVersion: FfiConverterOptionString.read(from: &buf), 
+                reason: FfiConverterString.read(from: &buf), 
+                rolledBackAt: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CoreRollbackNotice, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.failedVersion, into: &buf)
+        FfiConverterString.write(value.reason, into: &buf)
+        FfiConverterInt64.write(value.rolledBackAt, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCoreRollbackNotice_lift(_ buf: RustBuffer) throws -> CoreRollbackNotice {
+    return try FfiConverterTypeCoreRollbackNotice.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCoreRollbackNotice_lower(_ value: CoreRollbackNotice) -> RustBuffer {
+    return FfiConverterTypeCoreRollbackNotice.lower(value)
+}
+
+
 public struct CoreUploadResult {
     public var finalPath: String
     public var bytesWritten: UInt64
@@ -2689,6 +3156,115 @@ extension CoreError: Foundation.LocalizedError {
 
 
 
+public protocol CoreLogCallback : AnyObject {
+    
+    func onLog(level: String, target: String, message: String) 
+    
+}
+
+// Magic number for the Rust proxy to call using the same mechanism as every other method,
+// to free the callback once it's dropped by Rust.
+private let IDX_CALLBACK_FREE: Int32 = 0
+// Callback return codes
+private let UNIFFI_CALLBACK_SUCCESS: Int32 = 0
+private let UNIFFI_CALLBACK_ERROR: Int32 = 1
+private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceCoreLogCallback {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    static var vtable: UniffiVTableCallbackInterfaceCoreLogCallback = UniffiVTableCallbackInterfaceCoreLogCallback(
+        onLog: { (
+            uniffiHandle: UInt64,
+            level: RustBuffer,
+            target: RustBuffer,
+            message: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceCoreLogCallback.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onLog(
+                     level: try FfiConverterString.lift(level),
+                     target: try FfiConverterString.lift(target),
+                     message: try FfiConverterString.lift(message)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            let result = try? FfiConverterCallbackInterfaceCoreLogCallback.handleMap.remove(handle: uniffiHandle)
+            if result == nil {
+                print("Uniffi callback interface CoreLogCallback: handle missing in uniffiFree")
+            }
+        }
+    )
+}
+
+private func uniffiCallbackInitCoreLogCallback() {
+    uniffi_nyaterminal_core_fn_init_callback_vtable_corelogcallback(&UniffiCallbackInterfaceCoreLogCallback.vtable)
+}
+
+// FfiConverter protocol for callback interfaces
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterCallbackInterfaceCoreLogCallback {
+    fileprivate static var handleMap = UniffiHandleMap<CoreLogCallback>()
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+extension FfiConverterCallbackInterfaceCoreLogCallback : FfiConverter {
+    typealias SwiftType = CoreLogCallback
+    typealias FfiType = UInt64
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func lift(_ handle: UInt64) throws -> SwiftType {
+        try handleMap.get(handle: handle)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func lower(_ v: SwiftType) -> UInt64 {
+        return handleMap.insert(obj: v)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func write(_ v: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(v))
+    }
+}
+
+
+
+
 public protocol FleetEventCallback : AnyObject {
     
     func onFleetChanged() 
@@ -2703,13 +3279,7 @@ public protocol FleetEventCallback : AnyObject {
     
 }
 
-// Magic number for the Rust proxy to call using the same mechanism as every other method,
-// to free the callback once it's dropped by Rust.
-private let IDX_CALLBACK_FREE: Int32 = 0
-// Callback return codes
-private let UNIFFI_CALLBACK_SUCCESS: Int32 = 0
-private let UNIFFI_CALLBACK_ERROR: Int32 = 1
-private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
+
 
 // Put the implementation in a struct so we don't pollute the top-level namespace
 fileprivate struct UniffiCallbackInterfaceFleetEventCallback {
@@ -3024,6 +3594,54 @@ fileprivate struct FfiConverterOptionTypeCoreDaemonUpgradeProgress: FfiConverter
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeCoreRollbackNotice: FfiConverterRustBuffer {
+    typealias SwiftType = CoreRollbackNotice?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeCoreRollbackNotice.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeCoreRollbackNotice.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionCallbackInterfaceCoreLogCallback: FfiConverterRustBuffer {
+    typealias SwiftType = CoreLogCallback?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterCallbackInterfaceCoreLogCallback.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterCallbackInterfaceCoreLogCallback.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
     typealias SwiftType = [String]
 
@@ -3146,6 +3764,52 @@ fileprivate struct FfiConverterDictionaryStringString: FfiConverterRustBuffer {
         return dict
     }
 }
+private let UNIFFI_RUST_FUTURE_POLL_READY: Int8 = 0
+private let UNIFFI_RUST_FUTURE_POLL_MAYBE_READY: Int8 = 1
+
+fileprivate let uniffiContinuationHandleMap = UniffiHandleMap<UnsafeContinuation<Int8, Never>>()
+
+fileprivate func uniffiRustCallAsync<F, T>(
+    rustFutureFunc: () -> UInt64,
+    pollFunc: (UInt64, @escaping UniffiRustFutureContinuationCallback, UInt64) -> (),
+    completeFunc: (UInt64, UnsafeMutablePointer<RustCallStatus>) -> F,
+    freeFunc: (UInt64) -> (),
+    liftFunc: (F) throws -> T,
+    errorHandler: ((RustBuffer) throws -> Swift.Error)?
+) async throws -> T {
+    // Make sure to call uniffiEnsureInitialized() since future creation doesn't have a
+    // RustCallStatus param, so doesn't use makeRustCall()
+    uniffiEnsureInitialized()
+    let rustFuture = rustFutureFunc()
+    defer {
+        freeFunc(rustFuture)
+    }
+    var pollResult: Int8;
+    repeat {
+        pollResult = await withUnsafeContinuation {
+            pollFunc(
+                rustFuture,
+                uniffiFutureContinuationCallback,
+                uniffiContinuationHandleMap.insert(obj: $0)
+            )
+        }
+    } while pollResult != UNIFFI_RUST_FUTURE_POLL_READY
+
+    return try liftFunc(makeRustCall(
+        { completeFunc(rustFuture, $0) },
+        errorHandler: errorHandler
+    ))
+}
+
+// Callback handlers for an async calls.  These are invoked by Rust when the future is ready.  They
+// lift the return value or error and resume the suspended function.
+fileprivate func uniffiFutureContinuationCallback(handle: UInt64, pollResult: Int8) {
+    if let continuation = try? uniffiContinuationHandleMap.remove(handle: handle) {
+        continuation.resume(returning: pollResult)
+    } else {
+        print("uniffiFutureContinuationCallback invalid handle")
+    }
+}
 
 private enum InitializationResult {
     case ok
@@ -3162,100 +3826,136 @@ private var initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_acknowledge_agent() != 28527) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_acknowledge_agent() != 24015) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_attach_terminal() != 10366) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_attach_terminal() != 33589) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_cancel_remote_upgrade() != 32912) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_cancel_remote_upgrade() != 44640) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_close_window() != 45576) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_close_window() != 10688) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_connect_relay() != 29190) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_connect_relay() != 9334) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_create_window() != 24591) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_connect_relay_with_tls() != 45336) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_detach_terminal() != 37582) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_create_dir() != 56681) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_download_file() != 54893) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_create_window() != 13663) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_fetch_host_channel_manifest() != 28602) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_detach_terminal() != 14398) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_fetch_relay_version() != 3825) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_download_file() != 25579) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_download_file_blocking() != 16414) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_dual_fingerprint() != 51755) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_export_core_logs() != 4109) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_fetch_host_channel_manifest() != 54578) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_fetch_relay_version() != 43311) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_fetch_relay_version_with_tls() != 12836) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_fingerprint() != 21659) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_get_host_info() != 59644) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_get_host_info() != 25356) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_list_dir() != 27417) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_list_dir() != 50934) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_list_dir_blocking() != 17682) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_node_id() != 38383) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_patch_node_labels() != 2330) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_patch_node_labels() != 4166) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_patch_window_labels() != 13050) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_patch_window_labels() != 65474) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_poke_connectivity() != 15067) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_poke_connectivity() != 3038) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_poll_enrollment() != 44455) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_poll_enrollment() != 32156) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_poll_enrollment_with_tls() != 17379) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_protocol_version() != 27584) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_read_file_range() != 43569) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_read_file_range() != 19116) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_reload_node() != 63545) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_reload_node() != 46185) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_resize_terminal() != 31425) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_resize_terminal() != 11901) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_set_log_callback() != 58419) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_set_suspended() != 10192) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_snapshot() != 52405) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_shutdown() != 32602) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_start_enrollment() != 60484) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_snapshot() != 15859) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_subscribe_events() != 39890) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_start_enrollment() != 30114) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upgrade_remote_daemon() != 25494) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_start_enrollment_with_tls() != 18337) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upgrade_remote_daemon_push() != 46955) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_subscribe_events() != 61559) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upgrade_remote_daemon_push_file() != 36197) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upgrade_remote_daemon() != 35041) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upload_bytes() != 22243) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upgrade_remote_daemon_push() != 38552) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upload_file() != 62005) {
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upgrade_remote_daemon_push_file() != 49274) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upload_bytes() != 47780) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_upload_file() != 45246) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_constructor_nyaterminalclient_new() != 50516) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_corelogcallback_on_log() != 54846) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_fleeteventcallback_on_fleet_changed() != 13082) {
@@ -3274,6 +3974,7 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
 
+    uniffiCallbackInitCoreLogCallback()
     uniffiCallbackInitFleetEventCallback()
     return InitializationResult.ok
 }()

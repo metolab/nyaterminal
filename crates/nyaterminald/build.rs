@@ -7,9 +7,8 @@ fn main() {
     }
 
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
-    let out_dir = std::path::PathBuf::from(
-        std::env::var("OUT_DIR").expect("OUT_DIR must be set by Cargo"),
-    );
+    let out_dir =
+        std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
     let plist_path = out_dir.join("Info.plist");
 
     // Embed a standard Info.plist into the Mach-O __TEXT,__info_plist section so macOS TCC,

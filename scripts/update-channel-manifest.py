@@ -4,7 +4,7 @@ Builds and signs NyaTerminal channel manifests and Sparkle 2 appcast XML files
 for the orphan `channels` branch (GitHub SSOT + CNB mirror).
 
 Subcommands:
-  channel  Generate v1/<component>/<channel>.json (+ .sig, + .txt for host)
+  channel  Generate v1/<component>/<channel>.json (+ .sig, + .txt & .txt.sig for host)
   appcast  Update v1/mac/appcast.xml & v1/mac/appcast-cnb.xml from sparkle-meta.json
 """
 
@@ -18,7 +18,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -46,11 +45,29 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def resolve_openssl3_bin() -> str:
+    """Finds an OpenSSL 3+ binary supporting Ed25519 `-rawin` (handles macOS Homebrew keg-only openssl@3)."""
+    candidates = [
+        "/opt/homebrew/opt/openssl@3/bin/openssl",
+        "/usr/local/opt/openssl@3/bin/openssl",
+        "openssl",
+    ]
+    for cand in candidates:
+        try:
+            out = subprocess.check_output([cand, "version"], text=True, stderr=subprocess.DEVNULL)
+            if out.startswith("OpenSSL ") and not out.startswith("OpenSSL 1.0"):
+                return cand
+        except Exception:
+            continue
+    return "openssl"
+
+
 def sign_ed25519(seed_hex: str, payload: bytes) -> str:
     seed = seed_hex.strip().lower()
     if len(seed) != 64 or not all(c in "0123456789abcdef" for c in seed):
         raise ValueError("NYATERMINAL_RELEASE_SIGNING_KEY must be a 64-char hex Ed25519 seed")
 
+    openssl_bin = resolve_openssl3_bin()
     # PKCS#8 DER prefix for raw 32-byte Ed25519 private key seed (RFC 8410)
     pkcs8_der = bytes.fromhex("302e020100300506032b657004220420" + seed)
 
@@ -63,13 +80,13 @@ def sign_ed25519(seed_hex: str, payload: bytes) -> str:
         msg_path.write_bytes(payload)
 
         pub_der = subprocess.check_output(
-            ["openssl", "pkey", "-inform", "DER", "-in", str(key_path), "-pubout", "-outform", "DER"]
+            [openssl_bin, "pkey", "-inform", "DER", "-in", str(key_path), "-pubout", "-outform", "DER"]
         )
         pub_hex = pub_der[-32:].hex()
 
         sig_bytes = subprocess.check_output(
             [
-                "openssl",
+                openssl_bin,
                 "pkeyutl",
                 "-sign",
                 "-keyform",
@@ -93,6 +110,33 @@ def normalize_version(tag: str) -> str:
             s = s[len(prefix) :]
             break
     return s.lstrip("vV")
+
+
+def next_release_seq(existing_json: Path, explicit_seq: int | None) -> int:
+    prev_seq = 0
+    if existing_json.is_file():
+        try:
+            prev = json.loads(existing_json.read_text(encoding="utf-8"))
+        except Exception as e:
+            raise SystemExit(
+                f"ERROR: existing channel manifest '{existing_json}' is malformed JSON: {e}"
+            ) from None
+        if not isinstance(prev, dict):
+            raise SystemExit(f"ERROR: existing channel manifest '{existing_json}' must be a JSON object")
+        raw_seq = prev.get("release_seq")
+        if raw_seq is not None:
+            if not isinstance(raw_seq, int) or isinstance(raw_seq, bool) or raw_seq < 0:
+                raise SystemExit(
+                    f"ERROR: existing channel manifest '{existing_json}' has invalid release_seq: {raw_seq!r}"
+                )
+            prev_seq = raw_seq
+    if explicit_seq is not None:
+        if explicit_seq <= prev_seq:
+            raise SystemExit(
+                f"ERROR: --release-seq {explicit_seq} must be strictly greater than previous {prev_seq}"
+            )
+        return explicit_seq
+    return prev_seq + 1
 
 
 def cmd_channel(args: argparse.Namespace) -> None:
@@ -119,11 +163,21 @@ def cmd_channel(args: argparse.Namespace) -> None:
     if not assets:
         raise SystemExit(f"ERROR: no matching *.tar.gz release assets found in {assets_dir}")
 
+    signing_key = (args.signing_key or os.environ.get("NYATERMINAL_RELEASE_SIGNING_KEY") or "").strip()
+    if not signing_key:
+        raise SystemExit("ERROR: missing NYATERMINAL_RELEASE_SIGNING_KEY for mandatory channel signing")
+
+    target_dir = out_root / "v1" / args.component
+    target_dir.mkdir(parents=True, exist_ok=True)
+    json_path = target_dir / f"{channel}.json"
+
+    release_seq = next_release_seq(json_path, args.release_seq)
     published_at = args.published_at or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     manifest = {
         "schema": MANIFEST_SCHEMA,
         "component": args.component,
         "channel": channel,
+        "release_seq": release_seq,
         "version": version,
         "tag": args.tag,
         "protocol_version": args.protocol_version,
@@ -132,32 +186,31 @@ def cmd_channel(args: argparse.Namespace) -> None:
         "assets": assets,
     }
 
-    target_dir = out_root / "v1" / args.component
-    target_dir.mkdir(parents=True, exist_ok=True)
-
     json_bytes = (json.dumps(manifest, indent=2, sort_keys=False) + "\n").encode("utf-8")
-    json_path = target_dir / f"{channel}.json"
-    json_path.write_bytes(json_bytes)
-
-    signing_key = (args.signing_key or os.environ.get("NYATERMINAL_RELEASE_SIGNING_KEY") or "").strip()
-    if not signing_key:
-        raise SystemExit("ERROR: missing NYATERMINAL_RELEASE_SIGNING_KEY for mandatory channel signing")
-
     sig_text = sign_ed25519(signing_key, json_bytes)
+    json_path.write_bytes(json_bytes)
     sig_path = target_dir / f"{channel}.json.sig"
     sig_path.write_text(sig_text, encoding="utf-8")
 
-    # Emit POSIX sh-friendly flat index for `install.sh` (zero jq/python3 dependency on hosts).
+    # Emit POSIX sh-friendly flat index + detached Ed25519 signature for `install.sh`.
     if args.component == "host":
         lines = [
             f"{platform} {args.tag} {info['filename']} {info['sha256']}"
             for platform, info in sorted(assets.items())
         ]
+        txt_bytes = ("\n".join(lines) + "\n").encode("utf-8")
         txt_path = target_dir / f"{channel}.txt"
-        txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        print(f"Wrote {txt_path}")
+        txt_path.write_bytes(txt_bytes)
 
-    print(f"Wrote {json_path} and {sig_path} ({len(assets)} platform assets, version={version})")
+        txt_sig = sign_ed25519(signing_key, txt_bytes)
+        txt_sig_path = target_dir / f"{channel}.txt.sig"
+        txt_sig_path.write_text(txt_sig, encoding="utf-8")
+        print(f"Wrote {txt_path} and {txt_sig_path}")
+
+    print(
+        f"Wrote {json_path} and {sig_path} "
+        f"(release_seq={release_seq}, assets={len(assets)}, version={version})"
+    )
 
 
 def format_rfc2822(iso_ts: str | None) -> str:
@@ -180,6 +233,13 @@ def notes_to_html(notes: str, version: str) -> str:
         cleaned = ln.lstrip("-*• ").strip()
         items.append(f"<li>{html.escape(cleaned)}</li>")
     return "<ul>" + "".join(items) + "</ul>"
+
+
+def parse_build_sort_key(build: Any) -> tuple[int, str]:
+    s = str(build).strip()
+    if s.isdigit():
+        return (int(s), s)
+    return (-1, s)
 
 
 def build_appcast_xml(
@@ -228,8 +288,8 @@ def build_appcast_xml(
         except ET.ParseError:
             items_data = []
 
-    new_build = str(meta["build"])
-    new_version = str(meta["version"])
+    new_build = str(meta["build"]).strip()
+    new_version = str(meta["version"]).strip()
     new_entry = {
         "title": f"NyaTerminal Next {new_version}",
         "pub_date": format_rfc2822(meta.get("published_at")),
@@ -242,9 +302,9 @@ def build_appcast_xml(
         "ed_signature": str(meta["ed_signature"]),
     }
 
-    # Deduplicate by build number, newest first, bounded to `max_items`.
+    # Deduplicate by build number, sort strictly by numeric build descending, bounded to `max_items`.
     filtered = [it for it in items_data if it["build"] != new_build]
-    merged = [new_entry] + filtered
+    merged = sorted([new_entry] + filtered, key=lambda it: parse_build_sort_key(it["build"]), reverse=True)
     merged = merged[:max_items]
 
     parts = [
@@ -311,9 +371,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="NyaTerminal channel manifest & appcast builder")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_ch = sub.add_parser("channel", help="Build signed JSON channel manifest (+ host .txt)")
+    p_ch = sub.add_parser("channel", help="Build signed JSON channel manifest (+ host .txt & .txt.sig)")
     p_ch.add_argument("--component", required=True, choices=["host", "relay", "cli"])
-    p_ch.add_argument("--tag", required=True, help="Release tag, e.g. host-v0.3.0")
+    p_ch.add_argument("--tag", required=True, help="Release tag, e.g. host-v0.4.0")
     p_ch.add_argument("--version", default="", help="Override semver (defaults to tag stripped)")
     p_ch.add_argument("--channel", default="", choices=["", "stable", "beta"])
     p_ch.add_argument("--protocol-version", type=int, required=True)
@@ -321,6 +381,7 @@ def main() -> None:
     p_ch.add_argument("--assets-dir", required=True, help="Directory containing *.tar.gz archives")
     p_ch.add_argument("--channels-dir", required=True, help="Checkout directory of `channels` branch")
     p_ch.add_argument("--published-at", default="")
+    p_ch.add_argument("--release-seq", type=int, default=None, help="Explicit monotonic release_seq override")
     p_ch.add_argument("--signing-key", default="", help="64-hex Ed25519 seed (or env NYATERMINAL_RELEASE_SIGNING_KEY)")
     p_ch.set_defaults(func=cmd_channel)
 

@@ -4,7 +4,7 @@
 # so no local Apple Distribution certificate or Keychain prompt is needed on this Mac.
 #
 # Full release (auto-sources ~/Code/apple-sign/release.env if present):
-#   ./scripts/release-ios.sh [--external] [--group Public] [--notes FILE] [--skip-rust] [--skip-preflight]
+#   ./scripts/release-ios.sh [--external] [--group Public] [--notes FILE] [--skip-rust] [--skip-preflight] [--no-tag]
 #
 # Or pass App Store Connect API key explicitly:
 #   ASC_KEY_PATH=/path/to/AuthKey_XXXX.p8 ASC_KEY_ID=XXXX ASC_ISSUER_ID=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx \
@@ -17,8 +17,8 @@
 #   ./scripts/release-ios.sh --check
 #   ./scripts/release-ios.sh --bootstrap [--copy-from moe.lyn.nyaterminal]
 #
-# Note: CURRENT_PROJECT_VERSION in apple/project.yml must be higher than any build already uploaded
-# for the target Bundle ID. Build outputs and logs are placed in apple/build/release/ios/ (gitignored).
+# Note: CURRENT_PROJECT_VERSION in apple/project.yml must be strictly higher than any build already
+# uploaded for the target Bundle ID. Build outputs and logs are placed in apple/build/release/ios/ (gitignored).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -37,6 +37,7 @@ BOOTSTRAP_ONLY=0
 CLOUD_SIGN=0
 SKIP_RUST=0
 SKIP_PREFLIGHT=0
+NO_TAG=0
 UNSIGNED=0
 ALLOW_UPDATES=0
 AFTER=()
@@ -54,6 +55,7 @@ while (( $# )); do
         --cloud-sign) CLOUD_SIGN=1 ;;
         --skip-rust) SKIP_RUST=1 ;;
         --skip-preflight) SKIP_PREFLIGHT=1 ;;
+        --no-tag) NO_TAG=1 ;;
         --unsigned) UNSIGNED=1 ;;
         --allow-provisioning-updates) ALLOW_UPDATES=1 ;;
         --external) AFTER+=(--external) ;;
@@ -72,21 +74,26 @@ while (( $# )); do
             ;;
         *)
             echo "Unknown option: $1" >&2
-            echo "usage: $0 [--archive-only [--cloud-sign]] [--check] [--bootstrap [--copy-from ID]] [--skip-rust] [--skip-preflight] [--unsigned] [--external] [--group NAME] [--notes FILE]" >&2
+            echo "usage: $0 [--archive-only [--cloud-sign]] [--check] [--bootstrap [--copy-from ID]] [--skip-rust] [--skip-preflight] [--no-tag] [--unsigned] [--external] [--group NAME] [--notes FILE]" >&2
             exit 2
             ;;
     esac
     shift
 done
 
-# Read current iOS Bundle ID from apple/project.yml unless overridden via IOS_BUNDLE_ID.
+# Read current iOS Bundle ID, version & build from apple/project.yml unless overridden via IOS_BUNDLE_ID.
 BUNDLE_ID="${IOS_BUNDLE_ID:-$(awk '
     /^  NyaTerminalIOS:/ { in_ios=1; next }
     in_ios && /^  [A-Za-z]/ { in_ios=0 }
     in_ios && /PRODUCT_BUNDLE_IDENTIFIER:/ { gsub(/[[:space:]]/, "", $2); print $2; exit }
 ' apple/project.yml)}"
-if [ -z "$BUNDLE_ID" ]; then
-    echo "ERROR: could not determine NyaTerminalIOS PRODUCT_BUNDLE_IDENTIFIER from apple/project.yml" >&2
+EXPECTED_IOS_BUILD="$(awk '
+    /^  NyaTerminalIOS:/ { in_ios=1; next }
+    in_ios && /^  [A-Za-z]/ { in_ios=0 }
+    in_ios && /CURRENT_PROJECT_VERSION:/ { gsub(/[[:space:]"]/, "", $2); print $2; exit }
+' apple/project.yml)"
+if [ -z "$BUNDLE_ID" ] || [ -z "$EXPECTED_IOS_BUILD" ]; then
+    echo "ERROR: could not determine NyaTerminalIOS PRODUCT_BUNDLE_IDENTIFIER / CURRENT_PROJECT_VERSION from apple/project.yml" >&2
     exit 1
 fi
 
@@ -94,7 +101,9 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     : "${ASC_KEY_PATH:?set to the .p8 of an App Store Connect API key}"
     : "${ASC_KEY_ID:?set to its key ID}"
     : "${ASC_ISSUER_ID:?set to its issuer ID}"
-    exec python3 -I "$ROOT/scripts/testflight.py" --check --bundle-id "$BUNDLE_ID" ${AFTER[@]+"${AFTER[@]}"}
+    exec python3 -I "$ROOT/scripts/testflight.py" --check --bundle-id "$BUNDLE_ID" \
+        --expect-build "$EXPECTED_IOS_BUILD" \
+        ${AFTER[@]+"${AFTER[@]}"}
 fi
 
 if [ "$BOOTSTRAP_ONLY" -eq 1 ]; then
@@ -117,8 +126,10 @@ if [ "$ARCHIVE_ONLY" -eq 0 ] || [ "$CLOUD_SIGN" -eq 1 ]; then
         -authenticationKeyIssuerID "$ASC_ISSUER_ID"
     )
     if [ "$ARCHIVE_ONLY" -eq 0 ] && [ "$SKIP_PREFLIGHT" -eq 0 ]; then
-        echo "==> Running App Store Connect preflight for ${BUNDLE_ID}..."
-        python3 -I "$ROOT/scripts/testflight.py" --check --bundle-id "$BUNDLE_ID" ${AFTER[@]+"${AFTER[@]}"}
+        echo "==> Running App Store Connect preflight for ${BUNDLE_ID} (expect build > existing, target=${EXPECTED_IOS_BUILD})..."
+        python3 -I "$ROOT/scripts/testflight.py" --check --bundle-id "$BUNDLE_ID" \
+            --expect-build "$EXPECTED_IOS_BUILD" \
+            ${AFTER[@]+"${AFTER[@]}"}
     fi
 else
     if [ "$UNSIGNED" -eq 1 ]; then
@@ -129,7 +140,7 @@ else
 fi
 
 XCF="apple/Packages/NyaTerminalKit/Frameworks/NyaTerminalCoreFFI.xcframework"
-if [ "$SKIP_RUST" -eq 0 ] || [ ! -d "$XCF" ]; then
+if [ "$SKIP_RUST" -eq 0 ] || [ ! -d "$XCF/ios-arm64" ]; then
     echo "==> Building Release NyaTerminalCoreFFI.xcframework..."
     "$ROOT/scripts/build-xcframework.sh" release
 else
@@ -211,3 +222,13 @@ fi
 echo "==> Uploaded to App Store Connect."
 
 python3 -I "$ROOT/scripts/testflight.py" "$BUILD" --bundle-id "$ARCHIVED_BID" ${AFTER[@]+"${AFTER[@]}"}
+
+if [ "$NO_TAG" -eq 0 ]; then
+    IOS_TAG="ios-v${VER}-b${BUILD}"
+    echo "==> Tagging iOS release: ${IOS_TAG}..."
+    if ! git rev-parse "refs/tags/${IOS_TAG}" >/dev/null 2>&1; then
+        git tag -a "$IOS_TAG" -m "iOS TestFlight Release ${VER} (build ${BUILD})"
+    fi
+    git push origin "refs/tags/${IOS_TAG}"
+    echo "==> Pushed git tag ${IOS_TAG}."
+fi

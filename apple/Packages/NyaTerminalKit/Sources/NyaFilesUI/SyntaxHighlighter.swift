@@ -16,6 +16,32 @@ public typealias PlatformFont = UIFont
 /// fast `NSAttributedString` output (for macOS `NSTextView` at 120fps), and SwiftUI `AttributedString`
 /// output (for Markdown fenced code blocks, iOS, and single-line highlights).
 public enum SyntaxHighlighter {
+    public enum TokenKind: UInt8, Sendable {
+        case keyword
+        case string
+        case comment
+        case number
+        case type
+        case property
+        case attribute
+        case diffAdded
+        case diffRemoved
+        case diffHunk
+        case heading
+    }
+
+    public struct HighlightRun: Sendable, Equatable {
+        public let location: Int
+        public let length: Int
+        public let kind: TokenKind
+
+        public init(location: Int, length: Int, kind: TokenKind) {
+            self.location = location
+            self.length = length
+            self.kind = kind
+        }
+    }
+
     private struct Palette {
         let plain: PlatformColor
         let keyword: PlatformColor
@@ -67,6 +93,22 @@ public enum SyntaxHighlighter {
                 blue: CGFloat(b) / 255.0,
                 alpha: 1.0
             )
+        }
+
+        func color(for kind: TokenKind) -> PlatformColor {
+            switch kind {
+            case .keyword: return keyword
+            case .string: return string
+            case .comment: return comment
+            case .number: return number
+            case .type: return type
+            case .property: return property
+            case .attribute: return attribute
+            case .diffAdded: return diffAdded
+            case .diffRemoved: return diffRemoved
+            case .diffHunk: return diffHunk
+            case .heading: return heading
+            }
         }
     }
 
@@ -204,29 +246,15 @@ public enum SyntaxHighlighter {
     /// paragraph, which causes catastrophic O(N²) layout stalls in CoreText / TextKit 1.
     public static let maxLineTokenizeUTF16: Int = 8 * 1024
 
-    public static func highlightDocument(
+    /// Computes lightweight UTF-16 token spans off the main thread without allocating or copying
+    /// an entire `NSMutableAttributedString`, allowing in-place `NSTextStorage` coloring.
+    public static func computeHighlightRuns(
         _ text: String,
-        fileExtension: String,
-        isDark: Bool,
-        fontSize: CGFloat = 13,
-        fontName: String? = nil
-    ) -> NSAttributedString {
+        fileExtension: String
+    ) -> [HighlightRun] {
         let ext = normalizeLanguage(fileExtension)
-        let palette = isDark ? Palette.dark : Palette.light
-        let font = resolvePreviewFont(size: fontSize, name: fontName)
-
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineHeightMultiple = 1.28
-
-        let baseAttrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: palette.plain,
-            .paragraphStyle: paragraph,
-        ]
-        let out = NSMutableAttributedString(string: text, attributes: baseAttrs)
-
         let nsText = text as NSString
-        guard nsText.length > 0 else { return out }
+        guard nsText.length > 0 else { return [] }
 
         let keywords = languageKeywords[ext] ?? []
         let allowHashComments = hashCommentExts.contains(ext)
@@ -242,12 +270,11 @@ public enum SyntaxHighlighter {
         var inHTMLComment = false
         var inTripleQuote: Character? = nil
 
-        var lineStart = 0
+        var runs: [HighlightRun] = []
         let totalLen = min(nsText.length, maxTokenizeUTF16)
+        runs.reserveCapacity(min(totalLen / 16, 16_384))
 
-        out.beginEditing()
-        defer { out.endEditing() }
-
+        var lineStart = 0
         while lineStart < totalLen {
             var lineEnd = lineStart
             var contentsEnd = lineStart
@@ -276,13 +303,13 @@ public enum SyntaxHighlighter {
             let lineStr = nsText.substring(with: lineRange)
 
             if isDiff {
-                applyDiffLine(lineStr, lineOffset: lineStart, to: out, palette: palette)
+                collectDiffLine(lineStr, lineOffset: lineStart, into: &runs)
                 lineStart = lineEnd
                 continue
             }
 
             if isMarkdown {
-                applyMarkdownSourceLine(lineStr, lineOffset: lineStart, to: out, palette: palette)
+                collectMarkdownSourceLine(lineStr, lineOffset: lineStart, into: &runs)
                 lineStart = lineEnd
                 continue
             }
@@ -290,7 +317,7 @@ public enum SyntaxHighlighter {
             if isTOML {
                 let trimmed = lineStr.trimmingCharacters(in: .whitespaces)
                 if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
-                    out.addAttribute(.foregroundColor, value: palette.type, range: lineRange)
+                    runs.append(HighlightRun(location: lineStart, length: lineLen, kind: .type))
                     lineStart = lineEnd
                     continue
                 }
@@ -310,101 +337,153 @@ public enum SyntaxHighlighter {
                 inBlockComment: &inBlockComment,
                 inHTMLComment: &inHTMLComment,
                 inTripleQuote: &inTripleQuote,
-                to: out,
-                palette: palette
+                into: &runs
             )
 
             lineStart = lineEnd
         }
 
+        return runs
+    }
+
+    /// Applies precomputed token spans in-place onto an existing `NSMutableAttributedString` / `NSTextStorage`.
+    public static func applyHighlightRuns(
+        _ runs: [HighlightRun],
+        isDark: Bool,
+        to attributed: NSMutableAttributedString
+    ) {
+        guard !runs.isEmpty else { return }
+        let palette = isDark ? Palette.dark : Palette.light
+        let maxLen = attributed.length
+        attributed.beginEditing()
+        defer { attributed.endEditing() }
+        for run in runs {
+            guard run.location >= 0, run.length > 0, run.location + run.length <= maxLen else { continue }
+            attributed.addAttribute(
+                .foregroundColor,
+                value: palette.color(for: run.kind),
+                range: NSRange(location: run.location, length: run.length)
+            )
+        }
+    }
+
+    public static func highlightDocument(
+        _ text: String,
+        fileExtension: String,
+        isDark: Bool,
+        fontSize: CGFloat = 13,
+        fontName: String? = nil
+    ) -> NSAttributedString {
+        let palette = isDark ? Palette.dark : Palette.light
+        let font = resolvePreviewFont(size: fontSize, name: fontName)
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineHeightMultiple = 1.28
+
+        let baseAttrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: palette.plain,
+            .paragraphStyle: paragraph,
+        ]
+        let out = NSMutableAttributedString(string: text, attributes: baseAttrs)
+        let runs = computeHighlightRuns(text, fileExtension: fileExtension)
+        applyHighlightRuns(runs, isDark: isDark, to: out)
         return out
     }
 
     // MARK: - Line Tokenizers
 
-    private static func applyDiffLine(
+    private static func collectDiffLine(
         _ line: String,
         lineOffset: Int,
-        to out: NSMutableAttributedString,
-        palette: Palette
+        into runs: inout [HighlightRun]
     ) {
         let len = (line as NSString).length
         guard len > 0 else { return }
-        let range = NSRange(location: lineOffset, length: len)
         if line.hasPrefix("@@") {
-            out.addAttribute(.foregroundColor, value: palette.diffHunk, range: range)
+            runs.append(HighlightRun(location: lineOffset, length: len, kind: .diffHunk))
         } else if line.hasPrefix("+") && !line.hasPrefix("+++") {
-            out.addAttribute(.foregroundColor, value: palette.diffAdded, range: range)
+            runs.append(HighlightRun(location: lineOffset, length: len, kind: .diffAdded))
         } else if line.hasPrefix("-") && !line.hasPrefix("---") {
-            out.addAttribute(.foregroundColor, value: palette.diffRemoved, range: range)
+            runs.append(HighlightRun(location: lineOffset, length: len, kind: .diffRemoved))
         } else if line.hasPrefix("diff ") || line.hasPrefix("index ") || line.hasPrefix("---") || line.hasPrefix("+++") {
-            out.addAttribute(.foregroundColor, value: palette.comment, range: range)
+            runs.append(HighlightRun(location: lineOffset, length: len, kind: .comment))
         }
     }
 
-    private static func applyMarkdownSourceLine(
+    private static func collectMarkdownSourceLine(
         _ line: String,
         lineOffset: Int,
-        to out: NSMutableAttributedString,
-        palette: Palette
+        into runs: inout [HighlightRun]
     ) {
         let len = (line as NSString).length
         guard len > 0 else { return }
         let trimmed = line.trimmingCharacters(in: .whitespaces)
-        let range = NSRange(location: lineOffset, length: len)
         if trimmed.hasPrefix("#") {
-            out.addAttribute(.foregroundColor, value: palette.heading, range: range)
+            runs.append(HighlightRun(location: lineOffset, length: len, kind: .heading))
             return
         }
         if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
-            out.addAttribute(.foregroundColor, value: palette.attribute, range: range)
+            runs.append(HighlightRun(location: lineOffset, length: len, kind: .attribute))
             return
         }
         if trimmed.hasPrefix(">") {
-            out.addAttribute(.foregroundColor, value: palette.comment, range: range)
+            runs.append(HighlightRun(location: lineOffset, length: len, kind: .comment))
             return
         }
         if trimmed.hasPrefix("|") && trimmed.hasSuffix("|") {
-            out.addAttribute(.foregroundColor, value: palette.type, range: range)
+            runs.append(HighlightRun(location: lineOffset, length: len, kind: .type))
         } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
             if let markerIdx = line.firstIndex(where: { $0 == "-" || $0 == "*" || $0 == "+" }) {
                 let u16Pos = line[..<markerIdx].utf16.count
-                out.addAttribute(.foregroundColor, value: palette.keyword, range: NSRange(location: lineOffset + u16Pos, length: 1))
+                runs.append(HighlightRun(location: lineOffset + u16Pos, length: 1, kind: .keyword))
             }
         }
 
-        // Highlight inline `code`, **bold**, and [link](url) spans
+        // Highlight inline `code`, **bold**, and [link](url) spans in strict O(L) time
+        // by short-circuiting once a delimiter has no further closing match on the line.
         let units = Array(line.utf16)
         let n = units.count
+        var noMoreBackticks = false
+        var noMoreBold = false
+        var noMoreLinks = false
         var i = 0
         while i < n {
-            if units[i] == 0x60 /* ` */ {
+            if !noMoreBackticks && units[i] == 0x60 /* ` */ {
                 var j = i + 1
                 while j < n && units[j] != 0x60 { j += 1 }
                 if j < n {
-                    out.addAttribute(.foregroundColor, value: palette.string, range: NSRange(location: lineOffset + i, length: j - i + 1))
+                    runs.append(HighlightRun(location: lineOffset + i, length: j - i + 1, kind: .string))
                     i = j + 1
                     continue
+                } else {
+                    noMoreBackticks = true
                 }
-            } else if units[i] == 0x2A /* * */ && i + 1 < n && units[i + 1] == 0x2A {
+            } else if !noMoreBold && units[i] == 0x2A /* * */ && i + 1 < n && units[i + 1] == 0x2A {
                 var j = i + 2
                 while j + 1 < n && !(units[j] == 0x2A && units[j + 1] == 0x2A) { j += 1 }
                 if j + 1 < n {
-                    out.addAttribute(.foregroundColor, value: palette.attribute, range: NSRange(location: lineOffset + i, length: j - i + 2))
+                    runs.append(HighlightRun(location: lineOffset + i, length: j - i + 2, kind: .attribute))
                     i = j + 2
                     continue
+                } else {
+                    noMoreBold = true
                 }
-            } else if units[i] == 0x5B /* [ */ {
+            } else if !noMoreLinks && units[i] == 0x5B /* [ */ {
                 var j = i + 1
                 while j < n && units[j] != 0x5D /* ] */ { j += 1 }
-                if j + 1 < n && units[j + 1] == 0x28 /* ( */ {
+                if j >= n {
+                    noMoreLinks = true
+                } else if j + 1 < n && units[j + 1] == 0x28 /* ( */ {
                     var k = j + 2
                     while k < n && units[k] != 0x29 /* ) */ { k += 1 }
                     if k < n {
-                        out.addAttribute(.foregroundColor, value: palette.property, range: NSRange(location: lineOffset + i, length: j - i + 1))
-                        out.addAttribute(.foregroundColor, value: palette.comment, range: NSRange(location: lineOffset + j + 1, length: k - j))
+                        runs.append(HighlightRun(location: lineOffset + i, length: j - i + 1, kind: .property))
+                        runs.append(HighlightRun(location: lineOffset + j + 1, length: k - j, kind: .comment))
                         i = k + 1
                         continue
+                    } else {
+                        noMoreLinks = true
                     }
                 }
             }
@@ -426,17 +505,17 @@ public enum SyntaxHighlighter {
         inBlockComment: inout Bool,
         inHTMLComment: inout Bool,
         inTripleQuote: inout Character?,
-        to out: NSMutableAttributedString,
-        palette: Palette
+        into runs: inout [HighlightRun]
     ) {
         let units = Array(line.utf16)
         let n = units.count
         var i = 0
+        var seenNonWhitespace = false
 
         @inline(__always)
-        func paint(_ start: Int, _ end: Int, _ color: PlatformColor) {
+        func paint(_ start: Int, _ end: Int, _ kind: TokenKind) {
             if end > start {
-                out.addAttribute(.foregroundColor, value: color, range: NSRange(location: lineOffset + start, length: end - start))
+                runs.append(HighlightRun(location: lineOffset + start, length: end - start, kind: kind))
             }
         }
 
@@ -452,7 +531,8 @@ public enum SyntaxHighlighter {
                     }
                     i += 1
                 }
-                paint(start, i, palette.comment)
+                paint(start, i, .comment)
+                seenNonWhitespace = true
                 continue
             }
 
@@ -467,7 +547,8 @@ public enum SyntaxHighlighter {
                     }
                     i += 1
                 }
-                paint(start, i, palette.comment)
+                paint(start, i, .comment)
+                seenNonWhitespace = true
                 continue
             }
 
@@ -487,11 +568,18 @@ public enum SyntaxHighlighter {
                     }
                     i += 1
                 }
-                paint(start, i, palette.string)
+                paint(start, i, .string)
+                seenNonWhitespace = true
                 continue
             }
 
             let u = units[i]
+            if u == 0x20 || u == 0x09 {
+                i += 1
+                continue
+            }
+            let atLineLeading = !seenNonWhitespace
+            seenNonWhitespace = true
 
             // Start HTML/XML comment <!--
             if isHTML && u == 0x3C /* < */ && i + 3 < n && units[i + 1] == 0x21 && units[i + 2] == 0x2D && units[i + 3] == 0x2D {
@@ -506,7 +594,7 @@ public enum SyntaxHighlighter {
                     }
                     i += 1
                 }
-                paint(start, i, palette.comment)
+                paint(start, i, .comment)
                 continue
             }
 
@@ -519,7 +607,7 @@ public enum SyntaxHighlighter {
                     j += 1
                 }
                 if j > nameStart {
-                    paint(nameStart, j, palette.keyword)
+                    paint(nameStart, j, .keyword)
                     i = j
                     continue
                 }
@@ -538,7 +626,7 @@ public enum SyntaxHighlighter {
                     }
                     i += 1
                 }
-                paint(start, i, palette.comment)
+                paint(start, i, .comment)
                 continue
             }
 
@@ -546,7 +634,7 @@ public enum SyntaxHighlighter {
             if (u == 0x2F && i + 1 < n && units[i + 1] == 0x2F)
                 || ((ext == "sql" || ext == "lua") && u == 0x2D && i + 1 < n && units[i + 1] == 0x2D)
                 || (u == 0x23 && allowHashComments) {
-                paint(i, n, palette.comment)
+                paint(i, n, .comment)
                 break
             }
 
@@ -562,28 +650,25 @@ public enum SyntaxHighlighter {
                     }
                     j += 1
                 }
-                paint(i, j, palette.attribute)
+                paint(i, j, .attribute)
                 i = j
                 continue
             }
 
-            // C/C++ preprocessor `#include`, `#define`, etc.
-            if u == 0x23 && ["c", "h", "cc", "cpp", "cxx", "hpp", "m", "mm", "metal"].contains(ext) {
-                let prefixSpace = units[..<i].allSatisfy { $0 == 0x20 || $0 == 0x09 }
-                if prefixSpace {
-                    var j = i + 1
-                    while j < n && isIdentContinue(units[j]) { j += 1 }
-                    paint(i, j, palette.keyword)
-                    i = j
-                    continue
-                }
+            // C/C++ preprocessor `#include`, `#define`, etc. (O(1) via `atLineLeading`)
+            if u == 0x23 && atLineLeading && ["c", "h", "cc", "cpp", "cxx", "hpp", "m", "mm", "metal"].contains(ext) {
+                var j = i + 1
+                while j < n && isIdentContinue(units[j]) { j += 1 }
+                paint(i, j, .keyword)
+                i = j
+                continue
             }
 
             // Swift / Python / Java / TS decorators `@MainActor`, `@Observable`, `@staticmethod`
             if u == 0x40 /* @ */ && i + 1 < n && isIdentStart(units[i + 1]) {
                 var j = i + 2
                 while j < n && isIdentContinue(units[j]) { j += 1 }
-                paint(i, j, palette.attribute)
+                paint(i, j, .attribute)
                 i = j
                 continue
             }
@@ -602,7 +687,7 @@ public enum SyntaxHighlighter {
                     }
                     i += 1
                 }
-                paint(start, i, palette.string)
+                paint(start, i, .string)
                 continue
             }
 
@@ -624,9 +709,9 @@ public enum SyntaxHighlighter {
                 if isJSON {
                     var k = j
                     while k < n && (units[k] == 0x20 || units[k] == 0x09) { k += 1 }
-                    paint(i, j, (k < n && units[k] == 0x3A) ? palette.property : palette.string)
+                    paint(i, j, (k < n && units[k] == 0x3A) ? .property : .string)
                 } else {
-                    paint(i, j, palette.string)
+                    paint(i, j, .string)
                 }
                 i = j
                 continue
@@ -638,7 +723,7 @@ public enum SyntaxHighlighter {
                 while j < n && (isHexOrNumChar(units[j])) {
                     j += 1
                 }
-                paint(i, j, palette.number)
+                paint(i, j, .number)
                 i = j
                 continue
             }
@@ -651,21 +736,21 @@ public enum SyntaxHighlighter {
                 }
                 let word = String(decoding: units[i..<j], as: UTF16.self)
                 if keywords.contains(word) {
-                    paint(i, j, palette.keyword)
+                    paint(i, j, .keyword)
                 } else if isYAML && j < n && units[j] == 0x3A {
-                    paint(i, j, palette.property)
-                } else if isTOML && units[..<i].allSatisfy({ $0 == 0x20 || $0 == 0x09 }) {
+                    paint(i, j, .property)
+                } else if isTOML && atLineLeading {
                     var k = j
                     while k < n && (units[k] == 0x20 || units[k] == 0x09) { k += 1 }
                     if k < n && units[k] == 0x3D {
-                        paint(i, j, palette.property)
+                        paint(i, j, .property)
                     }
                 } else if isHTML && j < n && units[j] == 0x3D {
-                    paint(i, j, palette.property)
+                    paint(i, j, .property)
                 } else if (ext == "css" || ext == "scss") && j < n && units[j] == 0x3A {
-                    paint(i, j, palette.property)
+                    paint(i, j, .property)
                 } else if units[i] >= 0x41 && units[i] <= 0x5A && (j - i) > 1 {
-                    paint(i, j, palette.type)
+                    paint(i, j, .type)
                 }
                 i = j
                 continue

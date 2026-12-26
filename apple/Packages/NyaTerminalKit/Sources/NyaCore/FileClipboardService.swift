@@ -72,6 +72,9 @@ public enum ClipboardItemClassification: Sendable, Equatable {
 ///     and original filenames/formats.
 public final class FileClipboardService: @unchecked Sendable {
     public let materializer: FileMaterializer
+    public let prewarmLimitBytes: UInt64
+
+    public static let defaultPrewarmLimitBytes: UInt64 = 4 * 1024 * 1024
 
     #if canImport(AppKit)
     private let providersLock = OSAllocatedUnfairLock<[ObjectIdentifier: LazyRemoteFileDataProvider]>(
@@ -141,8 +144,12 @@ public final class FileClipboardService: @unchecked Sendable {
         "com.apple.is-remote-clipboard",
     ]
 
-    public init(materializer: FileMaterializer) {
+    public init(
+        materializer: FileMaterializer,
+        prewarmLimitBytes: UInt64 = FileClipboardService.defaultPrewarmLimitBytes
+    ) {
         self.materializer = materializer
+        self.prewarmLimitBytes = prewarmLimitBytes
     }
 
     // MARK: - Shared UTI Classification (Cross-Platform)
@@ -329,6 +336,17 @@ public final class FileClipboardService: @unchecked Sendable {
         }
 
         pasteboard.writeObjects(pbItems)
+
+        // Opportunistically prewarm small regular files off the main thread so pasting in Finder
+        // hits the local cache immediately without stalling AppKit's synchronous pasteboard callback.
+        if prewarmLimitBytes > 0 {
+            var prewarmedBytes: UInt64 = 0
+            for ref in refs where !ref.isDirectory && ref.size > 0 && ref.size <= prewarmLimitBytes {
+                if prewarmedBytes + ref.size > prewarmLimitBytes * 2 { break }
+                prewarmedBytes += ref.size
+                materializer.prefetch(ref, trackTransfer: false)
+            }
+        }
     }
 
     @MainActor
@@ -772,7 +790,7 @@ public final class FileClipboardService: @unchecked Sendable {
         let slots = OrderedSlotStore<ClipboardFilePayload>(count: providers.count)
         let group = DispatchGroup()
         let multiItem = providers.count > 1
-        var kickedOffAny = false
+        var kickedOffCount = 0
 
         for (index, provider) in providers.enumerated() {
             let identifiers = provider.registeredTypeIdentifiers
@@ -791,7 +809,8 @@ public final class FileClipboardService: @unchecked Sendable {
             }
             guard shouldLoadItem else { continue }
 
-            kickedOffAny = true
+            kickedOffCount += 1
+            stagingBox.enterProvider()
             group.enter()
             let batchIndex = multiItem ? index + 1 : nil
             let directURL = directFileURLs[index]
@@ -806,24 +825,37 @@ public final class FileClipboardService: @unchecked Sendable {
                 if let payload {
                     slots.set(payload, at: index)
                 }
+                stagingBox.leaveProvider()
                 group.leave()
             }
         }
 
-        guard kickedOffAny else { return nil }
+        guard kickedOffCount > 0 else { return nil }
 
         let task = Task<ClipboardFilePayload?, Never> {
+            // Bounded 45-second timeout so a stalled third-party File Provider never hangs paste forever.
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let finished = OSAllocatedUnfairLock<Bool>(initialState: false)
+                let resumeOnce: @Sendable () -> Void = {
+                    let shouldResume = finished.withLock { done -> Bool in
+                        if done { return false }
+                        done = true
+                        return true
+                    }
+                    if shouldResume {
+                        continuation.resume()
+                    }
+                }
                 group.notify(queue: .global(qos: .userInitiated)) {
-                    continuation.resume()
+                    resumeOnce()
+                }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 45) {
+                    resumeOnce()
                 }
             }
             let resolved = slots.resolved()
-            let createdStagingDir = stagingBox.createdDirectory
             guard let combined = ClipboardFilePayload.combining(resolved) else {
-                if let createdStagingDir {
-                    try? FileManager.default.removeItem(at: createdStagingDir)
-                }
+                stagingBox.markAbandonedForCleanup()
                 return nil
             }
             return combined
@@ -1341,51 +1373,122 @@ private struct UncheckedProviderBox: @unchecked Sendable {
 }
 
 /// Thread-safe lazy staging directory manager for concurrent `NSItemProvider` file-representation copies.
+/// Performs filesystem copies OUTSIDE `OSAllocatedUnfairLock` and reference-counts in-flight providers
+/// so abandoned timed-out batches clean up staging directories safely after late providers settle.
 private final class LazyStagingDirectory: @unchecked Sendable {
-    private let lock = OSAllocatedUnfairLock<URL?>(initialState: nil)
-
-    var createdDirectory: URL? {
-        lock.withLock { $0 }
+    private struct State {
+        var directory: URL?
+        var reservedNames: Set<String> = []
+        var activeProviders: Int = 0
+        var abandoned: Bool = false
     }
 
-    func ensureDirectory() -> URL? {
-        lock.withLock { existing in
-            if let existing { return existing }
-            let dir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("nyaterminal-ios-paste-\(UUID().uuidString)", isDirectory: true)
-            do {
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                existing = dir
-                return dir
-            } catch {
-                return nil
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+
+    var createdDirectory: URL? {
+        lock.withLock { $0.directory }
+    }
+
+    func enterProvider() {
+        lock.withLock { $0.activeProviders += 1 }
+    }
+
+    func leaveProvider() {
+        let dirToDelete: URL? = lock.withLock { st in
+            st.activeProviders = max(0, st.activeProviders - 1)
+            if st.abandoned && st.activeProviders == 0 {
+                let d = st.directory
+                st.directory = nil
+                return d
             }
+            return nil
+        }
+        if let dirToDelete {
+            try? FileManager.default.removeItem(at: dirToDelete)
         }
     }
 
-    func copyIntoStaging(from sourceURL: URL, preferredName: String) -> URL? {
-        lock.withLock { existing in
-            let dir: URL
-            if let existing {
-                dir = existing
-            } else {
-                let created = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("nyaterminal-ios-paste-\(UUID().uuidString)", isDirectory: true)
-                do {
-                    try FileManager.default.createDirectory(at: created, withIntermediateDirectories: true)
-                    existing = created
-                    dir = created
-                } catch {
-                    return nil
-                }
+    func markAbandonedForCleanup() {
+        let dirToDelete: URL? = lock.withLock { st in
+            st.abandoned = true
+            if st.activeProviders == 0 {
+                let d = st.directory
+                st.directory = nil
+                return d
             }
-            let dest = FileTransferService.uniqueLocalURL(in: dir, preferredName: preferredName)
-            do {
-                try FileManager.default.copyItem(at: sourceURL, to: dest)
-                return dest
-            } catch {
+            return nil
+        }
+        if let dirToDelete {
+            try? FileManager.default.removeItem(at: dirToDelete)
+        }
+    }
+
+    func ensureDirectory() -> URL? {
+        let existingOrAbandoned: (dir: URL?, abandoned: Bool) = lock.withLock {
+            ($0.directory, $0.abandoned)
+        }
+        if existingOrAbandoned.abandoned {
+            return nil
+        }
+        if let existing = existingOrAbandoned.dir {
+            return existing
+        }
+        let candidate = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nyaterminal-ios-paste-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: candidate, withIntermediateDirectories: true)
+        } catch {
+            return nil
+        }
+        let winner: URL? = lock.withLock { st in
+            if st.abandoned {
                 return nil
             }
+            if let existing = st.directory {
+                return existing
+            }
+            st.directory = candidate
+            return candidate
+        }
+        guard let winner else {
+            try? FileManager.default.removeItem(at: candidate)
+            return nil
+        }
+        if winner != candidate {
+            try? FileManager.default.removeItem(at: candidate)
+        }
+        return winner
+    }
+
+    func copyIntoStaging(from sourceURL: URL, preferredName: String) -> URL? {
+        guard let dir = ensureDirectory() else { return nil }
+        // Reserve a collision-free filename strictly in memory inside the lock (no filesystem
+        // syscalls under the unfair lock), then execute blocking copy outside the lock.
+        let dest: URL = lock.withLock { st in
+            let base = FileClipboardService.sanitizeFileName(preferredName) ?? "file"
+            if !st.reservedNames.contains(base) {
+                st.reservedNames.insert(base)
+                return dir.appendingPathComponent(base)
+            }
+            let ns = base as NSString
+            let ext = ns.pathExtension
+            let stem = ext.isEmpty ? base : ns.deletingPathExtension
+            for idx in 1..<10_000 {
+                let candidate = ext.isEmpty ? "\(stem) (\(idx))" : "\(stem) (\(idx)).\(ext)"
+                if !st.reservedNames.contains(candidate) {
+                    st.reservedNames.insert(candidate)
+                    return dir.appendingPathComponent(candidate)
+                }
+            }
+            let unique = "\(stem)-\(UUID().uuidString.prefix(6))" + (ext.isEmpty ? "" : ".\(ext)")
+            st.reservedNames.insert(unique)
+            return dir.appendingPathComponent(unique)
+        }
+        do {
+            try FileManager.default.copyItem(at: sourceURL, to: dest)
+            return dest
+        } catch {
+            return nil
         }
     }
 }
@@ -1473,8 +1576,7 @@ private final class NyaRemoteFilePromiseProvider: NSFilePromiseProvider, NSFileP
     }
 
     func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
-        let clean = ref.name.replacingOccurrences(of: "/", with: "_")
-        return clean.isEmpty ? "file" : clean
+        FileClipboardService.sanitizeFileName(ref.name) ?? "file"
     }
 
     func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
@@ -1491,6 +1593,8 @@ private final class NyaRemoteFilePromiseProvider: NSFilePromiseProvider, NSFileP
         Task {
             do {
                 let cached = try await mat.materialize(itemRef, trackTransfer: true)
+                mat.pin(url: cached)
+                defer { mat.unpin(url: cached) }
                 let fm = FileManager.default
                 if fm.fileExists(atPath: url.path) {
                     try fm.removeItem(at: url)

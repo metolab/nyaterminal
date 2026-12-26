@@ -220,6 +220,23 @@ public struct UnifiedPreviewView: View {
                 Divider()
             }
 
+            if txt.supportsRenderedMode && session.documentMode == .rendered,
+               let web = session.activeWebController {
+                Section("Zoom") {
+                    Button { web.zoomIn() } label: {
+                        Label("Zoom In", systemImage: "plus.magnifyingglass")
+                    }
+                    Button { web.zoomOut() } label: {
+                        Label("Zoom Out", systemImage: "minus.magnifyingglass")
+                    }
+                    if abs(web.pageZoom - 1.0) > 0.01 {
+                        Button { web.resetZoom() } label: {
+                            Label("Reset Zoom (\(Int((web.pageZoom * 100).rounded()))%)", systemImage: "1.magnifyingglass")
+                        }
+                    }
+                }
+            }
+
             Button {
                 session.triggerFind()
             } label: {
@@ -283,6 +300,13 @@ public struct UnifiedPreviewView: View {
                 } label: {
                     Label("Copy Image", systemImage: "photo.on.rectangle")
                 }
+            }
+
+        case .pdf:
+            Button {
+                session.triggerFind()
+            } label: {
+                Label("Find in PDF", systemImage: "magnifyingglass")
             }
 
         default:
@@ -834,6 +858,10 @@ public struct UnifiedPreviewView: View {
                 }
 
                 if !textContent.supportsRenderedMode || session.documentMode == .source {
+                    headerIconButton("magnifyingglass", help: "Find in File (⌘F)") {
+                        session.triggerFind()
+                    }
+
                     if textContent.canFormatJSON {
                         headerIconButton(
                             "curlybraces",
@@ -872,6 +900,11 @@ public struct UnifiedPreviewView: View {
                 }
             }
 
+        case .pdf:
+            headerIconButton("magnifyingglass", help: "Find in PDF (⌘F)") {
+                session.triggerFind()
+            }
+
         default:
             EmptyView()
         }
@@ -908,6 +941,10 @@ public struct UnifiedPreviewView: View {
     @ViewBuilder
     private var contentStage: some View {
         switch session.contentState {
+        case .idle:
+            Color.clear
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
         case .loading(let message):
             VStack(spacing: 12) {
                 ProgressView()
@@ -958,7 +995,7 @@ public struct UnifiedPreviewView: View {
             )
 
         case .pdf(let pdfContent):
-            PDFPreviewPane(content: pdfContent)
+            PDFPreviewPane(content: pdfContent, findTriggerToken: session.findTriggerToken)
 
         case .binary(let binContent):
             if let item = session.currentItem {
@@ -1344,10 +1381,21 @@ public struct UnifiedPreviewView: View {
                     do {
                         let local = try await mat.materialize(ref, trackTransfer: true)
                         let fm = FileManager.default
-                        if fm.fileExists(atPath: dest.path) {
-                            try fm.removeItem(at: dest)
+                        // Atomic sibling temp copy + replaceItemAt so an interrupted copy never destroys
+                        // an existing destination file.
+                        let parentDir = dest.deletingLastPathComponent()
+                        let tempDest = parentDir.appendingPathComponent(".\(dest.lastPathComponent).nya-save-\(UUID().uuidString)")
+                        try fm.copyItem(at: local, to: tempDest)
+                        do {
+                            if fm.fileExists(atPath: dest.path) {
+                                _ = try fm.replaceItemAt(dest, withItemAt: tempDest)
+                            } else {
+                                try fm.moveItem(at: tempDest, to: dest)
+                            }
+                        } catch {
+                            try? fm.removeItem(at: tempDest)
+                            throw error
                         }
-                        try fm.copyItem(at: local, to: dest)
                         session.showToast("Saved \(dest.lastPathComponent)")
                     } catch {
                         session.showToast("Save failed: \(error.localizedDescription)")

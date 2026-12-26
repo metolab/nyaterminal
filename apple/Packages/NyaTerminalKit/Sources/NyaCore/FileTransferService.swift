@@ -47,6 +47,8 @@ public final class FileTransferService: Sendable {
                     resultPaths.append(ref.path)
                 } else {
                     let localURL = try await materializer.materialize(ref, trackTransfer: true)
+                    materializer.pin(url: localURL)
+                    defer { materializer.unpin(url: localURL) }
                     let destPath = try await transferLocalURL(
                         localURL,
                         preferredName: ref.name,
@@ -136,6 +138,8 @@ public final class FileTransferService: Sendable {
                     }
                 }
                 let localURL = try await materializer.materialize(ref, trackTransfer: true)
+                materializer.pin(url: localURL)
+                defer { materializer.unpin(url: localURL) }
                 let destPath = try await transferLocalURL(
                     localURL,
                     preferredName: ref.name,
@@ -200,6 +204,8 @@ public final class FileTransferService: Sendable {
             let destURL = Self.uniqueLocalURL(in: localDirectory, preferredName: ref.name)
             if ref.isDirectory {
                 let cachedDir = try await materializer.materialize(ref, trackTransfer: true)
+                materializer.pin(url: cachedDir)
+                defer { materializer.unpin(url: cachedDir) }
                 try fm.copyItem(at: cachedDir, to: destURL)
                 outputs.append(destURL)
             } else {
@@ -230,7 +236,8 @@ public final class FileTransferService: Sendable {
         }
 
         if !isDir.boolValue {
-            let remotePath = Self.joinPath(targetDirectory, preferredName)
+            let safeName = Self.sanitizeComponent(preferredName)
+            let remotePath = Self.joinPath(targetDirectory, safeName)
             let res = try await backend.uploadFile(
                 nodeId: targetNodeId,
                 localPath: localURL.path,
@@ -240,21 +247,43 @@ public final class FileTransferService: Sendable {
             return res.finalPath
         }
 
-        // Recursive directory upload (preserving folder hierarchy using existing Upload RPC's `create_dir_all`).
+        // Recursive directory upload: explicitly create the root folder (and any empty subfolders)
+        // via `createDir` RPC while enforcing recursion depth & file-count limits and path sanitization.
+        let safeFolderName = Self.sanitizeComponent(preferredName)
         let baseRemoteFolder = try await resolveUniqueRemoteFolderName(
             nodeId: targetNodeId,
             parentDirectory: targetDirectory,
-            preferredName: preferredName
+            preferredName: safeFolderName
         )
 
-        let files = collectRegularFiles(under: localURL)
+        // Best-effort `createDir` creates empty folders cleanly on v4 daemons; if connected to a
+        // v3 daemon without `CreateDir`, fall back smoothly when regular files exist below.
+        let createRootError: Error?
+        do {
+            try await backend.createDir(nodeId: targetNodeId, path: baseRemoteFolder)
+            createRootError = nil
+        } catch {
+            createRootError = error
+        }
+
+        let (subDirs, files) = try collectDirectoryEntries(under: localURL)
         if files.isEmpty {
-            // Upload an empty directory placeholder is unnecessary if empty; create via tiny hidden probe? No —
-            // avoid polluting empty directories; return the target folder path cleanly.
+            if let createRootError {
+                // Only throw if createDir genuinely failed (e.g. permission denied / unsupported on v3).
+                throw createRootError
+            }
+            for relDir in subDirs {
+                try await backend.createDir(nodeId: targetNodeId, path: Self.joinPath(baseRemoteFolder, relDir))
+            }
             return baseRemoteFolder
         }
 
+        for relDir in subDirs {
+            try? await backend.createDir(nodeId: targetNodeId, path: Self.joinPath(baseRemoteFolder, relDir))
+        }
+
         for (fileURL, relPath) in files {
+            try Task.checkCancellation()
             let remoteFile = Self.joinPath(baseRemoteFolder, relPath)
             _ = try await backend.uploadFile(
                 nodeId: targetNodeId,
@@ -272,11 +301,12 @@ public final class FileTransferService: Sendable {
         toNodeId targetNodeId: String,
         targetDirectory: String
     ) async throws -> String {
-        let remotePath = Self.joinPath(targetDirectory, fileName)
+        let safeName = Self.sanitizeComponent(fileName)
+        let remotePath = Self.joinPath(targetDirectory, safeName)
         let res = try await backend.uploadBytes(
             nodeId: targetNodeId,
             data: bytes,
-            fileName: fileName,
+            fileName: safeName,
             remotePath: remotePath,
             policy: "rename"
         )
@@ -307,34 +337,85 @@ public final class FileTransferService: Sendable {
         return Self.joinPath(parentDirectory, "\(preferredName)-\(UUID().uuidString.prefix(6))")
     }
 
-    private func collectRegularFiles(under rootURL: URL) -> [(URL, String)] {
+    public static let maxUploadRecursionDepth: Int = 32
+    public static let maxUploadDirectoryFiles: Int = 5_000
+    public static let maxUploadDirectoryFolders: Int = 2_000
+
+    private func collectDirectoryEntries(under rootURL: URL) throws -> (subDirs: [String], files: [(URL, String)]) {
         let fm = FileManager.default
         let resolvedRoot = rootURL.standardizedFileURL.resolvingSymlinksInPath()
         let rootPrefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : resolvedRoot.path + "/"
         guard let enumerator = fm.enumerator(
             at: resolvedRoot,
-            includingPropertiesForKeys: [.isRegularFileKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey],
             options: []
-        ) else { return [] }
+        ) else { return ([], []) }
 
-        var results: [(URL, String)] = []
+        var subDirs: [String] = []
+        var files: [(URL, String)] = []
         for case let itemURL as URL in enumerator {
-            guard let vals = try? itemURL.resourceValues(forKeys: [.isRegularFileKey]),
-                  vals.isRegularFile == true
+            guard let vals = try? itemURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
             else { continue }
+            // Never follow symlinks escaping the dragged directory tree.
+            if vals.isSymbolicLink == true {
+                enumerator.skipDescendants()
+                continue
+            }
             let full = itemURL.standardizedFileURL.resolvingSymlinksInPath().path
-            if full.hasPrefix(rootPrefix) {
-                let rel = String(full.dropFirst(rootPrefix.count))
-                results.append((itemURL, rel))
+            guard full.hasPrefix(rootPrefix) else {
+                enumerator.skipDescendants()
+                continue
+            }
+            let rawRel = String(full.dropFirst(rootPrefix.count))
+            let components = rawRel.split(separator: "/").map(String.init)
+            if components.count > Self.maxUploadRecursionDepth {
+                throw FileInfraError.transferLimitExceeded(
+                    "Folder exceeds maximum upload nesting depth (\(Self.maxUploadRecursionDepth))"
+                )
+            }
+            guard !components.isEmpty,
+                  components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\0") })
+            else { continue }
+            let safeRel = components.map(Self.sanitizeComponent).joined(separator: "/")
+
+            if vals.isDirectory == true {
+                subDirs.append(safeRel)
+                if subDirs.count > Self.maxUploadDirectoryFolders {
+                    throw FileInfraError.transferLimitExceeded(
+                        "Folder exceeds \(Self.maxUploadDirectoryFolders)-subfolder upload limit"
+                    )
+                }
+            } else if vals.isRegularFile == true {
+                files.append((itemURL, safeRel))
+                if files.count > Self.maxUploadDirectoryFiles {
+                    throw FileInfraError.transferLimitExceeded(
+                        "Folder exceeds \(Self.maxUploadDirectoryFiles)-file upload limit"
+                    )
+                }
             }
         }
-        return results
+        return (subDirs, files)
+    }
+
+    private static func sanitizeComponent(_ raw: String) -> String {
+        let filtered = String(raw.unicodeScalars.map { scalar -> Character in
+            let v = scalar.value
+            if v < 0x20 || v == 0x7F || scalar == "/" || scalar == "\\" {
+                return "_"
+            }
+            return Character(scalar)
+        })
+        let cleaned = filtered.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+            return "file"
+        }
+        return cleaned
     }
 
     public static func uniqueLocalURL(in directory: URL, preferredName: String) -> URL {
         let fm = FileManager.default
-        let safe = preferredName.replacingOccurrences(of: "/", with: "_")
-        let initial = directory.appendingPathComponent(safe.isEmpty ? "file" : safe)
+        let safe = sanitizeComponent(preferredName)
+        let initial = directory.appendingPathComponent(safe)
         if !fm.fileExists(atPath: initial.path) {
             return initial
         }

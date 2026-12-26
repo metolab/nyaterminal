@@ -229,10 +229,12 @@ private final class MediaPlayerController: ObservableObject {
     @Published var errorMessage: String?
 
     private var remoteLoader: RemoteAVAssetResourceLoader?
-    private var timeObserver: Any?
+    nonisolated(unsafe) private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
     private var rateObservation: NSKeyValueObservation?
+    private var bufferFullObservation: NSKeyValueObservation?
     private var metadataTask: Task<Void, Never>?
+    private var loadGeneration: UInt64 = 0
 
     func load(
         source: MediaSource,
@@ -240,6 +242,8 @@ private final class MediaPlayerController: ObservableObject {
         onMetadata: @escaping @MainActor (MediaMetadata) -> Void
     ) {
         teardown()
+        loadGeneration &+= 1
+        let gen = loadGeneration
         errorMessage = nil
         isBuffering = true
         currentTime = 0
@@ -266,7 +270,7 @@ private final class MediaPlayerController: ObservableObject {
             let status = observed.status
             let errText = observed.error?.localizedDescription
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.loadGeneration == gen else { return }
                 switch status {
                 case .readyToPlay:
                     self.isBuffering = false
@@ -287,9 +291,17 @@ private final class MediaPlayerController: ObservableObject {
         rateObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] observed, _ in
             let tc = observed.timeControlStatus
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.loadGeneration == gen else { return }
                 self.isPlaying = (tc == .playing)
                 self.isBuffering = (tc == .waitingToPlayAtSpecifiedRate)
+                self.syncLoaderBackpressure()
+            }
+        }
+
+        bufferFullObservation = item.observe(\.isPlaybackBufferFull, options: [.initial, .new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.loadGeneration == gen else { return }
+                self.syncLoaderBackpressure()
             }
         }
 
@@ -297,7 +309,7 @@ private final class MediaPlayerController: ObservableObject {
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             let secs = time.seconds
             Task { @MainActor [weak self] in
-                guard let self, secs.isFinite else { return }
+                guard let self, self.loadGeneration == gen, secs.isFinite else { return }
                 self.currentTime = secs
             }
         }
@@ -331,8 +343,9 @@ private final class MediaPlayerController: ObservableObject {
                     hasAudio: !audioTracks.isEmpty
                 )
                 await MainActor.run {
+                    guard let self, self.loadGeneration == gen else { return }
                     if meta.durationSeconds > 0 {
-                        self?.duration = meta.durationSeconds
+                        self.duration = meta.durationSeconds
                     }
                     onMetadata(meta)
                 }
@@ -357,19 +370,30 @@ private final class MediaPlayerController: ObservableObject {
         }
     }
 
+    private func syncLoaderBackpressure() {
+        guard let loader = remoteLoader else { return }
+        let bufferFull = player.currentItem?.isPlaybackBufferFull ?? false
+        let waiting = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        loader.setFetchAllowed(!bufferFull || waiting)
+    }
+
     func seek(to seconds: Double) {
+        remoteLoader?.setFetchAllowed(true)
         let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
         player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
         currentTime = seconds
     }
 
     func teardown() {
+        loadGeneration &+= 1
         metadataTask?.cancel()
         metadataTask = nil
         statusObservation?.invalidate()
         statusObservation = nil
         rateObservation?.invalidate()
         rateObservation = nil
+        bufferFullObservation?.invalidate()
+        bufferFullObservation = nil
         if let obs = timeObserver {
             player.removeTimeObserver(obs)
             timeObserver = nil
@@ -383,6 +407,13 @@ private final class MediaPlayerController: ObservableObject {
 
     deinit {
         metadataTask?.cancel()
+        statusObservation?.invalidate()
+        rateObservation?.invalidate()
+        bufferFullObservation?.invalidate()
+        if let obs = timeObserver {
+            player.removeTimeObserver(obs)
+            timeObserver = nil
+        }
         remoteLoader?.invalidate()
     }
 }

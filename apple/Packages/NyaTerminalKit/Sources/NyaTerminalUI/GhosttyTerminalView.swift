@@ -1,6 +1,7 @@
 import Foundation
 import GhosttyTerminal
 import NyaCore
+import Observation
 import os
 import SwiftUI
 
@@ -88,9 +89,13 @@ public final class SharedGhosttyController {
             builder.withWindowPaddingX(4)
             builder.withWindowPaddingY(2)
             // Native 120fps local GPU scrollback hydrated from nyaterminald on cold attach.
-            // Ghostty's `scrollback-limit` is in bytes (default 10 MB); configure both byte and
-            // line bounds explicitly so deep scrollback is preserved across fast resumes.
+            // Use a 4 MB budget on iOS to stay well inside Jetsam memory ceilings across cached
+            // sessions, and 10 MB on macOS.
+            #if os(iOS)
+            builder.withCustom("scrollback-limit-bytes", "4000000")
+            #else
             builder.withCustom("scrollback-limit-bytes", "10000000")
+            #endif
             builder.withCustom("scrollback-limit-lines", "10000")
             builder.withCustom("link-previews", "true")
             builder.withCustom("keybind", "clear")
@@ -113,7 +118,7 @@ public final class SharedGhosttyController {
     public func register(_ session: GhosttyWindowSession, preferences: AppPreferences) {
         activeSessions.removeAll { $0.value == nil }
         activeSessions.append(WeakSessionBox(value: session))
-        apply(preferences)
+        ensureApplied(preferences)
     }
 
     public func apply(_ preferences: AppPreferences) {
@@ -151,6 +156,9 @@ public final class SharedGhosttyController {
         activeSessions.removeAll { $0.value == nil }
         for box in activeSessions {
             box.value?.resetFontSizeToConfig()
+            #if canImport(UIKit)
+            box.value?.surfaceView.invalidateCachedGridGeometry()
+            #endif
         }
     }
 }
@@ -282,6 +290,35 @@ public final class NyaMacTerminalView: TerminalView {
 }
 #endif
 
+/// Isolated `@Observable` state for the iOS compose bar so keystrokes in `IOSComposeBar`
+/// never trigger `GhosttyWindowSession.objectWillChange` or re-render `NyaTerminalSurface`.
+@MainActor
+@Observable
+public final class TerminalComposeState {
+    public var draft: String = ""
+    public var isDirectKeyboardActive: Bool = false
+    public var composeRequestCount: Int = 0
+
+    public var canSend: Bool { TerminalCompose.hasText(draft) }
+
+    #if canImport(UIKit)
+    @ObservationIgnored var onCommitMarkedText: (() -> String?)?
+    @ObservationIgnored var onClearTextViewImmediately: (() -> Void)?
+
+    func commitMarkedTextBeforeSend() {
+        if let committed = onCommitMarkedText?() {
+            draft = committed
+        }
+    }
+
+    func clearTextViewImmediately() {
+        onClearTextViewImmediately?()
+    }
+    #endif
+
+    public init() {}
+}
+
 /// Manages one live `libghostty` surface attached to a persistent `nyaterminald` window
 /// via our zero-overhead C-ABI fast path.
 @MainActor
@@ -297,6 +334,7 @@ public final class GhosttyWindowSession:
     public let nodeId: String
     public let windowId: String
     public let session: InMemoryTerminalSession
+    public let composeState = TerminalComposeState()
     #if canImport(AppKit)
     public let surfaceView: NyaMacTerminalView
     #elseif canImport(UIKit)
@@ -318,12 +356,17 @@ public final class GhosttyWindowSession:
     @Published public private(set) var pendingOpenURLRequest: RemoteOpenURLRequest?
     @Published public private(set) var progressState: TerminalProgressState?
     @Published public private(set) var progressPercent: Int?
-    @Published public private(set) var isDirectKeyboardActive: Bool = false
-    @Published public var composeDraft: String = ""
-    @Published public private(set) var composeRequestCount: Int = 0
+    @Published public private(set) var isSurfaceActive: Bool
+
+    public var isDirectKeyboardActive: Bool { composeState.isDirectKeyboardActive }
+    public var composeDraft: String {
+        get { composeState.draft }
+        set { composeState.draft = newValue }
+    }
+    public var composeRequestCount: Int { composeState.composeRequestCount }
 
     public var sessionIdentifier: String { "\(nodeId):\(windowId)" }
-    public var draftCanBeSent: Bool { TerminalCompose.hasText(composeDraft) }
+    public var draftCanBeSent: Bool { composeState.canSend }
 
     private struct OwnershipGateState {
         var isConfirmedController: Bool = false
@@ -342,18 +385,28 @@ public final class GhosttyWindowSession:
     private let fastPathBox = OSAllocatedUnfairLock<TerminalFastPathBridge?>(initialState: nil)
     private let streamTokenBox = OSAllocatedUnfairLock<UInt64?>(initialState: nil)
     private let ownershipBox: OSAllocatedUnfairLock<OwnershipGateState>
+    private let outputBackloggedBox = OSAllocatedUnfairLock<Bool>(initialState: false)
     private let resumeCursorBox = OSAllocatedUnfairLock<StreamResumeCursor?>(initialState: nil)
     private let scrollPreservationBox = OSAllocatedUnfairLock<TerminalScrollPreservationState>(
         initialState: TerminalScrollPreservationState()
     )
+    private let claimStateBox = OSAllocatedUnfairLock<TerminalControlClaimState>(
+        initialState: TerminalControlClaimState()
+    )
     private var attachTask: Task<Void, Never>?
     private var initialAttachFallbackTask: Task<Void, Never>?
     private var snapshotScrollRestoreTask: Task<Void, Never>?
+    private let scrollbarWaitersBox = OSAllocatedUnfairLock<[UUID: CheckedContinuation<Void, Never>]>(initialState: [:])
+    private var pendingReturnTask: Task<Void, Never>?
     private var attachGeneration: UInt64 = 0
     private var errorDismissTask: Task<Void, Never>?
     private var waitingForInitialViewport: Bool = false
-    private var claimState = TerminalControlClaimState()
+    private var awaitingPostMountLayout: Bool = false
+    private var deferredPostMountClaim: Bool = false
+    private var deferredPostMountReattach: Bool = false
+    private var postMountSettleTask: Task<Void, Never>?
     private var resizeDebounceTask: Task<Void, Never>?
+    private var lastPassiveResizeSentAt: ContinuousClock.Instant?
     private var onOpenPath: ((String, Int?) -> Void)?
     private var isProbingLinkHover: Bool = false
     private var probedHoverURL: String?
@@ -369,19 +422,24 @@ public final class GhosttyWindowSession:
         self.nodeId = nodeId
         self.windowId = windowId
         self.onOpenPath = onOpenPath
+        self.isSurfaceActive = initiallyActiveInUI
         self.ownershipBox = OSAllocatedUnfairLock<OwnershipGateState>(
             initialState: OwnershipGateState(
                 isConfirmedController: false,
                 isActiveInUI: initiallyActiveInUI
             )
         )
-        self.claimState.setActiveInUI(initiallyActiveInUI)
+        self.claimStateBox.withLock { $0.setActiveInUI(initiallyActiveInUI) }
 
         let fpBox = self.fastPathBox
+        let tokenBox = self.streamTokenBox
         let ownBox = self.ownershipBox
+        let backlogBox = self.outputBackloggedBox
         let scrollBox = self.scrollPreservationBox
-        let resizeRef = OSAllocatedUnfairLock<((UInt16, UInt16) -> Void)?>(initialState: nil)
+        let claimBox = self.claimStateBox
+        let resizeRef = OSAllocatedUnfairLock<((InMemoryTerminalViewport) -> Void)?>(initialState: nil)
         let genuineInputRef = OSAllocatedUnfairLock<(() -> Void)?>(initialState: nil)
+        let fallbackResizeRef = OSAllocatedUnfairLock<((UInt64, UInt16, UInt16, Bool) -> Void)?>(initialState: nil)
 
         let memSession = InMemoryTerminalSession(
             write: { data in
@@ -395,14 +453,23 @@ public final class GhosttyWindowSession:
                     guard gate.isConfirmedController else { return }
                 } else {
                     scrollBox.withLock { $0.cancelPendingRestore() }
+                    let syncAction = claimBox.withLock { $0.syncBeforeUserInput() }
+                    if case .sendResize(let cols, let rows, let takeControl) = syncAction {
+                        let sentInline = fpBox.withLock { $0 }?.resizeTerminal(
+                            cols: cols,
+                            rows: rows,
+                            takeControl: takeControl
+                        ) ?? false
+                        if !sentInline, let token = tokenBox.withLock({ $0 }) {
+                            fallbackResizeRef.withLock { $0 }?(token, cols, rows, takeControl)
+                        }
+                    }
                     genuineInputRef.withLock { $0 }?()
                 }
                 fpBox.withLock { $0 }?.writeInput(data)
             },
             resize: { viewport in
-                let cols = UInt16(clamping: viewport.columns)
-                let rows = UInt16(clamping: viewport.rows)
-                resizeRef.withLock { $0 }?(cols, rows)
+                resizeRef.withLock { $0 }?(viewport)
             },
             suppressesPixelOnlyResizes: true
         )
@@ -461,6 +528,9 @@ public final class GhosttyWindowSession:
         view.onForcePasteFileOrImage = { [weak self] in
             self?.pasteClipboardFileOrImage()
         }
+        view.onTouchDown = { [weak self] in
+            self?.handleDirectUserInteraction(claimsControl: false)
+        }
         view.onUserInteraction = { [weak self] in
             self?.handleDirectUserInteraction(claimsControl: true)
         }
@@ -477,7 +547,7 @@ public final class GhosttyWindowSession:
             )
         }
         view.onDirectFocusChanged = { [weak self] active in
-            self?.isDirectKeyboardActive = active
+            self?.composeState.isDirectKeyboardActive = active
         }
         view.onRequestCompose = { [weak self] in
             self?.requestCompose()
@@ -485,9 +555,15 @@ public final class GhosttyWindowSession:
         #endif
 
         resizeRef.withLock {
-            $0 = { [weak self] cols, rows in
+            $0 = { [weak self] viewport in
+                let cols = UInt16(clamping: viewport.columns)
+                let rows = UInt16(clamping: viewport.rows)
                 Task { @MainActor [weak self] in
-                    self?.handleLocalViewportResize(cols: cols, rows: rows)
+                    guard let self else { return }
+                    #if canImport(UIKit)
+                    self.surfaceView.updateViewportMetrics(viewport)
+                    #endif
+                    self.handleLocalViewportResize(cols: cols, rows: rows)
                 }
             }
         }
@@ -500,12 +576,21 @@ public final class GhosttyWindowSession:
                 }
             }
         }
+        fallbackResizeRef.withLock {
+            $0 = { [weak store] token, cols, rows, takeControl in
+                Task { @MainActor [weak store] in
+                    store?.resizeTerminal(streamToken: token, cols: cols, rows: rows, takeControl: takeControl)
+                }
+            }
+        }
 
         // Wire Ghostty backpressure watermarks directly into Rust's pause-aware credit replenishment!
         memSession.setOutputBacklogHandler(highWater: 256 * 1024, lowWater: 64 * 1024) { backlogged in
+            backlogBox.withLock { $0 = backlogged }
             fpBox.withLock { $0 }?.setPaused(backlogged)
         }
 
+        surfaceView.setSurfaceVisible(initiallyActiveInUI)
         SharedGhosttyController.shared.register(self, preferences: store.preferences)
         scheduleInitialAttach()
     }
@@ -515,10 +600,12 @@ public final class GhosttyWindowSession:
     }
 
     public var currentViewportSize: (cols: UInt16, rows: UInt16)? {
-        guard claimState.hasMeasuredViewport,
-              claimState.localDims.cols >= 10,
-              claimState.localDims.rows >= 4 else { return nil }
-        return (claimState.localDims.cols, claimState.localDims.rows)
+        claimStateBox.withLock { st in
+            guard st.hasMeasuredViewport,
+                  st.localDims.cols >= 10,
+                  st.localDims.rows >= 4 else { return nil }
+            return (st.localDims.cols, st.localDims.rows)
+        }
     }
 
     public var isActiveInUI: Bool {
@@ -526,12 +613,66 @@ public final class GhosttyWindowSession:
     }
 
     public func setActiveInUI(_ active: Bool) {
-        ownershipBox.withLock { $0.isActiveInUI = active }
-        claimState.setActiveInUI(active)
+        let wasActive = ownershipBox.withLock { st -> Bool in
+            let prev = st.isActiveInUI
+            st.isActiveInUI = active
+            return prev
+        }
+        claimStateBox.withLock { $0.setActiveInUI(active) }
+        if isSurfaceActive != active {
+            isSurfaceActive = active
+        }
+        surfaceView.setSurfaceVisible(active)
         if !active {
             resizeDebounceTask?.cancel()
             resizeDebounceTask = nil
+            awaitingPostMountLayout = false
+            deferredPostMountClaim = false
+            deferredPostMountReattach = false
+            postMountSettleTask?.cancel()
+            postMountSettleTask = nil
+        } else {
+            // When returning to an offscreen LRU-cached session whose view is not yet mounted in
+            // the active container, defer claim/reattach until the first post-mount layout pass so
+            // any window/split resize updates `localDims` first (preventing double SIGWINCH).
+            if !wasActive && surfaceView.superview == nil && claimStateBox.withLock({ $0.hasMeasuredViewport }) {
+                awaitingPostMountLayout = true
+                postMountSettleTask?.cancel()
+                postMountSettleTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(35))
+                    guard let self, !Task.isCancelled else { return }
+                    self.flushPostMountDeferredActions()
+                }
+            }
+            // If a prior snapshot scroll restore was deferred because the surface was hidden/unmounted,
+            // retry once active again.
+            tryApplyPendingScrollRestoreIfPossible()
         }
+    }
+
+    private func flushPostMountDeferredActions() {
+        guard awaitingPostMountLayout else { return }
+        awaitingPostMountLayout = false
+        postMountSettleTask?.cancel()
+        postMountSettleTask = nil
+        let shouldReattach = deferredPostMountReattach
+        let shouldClaim = deferredPostMountClaim
+        deferredPostMountReattach = false
+        deferredPostMountClaim = false
+        if shouldReattach {
+            reattach(claimControl: shouldClaim)
+        } else if shouldClaim {
+            claimControl()
+        }
+    }
+
+    /// Fully tears down the session and detaches `surfaceView` from `SharedGhosttyController`
+    /// so LRU-evicted surfaces promptly release Metal/Ghostty allocations.
+    public func prepareForEviction() {
+        setActiveInUI(false)
+        detach()
+        surfaceView.delegate = nil
+        surfaceView.controller = nil
     }
 
     public nonisolated static func controllerMatchesSelf(
@@ -568,26 +709,47 @@ public final class GhosttyWindowSession:
     /// Claims multi-device terminal ownership and fits the remote PTY to this view's
     /// measured viewport on direct user interaction (click, tap, window switch, or return).
     public func claimControl() {
+        if awaitingPostMountLayout {
+            deferredPostMountClaim = true
+            return
+        }
         let confirmed = ownershipBox.withLock { $0.isConfirmedController }
-        let action = claimState.requestClaim(confirmedControllerOverride: confirmed)
+        let action = claimStateBox.withLock { $0.requestClaim(confirmedControllerOverride: confirmed) }
         applyClaimAction(action)
     }
 
     private func applyClaimAction(_ action: TerminalControlClaimState.ClaimAction) {
-        guard case .sendResize(let cols, let rows, let takeControl) = action,
-              let token = streamTokenBox.withLock({ $0 })
-        else { return }
+        guard case .sendResize(let cols, let rows, let takeControl) = action else { return }
         resizeDebounceTask?.cancel()
+        resizeDebounceTask = nil
+        lastPassiveResizeSentAt = .now
+        // Prefer the synchronous C-ABI fast-path resize so resize is strictly FIFO-ordered with
+        // subsequent `writeInput` bytes on the same stream channel; fall back to async UniFFI only
+        // if the fast-path command channel is momentarily full or unattached.
+        if let sent = fastPathBox.withLock({ $0 })?.resizeTerminal(cols: cols, rows: rows, takeControl: takeControl),
+           sent {
+            return
+        }
+        guard let token = streamTokenBox.withLock({ $0 }) else { return }
         store?.resizeTerminal(streamToken: token, cols: cols, rows: rows, takeControl: takeControl)
     }
 
     public func reattach(claimControl: Bool = false) {
-        claimState.prepareReattach(explicitClaim: claimControl)
+        if awaitingPostMountLayout {
+            deferredPostMountReattach = true
+            if claimControl { deferredPostMountClaim = true }
+            return
+        }
+        claimStateBox.withLock { $0.prepareReattach(explicitClaim: claimControl) }
         detachInternal(resetClaimState: false, resetResumeState: false)
         isClosed = false
         lastExitCode = nil
         attachErrorMessage = nil
-        attach()
+        if claimStateBox.withLock({ $0.hasMeasuredViewport }) {
+            attach()
+        } else {
+            scheduleInitialAttach()
+        }
     }
 
     public func resetFontSizeToConfig() {
@@ -596,7 +758,7 @@ public final class GhosttyWindowSession:
 
     private func syncViewportBeforeUserInputIfNeeded() {
         // Ensure the daemon knows our exact latest viewport before taking control on input.
-        let action = claimState.syncBeforeUserInput()
+        let action = claimStateBox.withLock { $0.syncBeforeUserInput() }
         applyClaimAction(action)
     }
 
@@ -629,7 +791,7 @@ public final class GhosttyWindowSession:
 
     /// Requests focus for the bottom iOS compose bar (invoked from accessory bar ✎ or ⇧⌘E).
     public func requestCompose() {
-        composeRequestCount &+= 1
+        composeState.composeRequestCount &+= 1
     }
 
     /// Explicitly grants direct keyboard focus to the terminal surface (invoked on iOS ONLY from
@@ -654,18 +816,21 @@ public final class GhosttyWindowSession:
             showDropError("Terminal is not connected")
             return false
         }
-        guard let action = TerminalCompose.action(for: composeDraft) else { return false }
+        guard let action = TerminalCompose.action(for: composeState.draft) else { return false }
+        pendingReturnTask?.cancel()
+        pendingReturnTask = nil
         switch action {
         case .keys(let text):
             sendRawText(text)
         case .paste(let text):
             pasteText(text)
         }
-        composeDraft = ""
+        composeState.draft = ""
         if pressingReturn {
-            Task { @MainActor [weak self] in
+            pendingReturnTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: TerminalCompose.returnDelay)
-                guard let self, self.isAttached, !self.isClosed else { return }
+                guard let self, !Task.isCancelled, self.isAttached, !self.isClosed else { return }
+                self.pendingReturnTask = nil
                 self.sendRawData(TerminalCompose.returnKey)
             }
         }
@@ -700,7 +865,6 @@ public final class GhosttyWindowSession:
     private func showDropError(_ message: String) {
         dropErrorMessage = message
         errorDismissTask?.cancel()
-        openURLExpiryTask?.cancel()
         errorDismissTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             if !Task.isCancelled {
@@ -878,14 +1042,14 @@ public final class GhosttyWindowSession:
                     }
                 }
             } catch {
-                self?.showDropError("Transfer failed — \(error.localizedDescription)")
+                self?.showDropError("Transfer failed — \(error.nyaDisplayMessage)")
             }
             self?.dropStatusMessage = nil
         }
     }
 
     private func scheduleInitialAttach() {
-        if claimState.hasMeasuredViewport {
+        if claimStateBox.withLock({ $0.hasMeasuredViewport }) {
             attach()
             return
         }
@@ -908,6 +1072,11 @@ public final class GhosttyWindowSession:
             return
         }
         waitingForInitialViewport = false
+        awaitingPostMountLayout = false
+        deferredPostMountClaim = false
+        deferredPostMountReattach = false
+        postMountSettleTask?.cancel()
+        postMountSettleTask = nil
         initialAttachFallbackTask?.cancel()
         initialAttachFallbackTask = nil
         attachGeneration &+= 1
@@ -918,7 +1087,7 @@ public final class GhosttyWindowSession:
 
         let nid = nodeId
         let wid = windowId
-        let (attachCols, attachRows, shouldTakeControl) = claimState.beginAttach()
+        let (attachCols, attachRows, shouldTakeControl) = claimStateBox.withLock { $0.beginAttach() }
         let resumeCursor = resumeCursorBox.withLock { $0 }
 
         attachTask = Task { @MainActor [weak self] in
@@ -945,14 +1114,25 @@ public final class GhosttyWindowSession:
                 let ownBox = self.ownershipBox
                 let cursorBox = self.resumeCursorBox
                 let scrollBox = self.scrollPreservationBox
+                let claimBox = self.claimStateBox
+                let initialPaused = self.outputBackloggedBox.withLock { $0 }
+                #if canImport(UIKit)
+                let heightHold = SharedGhosttyController.shared.heightHold
+                #endif
                 let bridge = TerminalFastPathBridge(
                     streamToken: token,
+                    initialPaused: initialPaused,
                     onBytes: { [weak self] data, isSnapshot, _, epoch, seq in
                         let restoreGen = scrollBox.withLock {
                             $0.beginIncomingBytes(isSnapshot: isSnapshot)
                         }
                         if !data.isEmpty {
                             ghosttySession.receive(data)
+                            #if canImport(UIKit)
+                            if ownBox.withLock({ $0.isActiveInUI }) {
+                                heightHold.notifyCursorMayHaveMovedFromBackground()
+                            }
+                            #endif
                         }
                         if epoch > 0 {
                             cursorBox.withLock { $0 = StreamResumeCursor(epoch: epoch, seq: seq) }
@@ -972,16 +1152,14 @@ public final class GhosttyWindowSession:
                             localNodeId: store?.threadSafeLocalNodeId
                         )
                         ownBox.withLock { $0.isConfirmedController = isSelf }
+                        claimBox.withLock {
+                            $0.recordRemoteResize(cols: c, rows: r, isSelfController: isSelf)
+                        }
                         Task { @MainActor [weak self] in
                             guard let self else { return }
                             self.remoteCols = c
                             self.remoteRows = r
                             self.activeController = ctrl
-                            self.claimState.recordRemoteResize(
-                                cols: c,
-                                rows: r,
-                                isSelfController: isSelf
-                            )
                         }
                     },
                     onClosed: { [weak self] code in
@@ -992,41 +1170,116 @@ public final class GhosttyWindowSession:
                     }
                 )
                 self.fastPathBox.withLock { $0 = bridge }
+                // Re-sync backpressure immediately after installing `bridge` so any `backlogged = true`
+                // signal raised synchronously during `pending_before_sink` replay is never dropped.
+                bridge.setPaused(self.outputBackloggedBox.withLock { $0 })
 
                 // If a user claim became pending or the real viewport settled while
                 // `attachTerminal` was in flight, immediately apply the follow-up resize.
-                let postAttachAction = self.claimState.completeAttach(
-                    attachCols: attachCols,
-                    attachRows: attachRows
-                )
+                let postAttachAction = self.claimStateBox.withLock {
+                    $0.completeAttach(attachCols: attachCols, attachRows: attachRows)
+                }
                 self.applyClaimAction(postAttachAction)
             } catch {
                 guard !Task.isCancelled, self.attachGeneration == gen else { return }
-                self.attachErrorMessage = error.localizedDescription
+                self.attachErrorMessage = error.nyaDisplayMessage
             }
         }
     }
 
     private func scheduleSnapshotScrollRestore(generation: UInt64) {
         snapshotScrollRestoreTask?.cancel()
+        let ghosttySession = self.session
         snapshotScrollRestoreTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            _ = self.session.waitForPendingOutput()
-            // Allow one tick/render cycle so Ghostty publishes the post-snapshot scrollbar geometry.
-            try? await Task.sleep(for: .milliseconds(25))
+            // Drain pending Ghostty output off the main thread so the UI never blocks.
+            await Task.detached(priority: .userInitiated) {
+                _ = ghosttySession.waitForPendingOutput()
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            // Wait deterministically for the next scrollbar geometry update from Ghostty
+            // (with a 30ms fallback timeout if scrollbar state did not change).
+            await self.waitForNextScrollbarUpdateOrTimeout(milliseconds: 30)
             guard !Task.isCancelled else { return }
-            let targetRow = self.scrollPreservationBox.withLock {
-                $0.consumeRestoreTargetRow(forGeneration: generation)
+            self.tryApplyPendingScrollRestoreIfPossible(expectedGeneration: generation)
+        }
+    }
+
+    private func waitForNextScrollbarUpdateOrTimeout(milliseconds: Int) async {
+        let waiterId = UUID()
+        let box = scrollbarWaitersBox
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if Task.isCancelled {
+                    continuation.resume()
+                    return
+                }
+                box.withLock { $0[waiterId] = continuation }
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(milliseconds))
+                    let pending = box.withLock { $0.removeValue(forKey: waiterId) }
+                    pending?.resume()
+                }
             }
-            if let targetRow {
-                _ = self.surfaceView.scrollToRow(UInt(targetRow))
+        } onCancel: {
+            let pending = box.withLock { $0.removeValue(forKey: waiterId) }
+            pending?.resume()
+        }
+    }
+
+    private func resumeAllScrollbarWaiters() {
+        let waiters = scrollbarWaitersBox.withLock { map -> [CheckedContinuation<Void, Never>] in
+            guard !map.isEmpty else { return [] }
+            let vals = Array(map.values)
+            map.removeAll()
+            return vals
+        }
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    private func tryApplyPendingScrollRestoreIfPossible(expectedGeneration: UInt64? = nil) {
+        let candidate = scrollPreservationBox.withLock {
+            $0.peekRestoreTargetRow(forGeneration: expectedGeneration)
+        }
+        guard let candidate else {
+            if let expectedGeneration {
+                // If the surface is mounted and genuinely has zero scrollback after snapshot drain
+                // (e.g. cleared screen), disarm pending restore rather than jumping unexpectedly later.
+                let isMounted = surfaceView.window != nil
+                scrollPreservationBox.withLock {
+                    if isMounted {
+                        $0.cancelPendingRestore()
+                    } else {
+                        $0.finishSnapshotDrainWithoutClearingPending(forGeneration: expectedGeneration)
+                    }
+                }
+            }
+            return
+        }
+        if surfaceView.scrollToRow(UInt(candidate.targetRow)) {
+            scrollPreservationBox.withLock {
+                $0.commitRestoreApplied(forGeneration: candidate.generation, targetRow: candidate.targetRow)
+            }
+        } else {
+            // Surface is not mounted/visible yet — retain `pendingRestoreDistanceFromBottom`
+            // so the next scrollbar update or `setActiveInUI(true)` restores scroll position cleanly.
+            scrollPreservationBox.withLock {
+                $0.finishSnapshotDrainWithoutClearingPending(forGeneration: candidate.generation)
             }
         }
     }
 
     private func handleLocalViewportResize(cols: UInt16, rows: UInt16) {
         guard cols >= 10, rows >= 4 else { return }
-        let immediateAction = claimState.recordLocalViewport(cols: cols, rows: rows)
+        let immediateAction = claimStateBox.withLock { $0.recordLocalViewport(cols: cols, rows: rows) }
+
+        if awaitingPostMountLayout {
+            // Fresh post-mount layout arrived: flush deferred reattach/claim with the updated dims
+            // so only a single SIGWINCH is emitted.
+            flushPostMountDeferredActions()
+            return
+        }
 
         if waitingForInitialViewport {
             waitingForInitialViewport = false
@@ -1041,14 +1294,25 @@ public final class GhosttyWindowSession:
             return
         }
 
+        // 60ms live-drag throttle + trailing settle debounce so continuous window resizing never
+        // floods the remote PTY with SIGWINCH storms while still delivering the exact final grid.
+        let throttleInterval: Duration = .milliseconds(60)
+        if let lastSent = lastPassiveResizeSentAt, (.now - lastSent) >= throttleInterval {
+            let leadingAction = claimStateBox.withLock { $0.consumeDebouncedPassiveResize(cols: cols, rows: rows) }
+            if leadingAction != .none {
+                applyClaimAction(leadingAction)
+                return
+            }
+        }
+
         resizeDebounceTask?.cancel()
         resizeDebounceTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 40_000_000)
+            try? await Task.sleep(for: throttleInterval)
             guard let self, !Task.isCancelled else { return }
             // Report passive dimensions (`takeControl: false`). The daemon updates our
             // subscriber dimensions without disturbing another controller, and resizes the PTY
             // immediately if THIS device already holds ownership.
-            let action = self.claimState.consumeDebouncedPassiveResize(cols: cols, rows: rows)
+            let action = self.claimStateBox.withLock { $0.consumeDebouncedPassiveResize(cols: cols, rows: rows) }
             self.applyClaimAction(action)
         }
     }
@@ -1059,10 +1323,18 @@ public final class GhosttyWindowSession:
 
     private func detachInternal(resetClaimState: Bool, resetResumeState: Bool) {
         waitingForInitialViewport = false
+        awaitingPostMountLayout = false
+        deferredPostMountClaim = false
+        deferredPostMountReattach = false
+        postMountSettleTask?.cancel()
+        postMountSettleTask = nil
         initialAttachFallbackTask?.cancel()
         initialAttachFallbackTask = nil
         snapshotScrollRestoreTask?.cancel()
         snapshotScrollRestoreTask = nil
+        resumeAllScrollbarWaiters()
+        pendingReturnTask?.cancel()
+        pendingReturnTask = nil
         attachGeneration &+= 1
         attachTask?.cancel()
         attachTask = nil
@@ -1074,7 +1346,7 @@ public final class GhosttyWindowSession:
         hoveredURL = nil
         ownershipBox.withLock { $0.isConfirmedController = false }
         if resetClaimState {
-            claimState.resetOnDetach()
+            claimStateBox.withLock { $0.resetOnDetach() }
         }
         if resetResumeState {
             resumeCursorBox.withLock { $0 = nil }
@@ -1101,11 +1373,21 @@ public final class GhosttyWindowSession:
 
     deinit {
         initialAttachFallbackTask?.cancel()
+        postMountSettleTask?.cancel()
         snapshotScrollRestoreTask?.cancel()
+        pendingReturnTask?.cancel()
         attachTask?.cancel()
         resizeDebounceTask?.cancel()
         errorDismissTask?.cancel()
         openURLExpiryTask?.cancel()
+        let leakedWaiters = scrollbarWaitersBox.withLock { map -> [CheckedContinuation<Void, Never>] in
+            let vals = Array(map.values)
+            map.removeAll()
+            return vals
+        }
+        for waiter in leakedWaiters {
+            waiter.resume()
+        }
         let bridge = fastPathBox.withLock { val -> TerminalFastPathBridge? in
             let prev = val
             val = nil
@@ -1127,13 +1409,21 @@ public final class GhosttyWindowSession:
     // MARK: - TerminalSurfaceScrollbarDelegate
 
     public func terminalDidUpdateScrollbar(_ scrollbar: TerminalScrollbar) {
-        scrollPreservationBox.withLock {
+        let shouldRetryDeferredRestore: Bool = scrollPreservationBox.withLock {
             $0.recordScrollbar(
                 total: scrollbar.total,
                 offset: scrollbar.offset,
                 len: scrollbar.len
             )
+            return !$0.isAwaitingSnapshotDrain && $0.pendingRestoreDistanceFromBottom != nil
         }
+        resumeAllScrollbarWaiters()
+        if shouldRetryDeferredRestore, isActiveInUI {
+            tryApplyPendingScrollRestoreIfPossible()
+        }
+        #if canImport(UIKit)
+        SharedGhosttyController.shared.heightHold.notifyCursorMayHaveMoved()
+        #endif
     }
 
     // MARK: - TerminalSurfaceHoverLinkDelegate (OSC 8 & URL hover preview)
@@ -1301,7 +1591,7 @@ public final class GhosttyWindowSession:
         let lower = trimmed.lowercased()
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("mailto:") {
             let parsed = URL(string: trimmed)
-                ?? trimmed.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
+                ?? TerminalLinkDetector.percentEncodeIRI(trimmed).flatMap(URL.init(string:))
             if let parsed {
                 #if canImport(AppKit)
                 NSWorkspace.shared.open(parsed)
@@ -1350,14 +1640,56 @@ public final class GhosttyWindowSession:
 }
 
 #if canImport(AppKit)
-private struct GhosttyPlatformRepresentable: NSViewRepresentable {
-    let view: NyaMacTerminalView
+/// Safe AppKit container hosting a long-lived `NyaMacTerminalView` across SwiftUI representable
+/// lifecycle transitions so a dismantling old container never removes a view already adopted by
+/// a newer container.
+private final class MacTerminalHostContainerView: NSView {
+    weak var hostedView: NyaMacTerminalView?
 
-    func makeNSView(context: Context) -> NyaMacTerminalView {
-        view
+    func adopt(_ view: NyaMacTerminalView) {
+        if hostedView === view, view.superview === self {
+            return
+        }
+        if let previous = hostedView, previous !== view, previous.superview === self {
+            previous.removeFromSuperview()
+        }
+        hostedView = view
+        let hadFocus = view.window?.firstResponder === view
+        if view.superview !== self {
+            view.removeFromSuperview()
+            view.frame = bounds
+            view.autoresizingMask = [.width, .height]
+            addSubview(view)
+        }
+        if hadFocus {
+            view.requestFocusWhenReady()
+        }
     }
 
-    func updateNSView(_ nsView: NyaMacTerminalView, context: Context) {}
+    func releaseIfOwned() {
+        if let view = hostedView, view.superview === self {
+            view.removeFromSuperview()
+        }
+        hostedView = nil
+    }
+}
+
+private struct MacTerminalHostView: NSViewRepresentable {
+    let view: NyaMacTerminalView
+
+    func makeNSView(context: Context) -> MacTerminalHostContainerView {
+        let container = MacTerminalHostContainerView(frame: .zero)
+        container.adopt(view)
+        return container
+    }
+
+    func updateNSView(_ container: MacTerminalHostContainerView, context: Context) {
+        container.adopt(view)
+    }
+
+    static func dismantleNSView(_ container: MacTerminalHostContainerView, coordinator: ()) {
+        container.releaseIfOwned()
+    }
 }
 #endif
 
@@ -1414,13 +1746,17 @@ public struct NyaTerminalSurface: View {
                     .frame(maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
                     .accessibilityIdentifier("terminal.surface.\(session.windowId)")
                 #else
-                GhosttyPlatformRepresentable(view: session.surfaceView)
+                MacTerminalHostView(view: session.surfaceView)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 #endif
 
                 if let pState = session.progressState {
                     VStack(spacing: 0) {
-                        TerminalSurfaceProgressBar(state: pState, percent: session.progressPercent)
+                        TerminalSurfaceProgressBar(
+                            state: pState,
+                            percent: session.progressPercent,
+                            isActive: session.isSurfaceActive
+                        )
                         Spacer(minLength: 0)
                     }
                     .allowsHitTesting(false)
@@ -1554,6 +1890,7 @@ public struct NyaTerminalSurface: View {
 private struct TerminalSurfaceProgressBar: View {
     let state: TerminalProgressState
     let percent: Int?
+    let isActive: Bool
 
     private static let workingTint: Color = {
         #if canImport(AppKit)
@@ -1589,7 +1926,7 @@ private struct TerminalSurfaceProgressBar: View {
                 Rectangle()
                     .fill(tint.opacity(0.14))
                 if state == .indeterminate {
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isActive)) { ctx in
                         let phase = ctx.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.4) / 1.4
                         let barWidth = max(geo.size.width * 0.28, 36)
                         let travel = geo.size.width + barWidth

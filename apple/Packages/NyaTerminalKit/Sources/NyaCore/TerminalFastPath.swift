@@ -32,11 +32,15 @@ public final class TerminalFastPathBridge: @unchecked Sendable {
 
     public init(
         streamToken: UInt64,
+        initialPaused: Bool = false,
         onBytes: @escaping (Data, Bool, Bool, UInt64, UInt64) -> Void,
         onResize: @escaping (UInt16, UInt16, String?) -> Void,
         onClosed: @escaping (Int32) -> Void
     ) {
         self.streamToken = streamToken
+        if initialPaused {
+            nyaterminal_set_stream_paused(streamToken, true)
+        }
         let box = SinkBox(onBytes: onBytes, onResize: onResize, onClosed: onClosed)
         let unmanaged = Unmanaged.passRetained(box)
 
@@ -83,9 +87,12 @@ public final class TerminalFastPathBridge: @unchecked Sendable {
         }
     }
 
+    /// Enqueues a resize/control claim onto the exact same FIFO peer lane as `writeInput` so
+    /// resize + subsequent keystrokes never race out of order. Returns `false` if the fast-path
+    /// queue is full or unregistered (callers should fall back to async `FleetStore.resizeTerminal`).
     @discardableResult
-    public func addCredits(_ credits: UInt32) -> Bool {
-        nyaterminal_add_credits(streamToken, credits)
+    public func resizeTerminal(cols: UInt16, rows: UInt16, takeControl: Bool) -> Bool {
+        nyaterminal_resize_terminal(streamToken, cols, rows, takeControl)
     }
 
     /// Signals Ghostty backlog state to Rust's `pump_task` so credit replenishment pauses

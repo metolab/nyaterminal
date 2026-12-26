@@ -1,23 +1,25 @@
 export interface AdminState {
   initialized: boolean;
   authenticated: boolean;
-  rp_id: string;
-  public_url: string;
-  relay_port: number;
-  self_signed_tls: boolean;
-  relay_version: string;
-  protocol_version: number;
-  min_protocol_version: number;
-  default_update_source: string;
-  upgrade_command: string;
-  online_nodes: number;
-  total_nodes: number;
+  allow_uv_preferred: boolean;
+  rp_id?: string;
+  public_url?: string;
+  relay_port?: number;
+  self_signed_tls?: boolean;
+  relay_version?: string;
+  protocol_version?: number;
+  min_protocol_version?: number;
+  default_update_source?: string;
+  upgrade_command?: string;
+  online_nodes?: number;
+  total_nodes?: number;
 }
 
 export interface NodeRecord {
   node_id: string;
   display_name: string;
   fingerprint: string;
+  dual_fingerprint?: string;
   platform: string;
   capabilities: { host: boolean; client: boolean };
   online: boolean;
@@ -54,6 +56,7 @@ export interface PendingEnrollment {
   node_id: string;
   display_name: string;
   fingerprint: string;
+  dual_fingerprint?: string;
   verification_code: string;
   platform: string;
   capabilities: { host: boolean; client: boolean };
@@ -66,6 +69,24 @@ export interface PasskeyRecord {
   label: string;
   created_at: number;
   last_used_at: number;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+export function isUnauthorizedError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 401;
+}
+
+export function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === 'AbortError';
 }
 
 export function b64urlToBytes(b64url: string): Uint8Array {
@@ -84,30 +105,38 @@ export function bytesToB64url(buf: ArrayBuffer | Uint8Array): string {
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-async function req<T>(path: string, init?: RequestInit): Promise<T> {
+export async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const { headers: extraHeaders, ...restInit } = init ?? {};
+  const mergedHeaders = new Headers({ 'Content-Type': 'application/json' });
+  if (extraHeaders) {
+    new Headers(extraHeaders).forEach((value, key) => {
+      mergedHeaders.set(key, value);
+    });
+  }
   const res = await fetch(path, {
+    ...restInit,
     credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
-    ...init,
+    headers: mergedHeaders,
   });
   if (!res.ok) {
     const text = await res.text();
     let msg = text;
     try {
       const parsed = JSON.parse(text);
-      if (parsed.error) msg = parsed.error;
+      if (parsed && typeof parsed.error === 'string') msg = parsed.error;
     } catch {
       // keep raw text
     }
-    throw new Error(msg || `HTTP ${res.status}`);
+    throw new ApiError(res.status, msg || `HTTP ${res.status}`);
   }
   return res.json() as Promise<T>;
 }
 
 export const api = {
-  state: () => req<AdminState>('/api/admin/state'),
+  state: (signal?: AbortSignal) => req<AdminState>('/api/admin/state', { signal }),
   logout: () => req<{ ok: boolean }>('/api/admin/logout', { method: 'POST' }),
-  nodes: () => req<{ nodes: NodeRecord[]; pending: PendingEnrollment[] }>('/api/admin/nodes'),
+  nodes: (signal?: AbortSignal) =>
+    req<{ nodes: NodeRecord[]; pending: PendingEnrollment[] }>('/api/admin/nodes', { signal }),
   updateNode: (
     nodeId: string,
     payload: {
@@ -124,8 +153,10 @@ export const api = {
     req<{ ok: boolean }>(`/api/admin/nodes/${encodeURIComponent(nodeId)}`, {
       method: 'DELETE',
     }),
-  joinTokens: () =>
-    req<{ tokens: JoinTokenRecord[]; upgrade_command: string }>('/api/admin/join-tokens'),
+  joinTokens: (signal?: AbortSignal) =>
+    req<{ tokens: JoinTokenRecord[]; upgrade_command: string }>('/api/admin/join-tokens', {
+      signal,
+    }),
   createJoinToken: (payload: {
     label?: string;
     display_name?: string;
@@ -142,8 +173,8 @@ export const api = {
     req<{ ok: boolean }>(`/api/admin/join-tokens/${encodeURIComponent(tokenId)}`, {
       method: 'DELETE',
     }),
-  getEnrollment: (id: string) =>
-    req<PendingEnrollment>(`/api/admin/enrollments/${encodeURIComponent(id)}`),
+  getEnrollment: (id: string, signal?: AbortSignal) =>
+    req<PendingEnrollment>(`/api/admin/enrollments/${encodeURIComponent(id)}`, { signal }),
   decideEnrollment: (
     id: string,
     body: {
@@ -157,7 +188,8 @@ export const api = {
       `/api/admin/enrollments/${encodeURIComponent(id)}/decide`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
-  passkeys: () => req<{ passkeys: PasskeyRecord[] }>('/api/admin/passkeys'),
+  passkeys: (signal?: AbortSignal) =>
+    req<{ passkeys: PasskeyRecord[] }>('/api/admin/passkeys', { signal }),
   deletePasskey: (credentialId: string) =>
     req<{ ok: boolean }>(`/api/admin/passkeys/${encodeURIComponent(credentialId)}`, {
       method: 'DELETE',
@@ -174,10 +206,14 @@ export const api = {
       rp_name: string;
       user_id: string;
       exclude_ids: string[];
+      user_verification?: UserVerificationRequirement;
     }>('/api/webauthn/register/start', {
       method: 'POST',
       body: JSON.stringify({ label, bootstrap_token: bootstrapToken || null }),
     });
+
+    const userVerification: UserVerificationRequirement =
+      start.user_verification === 'preferred' ? 'preferred' : 'required';
 
     const cred = (await navigator.credentials.create({
       publicKey: {
@@ -194,7 +230,7 @@ export const api = {
         ],
         authenticatorSelection: {
           residentKey: 'preferred',
-          userVerification: 'preferred',
+          userVerification,
         },
         excludeCredentials: start.exclude_ids.map((id) => ({
           type: 'public-key' as const,
@@ -229,10 +265,14 @@ export const api = {
       challenge: string;
       rp_id: string;
       allow_ids: string[];
+      user_verification?: UserVerificationRequirement;
     }>('/api/webauthn/login/start', {
       method: 'POST',
       body: JSON.stringify({}),
     });
+
+    const userVerification: UserVerificationRequirement =
+      start.user_verification === 'preferred' ? 'preferred' : 'required';
 
     const cred = (await navigator.credentials.get({
       publicKey: {
@@ -242,7 +282,7 @@ export const api = {
           type: 'public-key' as const,
           id: b64urlToBytes(id) as BufferSource,
         })),
-        userVerification: 'preferred',
+        userVerification,
         timeout: 60000,
       },
     })) as PublicKeyCredential | null;

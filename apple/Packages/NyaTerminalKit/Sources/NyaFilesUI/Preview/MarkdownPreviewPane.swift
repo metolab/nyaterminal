@@ -48,7 +48,7 @@ struct MarkdownPreviewPane: View {
             session.webController.onOpenExternalURL = { url in openExternal(url) }
             renderCurrent()
         }
-        .onChange(of: content.text) { _, _ in
+        .onChange(of: content.contentID) { _, _ in
             renderCurrent()
         }
         .onChange(of: item.id) { _, _ in

@@ -374,6 +374,8 @@ public enum FileClassification {
 public protocol FileBackendProtocol: Sendable {
     func listDir(nodeId: String, path: String) async throws -> CoreListDirResult
     func readFileRange(nodeId: String, path: String, offset: UInt64, length: UInt32) async throws -> CoreReadFileResult
+    func readFileRange(nodeId: String, path: String, offset: UInt64, length: UInt32, confinedRoot: String?) async throws -> CoreReadFileResult
+    func createDir(nodeId: String, path: String) async throws
     func uploadFile(nodeId: String, localPath: String, remotePath: String, policy: String) async throws -> CoreUploadResult
     func uploadBytes(nodeId: String, data: Data, fileName: String, remotePath: String, policy: String) async throws -> CoreUploadResult
     func downloadFile(nodeId: String, remotePath: String, localPath: String, trackTransfer: Bool) async throws -> UInt64
@@ -382,6 +384,22 @@ public protocol FileBackendProtocol: Sendable {
     func listDirBlocking(nodeId: String, path: String) throws -> CoreListDirResult
     /// Blocking, thread-safe file download that never hops through `@MainActor`.
     func downloadFileBlocking(nodeId: String, remotePath: String, localPath: String, trackTransfer: Bool) throws -> UInt64
+}
+
+public extension FileBackendProtocol {
+    func readFileRange(
+        nodeId: String,
+        path: String,
+        offset: UInt64,
+        length: UInt32,
+        confinedRoot: String?
+    ) async throws -> CoreReadFileResult {
+        try await readFileRange(nodeId: nodeId, path: path, offset: offset, length: length)
+    }
+
+    func createDir(nodeId: String, path: String) async throws {
+        // Default no-op fallback for legacy mocks; concrete backends override with CreateDir RPC.
+    }
 }
 
 public enum FileInfraError: LocalizedError, Sendable {

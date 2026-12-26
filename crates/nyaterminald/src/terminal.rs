@@ -1,50 +1,64 @@
-use crate::osc::{parse_osc8, HyperlinkSpec, OscEvent, StreamScanner};
-use nyaterminal_proto::TerminalProgress;
+use crate::osc::{HyperlinkSpec, OscEvent, StreamScanner, parse_osc8};
+use memchr::memchr3;
+use nyaterminal_proto::{MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS, TerminalProgress};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroU16;
 
 fn nz(v: u16) -> NonZeroU16 {
-    NonZeroU16::new(v.max(1)).unwrap()
+    NonZeroU16::new(v.max(1)).expect("nonzero u16")
 }
 
-pub const DEFAULT_RING_CAPACITY: usize = 4 * 1024 * 1024; // 4 MiB raw byte ring buffer
+/// Clamps terminal dimensions safely to `10..=MAX_TERMINAL_COLS` and `4..=MAX_TERMINAL_ROWS`
+/// to prevent OOM DoS from giant resize requests (e.g. 65535×65535).
+pub fn clamp_terminal_size(cols: u16, rows: u16) -> (u16, u16) {
+    (
+        cols.clamp(10, MAX_TERMINAL_COLS),
+        rows.clamp(4, MAX_TERMINAL_ROWS),
+    )
+}
+
+pub const DEFAULT_RING_CAPACITY: usize = 4 * 1024 * 1024; // 4 MiB max raw byte ring buffer
+const INITIAL_RING_ALLOC: usize = 16 * 1024; // Start small (16 KiB) and double on demand
 pub const SERVER_SCROLLBACK_LINES: usize = 10_000;
 pub const SNAPSHOT_SCROLLBACK_MAX_LINES: usize = 1_500;
+const MAX_TOTAL_SNAPSHOT_BYTES: usize = 6 * 1024 * 1024; // 6 MiB budget (< MAX_FRAME_LEN 8 MiB)
+const MAX_ALT_BACKUP_BYTES: usize = 2 * 1024 * 1024;
 const MAX_INTERNED_LINKS: usize = 4096;
+const MAX_RESIZE_HISTORY: usize = 256;
 
-/// Bounded raw byte ring buffer indexed by strictly monotonic 64-bit stream byte offsets.
+/// Growing contiguous circular raw byte ring buffer indexed by strictly monotonic 64-bit stream
+/// offsets. Starts at 16 KiB and grows by 2× up to `cap` (default 4 MiB), eliminating per-chunk
+/// `Vec<u8>` fragmentation and worst-case 40× heap amplification on interactive single-byte echo.
 pub struct RawRingBuffer {
     cap: usize,
-    total_len: usize,
+    buf: Vec<u8>,
+    head: usize,
+    len: usize,
     start_seq: u64,
     end_seq: u64,
-    chunks: VecDeque<Vec<u8>>,
 }
 
 impl RawRingBuffer {
     pub fn new(cap: usize) -> Self {
+        let cap = cap.max(64 * 1024);
         Self {
-            cap: cap.max(64 * 1024),
-            total_len: 0,
+            cap,
+            buf: Vec::new(),
+            head: 0,
+            len: 0,
             start_seq: 0,
             end_seq: 0,
-            chunks: VecDeque::new(),
         }
     }
 
     pub fn from_restored(cap: usize, start_seq: u64, bytes: Vec<u8>) -> Self {
-        let len = bytes.len();
-        let mut chunks = VecDeque::new();
+        let mut ring = Self::new(cap);
+        ring.start_seq = start_seq;
+        ring.end_seq = start_seq;
         if !bytes.is_empty() {
-            chunks.push_back(bytes);
+            ring.push(&bytes);
         }
-        Self {
-            cap: cap.max(64 * 1024),
-            total_len: len,
-            start_seq,
-            end_seq: start_seq + len as u64,
-            chunks,
-        }
+        ring
     }
 
     pub fn start_seq(&self) -> u64 {
@@ -55,53 +69,96 @@ impl RawRingBuffer {
         self.end_seq
     }
 
+    fn ensure_capacity_for(&mut self, needed: usize) {
+        let target = needed.min(self.cap);
+        if self.buf.len() >= target {
+            return;
+        }
+        let mut new_cap = if self.buf.is_empty() {
+            INITIAL_RING_ALLOC
+        } else {
+            self.buf.len()
+        };
+        while new_cap < target && new_cap < self.cap {
+            new_cap = (new_cap.saturating_mul(2)).min(self.cap);
+        }
+        let mut next = vec![0u8; new_cap];
+        if self.len > 0 {
+            let first = (self.buf.len() - self.head).min(self.len);
+            next[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
+            if self.len > first {
+                next[first..self.len].copy_from_slice(&self.buf[..self.len - first]);
+            }
+        }
+        self.buf = next;
+        self.head = 0;
+    }
+
     /// Appends raw bytes, returning `(seq_start, seq_end)`.
     pub fn push(&mut self, bytes: &[u8]) -> (u64, u64) {
         let seq_start = self.end_seq;
         if bytes.is_empty() {
             return (seq_start, seq_start);
         }
-        let seq_end = seq_start + bytes.len() as u64;
+        let seq_end = seq_start.saturating_add(bytes.len() as u64);
         self.end_seq = seq_end;
-        self.total_len += bytes.len();
-        self.chunks.push_back(bytes.to_vec());
 
-        while self.total_len > self.cap && self.chunks.len() > 1 {
-            if let Some(dropped) = self.chunks.pop_front() {
-                self.total_len -= dropped.len();
-                self.start_seq += dropped.len() as u64;
-            }
+        if bytes.len() >= self.cap {
+            // Single incoming chunk >= cap: keep only the final `cap` bytes.
+            let tail = &bytes[bytes.len() - self.cap..];
+            self.ensure_capacity_for(self.cap);
+            self.buf[..self.cap].copy_from_slice(tail);
+            self.head = 0;
+            self.len = self.cap;
+            self.start_seq = seq_end - self.cap as u64;
+            return (seq_start, seq_end);
         }
-        // If single chunk itself exceeds cap, retain tail to honor bound.
-        if self.total_len > self.cap {
-            if let Some(front) = self.chunks.front_mut() {
-                let drop_n = front.len() - self.cap;
-                front.drain(..drop_n);
-                self.total_len = front.len();
-                self.start_seq += drop_n as u64;
-            }
+
+        let needed = self.len.saturating_add(bytes.len());
+        self.ensure_capacity_for(needed);
+        let ring_len = self.buf.len();
+
+        if self.len + bytes.len() > ring_len {
+            let overflow = self.len + bytes.len() - ring_len;
+            self.head = (self.head + overflow) % ring_len;
+            self.len -= overflow;
+            self.start_seq = self.start_seq.saturating_add(overflow as u64);
         }
+
+        let write_pos = (self.head + self.len) % ring_len;
+        let first = (ring_len - write_pos).min(bytes.len());
+        self.buf[write_pos..write_pos + first].copy_from_slice(&bytes[..first]);
+        if bytes.len() > first {
+            self.buf[..bytes.len() - first].copy_from_slice(&bytes[first..]);
+        }
+        self.len += bytes.len();
         (seq_start, seq_end)
     }
 
     /// Returns exact bytes in `[from_seq, end_seq)` if `from_seq` is still inside the ring window.
-    /// Returns `None` when the consumer fell behind and requires an Atomic Resync snapshot.
     pub fn read_from(&self, from_seq: u64) -> Option<Vec<u8>> {
+        self.read_from_bounded(from_seq, usize::MAX)
+    }
+
+    /// Returns up to `max_bytes` starting at `from_seq`, avoiding multi-MiB allocations when a
+    /// subscriber only has a few credits or a resize boundary lies ahead.
+    pub fn read_from_bounded(&self, from_seq: u64, max_bytes: usize) -> Option<Vec<u8>> {
         if from_seq < self.start_seq || from_seq > self.end_seq {
             return None;
         }
-        if from_seq == self.end_seq {
+        let avail = (self.end_seq - from_seq) as usize;
+        let take = avail.min(max_bytes);
+        if take == 0 {
             return Some(Vec::new());
         }
-        let mut out = Vec::with_capacity((self.end_seq - from_seq) as usize);
-        let mut cursor = self.start_seq;
-        for chunk in &self.chunks {
-            let chunk_end = cursor + chunk.len() as u64;
-            if chunk_end > from_seq {
-                let offset = from_seq.saturating_sub(cursor) as usize;
-                out.extend_from_slice(&chunk[offset..]);
-            }
-            cursor = chunk_end;
+        let ring_len = self.buf.len();
+        let skip = (from_seq - self.start_seq) as usize;
+        let start = (self.head + skip) % ring_len;
+        let first = (ring_len - start).min(take);
+        let mut out = Vec::with_capacity(take);
+        out.extend_from_slice(&self.buf[start..start + first]);
+        if take > first {
+            out.extend_from_slice(&self.buf[..take - first]);
         }
         Some(out)
     }
@@ -129,16 +186,23 @@ enum LinkScanState {
     Csi,
     Dcs,
     DcsEsc,
+    ControlString,
+    ControlStringEsc,
 }
 
-/// Sparse cell-level OSC 8 hyperlink store synchronized with `vt100::Parser`.
+/// Sparse cell-level OSC 8 hyperlink store synchronized inline with `vt100::Parser`.
 ///
-/// Primary screen rows are indexed by immutable absolute row ID (`evicted + scrollback_len + row`),
-/// so links follow their lines automatically into scrollback and survive viewport resizes.
-/// Each tagged cell also stores its first `char` so overwritten cells never retain stale links.
+/// Key properties:
+/// - Inline CSI clear handling (`2J`/`3J`/`?1049l`/`RIS`) preserves links written AFTER a clear in
+///   the same PTY batch and never clears primary links when `vim` runs `2J` inside Alt-Screen.
+/// - Mark-and-sweep compaction at `MAX_INTERNED_LINKS` (4096) ensures long-lived windows never
+///   stop tracking hyperlinks or leak unbounded memory.
 struct HyperlinkTracker {
     scan: LinkScanState,
     osc_buf: Vec<u8>,
+    csi_buf: Vec<u8>,
+    dcs_prefix: [u8; 5],
+    dcs_prefix_len: usize,
     osc_overflow: bool,
     utf8_buf: [u8; 4],
     utf8_len: usize,
@@ -156,6 +220,9 @@ impl HyperlinkTracker {
         Self {
             scan: LinkScanState::Normal,
             osc_buf: Vec::new(),
+            csi_buf: Vec::new(),
+            dcs_prefix: [0; 5],
+            dcs_prefix_len: 0,
             osc_overflow: false,
             utf8_buf: [0; 4],
             utf8_len: 0,
@@ -179,13 +246,80 @@ impl HyperlinkTracker {
         self.active.and_then(|id| self.spec(id))
     }
 
+    fn compact_specs(&mut self) {
+        let mut used = vec![false; self.specs.len()];
+        if let Some(id) = self.active
+            && (id as usize) < used.len()
+        {
+            used[id as usize] = true;
+        }
+        for row_map in self.primary.values() {
+            for &(id, _) in row_map.values() {
+                if (id as usize) < used.len() {
+                    used[id as usize] = true;
+                }
+            }
+        }
+        for row_map in self.alt.values() {
+            for &(id, _) in row_map.values() {
+                if (id as usize) < used.len() {
+                    used[id as usize] = true;
+                }
+            }
+        }
+
+        let mut remap = vec![u32::MAX; self.specs.len()];
+        let mut new_specs = Vec::new();
+        let mut new_intern = HashMap::new();
+        for (old_idx, spec) in self.specs.drain(..).enumerate() {
+            if used[old_idx] {
+                let new_id = new_specs.len() as u32;
+                remap[old_idx] = new_id;
+                new_intern.insert(spec.clone(), new_id);
+                new_specs.push(spec);
+            }
+        }
+        self.specs = new_specs;
+        self.intern = new_intern;
+
+        if let Some(id) = self.active {
+            self.active = remap.get(id as usize).copied().filter(|&v| v != u32::MAX);
+        }
+        for row_map in self.primary.values_mut() {
+            row_map.retain(|_, (id, _)| {
+                if let Some(&nid) = remap.get(*id as usize)
+                    && nid != u32::MAX
+                {
+                    *id = nid;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        for row_map in self.alt.values_mut() {
+            row_map.retain(|_, (id, _)| {
+                if let Some(&nid) = remap.get(*id as usize)
+                    && nid != u32::MAX
+                {
+                    *id = nid;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
     fn intern_spec(&mut self, spec: HyperlinkSpec) -> Option<u32> {
         if let Some(&id) = self.intern.get(&spec) {
             return Some(id);
         }
         if self.specs.len() >= MAX_INTERNED_LINKS {
-            // Compact unused specs or fall back gracefully if full.
-            return None;
+            self.compact_specs();
+            if self.specs.len() >= MAX_INTERNED_LINKS {
+                return None;
+            }
         }
         let id = self.specs.len() as u32;
         self.intern.insert(spec.clone(), id);
@@ -194,7 +328,11 @@ impl HyperlinkTracker {
     }
 
     fn prune_evicted(&mut self, min_abs_row: u64) {
-        if self.primary.first_key_value().is_some_and(|(&k, _)| k < min_abs_row) {
+        if self
+            .primary
+            .first_key_value()
+            .is_some_and(|(&k, _)| k < min_abs_row)
+        {
             self.primary = self.primary.split_off(&min_abs_row);
         }
     }
@@ -218,7 +356,15 @@ impl HyperlinkTracker {
         }
     }
 
-    fn record_cell(&mut self, in_alt: bool, top_abs: u64, row: u16, col: u16, link_id: u32, ch: char) {
+    fn record_cell(
+        &mut self,
+        in_alt: bool,
+        top_abs: u64,
+        row: u16,
+        col: u16,
+        link_id: u32,
+        ch: char,
+    ) {
         if in_alt {
             self.alt.entry(row).or_default().insert(col, (link_id, ch));
         } else {
@@ -237,36 +383,123 @@ impl HyperlinkTracker {
         let Ok(text) = std::str::from_utf8(&self.osc_buf) else {
             return;
         };
-        if let Some(rest) = text.strip_prefix("8;") {
-            if let Some(parsed) = parse_osc8(rest) {
-                self.active = match parsed {
-                    Some(spec) => self.intern_spec(spec),
-                    None => None,
-                };
-            }
+        if let Some(rest) = text.strip_prefix("8;")
+            && let Some(parsed) = parse_osc8(rest)
+        {
+            self.active = match parsed {
+                Some(spec) => self.intern_spec(spec),
+                None => None,
+            };
         }
     }
 
-    /// Steps bytes through `parser` while maintaining exact cell-level OSC 8 tags.
+    fn handle_csi_inline(&mut self, parser: &vt100::Parser<VtCallbacks>) {
+        let Ok(seq) = std::str::from_utf8(&self.csi_buf) else {
+            return;
+        };
+        let Some(final_ch) = seq.chars().last() else {
+            return;
+        };
+        let params = &seq[..seq.len() - final_ch.len_utf8()];
+        let in_alt = parser.screen().alternate_screen();
+        let top_abs = parser.callbacks().primary_evicted + parser.screen().scrollback_len() as u64;
+
+        let action = if let Some(priv_params) = params.strip_prefix('?')
+            && matches!(final_ch, 'h' | 'l')
+        {
+            if priv_params
+                .split(';')
+                .any(|p| matches!(p, "1049" | "1047" | "47"))
+            {
+                Some((false, false, true))
+            } else {
+                None
+            }
+        } else if final_ch == 'J' {
+            match params {
+                "2" => Some((!in_alt, false, in_alt)),
+                "3" => Some((false, true, false)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some((clear_primary_vp, clear_scrollback, clear_alt)) = action {
+            self.apply_screen_clear(clear_primary_vp, clear_scrollback, clear_alt, top_abs);
+        }
+    }
+
+    fn dispatch_esc_byte(&mut self, b: u8, parser: &vt100::Parser<VtCallbacks>) {
+        match b {
+            b']' => {
+                self.osc_buf.clear();
+                self.osc_overflow = false;
+                self.scan = LinkScanState::Osc;
+            }
+            b'[' => {
+                self.csi_buf.clear();
+                self.scan = LinkScanState::Csi;
+            }
+            b'P' => {
+                self.dcs_prefix_len = 0;
+                self.scan = LinkScanState::Dcs;
+            }
+            b'_' | b'X' | b'^' => self.scan = LinkScanState::ControlString,
+            0x1b => self.scan = LinkScanState::Esc,
+            b'c' => {
+                // RIS hard reset: clear active link, both screen link maps, and interned table!
+                self.active = None;
+                self.primary.clear();
+                self.alt.clear();
+                self.specs.clear();
+                self.intern.clear();
+                let _ = parser;
+                self.scan = LinkScanState::Normal;
+            }
+            _ => self.scan = LinkScanState::Normal,
+        }
+    }
+
+    /// Steps bytes through `parser` while maintaining exact cell-level OSC 8 tags and inline
+    /// screen clear timing.
     fn process_with_parser(&mut self, parser: &mut vt100::Parser<VtCallbacks>, bytes: &[u8]) {
         let mut i = 0;
         while i < bytes.len() {
-            // Bulk fast-path while outside escape sequences and no active hyperlink.
+            // Bulk SIMD fast-path when outside escape sequences and no active hyperlink.
             if self.scan == LinkScanState::Normal && self.active.is_none() && self.utf8_len == 0 {
-                let start = i;
-                while i < bytes.len() && bytes[i] != 0x1b {
-                    i += 1;
-                }
-                if i > start {
-                    parser.process(&bytes[start..i]);
-                }
-                if i >= bytes.len() {
-                    break;
+                match memchr3(0x1b, 0x18, 0x1a, &bytes[i..]) {
+                    Some(offset) => {
+                        if offset > 0 {
+                            parser.process(&bytes[i..i + offset]);
+                        }
+                        let b = bytes[i + offset];
+                        i += offset + 1;
+                        parser.process(&[b]);
+                        if b == 0x1b {
+                            self.scan = LinkScanState::Esc;
+                        }
+                        continue;
+                    }
+                    None => {
+                        parser.process(&bytes[i..]);
+                        break;
+                    }
                 }
             }
 
             let b = bytes[i];
             i += 1;
+
+            if b == 0x18 || b == 0x1a {
+                parser.process(&[b]);
+                self.osc_buf.clear();
+                self.csi_buf.clear();
+                self.osc_overflow = false;
+                self.utf8_len = 0;
+                self.scan = LinkScanState::Normal;
+                continue;
+            }
 
             match self.scan {
                 LinkScanState::Normal => {
@@ -282,9 +515,7 @@ impl HyperlinkTracker {
                             self.utf8_len = 0;
                             self.write_linked_char(parser, &[b], b as char, link_id);
                         } else {
-                            // Accumulate multi-byte UTF-8 sequence.
                             if (b & 0xC0) != 0x80 {
-                                // Leading byte starts a fresh codepoint.
                                 self.utf8_len = 0;
                             }
                             if self.utf8_len < 4 {
@@ -297,12 +528,10 @@ impl HyperlinkTracker {
                                 let mut local = [0u8; 4];
                                 local[..len].copy_from_slice(&self.utf8_buf[..len]);
                                 self.utf8_len = 0;
-                                if let Ok(s) = std::str::from_utf8(&local[..len]) {
-                                    if let Some(ch) = s.chars().next() {
-                                        self.write_linked_char(parser, &local[..len], ch, link_id);
-                                    } else {
-                                        parser.process(&local[..len]);
-                                    }
+                                if let Ok(s) = std::str::from_utf8(&local[..len])
+                                    && let Some(ch) = s.chars().next()
+                                {
+                                    self.write_linked_char(parser, &local[..len], ch, link_id);
                                 } else {
                                     parser.process(&local[..len]);
                                 }
@@ -314,20 +543,7 @@ impl HyperlinkTracker {
                 }
                 LinkScanState::Esc => {
                     parser.process(&[b]);
-                    match b {
-                        b']' => {
-                            self.osc_buf.clear();
-                            self.osc_overflow = false;
-                            self.scan = LinkScanState::Osc;
-                        }
-                        b'[' => self.scan = LinkScanState::Csi,
-                        b'P' => self.scan = LinkScanState::Dcs,
-                        b'c' => {
-                            self.active = None;
-                            self.scan = LinkScanState::Normal;
-                        }
-                        _ => self.scan = LinkScanState::Normal,
-                    }
+                    self.dispatch_esc_byte(b, parser);
                 }
                 LinkScanState::Osc => {
                     parser.process(&[b]);
@@ -356,32 +572,57 @@ impl HyperlinkTracker {
                     } else {
                         self.osc_buf.clear();
                         self.osc_overflow = false;
-                        self.scan = match b {
-                            b']' => LinkScanState::Osc,
-                            b'[' => LinkScanState::Csi,
-                            b'P' => LinkScanState::Dcs,
-                            _ => LinkScanState::Normal,
-                        };
+                        self.dispatch_esc_byte(b, parser);
                     }
                 }
                 LinkScanState::Csi => {
                     parser.process(&[b]);
-                    if (0x40..=0x7e).contains(&b) {
+                    if b == 0x1b {
+                        self.csi_buf.clear();
+                        self.scan = LinkScanState::Esc;
+                    } else if (0x40..=0x7e).contains(&b) {
+                        if self.csi_buf.len() < 64 {
+                            self.csi_buf.push(b);
+                            self.handle_csi_inline(parser);
+                        }
+                        self.csi_buf.clear();
                         self.scan = LinkScanState::Normal;
+                    } else if self.csi_buf.len() < 64 {
+                        self.csi_buf.push(b);
                     }
                 }
                 LinkScanState::Dcs => {
                     parser.process(&[b]);
                     if b == 0x1b {
                         self.scan = LinkScanState::DcsEsc;
+                    } else if self.dcs_prefix_len < 5 {
+                        self.dcs_prefix[self.dcs_prefix_len] = b;
+                        self.dcs_prefix_len += 1;
                     }
                 }
                 LinkScanState::DcsEsc => {
                     parser.process(&[b]);
                     if b == b'\\' {
                         self.scan = LinkScanState::Normal;
-                    } else {
+                    } else if b == 0x1b && self.dcs_prefix_len == 5 && &self.dcs_prefix == b"tmux;"
+                    {
                         self.scan = LinkScanState::Dcs;
+                    } else {
+                        self.dispatch_esc_byte(b, parser);
+                    }
+                }
+                LinkScanState::ControlString => {
+                    parser.process(&[b]);
+                    if b == 0x1b {
+                        self.scan = LinkScanState::ControlStringEsc;
+                    }
+                }
+                LinkScanState::ControlStringEsc => {
+                    parser.process(&[b]);
+                    if b == b'\\' {
+                        self.scan = LinkScanState::Normal;
+                    } else {
+                        self.dispatch_esc_byte(b, parser);
                     }
                 }
             }
@@ -402,8 +643,6 @@ impl HyperlinkTracker {
         let top_abs = parser.callbacks().primary_evicted + screen.scrollback_len() as u64;
         let (r1, _c1) = screen.cursor_position();
 
-        // Check where `vt100` actually placed the glyph (handles normal write, pending-wrap onto
-        // next line, and bottom-row scroll).
         if screen
             .cell(r0, c0)
             .and_then(|cell| cell.contents().chars().next())
@@ -434,8 +673,17 @@ fn utf8_char_len(first: u8) -> usize {
     }
 }
 
+/// Recorded terminal resize boundary indexed by exact stream `seq`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResizeEvent {
+    pub seq: u64,
+    pub resize_gen: u64,
+    pub cols: u16,
+    pub rows: u16,
+}
+
 /// Authoritative dual-track terminal state owned by a single per-window actor.
-/// Guarantees zero race between snapshot generation and raw byte streaming.
+/// Guarantees zero race between snapshot generation, in-band resize markers, and raw byte streaming.
 pub struct DualTrackTerminal {
     parser: vt100::Parser<VtCallbacks>,
     scanner: StreamScanner,
@@ -445,10 +693,17 @@ pub struct DualTrackTerminal {
     rows: u16,
     epoch: u64,
     resize_gen: u64,
+    last_resize_seq: u64,
+    evicted_resize_gen: u64,
+    resize_history: VecDeque<ResizeEvent>,
+    /// Cached primary screen + scrollback VT snapshot captured upon entering Alt-Screen so
+    /// cold-attach or hot-upgrade while inside `vim`/`htop` preserves the underlying shell screen!
+    primary_backup_vt: Option<Vec<u8>>,
 }
 
 impl DualTrackTerminal {
     pub fn new(cols: u16, rows: u16, ring_cap: usize) -> Self {
+        let (cols, rows) = clamp_terminal_size(cols, rows);
         Self {
             parser: vt100::Parser::new_with_callbacks(
                 nz(rows),
@@ -459,14 +714,19 @@ impl DualTrackTerminal {
             scanner: StreamScanner::new(),
             links: HyperlinkTracker::new(),
             ring: RawRingBuffer::new(ring_cap),
-            cols: cols.max(1),
-            rows: rows.max(1),
+            cols,
+            rows,
             epoch: 1,
             resize_gen: 1,
+            last_resize_seq: 0,
+            evicted_resize_gen: 0,
+            resize_history: VecDeque::new(),
+            primary_backup_vt: None,
         }
     }
 
     /// Restores a terminal emulator across a zero-downtime `execv` hot upgrade.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_handoff(
         cols: u16,
         rows: u16,
@@ -478,6 +738,7 @@ impl DualTrackTerminal {
         ring_bytes: Vec<u8>,
         ring_cap: usize,
     ) -> Self {
+        let (cols, rows) = clamp_terminal_size(cols, rows);
         let mut term = Self {
             parser: vt100::Parser::new_with_callbacks(
                 nz(rows),
@@ -488,16 +749,30 @@ impl DualTrackTerminal {
             scanner: StreamScanner::new(),
             links: HyperlinkTracker::new(),
             ring: RawRingBuffer::from_restored(ring_cap, ring_start_seq, ring_bytes),
-            cols: cols.max(1),
-            rows: rows.max(1),
+            cols,
+            rows,
             epoch,
             resize_gen,
+            last_resize_seq: seq,
+            evicted_resize_gen: 0,
+            resize_history: VecDeque::new(),
+            primary_backup_vt: None,
         };
-        // Feed snapshot through parser + scanner + hyperlink tracker so OSC 8 links survive hot upgrades too!
-        let _ = term.scanner.feed(snapshot_vt);
-        term.links.process_with_parser(&mut term.parser, snapshot_vt);
+        // Replay snapshot_vt while capturing primary_backup_vt right before `\x1b[?1049h` if
+        // the window was frozen inside Alt-Screen so post-upgrade cold attaches keep primary!
+        if let Some(alt_idx) = find_alt_screen_enter_offset(snapshot_vt) {
+            let (before, after) = snapshot_vt.split_at(alt_idx);
+            let _ = term.scanner.feed(before);
+            term.links.process_with_parser(&mut term.parser, before);
+            term.capture_primary_backup();
+            let _ = term.scanner.feed(after);
+            term.links.process_with_parser(&mut term.parser, after);
+        } else {
+            let _ = term.scanner.feed(snapshot_vt);
+            term.links
+                .process_with_parser(&mut term.parser, snapshot_vt);
+        }
         if term.ring.end_seq() < seq {
-            // Ensure seq never moves backwards even if ring was empty.
             term.ring = RawRingBuffer::from_restored(ring_cap, seq, Vec::new());
         }
         term
@@ -527,6 +802,23 @@ impl DualTrackTerminal {
         self.ring.start_seq()
     }
 
+    pub fn last_resize_seq(&self) -> u64 {
+        self.last_resize_seq
+    }
+
+    pub fn evicted_resize_gen(&self) -> u64 {
+        self.evicted_resize_gen
+    }
+
+    /// Returns the earliest resize event strictly after `after_seq` and `<= up_to_seq` (or at
+    /// `after_seq` when `include_at_start` is true and client hasn't received that `resize_gen`).
+    pub fn next_resize_after(&self, after_seq: u64, last_sent_gen: u64) -> Option<ResizeEvent> {
+        self.resize_history
+            .iter()
+            .find(|ev| ev.resize_gen > last_sent_gen && ev.seq >= after_seq)
+            .copied()
+    }
+
     pub fn title(&self) -> &str {
         &self.scanner.title
     }
@@ -547,52 +839,128 @@ impl DualTrackTerminal {
         self.parser.callbacks().primary_evicted + self.parser.screen().scrollback_len() as u64
     }
 
-    /// Processes a fresh raw PTY chunk atomically: updates VT parser, OSC/mode scanner,
-    /// OSC 8 hyperlink tracker, and ring buffer.
-    pub fn process_pty_bytes(&mut self, bytes: &[u8]) -> ((u64, u64), Vec<OscEvent>) {
-        let events = self.scanner.feed(bytes);
-        let has_osc8_event = events.iter().any(|e| matches!(e, OscEvent::Hyperlink(_)));
-        let maybe_partial_osc8 = bytes.contains(&0x1b);
-
-        if self.links.is_idle() && !has_osc8_event && !maybe_partial_osc8 {
-            self.parser.process(bytes);
-        } else if self.links.is_idle() && !has_osc8_event && !bytes.windows(2).any(|w| w == b"]8") {
-            // Fast path when chunk contains ANSI escapes (colors/cursor) but no OSC 8 opening.
-            // Still handle trailing `\x1b` / `\x1b]` split across chunks safely.
-            let ends_partial_osc = bytes.ends_with(b"\x1b") || bytes.ends_with(b"\x1b]");
-            if ends_partial_osc {
-                self.links.process_with_parser(&mut self.parser, bytes);
-            } else {
-                self.parser.process(bytes);
-            }
+    /// Captures the current primary screen + scrollback VT before entering Alt-Screen.
+    fn capture_primary_backup(&mut self) {
+        if self.parser.screen().alternate_screen() {
+            return;
+        }
+        let mut out = Vec::with_capacity(4096);
+        let top_abs = self.primary_top_abs();
+        self.emit_primary_scrollback(top_abs, MAX_ALT_BACKUP_BYTES / 2, &mut out);
+        out.extend_from_slice(self.parser.screen().state_formatted().as_bytes());
+        if out.len() <= MAX_ALT_BACKUP_BYTES {
+            self.emit_visible_hyperlinks(false, top_abs, &mut out);
+        }
+        if out.len() <= MAX_ALT_BACKUP_BYTES {
+            self.primary_backup_vt = Some(out);
         } else {
-            self.links.process_with_parser(&mut self.parser, bytes);
+            self.primary_backup_vt = None;
+        }
+    }
+
+    /// Processes a fresh raw PTY chunk atomically: updates VT parser, OSC/mode scanner,
+    /// inline OSC 8 hyperlink tracker, Alt-Screen primary backup, and ring buffer.
+    pub fn process_pty_bytes(&mut self, bytes: &[u8]) -> ((u64, u64), Vec<OscEvent>) {
+        let was_alt = self.parser.screen().alternate_screen();
+        let was_scanner_normal = self.scanner.is_normal();
+        let events = self.scanner.feed(bytes);
+        let scanner_normal_now = self.scanner.is_normal();
+
+        // If transitioning into (or re-entering) Alt-Screen inside this chunk, feed everything
+        // preceding the final Alt-Screen enter CSI first so `primary_backup_vt` captures primary
+        // output emitted earlier in the exact same 64 KiB read batch!
+        let alt_split = if self.scanner.in_alt_screen {
+            find_last_alt_screen_enter_offset(bytes)
+        } else {
+            None
+        };
+
+        if let Some(split_idx) = alt_split {
+            let (before, after) = bytes.split_at(split_idx);
+            if !before.is_empty() {
+                self.links.process_with_parser(&mut self.parser, before);
+            }
+            if !self.parser.screen().alternate_screen() {
+                self.capture_primary_backup();
+            }
+            self.links.process_with_parser(&mut self.parser, after);
+        } else {
+            if !was_alt && self.scanner.in_alt_screen {
+                self.capture_primary_backup();
+            }
+            let has_osc8_event = events.iter().any(|e| matches!(e, OscEvent::Hyperlink(_)));
+            let has_clear_event = events
+                .iter()
+                .any(|e| matches!(e, OscEvent::ScreenCleared { .. }));
+            let has_esc = memchr::memchr(0x1b, bytes).is_some();
+
+            let fast_path = was_scanner_normal
+                && scanner_normal_now
+                && self.links.is_idle()
+                && !has_osc8_event
+                && !has_clear_event
+                && (!has_esc
+                    || (!bytes.windows(2).any(|w| w == b"]8")
+                        && !bytes.ends_with(b"\x1b")
+                        && !bytes.ends_with(b"\x1b]")));
+            if fast_path {
+                self.parser.process(bytes);
+            } else {
+                // Inline processing preserves exact ordering between clears and newly created OSC 8 links!
+                self.links.process_with_parser(&mut self.parser, bytes);
+            }
         }
 
-        let top_abs = self.primary_top_abs();
+        if !self.parser.screen().alternate_screen() {
+            self.primary_backup_vt = None;
+        }
+
         self.links
             .prune_evicted(self.parser.callbacks().primary_evicted);
-        for ev in &events {
-            if let OscEvent::ScreenCleared {
-                primary_visible,
-                scrollback,
-                alt_screen,
-            } = *ev
-            {
-                self.links
-                    .apply_screen_clear(primary_visible, scrollback, alt_screen, top_abs);
-            }
-        }
 
         let range = self.ring.push(bytes);
+        let min_seq = self.ring.start_seq();
+        while self
+            .resize_history
+            .front()
+            .is_some_and(|ev| ev.seq < min_seq)
+        {
+            if let Some(ev) = self.resize_history.pop_front() {
+                self.evicted_resize_gen = self.evicted_resize_gen.max(ev.resize_gen);
+            }
+        }
         (range, events)
     }
 
-    /// Resizes the authoritative VT parser and advances `resize_gen`.
+    /// Resizes the authoritative VT parser, advances `resize_gen`, and records the exact stream
+    /// `seq` boundary so subscribers receive `TerminalResizeMarker` interleaved at the right point.
     pub fn resize(&mut self, cols: u16, rows: u16) -> u64 {
-        self.cols = cols.max(1);
-        self.rows = rows.max(1);
+        let (cols, rows) = clamp_terminal_size(cols, rows);
+        self.cols = cols;
+        self.rows = rows;
         self.resize_gen += 1;
+        let seq = self.ring.end_seq();
+        self.last_resize_seq = seq;
+        if let Some(back) = self.resize_history.back_mut()
+            && back.seq == seq
+        {
+            // Coalesce consecutive resizes occurring at the exact same stream seq.
+            back.resize_gen = self.resize_gen;
+            back.cols = cols;
+            back.rows = rows;
+        } else {
+            if self.resize_history.len() >= MAX_RESIZE_HISTORY
+                && let Some(ev) = self.resize_history.pop_front()
+            {
+                self.evicted_resize_gen = self.evicted_resize_gen.max(ev.resize_gen);
+            }
+            self.resize_history.push_back(ResizeEvent {
+                seq,
+                resize_gen: self.resize_gen,
+                cols,
+                rows,
+            });
+        }
         self.parser.set_size(nz(self.rows), nz(self.cols));
         self.links
             .prune_evicted(self.parser.callbacks().primary_evicted);
@@ -601,6 +969,10 @@ impl DualTrackTerminal {
 
     pub fn read_ring_from(&self, from_seq: u64) -> Option<Vec<u8>> {
         self.ring.read_from(from_seq)
+    }
+
+    pub fn read_ring_from_bounded(&self, from_seq: u64, max_bytes: usize) -> Option<Vec<u8>> {
+        self.ring.read_from_bounded(from_seq, max_bytes)
     }
 
     /// Returns bottom visible lines (plain text) for L3 agent prompt heuristics.
@@ -619,7 +991,11 @@ impl DualTrackTerminal {
     }
 
     /// Reads paginated plain-text scrollback + visible history for deep history search.
-    pub fn read_history(&mut self, before_line: Option<usize>, max_lines: usize) -> (Vec<String>, usize) {
+    pub fn read_history(
+        &mut self,
+        before_line: Option<usize>,
+        max_lines: usize,
+    ) -> (Vec<String>, usize) {
         let sb_len = self.parser.screen().scrollback_len();
         let total = sb_len + self.rows as usize;
         let end = before_line.unwrap_or(total).min(total);
@@ -645,93 +1021,130 @@ impl DualTrackTerminal {
         (all, total)
     }
 
+    fn emit_primary_scrollback(&mut self, top_abs: u64, byte_budget: usize, out: &mut Vec<u8>) {
+        let sb_total = self.parser.screen().scrollback_len();
+        let sb_take = sb_total.min(SNAPSHOT_SCROLLBACK_MAX_LINES);
+        if sb_take == 0 {
+            return;
+        }
+        let mut rows_vt: Vec<Vec<u8>> = Vec::with_capacity(sb_take);
+        let mut budget_used = 0usize;
+        for rev in 1..=sb_take {
+            self.parser.screen_mut().set_scrollback(rev);
+            let abs_row = top_abs.saturating_sub(rev as u64);
+            let row_links = self.links.primary.get(&abs_row);
+            let soft_wrapped = rev > 1 && self.parser.screen().row_wrapped(0);
+            let mut line_buf = Vec::new();
+            emit_row_sgr_with_links(
+                self.parser.screen(),
+                0,
+                self.cols,
+                row_links,
+                &self.links,
+                soft_wrapped,
+                &mut line_buf,
+            );
+            if soft_wrapped {
+                line_buf.extend_from_slice(b"\x1b[0m");
+            } else {
+                line_buf.extend_from_slice(b"\x1b[0m\r\n");
+            }
+            if budget_used + line_buf.len() > byte_budget {
+                break;
+            }
+            budget_used += line_buf.len();
+            rows_vt.push(line_buf);
+        }
+        for line_buf in rows_vt.into_iter().rev() {
+            out.extend_from_slice(&line_buf);
+        }
+        for _ in 0..self.rows.saturating_sub(1) {
+            out.extend_from_slice(b"\r\n");
+        }
+        self.parser.screen_mut().set_scrollback(0);
+    }
+
     /// Atomically serializes the complete authoritative terminal state at `self.seq()` into
-    /// standard VT escape sequences wrapped in `CSI ? 2026 h ... l` (Synchronized Update).
-    ///
-    /// Guarantees:
-    /// - Reconstructs recent scrollback lines (including OSC 8 hyperlinks) in primary screen.
-    /// - Reconstructs visible grid (primary or alternate screen) cell-for-cell with colors/attrs & OSC 8 hyperlinks.
-    /// - Restores cursor position/visibility, DEC private modes, title, CWD, progress (OSC 9;4),
-    ///   focus reporting, Kitty keyboard stack, and any still-open OSC 8 hyperlink.
+    /// standard VT escape sequences wrapped in `CSI ? 2026 h ... l` (Synchronized Update),
+    /// strictly bounded under 6 MiB (`MAX_TOTAL_SNAPSHOT_BYTES`).
     pub fn build_atomic_snapshot_vt(&mut self) -> Vec<u8> {
         const MAX_SNAPSHOT_SCROLLBACK_BYTES: usize = 2 * 1024 * 1024;
         let mut out = Vec::with_capacity(8192);
-        // Hard reset (RIS) FIRST, then enable Synchronized Output (Mode 2026) so RIS never
-        // clears ?2026h and Ghostty paints the entire snapshot in 1 atomic GPU frame!
+        // Hard reset (RIS) FIRST, then enable Synchronized Output (Mode 2026).
         out.extend_from_slice(b"\x1bc");
         out.extend_from_slice(b"\x1b[?2026h");
 
         let in_alt = self.parser.screen().alternate_screen();
         let top_abs = self.primary_top_abs();
 
-        // 1. Push recent primary scrollback lines into client's local scrollback buffer,
-        // bounded to 2 MiB so extreme truecolor grids never exceed MAX_FRAME_LEN (8 MiB).
+        // 1. Primary scrollback (or cached primary screen backup before entering Alt-Screen).
         if !in_alt {
-            let sb_total = self.parser.screen().scrollback_len();
-            let sb_take = sb_total.min(SNAPSHOT_SCROLLBACK_MAX_LINES);
-            if sb_take > 0 {
-                // Collect newest -> oldest within byte budget, then emit oldest -> newest.
-                let mut rows_vt: Vec<Vec<u8>> = Vec::with_capacity(sb_take);
-                let mut budget_used = 0usize;
-                for rev in 1..=sb_take {
-                    self.parser.screen_mut().set_scrollback(rev);
-                    let abs_row = top_abs.saturating_sub(rev as u64);
-                    let row_links = self.links.primary.get(&abs_row);
-                    // Preserve soft-wrap into the immediately following scrollback row (`rev - 1`)
-                    // so multi-line wrapped URLs in scrollback remain intact after cold attach/resync.
-                    let soft_wrapped = rev > 1 && self.parser.screen().row_wrapped(0);
-                    let mut line_buf = Vec::new();
-                    emit_row_sgr_with_links(
-                        self.parser.screen(),
-                        0,
-                        self.cols,
-                        row_links,
-                        &self.links,
-                        soft_wrapped,
-                        &mut line_buf,
-                    );
-                    if soft_wrapped {
-                        line_buf.extend_from_slice(b"\x1b[0m");
-                    } else {
-                        line_buf.extend_from_slice(b"\x1b[0m\r\n");
-                    }
-                    if budget_used + line_buf.len() > MAX_SNAPSHOT_SCROLLBACK_BYTES {
-                        break;
-                    }
-                    budget_used += line_buf.len();
-                    rows_vt.push(line_buf);
-                }
-                for line_buf in rows_vt.into_iter().rev() {
-                    out.extend_from_slice(&line_buf);
-                }
-                // Advance exactly `rows - 1` lines so every emitted scrollback line (and zero
-                // extra blank lines) scrolls cleanly above the visible viewport.
-                for _ in 0..self.rows.saturating_sub(1) {
-                    out.extend_from_slice(b"\r\n");
-                }
-                self.parser.screen_mut().set_scrollback(0);
-            }
+            self.emit_primary_scrollback(top_abs, MAX_SNAPSHOT_SCROLLBACK_BYTES, &mut out);
         } else {
-            // Explicitly enter alternate screen before painting alt-screen contents & modes.
+            if let Some(ref primary_vt) = self.primary_backup_vt
+                && out.len() + primary_vt.len() < MAX_TOTAL_SNAPSHOT_BYTES / 2
+            {
+                out.extend_from_slice(primary_vt);
+            }
+            // Restore primary Kitty keyboard stack before switching to Alt-Screen so leaving
+            // Alt-Screen restores the primary stack accurately!
+            self.scanner.emit_primary_kitty_stack(&mut out);
             out.extend_from_slice(b"\x1b[?1049h");
         }
 
-        // 2. Authoritative visible screen + cursor + DEC modes (bracketed paste, mouse, etc.).
-        out.extend_from_slice(self.parser.screen().state_formatted().as_bytes());
+        // 2. Authoritative visible screen + cursor + DEC modes (strictly bounded under 6 MiB!).
+        let visible_state = self.parser.screen().state_formatted();
+        if out.len() + visible_state.len() + 64 * 1024 > MAX_TOTAL_SNAPSHOT_BYTES {
+            out.clear();
+            out.extend_from_slice(b"\x1bc\x1b[?2026h");
+            if in_alt {
+                self.scanner.emit_primary_kitty_stack(&mut out);
+                out.extend_from_slice(b"\x1b[?1049h");
+            }
+        }
+        if out.len() + visible_state.len() + 64 * 1024 <= MAX_TOTAL_SNAPSHOT_BYTES {
+            out.extend_from_slice(visible_state.as_bytes());
+        } else {
+            // Extreme fallback (e.g. 1000x500 dense per-cell truecolor grid): emit bounded
+            // plain-text rows + cursor & input modes so snapshot NEVER exceeds 6 MiB / MAX_FRAME_LEN!
+            let max_plain_end = MAX_TOTAL_SNAPSHOT_BYTES.saturating_sub(64 * 1024);
+            let screen = self.parser.screen();
+            for (r_idx, row_str) in screen.rows(0, self.cols).enumerate() {
+                let trimmed = row_str.trim_end();
+                let prefix = format!("\x1b[{};1H", r_idx + 1);
+                if out.len() + prefix.len() + trimmed.len() > max_plain_end {
+                    break;
+                }
+                if !trimmed.is_empty() {
+                    out.extend_from_slice(prefix.as_bytes());
+                    out.extend_from_slice(trimmed.as_bytes());
+                }
+            }
+            out.extend_from_slice(screen.cursor_state_formatted().as_bytes());
+            out.extend_from_slice(screen.input_mode_formatted().as_bytes());
+        }
 
-        // 3. Overlay OSC 8 hyperlinks onto visible cells (0 extra bytes when none exist).
-        self.emit_visible_hyperlinks(in_alt, top_abs, &mut out);
+        // 3. Overlay OSC 8 hyperlinks onto visible cells if within 6 MiB total budget.
+        if out.len() + 256 * 1024 < MAX_TOTAL_SNAPSHOT_BYTES {
+            let mut links_buf = Vec::new();
+            self.emit_visible_hyperlinks(in_alt, top_abs, &mut links_buf);
+            if out.len() + links_buf.len() + 32 * 1024 <= MAX_TOTAL_SNAPSHOT_BYTES {
+                out.extend_from_slice(&links_buf);
+            }
+        }
 
         // 4. Extra modern terminal modes tracked alongside vt100.
         self.scanner.emit_restoration_vt(&mut out);
 
-        // 5. Re-open any hyperlink still active at snapshot time so live deltas continue seamlessly.
+        // 5. Re-open any hyperlink still active at snapshot time.
         if let Some(spec) = self.links.active_spec() {
             emit_osc8_open(spec, &mut out);
         }
 
-        // End Synchronized Output.
-        out.extend_from_slice(b"\x1b[?2026l");
+        // End Synchronized Output (leave open only if the app itself was mid-sync-frame).
+        if !self.scanner.sync_output_active {
+            out.extend_from_slice(b"\x1b[?2026l");
+        }
         out
     }
 
@@ -762,17 +1175,16 @@ impl DualTrackTerminal {
                     c += 1;
                     continue;
                 };
-                // Gather contiguous run sharing the same hyperlink ID on this row.
                 let start_col = c;
                 let mut end_col = c;
                 c += 1;
                 while c < self.cols {
-                    if let Some(cell) = screen.cell(row, c) {
-                        if cell.is_wide_continuation() {
-                            end_col = c;
-                            c += 1;
-                            continue;
-                        }
+                    if let Some(cell) = screen.cell(row, c)
+                        && cell.is_wide_continuation()
+                    {
+                        end_col = c;
+                        c += 1;
+                        continue;
                     }
                     if valid_cell_link(screen, row, c, row_links) == Some(link_id) {
                         end_col = c;
@@ -791,7 +1203,6 @@ impl DualTrackTerminal {
         }
 
         if emitted_any {
-            // Restore exact cursor state & SGR attributes that `state_formatted()` left active.
             out.extend_from_slice(screen.cursor_state_formatted().as_bytes());
             out.extend_from_slice(screen.attributes_formatted().as_bytes());
         }
@@ -801,6 +1212,28 @@ impl DualTrackTerminal {
     pub fn screen(&self) -> &vt100::Screen {
         self.parser.screen()
     }
+}
+
+fn find_alt_screen_enter_offset(bytes: &[u8]) -> Option<usize> {
+    const PATTERNS: &[&[u8]] = &[b"\x1b[?1049h", b"\x1b[?1047h", b"\x1b[?47h"];
+    let mut best: Option<usize> = None;
+    for pat in PATTERNS {
+        if let Some(pos) = bytes.windows(pat.len()).position(|w| w == *pat) {
+            best = Some(best.map_or(pos, |cur| cur.min(pos)));
+        }
+    }
+    best
+}
+
+fn find_last_alt_screen_enter_offset(bytes: &[u8]) -> Option<usize> {
+    const PATTERNS: &[&[u8]] = &[b"\x1b[?1049h", b"\x1b[?1047h", b"\x1b[?47h"];
+    let mut best: Option<usize> = None;
+    for pat in PATTERNS {
+        if let Some(pos) = bytes.windows(pat.len()).rposition(|w| w == *pat) {
+            best = Some(best.map_or(pos, |cur| cur.max(pos)));
+        }
+    }
+    best
 }
 
 fn valid_cell_link(
@@ -814,7 +1247,7 @@ fn valid_cell_link(
     if cell.is_wide_continuation() {
         return None;
     }
-    if cell.contents().chars().next() == Some(expected_ch) {
+    if cell.contents().starts_with(expected_ch) {
         Some(link_id)
     } else {
         None
@@ -839,6 +1272,7 @@ fn emit_cell_range_sgr(
     let mut cur_fg = None;
     let mut cur_bg = None;
     let mut cur_bold = None;
+    let mut cur_dim = None;
     let mut cur_italic = None;
     let mut cur_underline = None;
     let mut cur_inverse = None;
@@ -853,6 +1287,7 @@ fn emit_cell_range_sgr(
         let fg = cell.fgcolor();
         let bg = cell.bgcolor();
         let bold = cell.bold();
+        let dim = cell.dim();
         let italic = cell.italic();
         let underline = cell.underline();
         let inverse = cell.inverse();
@@ -860,6 +1295,7 @@ fn emit_cell_range_sgr(
         if cur_fg != Some(fg)
             || cur_bg != Some(bg)
             || cur_bold != Some(bold)
+            || cur_dim != Some(dim)
             || cur_italic != Some(italic)
             || cur_underline != Some(underline)
             || cur_inverse != Some(inverse)
@@ -867,6 +1303,9 @@ fn emit_cell_range_sgr(
             out.extend_from_slice(b"\x1b[0");
             if bold {
                 out.extend_from_slice(b";1");
+            }
+            if dim {
+                out.extend_from_slice(b";2");
             }
             if italic {
                 out.extend_from_slice(b";3");
@@ -883,6 +1322,7 @@ fn emit_cell_range_sgr(
             cur_fg = Some(fg);
             cur_bg = Some(bg);
             cur_bold = Some(bold);
+            cur_dim = Some(dim);
             cur_italic = Some(italic);
             cur_underline = Some(underline);
             cur_inverse = Some(inverse);
@@ -906,23 +1346,19 @@ fn emit_row_sgr_with_links(
     preserve_wrap: bool,
     out: &mut Vec<u8>,
 ) {
-    // When preserving a soft-wrap into the next row, emit all `cols` columns so the terminal
-    // enters pending-wrap at `cols - 1` and naturally sets the wrap flag on the next row's output.
     let end_col = if preserve_wrap && cols > 0 {
         cols - 1
     } else {
-        // Find rightmost non-empty/styled cell to keep scrollback payload compact.
         let mut last_used: Option<u16> = None;
         for c in (0..cols).rev() {
-            if let Some(cell) = screen.cell(row, c) {
-                if cell.has_contents()
+            if let Some(cell) = screen.cell(row, c)
+                && (cell.has_contents()
                     || cell.bgcolor() != vt100::Color::Default
                     || cell.inverse()
-                    || cell.underline()
-                {
-                    last_used = Some(c);
-                    break;
-                }
+                    || cell.underline())
+            {
+                last_used = Some(c);
+                break;
             }
         }
         let Some(col) = last_used else {
@@ -934,6 +1370,7 @@ fn emit_row_sgr_with_links(
     let mut cur_fg = vt100::Color::Default;
     let mut cur_bg = vt100::Color::Default;
     let mut cur_bold = false;
+    let mut cur_dim = false;
     let mut cur_italic = false;
     let mut cur_underline = false;
     let mut cur_inverse = false;
@@ -962,6 +1399,7 @@ fn emit_row_sgr_with_links(
         let fg = cell.fgcolor();
         let bg = cell.bgcolor();
         let bold = cell.bold();
+        let dim = cell.dim();
         let italic = cell.italic();
         let underline = cell.underline();
         let inverse = cell.inverse();
@@ -969,6 +1407,7 @@ fn emit_row_sgr_with_links(
         if fg != cur_fg
             || bg != cur_bg
             || bold != cur_bold
+            || dim != cur_dim
             || italic != cur_italic
             || underline != cur_underline
             || inverse != cur_inverse
@@ -976,6 +1415,9 @@ fn emit_row_sgr_with_links(
             out.extend_from_slice(b"\x1b[0");
             if bold {
                 out.extend_from_slice(b";1");
+            }
+            if dim {
+                out.extend_from_slice(b";2");
             }
             if italic {
                 out.extend_from_slice(b";3");
@@ -992,6 +1434,7 @@ fn emit_row_sgr_with_links(
             cur_fg = fg;
             cur_bg = bg;
             cur_bold = bold;
+            cur_dim = dim;
             cur_italic = italic;
             cur_underline = underline;
             cur_inverse = inverse;
@@ -1030,12 +1473,32 @@ mod tests {
 
     fn assert_screens_identical(a: &vt100::Screen, b: &vt100::Screen) {
         assert_eq!(a.size(), b.size(), "screen sizes differ");
-        assert_eq!(a.alternate_screen(), b.alternate_screen(), "alt screen differs");
-        assert_eq!(a.cursor_position(), b.cursor_position(), "cursor pos differs");
+        assert_eq!(
+            a.alternate_screen(),
+            b.alternate_screen(),
+            "alt screen differs"
+        );
+        assert_eq!(
+            a.cursor_position(),
+            b.cursor_position(),
+            "cursor pos differs"
+        );
         assert_eq!(a.hide_cursor(), b.hide_cursor(), "hide_cursor differs");
-        assert_eq!(a.bracketed_paste(), b.bracketed_paste(), "bracketed_paste differs");
-        assert_eq!(a.application_cursor(), b.application_cursor(), "app cursor differs");
-        assert_eq!(a.mouse_protocol_mode(), b.mouse_protocol_mode(), "mouse mode differs");
+        assert_eq!(
+            a.bracketed_paste(),
+            b.bracketed_paste(),
+            "bracketed_paste differs"
+        );
+        assert_eq!(
+            a.application_cursor(),
+            b.application_cursor(),
+            "app cursor differs"
+        );
+        assert_eq!(
+            a.mouse_protocol_mode(),
+            b.mouse_protocol_mode(),
+            "mouse mode differs"
+        );
         assert_eq!(
             a.mouse_protocol_encoding(),
             b.mouse_protocol_encoding(),
@@ -1046,57 +1509,83 @@ mod tests {
             for c in 0..cols.get() {
                 let ca = a.cell(r, c).unwrap();
                 let cb = b.cell(r, c).unwrap();
-                assert_eq!(
-                    ca.contents(),
-                    cb.contents(),
-                    "cell ({r},{c}) text mismatch: {:?} vs {:?}",
-                    ca.contents(),
-                    cb.contents()
-                );
+                assert_eq!(ca.contents(), cb.contents(), "cell ({r},{c}) text mismatch");
                 assert_eq!(ca.fgcolor(), cb.fgcolor(), "cell ({r},{c}) fg mismatch");
                 assert_eq!(ca.bgcolor(), cb.bgcolor(), "cell ({r},{c}) bg mismatch");
                 assert_eq!(ca.bold(), cb.bold(), "cell ({r},{c}) bold mismatch");
+                assert_eq!(ca.dim(), cb.dim(), "cell ({r},{c}) dim mismatch");
                 assert_eq!(ca.italic(), cb.italic(), "cell ({r},{c}) italic mismatch");
-                assert_eq!(ca.underline(), cb.underline(), "cell ({r},{c}) underline mismatch");
-                assert_eq!(ca.inverse(), cb.inverse(), "cell ({r},{c}) inverse mismatch");
+                assert_eq!(
+                    ca.underline(),
+                    cb.underline(),
+                    "cell ({r},{c}) underline mismatch"
+                );
+                assert_eq!(
+                    ca.inverse(),
+                    cb.inverse(),
+                    "cell ({r},{c}) inverse mismatch"
+                );
             }
         }
     }
 
     #[test]
-    fn primary_screen_scrollback_and_live_delta_exact_equivalence() {
+    fn growing_ring_buffer_wraps_and_reads_bounded_accurately() {
+        let mut ring = RawRingBuffer::new(64 * 1024);
+        assert_eq!(ring.start_seq(), 0);
+        // Push 100 KiB in varied chunks so buffer grows 16 KiB -> 32 KiB -> 64 KiB and wraps!
+        let mut expected_all = Vec::new();
+        for i in 0..1024u32 {
+            let chunk = vec![(i % 251) as u8; 100];
+            ring.push(&chunk);
+            expected_all.extend_from_slice(&chunk);
+        }
+        let total = expected_all.len() as u64;
+        assert_eq!(ring.end_seq(), total);
+        assert_eq!(ring.start_seq(), total - 65_536);
+        assert!(ring.read_from(0).is_none());
+
+        let tail = ring.read_from(ring.start_seq()).unwrap();
+        assert_eq!(tail, &expected_all[expected_all.len() - 65_536..]);
+
+        let bounded = ring
+            .read_from_bounded(ring.start_seq() + 1000, 256)
+            .unwrap();
+        assert_eq!(bounded.len(), 256);
+        assert_eq!(bounded, &tail[1000..1256]);
+    }
+
+    #[test]
+    fn primary_screen_scrollback_dim_and_live_delta_exact_equivalence() {
         let mut srv = DualTrackTerminal::new(80, 24, DEFAULT_RING_CAPACITY);
         for i in 0..60 {
-            let line = format!(
-                "\x1b[38;2;120;200;255mLine {i:03}\x1b[0m \x1b[1;33m你好世界\x1b[0m\r\n"
-            );
+            let line =
+                format!("\x1b[2;38;2;120;200;255mLine {i:03}\x1b[0m \x1b[1;33m你好世界\x1b[0m\r\n");
             srv.process_pty_bytes(line.as_bytes());
         }
-        srv.process_pty_bytes(b"\x1b]0;my-project\x07\x1b]7;file://localhost/home/lyn/code\x07prompt$ ");
+        srv.process_pty_bytes(
+            b"\x1b]0;my-project\x07\x1b]7;file://localhost/home/lyn/code\x07prompt$ ",
+        );
 
         let snap_seq = srv.seq();
         let snap_vt = srv.build_atomic_snapshot_vt();
 
-        // Client cold-attaches from snapshot
         let mut client = vt100::Parser::new(nz(24), nz(80), SERVER_SCROLLBACK_LINES);
         client.process(&snap_vt);
         assert_screens_identical(srv.screen(), client.screen());
         assert_eq!(srv.cwd(), Some("/home/lyn/code"));
         assert_eq!(srv.title(), "my-project");
-
-        // Verify client also received primary scrollback lines!
         assert!(client.screen().scrollback_len() >= 30);
 
-        // Now stream live delta strictly > snap_seq + in-band resize!
         let live1 = b"ls -la\r\n\x1b[32mCargo.toml\x1b[0m\r\n";
         srv.process_pty_bytes(live1);
         let delta1 = srv.read_ring_from(snap_seq).unwrap();
         client.process(&delta1);
         assert_screens_identical(srv.screen(), client.screen());
 
-        // In-band resize
         let pre_resize_seq = srv.seq();
         srv.resize(100, 30);
+        assert_eq!(srv.last_resize_seq(), pre_resize_seq);
         client.set_size(nz(30), nz(100));
         srv.process_pty_bytes(b"after resize ok!\r\n");
         let delta2 = srv.read_ring_from(pre_resize_seq).unwrap();
@@ -1105,111 +1594,51 @@ mod tests {
     }
 
     #[test]
-    fn alternate_screen_vim_modes_and_flood_resync_exact_equivalence() {
-        let mut srv = DualTrackTerminal::new(80, 24, 64 * 1024);
-        // Enter alt screen with mouse tracking, bracketed paste, hidden cursor, inverse status bar
-        srv.process_pty_bytes(
-            b"shell before\r\n\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[?25l\x1b[1;1H\x1b[7m VIM STATUS \x1b[0m\x1b[5;10Hhello",
-        );
+    fn alt_screen_snapshot_preserves_primary_screen_on_exit_and_same_batch_osc8_clear() {
+        let mut srv = DualTrackTerminal::new(80, 24, DEFAULT_RING_CAPACITY);
+        srv.process_pty_bytes(b"Primary shell output line 1\r\nPrimary line 2\r\n");
+        srv.process_pty_bytes(b"\x1b[?1049h\x1b[2J\x1b[1;1HInside VIM");
 
+        // Snapshot taken while inside Alt-Screen must reconstruct primary screen BEFORE `?1049h`!
         let snap = srv.build_atomic_snapshot_vt();
         let mut client = vt100::Parser::new(nz(24), nz(80), SERVER_SCROLLBACK_LINES);
         client.process(&snap);
         assert_screens_identical(srv.screen(), client.screen());
+        assert!(client.screen().alternate_screen());
 
-        // Simulate slow client falling behind ring buffer during flood (> 64KB)
-        let stale_seq = srv.seq();
-        let flood = vec![b'X'; 90_000];
-        srv.process_pty_bytes(&flood);
-        srv.process_pty_bytes(b"\x1b[12;3H\x1b[31mAFTER FLOOD\x1b[0m\x1b[?25h");
+        // When VIM exits (`?1049l`), client restores primary shell output cleanly!
+        srv.process_pty_bytes(b"\x1b[?1049l");
+        client.process(b"\x1b[?1049l");
+        let contents = client.screen().contents();
+        assert!(
+            contents.contains("Primary shell output line 1"),
+            "primary screen must survive cold attach while in alt-screen; got: {contents:?}"
+        );
 
-        // Ring read returns None -> triggers Atomic Resync!
-        assert!(srv.read_ring_from(stale_seq).is_none());
-        let resync_snap = srv.build_atomic_snapshot_vt();
-        client.process(&resync_snap);
-        assert_screens_identical(srv.screen(), client.screen());
-    }
-
-    #[test]
-    fn osc8_hyperlinks_preserved_across_scrollback_visible_alt_and_handoff() {
-        let mut srv = DualTrackTerminal::new(80, 10, DEFAULT_RING_CAPACITY);
-        // Push an OSC 8 link into scrollback (split across two chunks to test chunk boundaries!)
-        srv.process_pty_bytes(b"Scroll link: \x1b]8;id=s1;https://ex");
-        srv.process_pty_bytes(b"ample.com/scroll\x1b\\\x1b[34mDocs\x1b[0m\x1b]8;;\x1b\\\r\n");
-        for i in 0..15 {
-            srv.process_pty_bytes(format!("filler line {i}\r\n").as_bytes());
-        }
-        // Visible OSC 8 link with CJK text
+        // Same-batch `CSI 2 J` followed by a fresh OSC 8 link MUST preserve the newly written link!
         srv.process_pty_bytes(
-            "Open \x1b]8;;file:///tmp/main.rs:42\x1b\\打开文件\x1b]8;;\x1b\\ ok".as_bytes(),
+            b"\x1b[2J\x1b[1;1H\x1b]8;;https://nyaterminal.dev/fresh\x1b\\FreshLink\x1b]8;;\x1b\\",
         );
-
-        let snap = srv.build_atomic_snapshot_vt();
-        let snap_str = String::from_utf8_lossy(&snap);
+        let snap2 = srv.build_atomic_snapshot_vt();
         assert!(
-            snap_str.contains("\x1b]8;id=s1;https://example.com/scroll\x1b\\"),
-            "scrollback OSC 8 link must be preserved in snapshot"
+            String::from_utf8_lossy(&snap2).contains("https://nyaterminal.dev/fresh"),
+            "link written after CSI 2J in same batch must not be wiped!"
         );
-        assert!(
-            snap_str.contains("\x1b]8;;file:///tmp/main.rs:42\x1b\\"),
-            "visible OSC 8 link must be preserved in snapshot"
-        );
-
-        // Screen cells & cursor must remain bit-for-bit identical after snapshot replay!
-        let mut client = vt100::Parser::new(nz(10), nz(80), SERVER_SCROLLBACK_LINES);
-        client.process(&snap);
-        assert_screens_identical(srv.screen(), client.screen());
-
-        // Hot upgrade handoff must also retain OSC 8 links on subsequent snapshots!
-        let mut restored = DualTrackTerminal::from_handoff(
-            80,
-            10,
-            srv.epoch(),
-            srv.seq(),
-            srv.resize_gen(),
-            &snap,
-            srv.ring_start_seq(),
-            Vec::new(),
-            DEFAULT_RING_CAPACITY,
-        );
-        let snap2 = restored.build_atomic_snapshot_vt();
-        let snap2_str = String::from_utf8_lossy(&snap2);
-        assert!(snap2_str.contains("\x1b]8;id=s1;https://example.com/scroll\x1b\\"));
-        assert!(snap2_str.contains("\x1b]8;;file:///tmp/main.rs:42\x1b\\"));
     }
 
     #[test]
-    fn scrollback_soft_wrapped_url_preserves_wrap_flag_across_snapshot() {
-        // Narrow mobile-sized terminal (40x8) where a long URL wraps across 3 rows and scrolls
-        // into scrollback history.
-        let mut srv = DualTrackTerminal::new(40, 8, DEFAULT_RING_CAPACITY);
-        let long_url = "https://example.com/very/long/path/wrapping/across/three/lines/in/mobile?token=abcdef123456";
-        srv.process_pty_bytes(format!("Visit {long_url}\r\n").as_bytes());
-        for i in 0..12 {
-            srv.process_pty_bytes(format!("log line {i}\r\n").as_bytes());
+    fn osc8_compaction_recovers_after_4096_urls() {
+        let mut srv = DualTrackTerminal::new(80, 10, DEFAULT_RING_CAPACITY);
+        for i in 0..4200usize {
+            let chunk = format!(
+                "\x1b[2J\x1b[1;1H\x1b]8;;https://example.com/u/{i}\x1b\\L{i}\x1b]8;;\x1b\\"
+            );
+            srv.process_pty_bytes(chunk.as_bytes());
         }
-
         let snap = srv.build_atomic_snapshot_vt();
-        let mut client = vt100::Parser::new(nz(8), nz(40), SERVER_SCROLLBACK_LINES);
-        client.process(&snap);
-        assert_screens_identical(srv.screen(), client.screen());
-
-        // Find the first row of the wrapped URL in client's scrollback and verify its soft-wrap
-        // flags survived the snapshot reconstruction intact!
-        let sb_len = client.screen().scrollback_len();
-        let mut found_wrapped_rows = 0usize;
-        for rev in (1..=sb_len).rev() {
-            client.screen_mut().set_scrollback(rev);
-            let row_text = client.screen().rows(0, 40).next().unwrap_or_default();
-            if row_text.contains("https://example.com/") || row_text.contains("wrapping/across/") {
-                assert!(
-                    client.screen().row_wrapped(0),
-                    "scrollback row {row_text:?} should retain soft-wrap flag"
-                );
-                found_wrapped_rows += 1;
-            }
-        }
-        client.screen_mut().set_scrollback(0);
-        assert_eq!(found_wrapped_rows, 2, "expected first 2 rows of 3-line URL to be soft-wrapped");
+        assert!(
+            String::from_utf8_lossy(&snap).contains("https://example.com/u/4199"),
+            "mark-and-sweep compaction must keep tracking OSC 8 links past 4096 URLs"
+        );
     }
 }

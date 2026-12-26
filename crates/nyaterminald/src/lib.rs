@@ -8,8 +8,8 @@ pub mod terminal;
 pub mod upgrade;
 
 pub use daemon::{
-    default_config_dir, default_socket_path, start_daemon, DaemonOptions, DaemonStoredConfig,
-    RunningDaemon, UpgradeRequest, UNIX_MAGIC_CLIENT, UNIX_MAGIC_IPC,
+    DaemonOptions, DaemonStoredConfig, RunningDaemon, UNIX_MAGIC_CLIENT, UNIX_MAGIC_IPC,
+    UpgradeRequest, default_config_dir, default_socket_path, start_daemon,
 };
 pub use manager::HostManager;
 pub use self_update::{SelfUpdateRuntimeConfig, UpgradeController};

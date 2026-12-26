@@ -5,20 +5,28 @@ import SwiftUI
 
 #if canImport(AppKit)
 import AppKit
+#elseif canImport(UIKit)
+import UIKit
 #endif
 
 /// Tracks live `GhosttyWindowSession` instances across the app with a bounded LRU cache
-/// (default 10 sessions) so menu actions (Paste File/Image, Focus, Hot Upgrade reattach)
-/// can interact directly with recent Metal terminal surfaces without keeping unbounded
-/// background PTY streams attached indefinitely.
+/// (default 10 on macOS, 4 on iOS) so menu actions (Paste File/Image, Focus, Hot Upgrade
+/// reattach) can interact directly with recent Metal terminal surfaces without keeping
+/// unbounded background PTY streams attached indefinitely.
 @MainActor
 public final class AppSessionRegistry {
-    public static let defaultMaxCachedSessions: Int = 10
+    #if os(iOS)
+    public nonisolated static let defaultMaxCachedSessions: Int = 4
+    #else
+    public nonisolated static let defaultMaxCachedSessions: Int = 10
+    #endif
 
     public let maxCachedSessions: Int
     public private(set) var sessions: [WindowSelection: GhosttyWindowSession] = [:]
     /// Cached session keys ordered from least-recently-used (`first`) to most-recently-used (`last`).
     public private(set) var lruOrder: [WindowSelection] = []
+    /// Inactive cached sessions on a reconnected node that deferred reattach until switched to.
+    public private(set) var pendingReattachSelections: Set<WindowSelection> = []
     /// Tracks whether the app scene is actively in the foreground (on iOS, `scenePhase == .active`).
     /// When `false`, every cached session is forced to `isActiveInUI = false`.
     public private(set) var isAppForeground: Bool = true
@@ -28,6 +36,8 @@ public final class AppSessionRegistry {
     private var savedComposeDrafts: [WindowSelection: String] = [:]
     /// Internal test hook fired immediately after a session is evicted and detached by the LRU cap.
     internal var onEvictSession: ((WindowSelection, GhosttyWindowSession) -> Void)?
+    /// Internal test hook fired when a session triggers an immediate reattach.
+    internal var onReattachSession: ((WindowSelection) -> Void)?
 
     public init(maxCachedSessions: Int = AppSessionRegistry.defaultMaxCachedSessions) {
         self.maxCachedSessions = max(1, maxCachedSessions)
@@ -70,6 +80,9 @@ public final class AppSessionRegistry {
         guard isAppForeground != foreground else { return }
         isAppForeground = foreground
         applyActiveUIState()
+        if foreground {
+            flushPendingReattachForActiveSelection()
+        }
     }
 
     public func setActiveSelection(_ activeSelection: WindowSelection?) {
@@ -78,12 +91,24 @@ public final class AppSessionRegistry {
             touch(activeSelection)
         }
         applyActiveUIState()
+        if isAppForeground {
+            flushPendingReattachForActiveSelection()
+        }
     }
 
     private func applyActiveUIState() {
         for (sel, sess) in sessions {
             sess.setActiveInUI(isAppForeground && sel == activeSelection)
         }
+    }
+
+    private func flushPendingReattachForActiveSelection() {
+        guard let active = activeSelection,
+              pendingReattachSelections.remove(active) != nil,
+              let sess = sessions[active]
+        else { return }
+        sess.reattach()
+        onReattachSession?(active)
     }
 
     public func activeViewportSize(for selection: WindowSelection?) -> (cols: UInt16, rows: UInt16)? {
@@ -102,16 +127,30 @@ public final class AppSessionRegistry {
         if activeSelection == selection {
             activeSelection = nil
         }
+        pendingReattachSelections.remove(selection)
         lruOrder.removeAll { $0 == selection }
         savedComposeDrafts.removeValue(forKey: selection)
-        sessions.removeValue(forKey: selection)?.detach()
+        sessions.removeValue(forKey: selection)?.prepareForEviction()
     }
 
+    /// Reattaches the active visible session on `nodeId` immediately and marks all other cached
+    /// sessions on `nodeId` as pending lazy reattach (executed when switched back to), avoiding
+    /// reconnect storms after brief network blips or daemon restarts.
     public func reattachAll(onNode nodeId: String) {
-        // Reattach most-recently-used windows first so the visible/active surface recovers first.
         for sel in lruOrder.reversed() where sel.nodeId == nodeId {
-            sessions[sel]?.reattach()
+            if isAppForeground && sel == activeSelection {
+                pendingReattachSelections.remove(sel)
+                sessions[sel]?.reattach()
+                onReattachSession?(sel)
+            } else {
+                pendingReattachSelections.insert(sel)
+            }
         }
+    }
+
+    /// Evicts all inactive cached sessions under system memory pressure (iOS memory warnings).
+    public func handleMemoryWarning() {
+        evictExcess(targetCount: activeSelection != nil ? 1 : 0, protecting: activeSelection)
     }
 
     public func pruneDeadSessions(validSelections: Set<WindowSelection>) {
@@ -120,9 +159,11 @@ public final class AppSessionRegistry {
             if activeSelection == sel {
                 activeSelection = nil
             }
+            pendingReattachSelections.remove(sel)
             lruOrder.removeAll { $0 == sel }
-            sessions.removeValue(forKey: sel)?.detach()
+            sessions.removeValue(forKey: sel)?.prepareForEviction()
         }
+        pendingReattachSelections = pendingReattachSelections.filter { validSelections.contains($0) }
         savedComposeDrafts = savedComposeDrafts.filter { validSelections.contains($0.key) }
     }
 
@@ -163,11 +204,12 @@ public final class AppSessionRegistry {
         if activeSelection == selection {
             activeSelection = nil
         }
+        pendingReattachSelections.remove(selection)
         guard let evicted = sessions.removeValue(forKey: selection) else { return }
         if !evicted.composeDraft.isEmpty {
             savedComposeDrafts[selection] = evicted.composeDraft
         }
-        evicted.detach()
+        evicted.prepareForEviction()
         onEvictSession?(selection, evicted)
     }
 }
@@ -621,6 +663,9 @@ public struct NyaRootView: View {
                 // desktop PTYs). Explicit user interactions (tapping terminal, focusing compose bar,
                 // selecting a window) claim control immediately.
                 registry.setAppForeground(newPhase == .active)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                registry.handleMemoryWarning()
             }
             #endif
     }

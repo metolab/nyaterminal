@@ -26,7 +26,9 @@ public final class NyaIOSTerminalView: TerminalView {
     var onDirectFocusChanged: ((Bool) -> Void)?
     /// Fires when the user asks to switch back to the bottom compose box (via accessory ✎ or ⇧⌘E).
     var onRequestCompose: (() -> Void)?
-    /// Fires on direct user touch/focus interaction inside this terminal surface.
+    /// Fires when the user touches the terminal (cancels scroll restore & acks agent WITHOUT stealing PTY control).
+    var onTouchDown: (() -> Void)?
+    /// Fires on confirmed user interaction (tap / direct typing) that claims PTY ownership.
     var onUserInteraction: (() -> Void)?
     /// Zero-prompt check of whether clipboard contains files/images handled by smart paste.
     var onCanSmartPaste: (() -> Bool)?
@@ -66,7 +68,17 @@ public final class NyaIOSTerminalView: TerminalView {
     }
 
     private var cachedGrid: CachedGrid?
+    private var latestViewport: InMemoryTerminalViewport?
     private var activeLinkContext: ActiveLinkContext?
+
+    public func updateViewportMetrics(_ viewport: InMemoryTerminalViewport) {
+        latestViewport = viewport
+        cachedGrid = nil
+    }
+
+    public func invalidateCachedGridGeometry() {
+        cachedGrid = nil
+    }
 
     public override init(frame: CGRect) {
         super.init(frame: frame)
@@ -106,7 +118,9 @@ public final class NyaIOSTerminalView: TerminalView {
     }
 
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        onUserInteraction?()
+        // Do NOT call `onUserInteraction` here: scroll drags and swipe-back gestures begin with
+        // `touchesBegan` and must never steal Mac PTY ownership.
+        onTouchDown?()
         super.touchesBegan(touches, with: event)
     }
 
@@ -366,14 +380,43 @@ public final class NyaIOSTerminalView: TerminalView {
         )
     }
 
-    /// Resolves pixel-exact viewport grid geometry (`origin`, `cellSize`, `columns`, `rows`)
-    /// directly via Ghostty's own `viewportCell(at:)` mapping so highlights stay aligned across
-    /// every font size, pinch zoom, padding, and device scale.
+    /// Resolves pixel-exact viewport grid geometry (`origin`, `cellSize`, `columns`, `rows`).
+    /// Prefers zero-probe computation from the cached `InMemoryTerminalViewport` metrics delivered
+    /// by Ghostty's `resize` callback (using Ghostty's top-left `window-padding-x = 4`,
+    /// `window-padding-y = 2` origin), falling back to binary-search probing only when metrics
+    /// have not yet arrived (e.g. standalone view tests).
     private func resolveGridGeometry() -> TerminalViewportGridGeometry? {
         guard bounds.width > 4, bounds.height > 4 else { return nil }
 
-        if let cached = cachedGrid, cached.bounds == bounds, isGridStillValid(cached.geometry) {
+        // `cachedGrid` is explicitly invalidated on `layoutSubviews()`, `updateViewportMetrics()`,
+        // and `SharedGhosttyController.apply()`, so a matching bounds hit needs zero C-FFI probes.
+        if let cached = cachedGrid, cached.bounds == bounds {
             return cached.geometry
+        }
+
+        if let vp = latestViewport,
+           vp.columns >= 2,
+           vp.rows >= 2,
+           vp.cellWidthPixels > 0,
+           vp.cellHeightPixels > 0
+        {
+            let scale = max(window?.screen.scale ?? traitCollection.displayScale, 1.0)
+            let cols = Int(vp.columns)
+            let rows = Int(vp.rows)
+            let cellW = CGFloat(vp.cellWidthPixels) / scale
+            let cellH = CGFloat(vp.cellHeightPixels) / scale
+            // Matches `SharedGhosttyController` baseConfig (`window-padding-x = 4`, `window-padding-y = 2`,
+            // default `window-padding-balance = false` top-left anchored grid).
+            let origin = CGPoint(x: 4, y: 2)
+            if let fastGeo = TerminalViewportGridGeometry(
+                columns: cols,
+                rows: rows,
+                origin: origin,
+                cellSize: CGSize(width: cellW, height: cellH)
+            ), isGridTightlyAligned(fastGeo) {
+                cachedGrid = CachedGrid(bounds: bounds, geometry: fastGeo)
+                return fastGeo
+            }
         }
 
         guard let bottomRight = viewportCell(
@@ -434,20 +477,25 @@ public final class NyaIOSTerminalView: TerminalView {
         return geometry
     }
 
-    private func isGridStillValid(_ grid: TerminalViewportGridGeometry) -> Bool {
-        guard let c0 = viewportCell(at: grid.center(forColumn: 0, row: 0)),
-              c0.column == 0 && c0.row == 0,
+    /// Validates alignment to sub-point precision against cell boundaries (0|1) so padding drift
+    /// can never silently pass a coarse cell-center check.
+    private func isGridTightlyAligned(_ grid: TerminalViewportGridGeometry) -> Bool {
+        let topLeft = CGPoint(x: grid.origin.x + 0.5, y: grid.origin.y + 0.5)
+        let innerBottomRight = CGPoint(
+            x: grid.origin.x + grid.cellSize.width - 0.5,
+            y: grid.origin.y + grid.cellSize.height - 0.5
+        )
+        let nextCell = CGPoint(
+            x: grid.origin.x + grid.cellSize.width + 0.5,
+            y: grid.origin.y + grid.cellSize.height + 0.5
+        )
+        guard let c0 = viewportCell(at: topLeft), c0.column == 0 && c0.row == 0,
+              let c0Edge = viewportCell(at: innerBottomRight), c0Edge.column == 0 && c0Edge.row == 0,
+              let c1 = viewportCell(at: nextCell), c1.column == 1 && c1.row == 1,
               let cLast = viewportCell(at: CGPoint(x: bounds.maxX - 0.5, y: bounds.maxY - 0.5)),
               cLast.column == grid.columns - 1 && cLast.row == grid.rows - 1
         else {
             return false
-        }
-        if grid.columns > 1 && grid.rows > 1 {
-            guard let c1 = viewportCell(at: grid.center(forColumn: 1, row: 1)),
-                  c1.column == 1 && c1.row == 1
-            else {
-                return false
-            }
         }
         return true
     }
@@ -500,14 +548,15 @@ public final class NyaIOSTerminalView: TerminalView {
         if let existing = ctx.highlightView, existing.superview === self {
             return existing
         }
-        // Snapshot the live Metal terminal BEFORE inserting the highlight overlay subview.
-        let snapshot = snapshotImage()
+        // Snapshot the live Metal terminal BEFORE inserting the highlight overlay subview,
+        // then crop tightly to `previewFrame` so we never retain a full-screen GPU bitmap.
+        let fullSnapshot = snapshotImage()
+        let croppedSnapshot = fullSnapshot.flatMap { Self.cropImage($0, to: ctx.previewFrame) }
         let localRects = ctx.localHighlightRects
         let contour = makePreviewParameters(for: localRects).visiblePath
         let previewView = NyaLinkHighlightPreviewView(
             frame: ctx.previewFrame,
-            snapshot: snapshot,
-            terminalBounds: bounds,
+            croppedSnapshot: croppedSnapshot,
             localLineRects: localRects,
             contourPath: contour,
             accentColor: tintColor ?? .systemBlue
@@ -515,6 +564,21 @@ public final class NyaIOSTerminalView: TerminalView {
         addSubview(previewView)
         ctx.highlightView = previewView
         return previewView
+    }
+
+    private static func cropImage(_ image: UIImage, to rectInPoints: CGRect) -> UIImage? {
+        guard let cgImage = image.cgImage else { return image }
+        let scale = image.scale
+        let pixelRect = CGRect(
+            x: (rectInPoints.minX * scale).rounded(.down),
+            y: (rectInPoints.minY * scale).rounded(.down),
+            width: (rectInPoints.width * scale).rounded(.up),
+            height: (rectInPoints.height * scale).rounded(.up)
+        ).intersection(CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height))
+        guard !pixelRect.isNull, !pixelRect.isEmpty,
+              let cropped = cgImage.cropping(to: pixelRect)
+        else { return nil }
+        return UIImage(cgImage: cropped, scale: scale, orientation: image.imageOrientation)
     }
 
     private func makePreviewParameters(for localRects: [CGRect]) -> UIPreviewParameters {
@@ -591,13 +655,19 @@ public final class NyaIOSTerminalView: TerminalView {
 
     private func nearestViewController() -> UIViewController? {
         var responder: UIResponder? = next
+        var found: UIViewController?
         while let current = responder {
             if let vc = current as? UIViewController {
-                return vc
+                found = vc
+                break
             }
             responder = current.next
         }
-        return window?.rootViewController
+        var top = found ?? window?.rootViewController
+        while let presented = top?.presentedViewController {
+            top = presented
+        }
+        return top
     }
 
     private func clearActiveLinkContext() {
@@ -609,22 +679,19 @@ public final class NyaIOSTerminalView: TerminalView {
 /// Snapshot-backed highlight pill view rendered at the link's exact coordinates for UIKit's
 /// Safari-style context-menu lift animation.
 private final class NyaLinkHighlightPreviewView: UIView {
-    private let snapshot: UIImage?
-    private let terminalBounds: CGRect
+    private let croppedSnapshot: UIImage?
     private let localLineRects: [CGRect]
     private let contourPath: UIBezierPath?
     private let accentColor: UIColor
 
     init(
         frame: CGRect,
-        snapshot: UIImage?,
-        terminalBounds: CGRect,
+        croppedSnapshot: UIImage?,
         localLineRects: [CGRect],
         contourPath: UIBezierPath?,
         accentColor: UIColor
     ) {
-        self.snapshot = snapshot
-        self.terminalBounds = terminalBounds
+        self.croppedSnapshot = croppedSnapshot
         self.localLineRects = localLineRects
         self.contourPath = contourPath
         self.accentColor = accentColor
@@ -643,17 +710,9 @@ private final class NyaLinkHighlightPreviewView: UIView {
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
 
-        // 1. Draw the crisp Retina Metal terminal pixels aligned 1:1 across the full overlay
-        // bounds so UIKit's `UIPreviewParameters(textLineRects:)` contour never reveals an
-        // empty fringe even where UIKit expands its rounded corners.
-        if let snapshot {
-            let drawRect = CGRect(
-                x: -frame.minX,
-                y: -frame.minY,
-                width: terminalBounds.width,
-                height: terminalBounds.height
-            )
-            snapshot.draw(in: drawRect)
+        // 1. Draw the tightly cropped Retina Metal terminal pixels aligned 1:1 with bounds.
+        if let croppedSnapshot {
+            croppedSnapshot.draw(in: bounds)
         }
 
         // 2. Apply a Safari-style translucent accent highlight wash over the link contour.
@@ -799,19 +858,19 @@ private final class TerminalBarContainer: UIView {
         var previous = bar.trailingAnchor
         for (index, button) in buttons.enumerated() {
             let circle = Self.circle()
-            for view in [circle, button] as [UIView] {
-                view.translatesAutoresizingMaskIntoConstraints = false
-                addSubview(view)
-            }
+            circle.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(circle)
+            button.translatesAutoresizingMaskIntoConstraints = false
+            circle.contentView.addSubview(button)
             constraints += [
                 circle.leadingAnchor.constraint(equalTo: previous, constant: index == 0 ? 0 : Self.gap),
                 circle.widthAnchor.constraint(equalToConstant: side),
                 circle.heightAnchor.constraint(equalToConstant: side),
                 circle.centerYAnchor.constraint(equalTo: topAnchor, constant: side / 2),
-                button.leadingAnchor.constraint(equalTo: circle.leadingAnchor),
-                button.trailingAnchor.constraint(equalTo: circle.trailingAnchor),
-                button.topAnchor.constraint(equalTo: circle.topAnchor),
-                button.bottomAnchor.constraint(equalTo: circle.bottomAnchor),
+                button.leadingAnchor.constraint(equalTo: circle.contentView.leadingAnchor),
+                button.trailingAnchor.constraint(equalTo: circle.contentView.trailingAnchor),
+                button.topAnchor.constraint(equalTo: circle.contentView.topAnchor),
+                button.bottomAnchor.constraint(equalTo: circle.contentView.bottomAnchor),
             ]
             previous = circle.trailingAnchor
         }

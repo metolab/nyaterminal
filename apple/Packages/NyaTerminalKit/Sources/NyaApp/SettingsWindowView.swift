@@ -107,6 +107,7 @@ public struct SettingsWindowView: View {
     }()
     @State private var enrollBusy: Bool = false
     @State private var enrollError: String?
+    @State private var diagnosticsFeedback: (message: String, isError: Bool)?
     @State private var notificationStatus: SystemNotificationStatus = .unknown
     @State private var testNotificationFeedback: (message: String, isError: Bool)?
     @Environment(\.colorScheme) private var colorScheme
@@ -241,9 +242,28 @@ public struct SettingsWindowView: View {
     // MARK: - Relay & Nodes
 
     private var relayAdminURL: URL? {
-        let trimmed = store.relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return URL(string: trimmed)
+        Self.normalizedRelayWebURL(store.relayURL)
+    }
+
+    /// Normalizes a configured Relay URL (`wss`→`https`, `ws`→`http`) into a safe browser URL,
+    /// rejecting non-HTTP(S) schemes, empty hosts, and embedded credentials.
+    public static func normalizedRelayWebURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              var comps = URLComponents(string: trimmed),
+              comps.user == nil,
+              comps.password == nil,
+              let host = comps.host,
+              !host.isEmpty
+        else {
+            return nil
+        }
+        switch comps.scheme?.lowercased() {
+        case "wss", "https": comps.scheme = "https"
+        case "ws", "http": comps.scheme = "http"
+        default: return nil
+        }
+        return comps.url
     }
 
     private var relayAndNodesPane: some View {
@@ -290,6 +310,38 @@ public struct SettingsWindowView: View {
                         #endif
                     }
                     Toggle("Allow Self-Signed TLS Certificate (LAN / Dev)", isOn: $store.allowInsecureTLS)
+
+                    DisclosureGroup("Advanced TLS Trust (Pinning / Custom CA)") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            adaptiveField("Pinned Leaf Cert SHA-256") {
+                                TextField(
+                                    "",
+                                    text: $store.relayPinnedCertSHA256,
+                                    prompt: Text(verbatim: "Optional 64-hex SHA-256 fingerprint")
+                                )
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption.monospaced())
+                                .autocorrectionDisabled()
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                #endif
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Custom Root CA PEM (Optional)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                TextEditor(text: $store.relayCustomCAPem)
+                                    .font(.caption2.monospaced())
+                                    .frame(minHeight: 72, maxHeight: 110)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .strokeBorder(.separator.opacity(0.5), lineWidth: 0.5)
+                                    )
+                            }
+                        }
+                        .padding(.top, 6)
+                    }
+                    .font(.callout)
 
                     #if os(macOS)
                     HStack(spacing: 10) {
@@ -362,7 +414,7 @@ public struct SettingsWindowView: View {
                                     .font(.caption.monospaced())
                                     .foregroundStyle(.orange)
                             }
-                            if let url = URL(string: ticket.approveUrl) {
+                            if let url = Self.validatedSameOriginApproveURL(ticket.approveUrl, relayURL: store.relayURL) {
                                 Button("Open Passkey Approval Page") {
                                     openURL(url)
                                 }
@@ -371,6 +423,10 @@ public struct SettingsWindowView: View {
                                 #else
                                 .buttonStyle(.bordered)
                                 #endif
+                            } else {
+                                Text("Approval URL origin mismatch — open your Relay Admin UI directly.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
                             }
                         }
                     }
@@ -1189,7 +1245,7 @@ public struct SettingsWindowView: View {
 
                 Divider()
 
-                let shortVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.0"
+                let shortVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.4.0"
                 let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String
                 let versionDisplay = buildNumber.map { "\(shortVersion) (\($0))" } ?? shortVersion
                 LabeledContent("App Version", value: versionDisplay)
@@ -1228,12 +1284,25 @@ public struct SettingsWindowView: View {
                         .textSelection(.enabled)
                 }
 
-                #if canImport(AppKit)
-                Button("Reveal Data Folder in Finder") {
-                    NSWorkspace.shared.activateFileViewerSelecting([store.dataDirectory])
+                HStack(spacing: 10) {
+                    #if canImport(AppKit)
+                    Button("Reveal Data Folder in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([store.dataDirectory])
+                    }
+                    .buttonStyle(.bordered)
+                    #endif
+
+                    Button("Export Diagnostics Logs…") {
+                        exportDiagnosticsLogs()
+                    }
+                    .buttonStyle(.bordered)
                 }
-                .buttonStyle(.bordered)
-                #endif
+
+                if let diag = diagnosticsFeedback {
+                    Text(diag.message)
+                        .font(.caption)
+                        .foregroundStyle(diag.isError ? .orange : .green)
+                }
             }
         }
     }
@@ -1297,6 +1366,97 @@ public struct SettingsWindowView: View {
         }
     }
 
+    /// Validates that an enrollment `approveUrl` returned by the relay server is strictly same-origin
+    /// with the user's configured `relayURL` (`wss`→`https`, `ws`→`http`, normalized default ports,
+    /// `http`/`https` scheme allowlist, no embedded userinfo).
+    public static func validatedSameOriginApproveURL(_ raw: String, relayURL: String) -> URL? {
+        let trimmedApprove = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedRelay = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedApprove.isEmpty,
+              !trimmedRelay.isEmpty,
+              let approveComps = URLComponents(string: trimmedApprove),
+              let relayComps = URLComponents(string: trimmedRelay),
+              approveComps.user == nil,
+              approveComps.password == nil,
+              let approveScheme = approveComps.scheme?.lowercased(),
+              approveScheme == "http" || approveScheme == "https",
+              let approveHost = approveComps.host?.lowercased(),
+              !approveHost.isEmpty,
+              let relayHost = relayComps.host?.lowercased(),
+              !relayHost.isEmpty
+        else {
+            return nil
+        }
+
+        let normalizedRelayScheme: String
+        switch relayComps.scheme?.lowercased() {
+        case "wss", "https": normalizedRelayScheme = "https"
+        case "ws", "http": normalizedRelayScheme = "http"
+        default: return nil
+        }
+
+        guard approveScheme == normalizedRelayScheme, approveHost == relayHost else {
+            return nil
+        }
+
+        let defaultPort = (normalizedRelayScheme == "https") ? 443 : 80
+        let approvePort = approveComps.port ?? defaultPort
+        let relayPort = relayComps.port ?? defaultPort
+        guard approvePort == relayPort else {
+            return nil
+        }
+
+        return approveComps.url
+    }
+
+    private func exportDiagnosticsLogs() {
+        let logs = store.exportCoreLogs()
+        let content = logs.isEmpty
+            ? "# NyaTerminal Diagnostics\n(No buffered core logs yet)\n"
+            : logs
+        #if canImport(AppKit)
+        let panel = NSSavePanel()
+        panel.title = "Export NyaTerminal Diagnostics Logs"
+        panel.nameFieldStringValue = "nyaterminal-diagnostics.log"
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try Data(content.utf8).write(to: url, options: .atomic)
+                diagnosticsFeedback = ("Saved diagnostics to \(url.lastPathComponent)", false)
+            } catch {
+                diagnosticsFeedback = ("Export failed: \(error.localizedDescription)", true)
+            }
+        }
+        #elseif canImport(UIKit)
+        let tmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nyaterminal-diagnostics-\(Int(Date().timeIntervalSince1970)).log")
+        do {
+            try Data(content.utf8).write(to: tmpURL, options: .atomic)
+            let activity = UIActivityViewController(activityItems: [tmpURL], applicationActivities: nil)
+            activity.completionWithItemsHandler = { _, _, _, _ in
+                try? FileManager.default.removeItem(at: tmpURL)
+            }
+            if let scene = UIApplication.shared.connectedScenes.first(where: { $0.activationState == .foregroundActive }) as? UIWindowScene,
+               var top = scene.windows.first(where: \.isKeyWindow)?.rootViewController {
+                while let presented = top.presentedViewController {
+                    top = presented
+                }
+                if let pop = activity.popoverPresentationController {
+                    pop.sourceView = top.view
+                    pop.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 1, height: 1)
+                }
+                top.present(activity, animated: true)
+                diagnosticsFeedback = ("Diagnostics ready to share.", false)
+            } else {
+                try? FileManager.default.removeItem(at: tmpURL)
+                UIPasteboard.general.string = content
+                diagnosticsFeedback = ("Copied diagnostics logs to clipboard.", false)
+            }
+        } catch {
+            diagnosticsFeedback = ("Export failed: \(error.localizedDescription)", true)
+        }
+        #endif
+    }
+
     private func beginEnroll() {
         enrollBusy = true
         enrollError = nil
@@ -1305,14 +1465,16 @@ public struct SettingsWindowView: View {
                 let ticket = try await store.startEnrollment(displayName: deviceName)
                 await MainActor.run {
                     enrollBusy = false
-                    if let url = URL(string: ticket.approveUrl) {
+                    if let url = Self.validatedSameOriginApproveURL(ticket.approveUrl, relayURL: store.relayURL) {
                         openURL(url)
+                    } else {
+                        enrollError = "Rejected enrollment URL: origin does not match configured Relay server."
                     }
                 }
             } catch {
                 await MainActor.run {
                     enrollBusy = false
-                    enrollError = error.localizedDescription
+                    enrollError = error.nyaDisplayMessage
                 }
             }
         }

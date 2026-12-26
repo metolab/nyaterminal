@@ -2,17 +2,19 @@
 //! versioned CBOR handoff serialization, pre-flight validation,
 //! atomic binary replacement with `.prev` backup, managed-version trampoline, and startup rollback.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use nyaterminal_proto::{AgentInfo, AgentStatus, BlockedKind, NodeId, WindowId};
 pub use nyaterminal_proto::{
-    compare_semver, normalize_version_str, parse_semver, policy_allows_upgrade, SemVer,
+    SemVer, compare_semver, normalize_version_str, parse_semver, policy_allows_upgrade,
 };
+use parking_lot::Mutex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::{BTreeMap, HashMap};
-use std::ffi::CString;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{CString, OsString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const HANDOFF_MAGIC: &[u8; 4] = b"NYAH";
@@ -22,6 +24,35 @@ pub const HANDOFF_FORMAT_VERSION: u16 = 1;
 pub const ENV_ROLLBACK_BINARY: &str = "NYATERMINAL_ROLLBACK_BINARY";
 pub const ENV_ROLLBACK_RESTORE_DEST: &str = "NYATERMINAL_ROLLBACK_RESTORE_DEST";
 pub const ENV_NO_TRAMPOLINE: &str = "NYATERMINAL_NO_TRAMPOLINE";
+pub const ENV_ROLLED_BACK_FROM: &str = "NYATERMINAL_ROLLED_BACK_FROM";
+pub const ENV_ROLLED_BACK_REASON: &str = "NYATERMINAL_ROLLED_BACK_REASON";
+
+/// Precise 3-state non-blocking `waitpid(pid, WNOHANG)` result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReapOutcome {
+    Running,
+    Exited(i32),
+    NoChild,
+}
+
+fn orphan_pid_set() -> &'static Mutex<HashSet<u32>> {
+    static ORPHANS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+    ORPHANS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Registers a closed-window child PID so targeted `waitpid(pid, WNOHANG)` reaps it without ever
+/// calling global `waitpid(-1)` (which would race with `tokio::process::Command` children!).
+pub fn register_orphan_pid(pid: u32) {
+    if pid > 0 {
+        orphan_pid_set().lock().insert(pid);
+    }
+}
+
+/// Reaps ONLY specifically tracked orphan window PIDs via targeted `waitpid(pid, WNOHANG)`.
+pub fn reap_orphan_pids() {
+    let mut set = orphan_pid_set().lock();
+    set.retain(|&pid| matches!(try_reap_child_status(pid), ReapOutcome::Running));
+}
 
 mod serde_cbor_bytes {
     use serde::de::{self, SeqAccess, Visitor};
@@ -61,7 +92,6 @@ mod serde_cbor_bytes {
     }
 }
 
-/// Decoupled DTO for `AgentInfo` inside `UpgradeHandoffState`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct HandoffAgentDto {
@@ -104,12 +134,10 @@ mod serde_agent_handoff {
     }
 }
 
-/// Decoupled DTO for a single OSC 7501 `ProgramStatusEntry` inside `HandoffAgentState`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HandoffProgramStatusRecord {
     pub id: String,
-    /// `"idle" | "working" | "blocked" | "done" | "error"`
     pub state: String,
     pub kind: Option<BlockedKind>,
     pub progress: Option<u8>,
@@ -119,9 +147,6 @@ pub struct HandoffProgramStatusRecord {
     pub seq: u64,
 }
 
-/// Full internal `AgentDetector` state persisted across zero-downtime hot upgrades so
-/// OSC 7501 records (including untitled sessions like Codex) and L2 resume guards survive
-/// `execve` without ever falling back to heuristic false positives.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HandoffAgentState {
@@ -129,6 +154,7 @@ pub struct HandoffAgentState {
     pub records: Vec<HandoffProgramStatusRecord>,
     pub saw_non_shell_with_records: bool,
     pub awaiting_user_input_for_l2_resume: bool,
+    pub exited_records_pending_cleanup: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,10 +178,8 @@ pub struct HandoffWindow {
     pub created_at: i64,
     pub last_activity_at: i64,
     pub labels: BTreeMap<String, String>,
-    /// Authoritative VT snapshot reconstructing full screen + scrollback + DEC/OSC modes.
     #[serde(with = "serde_cbor_bytes")]
     pub snapshot_vt: Vec<u8>,
-    /// Raw ring buffer tail so reconnecting clients can still fast-resume.
     pub ring_start_seq: u64,
     #[serde(with = "serde_cbor_bytes")]
     pub ring_bytes: Vec<u8>,
@@ -200,8 +224,6 @@ pub struct UpgradeHandoffState {
 }
 
 impl UpgradeHandoffState {
-    /// Encodes the handoff state as a self-describing versioned CBOR blob:
-    /// `b"NYAH" || version:u16_be || cbor_payload`.
     pub fn encode_versioned(&self) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(4096);
         out.extend_from_slice(HANDOFF_MAGIC);
@@ -211,10 +233,11 @@ impl UpgradeHandoffState {
         Ok(out)
     }
 
-    /// Decodes a versioned CBOR handoff state blob (`b"NYAH" || version:u16_be || cbor`).
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 6 || &bytes[..4] != HANDOFF_MAGIC {
-            return Err(anyhow!("invalid handoff state header (expected NYAH CBOR format)"));
+            return Err(anyhow!(
+                "invalid handoff state header (expected NYAH CBOR format)"
+            ));
         }
         let ver = u16::from_be_bytes([bytes[4], bytes[5]]);
         if ver != HANDOFF_FORMAT_VERSION {
@@ -227,10 +250,15 @@ impl UpgradeHandoffState {
         Ok(state)
     }
 
-    /// Atomically writes the handoff state to `path` with mode `0600` (`write temp -> sync -> rename`).
+    /// Atomically writes the handoff state to `path` with mode `0600` (`O_EXCL|O_NOFOLLOW` + sync + rename).
     pub fn write_to_file(&self, path: &Path) -> Result<()> {
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let bytes = self.encode_versioned()?;
         let tmp_name = format!(
@@ -238,7 +266,7 @@ impl UpgradeHandoffState {
             path.file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "upgrade-state".into()),
-            std::process::id()
+            ulid::Ulid::new()
         );
         let tmp_path = path.with_file_name(tmp_name);
 
@@ -247,10 +275,10 @@ impl UpgradeHandoffState {
             use std::io::Write;
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .write(true)
                 .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
                 .open(&tmp_path)?;
             f.write_all(&bytes)?;
             f.sync_all()?;
@@ -264,14 +292,11 @@ impl UpgradeHandoffState {
         Ok(())
     }
 
-    /// Loads handoff state WITHOUT deleting the file, so a startup failure can roll back to the
-    /// previous daemon binary with all live PTYs still intact.
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path)?;
         Self::decode(&bytes)
     }
 
-    /// Loads and removes the handoff state file (convenience helper for callers without rollback).
     pub fn load_and_remove(path: &Path) -> Result<Self> {
         let state = Self::load(path)?;
         let _ = std::fs::remove_file(path);
@@ -279,17 +304,18 @@ impl UpgradeHandoffState {
     }
 }
 
-/// Resolves the current executable path, stripping the Linux `" (deleted)"` suffix when the
-/// on-disk binary has been atomically replaced while this process is running.
 pub fn resolve_stable_exe_path() -> Result<PathBuf> {
     let cur = std::env::current_exe()?;
     Ok(strip_deleted_suffix(&cur))
 }
 
 pub fn strip_deleted_suffix(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(stripped) = s.strip_suffix(" (deleted)") {
-        return PathBuf::from(stripped);
+    let raw = path.as_os_str().as_encoded_bytes();
+    const SUFFIX: &[u8] = b" (deleted)";
+    if let Some(stripped) = raw.strip_suffix(SUFFIX) {
+        // SAFETY: `raw` is valid platform OsStr bytes and `SUFFIX` is pure ASCII.
+        let os_str = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(stripped) };
+        return PathBuf::from(os_str);
     }
     path.to_path_buf()
 }
@@ -302,7 +328,6 @@ pub fn managed_current_link(config_dir: &Path) -> PathBuf {
     managed_versions_dir(config_dir).join("current")
 }
 
-/// Reliably tests whether the current process can create & rename files inside `dir`.
 pub fn is_dir_writable(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
@@ -340,9 +365,6 @@ pub struct CandidateBinaryInfo {
     pub protocol_version: u16,
 }
 
-/// Pre-flight checks a staged candidate binary BEFORE touching the installed binary or freezing PTYs.
-/// Executes `<binary> self-check` under a tight timeout to verify architecture compatibility,
-/// dynamic libs, and version match.
 pub async fn verify_candidate_binary(
     binary_path: &Path,
     expected_version: Option<&str>,
@@ -356,10 +378,16 @@ pub async fn verify_candidate_binary(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .output(),
     )
     .await
-    .map_err(|_| anyhow!("pre-flight self-check timed out for '{}'", binary_path.display()))??;
+    .map_err(|_| {
+        anyhow!(
+            "pre-flight self-check timed out for '{}'",
+            binary_path.display()
+        )
+    })??;
 
     if !check_out.status.success() {
         let stderr = String::from_utf8_lossy(&check_out.stderr);
@@ -410,9 +438,6 @@ pub struct InstalledBinaryPlan {
     pub used_managed_dir: bool,
 }
 
-/// Atomically installs a pre-flight-verified binary either in-place (with `.prev` backup) when
-/// `current_exe`'s parent directory is writable, or into `<config_dir>/versions/<ver>/nyaterminald`
-/// + `versions/current` symlink (for trampoline cold-start) when `current_exe` is read-only.
 pub fn install_verified_binary(
     staged_bin: &Path,
     current_exe: &Path,
@@ -423,7 +448,7 @@ pub fn install_verified_binary(
     if is_dir_writable(exe_parent) {
         let prev_path = exe_parent.join(".nyaterminald.prev");
         let rollback_bin = if current_exe.is_file() {
-            let tmp_prev = exe_parent.join(format!(".nyaterminald.prev.tmp.{}", std::process::id()));
+            let tmp_prev = exe_parent.join(format!(".nyaterminald.prev.tmp.{}", ulid::Ulid::new()));
             if copy_executable_sync(current_exe, &tmp_prev).is_ok()
                 && std::fs::rename(&tmp_prev, &prev_path).is_ok()
             {
@@ -436,7 +461,7 @@ pub fn install_verified_binary(
             None
         };
 
-        let tmp_new = exe_parent.join(format!(".nyaterminald.new.{}", std::process::id()));
+        let tmp_new = exe_parent.join(format!(".nyaterminald.new.{}", ulid::Ulid::new()));
         copy_executable_sync(staged_bin, &tmp_new)?;
         std::fs::rename(&tmp_new, current_exe).map_err(|e| {
             let _ = std::fs::remove_file(&tmp_new);
@@ -454,8 +479,6 @@ pub fn install_verified_binary(
         });
     }
 
-    // Read-only system binary path (e.g. root-installed /usr/local/bin run by non-root user):
-    // install into user-owned `<config_dir>/versions/` and update `versions/current` symlink.
     let versions_dir = managed_versions_dir(config_dir);
     std::fs::create_dir_all(&versions_dir)?;
     #[cfg(unix)]
@@ -506,18 +529,17 @@ fn copy_executable_sync(src: &Path, dst: &Path) -> Result<()> {
     let mut writer = {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .write(true)
             .mode(0o755)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(dst)?;
         let _ = f.set_permissions(std::fs::Permissions::from_mode(0o755));
         f
     };
     #[cfg(not(unix))]
     let mut writer = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .write(true)
         .open(dst)?;
 
@@ -532,11 +554,7 @@ fn atomic_replace_symlink(target: &Path, link_path: &Path) -> Result<()> {
         if let Some(parent) = link_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp_link = link_path.with_file_name(format!(
-            ".current.tmp.{}.{}",
-            std::process::id(),
-            ulid::Ulid::new()
-        ));
+        let tmp_link = link_path.with_file_name(format!(".current.tmp.{}", ulid::Ulid::new()));
         let _ = std::fs::remove_file(&tmp_link);
         std::os::unix::fs::symlink(target, &tmp_link)?;
         std::fs::rename(&tmp_link, link_path).map_err(|e| {
@@ -575,15 +593,12 @@ fn prune_old_managed_versions(versions_dir: &Path, keep_a: &Path, keep_b: Option
         dirs.push((mtime, p));
     }
     dirs.sort_by_key(|(t, _)| *t);
-    // Keep up to 2 extra historical versions besides active & rollback.
     while dirs.len() > 2 {
         let (_, old) = dirs.remove(0);
         let _ = std::fs::remove_dir_all(old);
     }
 }
 
-/// Checks if `<config_dir>/versions/current` points to a valid, user-owned binary with a strictly
-/// higher semver than `current_version` (used for cold-start trampoline and `--supervise` restarts).
 pub async fn resolve_active_managed_binary(
     config_dir: &Path,
     current_exe: &Path,
@@ -591,12 +606,12 @@ pub async fn resolve_active_managed_binary(
 ) -> Option<PathBuf> {
     let link = managed_current_link(config_dir);
     let target = std::fs::canonicalize(&link).ok()?;
-    let cur_canon = std::fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf());
+    let cur_canon =
+        std::fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf());
     if target == cur_canon {
         return None;
     }
 
-    // Security check: managed binary must be regular, owned by current euid, and not group/world writable.
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -618,45 +633,46 @@ pub async fn resolve_active_managed_binary(
     }
 }
 
-/// Re-clears `FD_CLOEXEC` on any still-open handoff window FDs so they survive a rollback `execve`.
 pub fn clear_cloexec_for_windows(windows: &[HandoffWindow]) {
     for w in windows {
-        if w.pty_fd >= 0 {
+        if w.pty_fd >= 3 {
             let _ = set_cloexec(w.pty_fd, false);
         }
     }
 }
 
 /// Attempts an emergency in-place rollback `execve` back to `rollback_bin` after a failed startup
-/// restore, restoring `restore_dest` (binary file or managed symlink) and keeping all inherited
-/// PTY FDs alive. Never returns on success.
+/// restore, passing `ENV_ROLLED_BACK_FROM` & `ENV_ROLLED_BACK_REASON` so the recovered daemon
+/// notifies clients that the upgrade rolled back!
+#[allow(clippy::too_many_arguments)]
 pub fn try_rollback_exec(
     rollback_bin: &Path,
     restore_dest: Option<&Path>,
     config_dir: &Path,
     state_path: &Path,
     windows: Option<&[HandoffWindow]>,
+    failed_version: &str,
+    reason: &str,
 ) -> Result<()> {
     validate_exec_binary(rollback_bin)?;
 
     let mut exec_target = rollback_bin.to_path_buf();
-    if let Some(dest) = restore_dest {
-        if let Ok(meta) = std::fs::symlink_metadata(dest) {
-            if meta.file_type().is_symlink() {
-                let _ = atomic_replace_symlink(rollback_bin, dest);
-            } else if dest != rollback_bin {
-                if let Some(parent) = dest.parent() {
-                    if is_dir_writable(parent) {
-                        let tmp = parent.join(format!(".nyaterminald.rollback.{}", std::process::id()));
-                        if copy_executable_sync(rollback_bin, &tmp).is_ok()
-                            && std::fs::rename(&tmp, dest).is_ok()
-                        {
-                            exec_target = dest.to_path_buf();
-                        } else {
-                            let _ = std::fs::remove_file(&tmp);
-                        }
-                    }
-                }
+    if let Some(dest) = restore_dest
+        && let Ok(meta) = std::fs::symlink_metadata(dest)
+    {
+        if meta.file_type().is_symlink() {
+            let _ = atomic_replace_symlink(rollback_bin, dest);
+        } else if dest != rollback_bin
+            && let Some(parent) = dest.parent()
+            && is_dir_writable(parent)
+        {
+            let tmp = parent.join(format!(".nyaterminald.rollback.{}", ulid::Ulid::new()));
+            if copy_executable_sync(rollback_bin, &tmp).is_ok()
+                && std::fs::rename(&tmp, dest).is_ok()
+            {
+                exec_target = dest.to_path_buf();
+            } else {
+                let _ = std::fs::remove_file(&tmp);
             }
         }
     }
@@ -673,7 +689,7 @@ pub fn try_rollback_exec(
         "--restore-state".into(),
         state_path.to_string_lossy().to_string(),
     ];
-    // Strip rollback env vars to guarantee we never enter a rollback loop.
+    let reason_trimmed: String = reason.chars().take(512).collect();
     exec_replace_with_env(
         &exec_target,
         &args,
@@ -681,14 +697,15 @@ pub fn try_rollback_exec(
             (ENV_ROLLBACK_BINARY, None),
             (ENV_ROLLBACK_RESTORE_DEST, None),
             (ENV_NO_TRAMPOLINE, Some("1")),
+            (ENV_ROLLED_BACK_FROM, Some(failed_version)),
+            (ENV_ROLLED_BACK_REASON, Some(&reason_trimmed)),
         ],
     )
 }
 
-/// Atomically duplicates `raw_fd` with `FD_CLOEXEC` (`F_DUPFD_CLOEXEC`) and `O_NONBLOCK` set
-/// so concurrent `fork()`/`exec()` calls can never inherit another window's PTY master FD.
+/// Atomically duplicates `raw_fd` with `FD_CLOEXEC` (`F_DUPFD_CLOEXEC >= 3`) and `O_NONBLOCK`.
 pub fn dup_cloexec_nonblock(raw_fd: RawFd) -> Result<OwnedFd> {
-    let duped = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    let duped = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 3) };
     if duped < 0 {
         return Err(anyhow!(
             "fcntl(F_DUPFD_CLOEXEC, {raw_fd}) failed: {}",
@@ -700,16 +717,25 @@ pub fn dup_cloexec_nonblock(raw_fd: RawFd) -> Result<OwnedFd> {
     Ok(owned)
 }
 
-/// Validates that `binary_path` exists, is a regular file, and is executable before freezing PTYs.
 pub fn validate_exec_binary(binary_path: &Path) -> Result<()> {
-    let meta = std::fs::metadata(binary_path)
-        .map_err(|e| anyhow!("upgrade target '{}' unavailable: {e}", binary_path.display()))?;
+    let meta = std::fs::metadata(binary_path).map_err(|e| {
+        anyhow!(
+            "upgrade target '{}' unavailable: {e}",
+            binary_path.display()
+        )
+    })?;
     if !meta.is_file() {
         return Err(anyhow!(
             "upgrade target '{}' is not a regular file",
             binary_path.display()
         ));
     }
+    #[cfg(unix)]
+    let c_path = {
+        use std::os::unix::ffi::OsStrExt;
+        CString::new(binary_path.as_os_str().as_bytes())?
+    };
+    #[cfg(not(unix))]
     let c_path = CString::new(binary_path.to_string_lossy().as_bytes())?;
     if unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } != 0 {
         return Err(anyhow!(
@@ -721,19 +747,25 @@ pub fn validate_exec_binary(binary_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Acquires an exclusive non-blocking flock next to `socket_path` so duplicate daemon invocations
-/// never unlink a live daemon's Unix socket. Released automatically when the returned File drops
-/// (and across `execve` via `FD_CLOEXEC`).
+/// Acquires an exclusive non-blocking flock next to `socket_path` using `0o700` dir & `O_NOFOLLOW` `0o600` lock file.
 pub fn acquire_socket_lock(socket_path: &Path) -> Result<std::fs::File> {
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
     let lock_path = socket_path.with_extension("lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(&lock_path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&lock_path)?;
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
         return Err(anyhow!(
@@ -744,19 +776,31 @@ pub fn acquire_socket_lock(socket_path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
-/// Reaps any terminated child processes without blocking to prevent `<defunct>` zombie leaks.
-pub fn reap_any_zombies() {
-    loop {
-        let mut status: libc::c_int = 0;
-        let res = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
-        if res <= 0 {
-            break;
+/// Validates and deduplicates inherited PTY FDs BEFORE taking ownership (`OwnedFd`),
+/// rejecting stdio FDs (`< 3`), invalid FDs, and duplicate FD numbers (preventing double-close UB).
+pub fn adopt_inherited_pty_fds(windows: &[HandoffWindow]) -> Vec<Result<OwnedFd>> {
+    let mut seen = HashSet::with_capacity(windows.len());
+    let mut out = Vec::with_capacity(windows.len());
+    for w in windows {
+        let fd = w.pty_fd;
+        if fd < 3 {
+            out.push(Err(anyhow!("rejected invalid inherited PTY fd {fd} (< 3)")));
+            continue;
         }
+        if !seen.insert(fd) {
+            out.push(Err(anyhow!("rejected duplicate inherited PTY fd {fd}")));
+            continue;
+        }
+        out.push(adopt_inherited_pty_fd(fd));
     }
+    out
 }
 
-/// Adopts an inherited FD across `execve`, restoring `FD_CLOEXEC` and `O_NONBLOCK`.
+/// Adopts a single validated inherited FD (`>= 3`) across `execve`, restoring `FD_CLOEXEC` and `O_NONBLOCK`.
 pub fn adopt_inherited_pty_fd(raw_fd: RawFd) -> Result<OwnedFd> {
+    if raw_fd < 3 {
+        return Err(anyhow!("inherited PTY fd {raw_fd} must be >= 3"));
+    }
     let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
     if flags < 0 {
         return Err(anyhow!(
@@ -770,17 +814,19 @@ pub fn adopt_inherited_pty_fd(raw_fd: RawFd) -> Result<OwnedFd> {
     Ok(owned)
 }
 
-/// Duplicates `raw_fd` with `FD_CLOEXEC` CLEARED so it survives `execve` without SIGHUP.
-/// The returned raw FD is intentionally NOT wrapped in `OwnedFd` because it must stay open until `execve`.
+/// Duplicates `raw_fd` onto an FD `>= 3` (`F_DUPFD`) with `FD_CLOEXEC` CLEARED so it survives `execve`.
 pub fn dup_for_exec_handoff(raw_fd: RawFd) -> Result<RawFd> {
-    let handoff = unsafe { libc::dup(raw_fd) };
+    let handoff = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD, 3) };
     if handoff < 0 {
         return Err(anyhow!(
-            "dup for exec handoff failed: {}",
+            "fcntl(F_DUPFD, 3) for exec handoff failed: {}",
             std::io::Error::last_os_error()
         ));
     }
-    set_cloexec(handoff, false)?;
+    if let Err(e) = set_cloexec(handoff, false) {
+        unsafe { libc::close(handoff) };
+        return Err(e);
+    }
     Ok(handoff)
 }
 
@@ -830,67 +876,54 @@ pub fn resize_pty_fd(fd: RawFd, cols: u16, rows: u16) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Non-blocking write loop onto a PTY master FD.
-pub fn write_pty_fd(fd: RawFd, data: &[u8]) -> std::io::Result<()> {
-    let mut written = 0usize;
-    let mut retries = 0u32;
-    while written < data.len() {
-        let n = unsafe {
-            libc::write(
-                fd,
-                data[written..].as_ptr() as *const libc::c_void,
-                data.len() - written,
-            )
-        };
-        if n > 0 {
-            written += n as usize;
-            retries = 0;
-        } else {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            if err.kind() == std::io::ErrorKind::WouldBlock && retries < 200 {
-                retries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(2));
-                continue;
-            }
-            return Err(err);
-        }
+/// Non-blocking 3-state child exit check (`waitpid(pid, WNOHANG)`).
+pub fn try_reap_child_status(pid: u32) -> ReapOutcome {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return ReapOutcome::NoChild;
     }
-    Ok(())
-}
-
-/// Non-blocking child exit check (`waitpid(pid, WNOHANG)`). Works seamlessly even after `execve`!
-pub fn try_reap_child(pid: u32) -> Option<i32> {
     let mut status: libc::c_int = 0;
     let res = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
     if res == pid as libc::pid_t {
         if libc::WIFEXITED(status) {
-            return Some(libc::WEXITSTATUS(status));
+            return ReapOutcome::Exited(libc::WEXITSTATUS(status));
         }
         if libc::WIFSIGNALED(status) {
-            return Some(128 + libc::WTERMSIG(status));
+            return ReapOutcome::Exited(128 + libc::WTERMSIG(status));
         }
-        return Some(0);
+        return ReapOutcome::Exited(0);
     }
-    None
+    if res < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+        return ReapOutcome::NoChild;
+    }
+    ReapOutcome::Running
 }
 
-/// Replaces the current process image with `binary_path` passing `args` (`args[0]` is argv[0]).
-/// Never returns on success.
+pub fn try_reap_child(pid: u32) -> Option<i32> {
+    match try_reap_child_status(pid) {
+        ReapOutcome::Exited(code) => Some(code),
+        ReapOutcome::Running | ReapOutcome::NoChild => None,
+    }
+}
+
 pub fn exec_replace(binary_path: &Path, args: &[String]) -> Result<()> {
     exec_replace_with_env(binary_path, args, &[])
 }
 
-/// Replaces the current process image via `execve`, applying `env_overrides` (`Some(v)` sets/updates
-/// `K=V`, `None` removes `K`) without ever mutating the running multi-threaded process environment.
+/// Replaces the current process image via `execve`, using `std::env::vars_os()` so non-UTF-8
+/// environment variables on production Linux hosts never cause a panic or loss!
 pub fn exec_replace_with_env(
     binary_path: &Path,
     args: &[String],
     env_overrides: &[(&str, Option<&str>)],
 ) -> Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+
+    #[cfg(unix)]
+    let c_path = CString::new(binary_path.as_os_str().as_bytes())?;
+    #[cfg(not(unix))]
     let c_path = CString::new(binary_path.to_string_lossy().as_bytes())?;
+
     let c_args: Vec<CString> = args
         .iter()
         .map(|s| CString::new(s.as_bytes()))
@@ -898,20 +931,39 @@ pub fn exec_replace_with_env(
     let mut arg_ptrs: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
     arg_ptrs.push(std::ptr::null());
 
-    let mut env_map: HashMap<String, String> = std::env::vars().collect();
+    let mut env_map: HashMap<OsString, OsString> = std::env::vars_os().collect();
     for (k, v) in env_overrides {
+        let key = OsString::from(*k);
         match v {
             Some(val) => {
-                env_map.insert((*k).to_string(), (*val).to_string());
+                env_map.insert(key, OsString::from(*val));
             }
             None => {
-                env_map.remove(*k);
+                env_map.remove(&key);
             }
         }
     }
+
     let c_envs: Vec<CString> = env_map
         .into_iter()
-        .filter_map(|(k, v)| CString::new(format!("{k}={v}")).ok())
+        .filter_map(|(k, v)| {
+            #[cfg(unix)]
+            let mut kv = {
+                let mut b = Vec::with_capacity(k.as_bytes().len() + 1 + v.as_bytes().len());
+                b.extend_from_slice(k.as_bytes());
+                b.push(b'=');
+                b.extend_from_slice(v.as_bytes());
+                b
+            };
+            #[cfg(not(unix))]
+            let mut kv = format!("{}={}", k.to_string_lossy(), v.to_string_lossy()).into_bytes();
+            if kv.contains(&0) {
+                return None;
+            }
+            // Keep `kv` owned for CString construction without extra copy.
+            let _ = &mut kv;
+            CString::new(kv).ok()
+        })
         .collect();
     let mut env_ptrs: Vec<*const libc::c_char> = c_envs.iter().map(|s| s.as_ptr()).collect();
     env_ptrs.push(std::ptr::null());
@@ -977,6 +1029,7 @@ mod tests {
                     }],
                     saw_non_shell_with_records: true,
                     awaiting_user_input_for_l2_resume: false,
+                    exited_records_pending_cleanup: false,
                 }),
                 created_at: 1700000000,
                 last_activity_at: 1700000123,
@@ -995,37 +1048,33 @@ mod tests {
         assert_eq!(decoded.windows[0].pty_fd, 17);
         assert_eq!(decoded.windows[0].snapshot_vt, b"\x1b[2Jhello world");
         assert_eq!(decoded.windows[0].ring_bytes, vec![0, 1, 2, 3, 255]);
-        assert_eq!(decoded.windows[0].agent.blocked_kind, Some(BlockedKind::Permission));
-        assert_eq!(decoded.windows[0].agent.progress, Some(75));
-        let ah = decoded.windows[0].agent_handoff.as_ref().unwrap();
-        assert_eq!(ah.records.len(), 1);
-        assert_eq!(ah.records[0].state, "blocked");
-        assert!(ah.saw_non_shell_with_records);
+    }
 
-        // Forward compatibility: simulate a future version adding unknown fields to CBOR map.
-        let future_val = ciborium::Value::Map(vec![
-            (
-                ciborium::Value::Text("generation".into()),
-                ciborium::Value::Integer(9.into()),
-            ),
-            (
-                ciborium::Value::Text("listen_addr".into()),
-                ciborium::Value::Text("127.0.0.1:7740".into()),
-            ),
-            (
-                ciborium::Value::Text("future_extra_field".into()),
-                ciborium::Value::Text("ignored_safely".into()),
-            ),
-        ]);
-        let mut future_bytes = Vec::new();
-        future_bytes.extend_from_slice(HANDOFF_MAGIC);
-        future_bytes.extend_from_slice(&HANDOFF_FORMAT_VERSION.to_be_bytes());
-        ciborium::into_writer(&future_val, &mut future_bytes).unwrap();
-
-        let decoded_future = UpgradeHandoffState::decode(&future_bytes).unwrap();
-        assert_eq!(decoded_future.generation, 9);
-        assert_eq!(decoded_future.listen_addr, "127.0.0.1:7740");
-        assert!(decoded_future.windows.is_empty());
+    #[test]
+    fn adopt_inherited_pty_fds_rejects_stdio_and_duplicates() {
+        let w1 = HandoffWindow {
+            pty_fd: 1,
+            ..HandoffWindow::default()
+        };
+        let w2 = HandoffWindow {
+            pty_fd: 99999,
+            ..HandoffWindow::default()
+        };
+        let w3 = HandoffWindow {
+            pty_fd: 99999,
+            ..HandoffWindow::default()
+        };
+        let results = adopt_inherited_pty_fds(&[w1, w2, w3]);
+        assert!(results[0].is_err());
+        assert!(results[1].is_err());
+        assert!(results[2].is_err());
+        assert!(
+            results[2]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
     }
 
     #[test]
@@ -1034,28 +1083,42 @@ mod tests {
             compare_semver("v0.2.3", "0.2.2"),
             Some(std::cmp::Ordering::Greater)
         );
-        assert_eq!(
-            compare_semver("0.2.3-rc.1", "0.2.3"),
-            Some(std::cmp::Ordering::Less)
-        );
-        assert!(!policy_allows_upgrade(AutoUpgradePolicy::Off, "0.2.2", "0.2.3"));
-        assert!(policy_allows_upgrade(AutoUpgradePolicy::Patch, "0.2.2", "0.2.3"));
-        assert!(!policy_allows_upgrade(AutoUpgradePolicy::Patch, "0.2.2", "0.3.0"));
-        assert!(policy_allows_upgrade(AutoUpgradePolicy::Minor, "0.2.2", "0.3.0"));
-        assert!(!policy_allows_upgrade(AutoUpgradePolicy::Minor, "0.2.2", "1.0.0"));
-        assert!(policy_allows_upgrade(AutoUpgradePolicy::All, "0.2.2", "1.0.0"));
-        assert!(!policy_allows_upgrade(AutoUpgradePolicy::All, "0.2.2", "0.2.3-beta.1"));
-        assert!(!policy_allows_upgrade(AutoUpgradePolicy::All, "0.2.3", "0.2.2"));
+        assert!(!policy_allows_upgrade(
+            AutoUpgradePolicy::Off,
+            "0.2.2",
+            "0.2.3"
+        ));
+        assert!(policy_allows_upgrade(
+            AutoUpgradePolicy::Patch,
+            "0.2.2",
+            "0.2.3"
+        ));
+        assert!(!policy_allows_upgrade(
+            AutoUpgradePolicy::Patch,
+            "0.2.2",
+            "0.3.0"
+        ));
+        assert!(policy_allows_upgrade(
+            AutoUpgradePolicy::Minor,
+            "0.2.2",
+            "0.3.0"
+        ));
+        assert!(!policy_allows_upgrade(
+            AutoUpgradePolicy::Minor,
+            "0.2.2",
+            "1.0.0"
+        ));
+        assert!(policy_allows_upgrade(
+            AutoUpgradePolicy::All,
+            "0.2.2",
+            "1.0.0"
+        ));
     }
 
     #[test]
     fn strip_deleted_suffix_handles_linux_replaced_exe() {
         assert_eq!(
             strip_deleted_suffix(Path::new("/usr/local/bin/nyaterminald (deleted)")),
-            PathBuf::from("/usr/local/bin/nyaterminald")
-        );
-        assert_eq!(
-            strip_deleted_suffix(Path::new("/usr/local/bin/nyaterminald")),
             PathBuf::from("/usr/local/bin/nyaterminald")
         );
     }

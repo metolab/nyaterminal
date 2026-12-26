@@ -64,8 +64,15 @@ public final class TransferQueue {
             state: .running
         )
         items.insert(item, at: 0)
+        // Trim only finished items beyond the 25-item history cap so active `.running` transfers
+        // are never silently evicted during large concurrent batches.
         if items.count > 25 {
-            items.removeLast(items.count - 25)
+            var excess = items.count - 25
+            for idx in stride(from: items.count - 1, through: 0, by: -1) where excess > 0 {
+                if case .running = items[idx].state { continue }
+                items.remove(at: idx)
+                excess -= 1
+            }
         }
         return item.id
     }
