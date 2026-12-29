@@ -168,6 +168,8 @@ pub(crate) fn spawn_pty_window_with_opts(
         skip_git_detect,
     } = opts;
 
+    let cols = if cols == 0 { 80 } else { cols };
+    let rows = if rows == 0 { 24 } else { rows };
     let (cols, rows) = clamp_terminal_size(cols, rows);
     let pty_system = native_pty_system();
     let pair = pty_system

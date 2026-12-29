@@ -597,7 +597,7 @@ impl HostManager {
                     .flatten();
                 sync_opt_label(&mut labels, LABEL_GIT_BRANCH, branch.as_deref());
             }
-            let term = DualTrackTerminal::from_handoff(
+            let mut term = DualTrackTerminal::from_handoff(
                 hw.cols,
                 hw.rows,
                 hw.epoch,
@@ -608,6 +608,9 @@ impl HostManager {
                 hw.ring_bytes,
                 DEFAULT_RING_CAPACITY,
             );
+            if hw.in_band_resize {
+                term.set_in_band_resize(true);
+            }
 
             let has_osc7_cwd = term.cwd().is_some();
             let resume_tracker = hw

@@ -189,6 +189,7 @@ pub struct StreamScanner {
     pub progress: Option<TerminalProgress>,
     pub focus_reporting: bool,
     pub sync_output_active: bool,
+    pub in_band_resize: bool,
     pub in_alt_screen: bool,
     pub kitty_kbd_stack_primary: Vec<u32>,
     pub kitty_kbd_stack_alt: Vec<u32>,
@@ -212,6 +213,7 @@ impl StreamScanner {
             progress: None,
             focus_reporting: false,
             sync_output_active: false,
+            in_band_resize: false,
             in_alt_screen: false,
             kitty_kbd_stack_primary: Vec::new(),
             kitty_kbd_stack_alt: Vec::new(),
@@ -259,6 +261,7 @@ impl StreamScanner {
                 // RIS hard reset clears extended modes, progress, pending OSC 99, hyperlinks.
                 self.focus_reporting = false;
                 self.sync_output_active = false;
+                self.in_band_resize = false;
                 self.in_alt_screen = false;
                 self.kitty_kbd_stack_primary.clear();
                 self.kitty_kbd_stack_alt.clear();
@@ -657,6 +660,7 @@ impl StreamScanner {
                 match p {
                     "1004" => self.focus_reporting = enable,
                     "2026" => self.sync_output_active = enable,
+                    "2048" => self.in_band_resize = enable,
                     "1049" | "1047" | "47" => {
                         self.in_alt_screen = enable;
                         if !enable {
@@ -671,6 +675,12 @@ impl StreamScanner {
                     _ => {}
                 }
             }
+            return;
+        }
+
+        // DECSTR soft terminal reset (`CSI ! p`): clear sync output only, preserving alt screen.
+        if final_ch == 'p' && params == "!" {
+            self.sync_output_active = false;
             return;
         }
 
@@ -704,6 +714,47 @@ impl StreamScanner {
                 let pop_n = count.min(stack.len());
                 let new_len = stack.len() - pop_n;
                 stack.truncate(new_len);
+                return;
+            }
+            if let Some(rest) = params.strip_prefix('=') {
+                let mut parts = rest.split(';');
+                let flags_str = parts.next().unwrap_or("");
+                let flags: u32 = if flags_str.is_empty() {
+                    0
+                } else if let Ok(v) = flags_str.parse() {
+                    v
+                } else {
+                    return;
+                };
+                let mode: u32 = match parts.next() {
+                    None | Some("") => 1,
+                    Some(s) => match s.parse() {
+                        Ok(m) => m,
+                        Err(_) => return,
+                    },
+                };
+                let stack = if self.in_alt_screen {
+                    &mut self.kitty_kbd_stack_alt
+                } else {
+                    &mut self.kitty_kbd_stack_primary
+                };
+                if let Some(top) = stack.last_mut() {
+                    match mode {
+                        1 => *top = flags,
+                        2 => *top |= flags,
+                        3 => *top &= !flags,
+                        _ => {}
+                    }
+                } else {
+                    let resulting = match mode {
+                        1 | 2 => flags,
+                        3 => 0,
+                        _ => return,
+                    };
+                    if resulting != 0 && stack.len() < 16 {
+                        stack.push(resulting);
+                    }
+                }
                 return;
             }
         }
@@ -769,6 +820,9 @@ impl StreamScanner {
         }
         if self.focus_reporting {
             out.extend_from_slice(b"\x1b[?1004h");
+        }
+        if self.in_band_resize {
+            out.extend_from_slice(b"\x1b[?2048h");
         }
         let active_stack = if self.in_alt_screen {
             &self.kitty_kbd_stack_alt
@@ -913,6 +967,61 @@ pub fn strip_client_osc7501_replies(input: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
+/// Scans `data` for Mode 2048 in-band resize notifications (`CSI 48;<rows>;<cols>;...t`),
+/// returning `(stripped_bytes, parsed_cols_rows)`. Malformed or out-of-range `CSI 48;...t`
+/// sequences are still stripped and recorded as `(0, 0)` so callers never treat them as matching
+/// valid terminal dimensions.
+pub fn strip_in_band_resize_reports(data: &[u8]) -> (Vec<u8>, Vec<(u16, u16)>) {
+    if data.len() < 6 || !data.windows(5).any(|w| w == b"\x1b[48;") {
+        return (data.to_vec(), Vec::new());
+    }
+    let mut stripped = Vec::with_capacity(data.len());
+    let mut reports = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        if i + 5 < data.len() && &data[i..i + 5] == b"\x1b[48;" {
+            let mut j = i + 5;
+            let mut end_t = None;
+            while j < data.len() && j - i <= 64 {
+                let b = data[j];
+                if b == b't' {
+                    end_t = Some(j);
+                    break;
+                }
+                if b.is_ascii_digit() || b == b';' || b == b':' {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Some(t_idx) = end_t {
+                let params = std::str::from_utf8(&data[i + 5..t_idx]).unwrap_or("");
+                let mut parts = params.split(';');
+                let rows = parts
+                    .next()
+                    .and_then(|s| s.split(':').next())
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(0);
+                let cols = parts
+                    .next()
+                    .and_then(|s| s.split(':').next())
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(0);
+                if cols > 0 && rows > 0 {
+                    reports.push((cols, rows));
+                } else {
+                    reports.push((0, 0));
+                }
+                i = t_idx + 1;
+                continue;
+            }
+        }
+        stripped.push(data[i]);
+        i += 1;
+    }
+    (stripped, reports)
+}
+
 /// Returns `true` if `input` contains at least one genuine user input byte/sequence.
 /// Use [`is_genuine_user_input_with_context`] when the window actor knows whether a `CSI 6 n`
 /// CPR query is currently pending so modified F3 (`CSI 1;2R` / `1;5R` / `1;3R`) is never swallowed!
@@ -1033,6 +1142,26 @@ fn consume_auto_csi(input: &[u8], body_start: usize, expect_cpr: bool) -> Option
             }
         }
         b'M' | b'm' => {
+            if final_byte == b'M' && body.is_empty() {
+                if next < input.len() {
+                    let cb = input[next];
+                    if cb >= 0x20 && ((cb - 0x20) & 0x63) == 0x23 {
+                        if let Some(p1) = decode_utf8_mouse_coord(input, next + 1)
+                            && let Some(p2) = decode_utf8_mouse_coord(input, p1)
+                            && (p2 == input.len() || input[p2] == 0x1b)
+                        {
+                            return Some(p2);
+                        }
+                        if next + 2 < input.len()
+                            && input[next + 1] >= 0x20
+                            && input[next + 2] >= 0x20
+                        {
+                            return Some(next + 3);
+                        }
+                    }
+                }
+                return None;
+            }
             if final_byte == b'm'
                 && let Some(params) = body.strip_prefix(b">")
                 && !params.is_empty()
@@ -1054,6 +1183,22 @@ fn consume_auto_csi(input: &[u8], body_start: usize, expect_cpr: bool) -> Option
     };
 
     if is_auto { Some(next) } else { None }
+}
+
+fn decode_utf8_mouse_coord(input: &[u8], pos: usize) -> Option<usize> {
+    let b0 = *input.get(pos)?;
+    if (0x20..=0x7f).contains(&b0) {
+        Some(pos + 1)
+    } else if (0xc2..=0xdf).contains(&b0) {
+        let b1 = *input.get(pos + 1)?;
+        if (0x80..=0xbf).contains(&b1) {
+            Some(pos + 2)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 fn find_osc_end(input: &[u8], start: usize) -> Option<(usize, usize)> {
@@ -1634,5 +1779,75 @@ mod tests {
         let evs_tmux =
             s.feed(b"\x1bPtmux;\x1b\x1b]7577;pid=42:time=100:clear=1:mac=abcd\x1b\x1b\\\x1b\\");
         assert!(evs_tmux.is_empty());
+    }
+
+    #[test]
+    fn mode_2048_decstr_and_kitty_kbd_equals_modes() {
+        let mut s = StreamScanner::new();
+        let _ = s.feed(b"\x1b[?2048h\x1b[?2026h\x1b[?1049h");
+        assert!(s.in_band_resize);
+        assert!(s.sync_output_active);
+        assert!(s.in_alt_screen);
+
+        let mut restored = Vec::new();
+        s.emit_restoration_vt(&mut restored);
+        assert!(
+            restored.windows(8).any(|w| w == b"\x1b[?2048h"),
+            "emit_restoration_vt must restore Mode 2048"
+        );
+
+        // DECSTR clears sync_output_active ONLY without clearing in_alt_screen!
+        let _ = s.feed(b"\x1b[!p");
+        assert!(!s.sync_output_active);
+        assert!(s.in_alt_screen);
+        assert!(s.in_band_resize);
+
+        // Kitty keyboard `CSI = flags;mode u`
+        let _ = s.feed(b"\x1b[=0;1u\x1b[=3;3u");
+        assert!(s.kitty_kbd_stack_alt.is_empty());
+        let _ = s.feed(b"\x1b[=5;1u");
+        assert_eq!(s.kitty_kbd_stack_alt, vec![5]);
+        let _ = s.feed(b"\x1b[=2;2u");
+        assert_eq!(s.kitty_kbd_stack_alt, vec![7]);
+        let _ = s.feed(b"\x1b[=1;3u");
+        assert_eq!(s.kitty_kbd_stack_alt, vec![6]);
+        let _ = s.feed(b"\x1b[=0u");
+        assert_eq!(s.kitty_kbd_stack_alt, vec![0]);
+
+        // RIS resets in_band_resize
+        let _ = s.feed(b"\x1bc");
+        assert!(!s.in_band_resize);
+        assert!(!s.in_alt_screen);
+    }
+
+    #[test]
+    fn legacy_x10_and_utf8_mouse_hover_classification() {
+        // Passive X10 hover (`cb = 0x20 + 0x23 = 0x43 = 'C'`)
+        assert!(!is_genuine_user_input(b"\x1b[MC!!"));
+        // Passive UTF-8 hover with 2-byte coordinates + chained hover
+        assert!(!is_genuine_user_input(b"\x1b[MC\xc2\x80\xc2\x81"));
+        assert!(!is_genuine_user_input(
+            b"\x1b[MC\xc2\x80\xc2\x81\x1b[MC\x25\x26"
+        ));
+        // Passive raw X10 hover with high bytes (>= 0x80)
+        assert!(!is_genuine_user_input(b"\x1b[MC\xc2\x80"));
+        // Genuine mouse click (`cb = 0x20`), drag (`cb = 0x40`), wheel (`cb = 0x60`)
+        assert!(is_genuine_user_input(b"\x1b[M !!"));
+        assert!(is_genuine_user_input(b"\x1b[M@!!"));
+        assert!(is_genuine_user_input(b"\x1b[M`!!"));
+        // Hover followed by genuine keystroke
+        assert!(is_genuine_user_input(b"\x1b[MC!!a"));
+    }
+
+    #[test]
+    fn strip_in_band_resize_reports_extracts_and_strips() {
+        let (stripped, reports) =
+            strip_in_band_resize_reports(b"a\x1b[48;30;100;0;0tb\x1b[48;40;120t");
+        assert_eq!(stripped, b"ab");
+        assert_eq!(reports, vec![(100, 30), (120, 40)]);
+
+        let (stripped_bad, reports_bad) = strip_in_band_resize_reports(b"\x1b[48;30t");
+        assert!(stripped_bad.is_empty());
+        assert_eq!(reports_bad, vec![(0, 0)]);
     }
 }

@@ -136,6 +136,23 @@ impl FleetEngine {
             .await;
     }
 
+    async fn clear_relayed_peers(&self) -> bool {
+        self.relay_envelopes.write().await.clear();
+        let mut peers = self.peers.write().await;
+        let relayed_ids: Vec<NodeId> = peers
+            .iter()
+            .filter(|(_, p)| p.carrier() == CarrierKind::RelayWss)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let had_relayed = !relayed_ids.is_empty();
+        for id in relayed_ids {
+            if let Some(p) = peers.remove(&id) {
+                p.close();
+            }
+        }
+        had_relayed
+    }
+
     /// Starts (or restarts) the WSS Relay connection loop with an explicit `TlsTrustMode`
     /// (`DefaultRoots`, `PinnedSha256`, `CustomCaPem`, or `InsecureSkipCertOnly`).
     pub async fn connect_relay_loop_with_trust(
@@ -150,6 +167,9 @@ impl FleetEngine {
         }
         if let Some(prev_conn) = self.relay_conn.write().await.take() {
             prev_conn.close();
+        }
+        if self.clear_relayed_peers().await {
+            self.notify_snapshot_changed();
         }
         let eng = self.clone();
         *guard = Some(tokio::spawn(async move {
@@ -167,6 +187,7 @@ impl FleetEngine {
         if let Some(prev_conn) = self.relay_conn.write().await.take() {
             prev_conn.close();
         }
+        let _ = self.clear_relayed_peers().await;
         *self.relay_status.write().await = (false, None);
         let _ = self.update_tx.send(FleetUpdate::RelayStatus {
             connected: false,
@@ -293,28 +314,40 @@ impl FleetEngine {
                                                 tx.try_send((lane, payload))
                                         {
                                             warn!(
-                                                "relay envelope queue full for peer {}; evicting stalled peer",
+                                                "relay envelope queue full for peer {}; evicting stalled relayed peer",
                                                 src_node
                                             );
                                             self.relay_envelopes.write().await.remove(&src_node);
-                                            if let Some(p) = self.peers.write().await.remove(&src_node) {
-                                                p.close();
-                                            }
-                                            self.notify_snapshot_changed();
-                                            // Schedule automatic reconnect so the evicted peer does
-                                            // not stay stranded offline while the relay remains up.
-                                            let should_reconnect = !self.is_suspended()
-                                                && !self.shutdown_token.is_cancelled()
-                                                && self
-                                                    .nodes
-                                                    .read()
-                                                    .await
-                                                    .get(&src_node)
-                                                    .is_some_and(|n| {
-                                                        n.online && n.capabilities.host
-                                                    });
-                                            if should_reconnect {
-                                                self.spawn_peer_reconnect_loop(src_node);
+                                            let evicted = {
+                                                let mut peers = self.peers.write().await;
+                                                if peers.get(&src_node).is_some_and(|p| {
+                                                    p.carrier() == CarrierKind::RelayWss
+                                                }) {
+                                                    if let Some(p) = peers.remove(&src_node) {
+                                                        p.close();
+                                                    }
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            };
+                                            if evicted {
+                                                self.notify_snapshot_changed();
+                                                // Schedule automatic reconnect so the evicted peer does
+                                                // not stay stranded offline while the relay remains up.
+                                                let should_reconnect = !self.is_suspended()
+                                                    && !self.shutdown_token.is_cancelled()
+                                                    && self
+                                                        .nodes
+                                                        .read()
+                                                        .await
+                                                        .get(&src_node)
+                                                        .is_some_and(|n| {
+                                                            n.online && n.capabilities.host
+                                                        });
+                                                if should_reconnect {
+                                                    self.spawn_peer_reconnect_loop(src_node);
+                                                }
                                             }
                                         }
                                     }
@@ -374,20 +407,7 @@ impl FleetEngine {
                     *self.relay_conn.write().await = None;
                     *self.relay_status.write().await = (false, None);
 
-                    self.relay_envelopes.write().await.clear();
-                    {
-                        let mut peers = self.peers.write().await;
-                        let relayed_ids: Vec<NodeId> = peers
-                            .iter()
-                            .filter(|(_, p)| p.carrier() == CarrierKind::RelayWss)
-                            .map(|(id, _)| id.clone())
-                            .collect();
-                        for id in relayed_ids {
-                            if let Some(p) = peers.remove(&id) {
-                                p.close();
-                            }
-                        }
-                    }
+                    self.clear_relayed_peers().await;
 
                     let _ = self.update_tx.send(FleetUpdate::RelayStatus {
                         connected: false,

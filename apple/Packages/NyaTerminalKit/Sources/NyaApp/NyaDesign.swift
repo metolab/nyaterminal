@@ -157,6 +157,7 @@ public struct ColumnResizeEdge: View {
     let onCommit: ((CGFloat) -> Void)?
 
     @State private var dragStart: CGFloat?
+    @GestureState private var isDragging: Bool = false
 
     public init(
         width: Binding<CGFloat>,
@@ -183,6 +184,9 @@ public struct ColumnResizeEdge: View {
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                        .updating($isDragging) { _, state, _ in
+                            state = true
+                        }
                         .onChanged { value in
                             let start = dragStart ?? width
                             if dragStart == nil {
@@ -199,6 +203,21 @@ public struct ColumnResizeEdge: View {
                             onCommit?(width)
                         }
                 )
+                .onChange(of: isDragging) { wasDragging, nowDragging in
+                    if wasDragging && !nowDragging {
+                        // Safety net when AppKit/SwiftUI cancels the drag without invoking `.onEnded`:
+                        // defer one tick so normal `.onEnded` commits first, then clear stale `dragStart`.
+                        DispatchQueue.main.async {
+                            if dragStart != nil {
+                                dragStart = nil
+                                onCommit?(width)
+                            }
+                        }
+                    }
+                }
+                .onDisappear {
+                    dragStart = nil
+                }
                 .accessibilityHidden(true)
             }
     }

@@ -140,18 +140,34 @@ pub(crate) async fn connect_relayed_internal(
                 }
                 ctrl = ctrl_rx.recv() => {
                     let Some((lane, msg)) = ctrl else { break };
-                    if let Ok(pkt) = e2ee_w.seal(lane, msg)
-                        && send_relayed_pkt(&relay_w, &my_id, &dst_id, lane, &pkt).await.is_err()
-                    {
+                    let pkt = match e2ee_w.seal(lane, msg) {
+                        Ok(pkt) => pkt,
+                        Err(e) => {
+                            warn!(
+                                "relayed peer {} seal failed on lane {}: {e}; disconnecting",
+                                w_nid, lane.0
+                            );
+                            break;
+                        }
+                    };
+                    if send_relayed_pkt(&relay_w, &my_id, &dst_id, lane, &pkt).await.is_err() {
                         break;
                     }
                     maybe_trigger_rekey_relayed(&e2ee_w, &id_w, &relay_w, &my_id, &dst_id, &w_pending_rekey).await;
                 }
                 bulk = bulk_rx.recv() => {
                     let Some((lane, msg)) = bulk else { break };
-                    if let Ok(pkt) = e2ee_w.seal(lane, msg)
-                        && send_relayed_pkt(&relay_w, &my_id, &dst_id, lane, &pkt).await.is_err()
-                    {
+                    let pkt = match e2ee_w.seal(lane, msg) {
+                        Ok(pkt) => pkt,
+                        Err(e) => {
+                            warn!(
+                                "relayed peer {} bulk seal failed on lane {}: {e}; disconnecting",
+                                w_nid, lane.0
+                            );
+                            break;
+                        }
+                    };
+                    if send_relayed_pkt(&relay_w, &my_id, &dst_id, lane, &pkt).await.is_err() {
                         break;
                     }
                     maybe_trigger_rekey_relayed(&e2ee_w, &id_w, &relay_w, &my_id, &dst_id, &w_pending_rekey).await;
@@ -159,11 +175,17 @@ pub(crate) async fn connect_relayed_internal(
                 _ = ack_interval.tick(), if peer_proto >= 4 => {
                     if !w_suspended.load(Ordering::Acquire) {
                         let acks = e2ee_w.take_pending_acks();
-                        if !acks.is_empty()
-                            && let Ok(pkt) = e2ee_w.seal(LaneId::CONTROL, AppMessage::LaneAckBatch { acks })
-                            && send_relayed_pkt(&relay_w, &my_id, &dst_id, LaneId::CONTROL, &pkt).await.is_err()
-                        {
-                            break;
+                        if !acks.is_empty() {
+                            let pkt = match e2ee_w.seal(LaneId::CONTROL, AppMessage::LaneAckBatch { acks }) {
+                                Ok(pkt) => pkt,
+                                Err(e) => {
+                                    warn!("relayed peer {} ack seal failed: {e}; disconnecting", w_nid);
+                                    break;
+                                }
+                            };
+                            if send_relayed_pkt(&relay_w, &my_id, &dst_id, LaneId::CONTROL, &pkt).await.is_err() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -307,11 +329,34 @@ pub(crate) async fn connect_relayed_internal(
                                 info!("completed v4 E2EE rekey on relayed peer {}", nid);
                                 // Send a zero-effect Cipher frame under the new session key so
                                 // the responder promotes `pending_next` even on an idle link.
-                                if let Ok(confirm_pkt) = e2ee.seal(
+                                let confirm_pkt = match e2ee.seal(
                                     LaneId::CONTROL,
                                     AppMessage::LaneAckBatch { acks: Vec::new() },
                                 ) {
-                                    let _ = pkt_tx.try_send((LaneId::CONTROL, confirm_pkt));
+                                    Ok(pkt) => pkt,
+                                    Err(e) => {
+                                        warn!(
+                                            "relayed peer {} failed sealing v4 rekey confirmation: {e}; reconnecting",
+                                            nid
+                                        );
+                                        break;
+                                    }
+                                };
+                                tokio::select! {
+                                    biased;
+                                    _ = r_shutdown.cancelled() => break,
+                                    res = tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        pkt_tx.send((LaneId::CONTROL, confirm_pkt)),
+                                    ) => {
+                                        if res.is_err() || res.unwrap().is_err() {
+                                            warn!(
+                                                "relayed peer {} failed queueing v4 rekey confirmation; reconnecting",
+                                                nid
+                                            );
+                                            break;
+                                        }
+                                    }
                                 }
                                 r_last_rx.store(
                                     started_at.elapsed().as_millis() as u64,
@@ -334,11 +379,21 @@ pub(crate) async fn connect_relayed_internal(
                         }
                     }
                     Err(nyaterminal_transport::E2eeError::LaneReorderOverflow(ov_lane)) => {
-                        warn!(
-                            "relayed peer {} P3 lane {} reorder overflow; dropping lane",
-                            nid, ov_lane.0
-                        );
-                        e2ee.close_lane(ov_lane);
+                        if ov_lane.priority() >= 3 {
+                            warn!(
+                                "relayed peer {} P3 lane {} reorder overflow; dropping lane",
+                                nid, ov_lane.0
+                            );
+                            e2ee.close_lane(ov_lane);
+                        } else {
+                            warn!(
+                                "relayed peer {} critical P{} lane {} reorder overflow; reconnecting",
+                                nid,
+                                ov_lane.priority(),
+                                ov_lane.0
+                            );
+                            break;
+                        }
                     }
                     Err(e) => {
                         consecutive_decrypt_errs += 1;
@@ -383,6 +438,7 @@ pub(crate) async fn connect_relayed_internal(
         next_attach_id: Arc::new(AtomicU64::new(1)),
         pending_rpcs,
         terminal_subs,
+        terminal_op_lock: Arc::new(tokio::sync::Mutex::new(())),
         downloads,
         lifecycle,
     };

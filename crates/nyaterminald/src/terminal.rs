@@ -693,7 +693,7 @@ pub struct DualTrackTerminal {
     rows: u16,
     epoch: u64,
     resize_gen: u64,
-    last_resize_seq: u64,
+    last_resize_seq: Option<u64>,
     evicted_resize_gen: u64,
     resize_history: VecDeque<ResizeEvent>,
     /// Cached primary screen + scrollback VT snapshot captured upon entering Alt-Screen so
@@ -722,7 +722,7 @@ impl DualTrackTerminal {
             rows,
             epoch: epoch.max(1),
             resize_gen: 1,
-            last_resize_seq: 0,
+            last_resize_seq: None,
             evicted_resize_gen: 0,
             resize_history: VecDeque::new(),
             primary_backup_vt: None,
@@ -757,7 +757,7 @@ impl DualTrackTerminal {
             rows,
             epoch,
             resize_gen,
-            last_resize_seq: seq,
+            last_resize_seq: Some(seq),
             evicted_resize_gen: 0,
             resize_history: VecDeque::new(),
             primary_backup_vt: None,
@@ -807,7 +807,47 @@ impl DualTrackTerminal {
     }
 
     pub fn last_resize_seq(&self) -> u64 {
-        self.last_resize_seq
+        self.last_resize_seq.unwrap_or(0)
+    }
+
+    pub fn has_resize_at_or_after(&self, seq: u64) -> bool {
+        self.last_resize_seq.is_some_and(|rs| rs >= seq)
+    }
+
+    pub fn in_band_resize_enabled(&self) -> bool {
+        self.scanner.in_band_resize
+    }
+
+    pub fn set_in_band_resize(&mut self, enabled: bool) {
+        self.scanner.in_band_resize = enabled;
+    }
+
+    /// Advances `resize_gen` and records a `ResizeEvent` at the current stream `seq` for a
+    /// controller-only change (no dimension change), without mutating `last_resize_seq` or
+    /// calling `parser.set_size`.
+    pub fn bump_controller_gen(&mut self) -> u64 {
+        self.resize_gen += 1;
+        let seq = self.ring.end_seq();
+        if let Some(back) = self.resize_history.back_mut()
+            && back.seq == seq
+        {
+            back.resize_gen = self.resize_gen;
+            back.cols = self.cols;
+            back.rows = self.rows;
+        } else {
+            if self.resize_history.len() >= MAX_RESIZE_HISTORY
+                && let Some(ev) = self.resize_history.pop_front()
+            {
+                self.evicted_resize_gen = self.evicted_resize_gen.max(ev.resize_gen);
+            }
+            self.resize_history.push_back(ResizeEvent {
+                seq,
+                resize_gen: self.resize_gen,
+                cols: self.cols,
+                rows: self.rows,
+            });
+        }
+        self.resize_gen
     }
 
     pub fn evicted_resize_gen(&self) -> u64 {
@@ -940,11 +980,15 @@ impl DualTrackTerminal {
     /// `seq` boundary so subscribers receive `TerminalResizeMarker` interleaved at the right point.
     pub fn resize(&mut self, cols: u16, rows: u16) -> u64 {
         let (cols, rows) = clamp_terminal_size(cols, rows);
+        let dims_changed = cols != self.cols || rows != self.rows;
         self.cols = cols;
         self.rows = rows;
+        if dims_changed && self.parser.screen().alternate_screen() {
+            self.primary_backup_vt = None;
+        }
         self.resize_gen += 1;
         let seq = self.ring.end_seq();
-        self.last_resize_seq = seq;
+        self.last_resize_seq = Some(seq);
         if let Some(back) = self.resize_history.back_mut()
             && back.seq == seq
         {
@@ -1218,26 +1262,45 @@ impl DualTrackTerminal {
     }
 }
 
-fn find_alt_screen_enter_offset(bytes: &[u8]) -> Option<usize> {
-    const PATTERNS: &[&[u8]] = &[b"\x1b[?1049h", b"\x1b[?1047h", b"\x1b[?47h"];
-    let mut best: Option<usize> = None;
-    for pat in PATTERNS {
-        if let Some(pos) = bytes.windows(pat.len()).position(|w| w == *pat) {
-            best = Some(best.map_or(pos, |cur| cur.min(pos)));
-        }
+fn is_alt_screen_decset_at(bytes: &[u8], i: usize) -> bool {
+    if i + 3 >= bytes.len() || bytes[i] != 0x1b || bytes[i + 1] != b'[' || bytes[i + 2] != b'?' {
+        return false;
     }
-    best
+    let mut j = i + 3;
+    while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
+        j += 1;
+    }
+    if j >= bytes.len() || bytes[j] != b'h' {
+        return false;
+    }
+    bytes[i + 3..j]
+        .split(|&b| b == b';')
+        .any(|tok| matches!(tok, b"1049" | b"1047" | b"47"))
+}
+
+fn find_alt_screen_enter_offset(bytes: &[u8]) -> Option<usize> {
+    let mut pos = 0;
+    while let Some(rel) = memchr::memchr(0x1b, &bytes[pos..]) {
+        let idx = pos + rel;
+        if is_alt_screen_decset_at(bytes, idx) {
+            return Some(idx);
+        }
+        pos = idx + 1;
+    }
+    None
 }
 
 fn find_last_alt_screen_enter_offset(bytes: &[u8]) -> Option<usize> {
-    const PATTERNS: &[&[u8]] = &[b"\x1b[?1049h", b"\x1b[?1047h", b"\x1b[?47h"];
-    let mut best: Option<usize> = None;
-    for pat in PATTERNS {
-        if let Some(pos) = bytes.windows(pat.len()).rposition(|w| w == *pat) {
-            best = Some(best.map_or(pos, |cur| cur.max(pos)));
+    let mut pos = 0;
+    let mut last = None;
+    while let Some(rel) = memchr::memchr(0x1b, &bytes[pos..]) {
+        let idx = pos + rel;
+        if is_alt_screen_decset_at(bytes, idx) {
+            last = Some(idx);
         }
+        pos = idx + 1;
     }
-    best
+    last
 }
 
 fn valid_cell_link(
@@ -1643,6 +1706,46 @@ mod tests {
         assert!(
             String::from_utf8_lossy(&snap).contains("https://example.com/u/4199"),
             "mark-and-sweep compaction must keep tracking OSC 8 links past 4096 URLs"
+        );
+    }
+
+    #[test]
+    fn resize_tracking_controller_gen_and_compound_alt_screen_decset() {
+        let mut srv = DualTrackTerminal::new(80, 24, DEFAULT_RING_CAPACITY);
+        assert_eq!(srv.last_resize_seq(), 0);
+        assert!(!srv.has_resize_at_or_after(0));
+
+        // Controller-only gen bump must NOT mutate last_resize_seq
+        let gen2 = srv.bump_controller_gen();
+        assert_eq!(gen2, 2);
+        assert!(!srv.has_resize_at_or_after(0));
+        assert!(srv.next_resize_after(0, 1).is_some());
+
+        // Compound DECSET entering alt screen captures primary backup cleanly
+        srv.process_pty_bytes(b"Primary before compound\r\n\x1b[?1004;2026;1049;2048hAltText");
+        assert!(srv.in_band_resize_enabled());
+        assert!(srv.primary_backup_vt.is_some());
+        let snap1 = srv.build_atomic_snapshot_vt();
+        assert!(String::from_utf8_lossy(&snap1).contains("Primary before compound"));
+        assert!(snap1.windows(8).any(|w| w == b"\x1b[?2048h"));
+
+        // Resizing while in alt screen clears stale-width primary_backup_vt and sets last_resize_seq
+        let seq_before = srv.seq();
+        srv.resize(100, 30);
+        assert!(srv.primary_backup_vt.is_none());
+        assert!(srv.has_resize_at_or_after(seq_before));
+        assert!(!srv.has_resize_at_or_after(seq_before + 1));
+
+        // Non-matching private modes must not be misidentified as alt-screen enter
+        assert_eq!(find_alt_screen_enter_offset(b"\x1b[?1049l"), None);
+        assert_eq!(find_alt_screen_enter_offset(b"\x1b[?10470h"), None);
+        assert_eq!(
+            find_alt_screen_enter_offset(b"abc\x1b[?1004;1049hxyz"),
+            Some(3)
+        );
+        assert_eq!(
+            find_last_alt_screen_enter_offset(b"\x1b[?47h---\x1b[?2026;1047h"),
+            Some(9)
         );
     }
 }

@@ -110,6 +110,7 @@ pub(crate) async fn connect_local_unix_internal(
         next_attach_id: Arc::new(AtomicU64::new(1)),
         pending_rpcs,
         terminal_subs,
+        terminal_op_lock: Arc::new(tokio::sync::Mutex::new(())),
         downloads,
         lifecycle,
     };

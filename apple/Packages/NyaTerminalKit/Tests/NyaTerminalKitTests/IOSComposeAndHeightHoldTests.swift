@@ -97,6 +97,44 @@ final class IOSComposeAndHeightHoldTests: XCTestCase {
         XCTAssertEqual(steady.frame(in: taller, holding: true), taller)
     }
 
+    func testSteadyHeightRespectsHalfPointWidthEpsilon() {
+        var steady = SteadyHeight()
+        let rest = CGRect(x: 0, y: 0, width: 390.0, height: 650.0)
+        XCTAssertEqual(steady.frame(in: rest, holding: false), rest)
+
+        // Subpixel / fractional scale width jitter within 0.5pt keeps the held height.
+        let jitterPlus = CGRect(x: 0, y: 0, width: 390.33, height: 310.0)
+        let heldPlus = steady.frame(in: jitterPlus, holding: true)
+        XCTAssertEqual(heldPlus.height, 650.0, accuracy: 0.001)
+        XCTAssertEqual(heldPlus.width, 390.33, accuracy: 0.001)
+        XCTAssertEqual(heldPlus.minY, -340.0, accuracy: 0.001)
+
+        let jitterMinus = CGRect(x: 0, y: 0, width: 389.67, height: 310.0)
+        let heldMinus = steady.frame(in: jitterMinus, holding: true)
+        XCTAssertEqual(heldMinus.height, 650.0, accuracy: 0.001)
+        XCTAssertEqual(heldMinus.width, 389.67, accuracy: 0.001)
+
+        // Exact 0.5pt boundary still holds.
+        let exactBoundary = CGRect(x: 0, y: 0, width: 390.5, height: 310.0)
+        XCTAssertEqual(steady.frame(in: exactBoundary, holding: true).height, 650.0, accuracy: 0.001)
+
+        // Strictly greater than 0.5pt width delta drops hold.
+        let overBoundary = CGRect(x: 0, y: 0, width: 390.51, height: 310.0)
+        XCTAssertEqual(steady.frame(in: overBoundary, holding: true), overBoundary)
+
+        // Rotation (390.0 -> 844.0) drops hold immediately.
+        let rotated = CGRect(x: 0, y: 0, width: 844.0, height: 220.0)
+        XCTAssertEqual(steady.frame(in: rotated, holding: true), rotated)
+
+        // Seeded `kept` also honors 0.5pt width epsilon and ignores zero sizes.
+        var seeded = SteadyHeight()
+        seeded.seedKept(.zero)
+        XCTAssertNil(seeded.kept)
+        seeded.seedKept(CGSize(width: 390.0, height: 650.0))
+        let seededFrame = seeded.frame(in: CGRect(x: 0, y: 0, width: 390.33, height: 310.0), holding: true)
+        XCTAssertEqual(seededFrame.height, 650.0, accuracy: 0.001)
+    }
+
     // MARK: - KeyboardReturn
 
     func testKeyboardReturnGraceWindow() {
@@ -467,6 +505,143 @@ final class IOSComposeAndHeightHoldTests: XCTestCase {
         XCTAssertTrue(clickPayload.contains("\u{1B}[<0;"), "Tap must send SGR left mouse press/release: \(clickPayload.debugDescription)")
         XCTAssertTrue(clickPayload.contains("M") && clickPayload.contains("m"), "Tap must include both press (M) and release (m): \(clickPayload.debugDescription)")
         XCTAssertFalse(view.isFirstResponder, "Tap must NOT pop up the software keyboard")
+    }
+
+    func testSharedKeptHeightByWidthInitializesNewContainerAtRestingHeightWhileHoldIsOn() {
+        let hold = TerminalHeightHold { true }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let vc = UIViewController()
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+
+        // 1. First container lays out at rest (390x650), recording shared resting height on `hold`.
+        let container1 = IOSTerminalHostContainerView(hold: hold)
+        container1.frame = CGRect(x: 0, y: 0, width: 390.0, height: 650.0)
+        let view1 = UIView(frame: .zero)
+        container1.hostForTesting(view1)
+        vc.view.addSubview(container1)
+        container1.layoutIfNeeded()
+
+        XCTAssertFalse(hold.isOn)
+        XCTAssertEqual(view1.frame, CGRect(x: 0, y: 0, width: 390.0, height: 650.0))
+        XCTAssertEqual(hold.keptHeight(forWidth: 390.0) ?? -1, 650.0, accuracy: 0.001)
+        XCTAssertEqual(hold.keptHeight(forWidth: 390.33) ?? -1, 650.0, accuracy: 0.001)
+        XCTAssertNil(hold.keptHeight(forWidth: 844.0))
+
+        // 2. Engage height hold (keyboard/compose open).
+        hold.beganCompose("compose")
+        XCTAssertTrue(hold.isOn)
+
+        // 3. Mount a brand-new container + `.zero`-frame view at keyboard-shrunk bounds (with
+        //    subpixel width jitter 390.33pt): `hostForTesting` / `initialFrame` must seed from
+        //    `hold.keptHeight(forWidth:)` instead of shrinking to 310pt!
+        let container2 = IOSTerminalHostContainerView(hold: hold)
+        container2.frame = CGRect(x: 0, y: 0, width: 390.33, height: 310.0)
+        let view2 = UIView(frame: .zero)
+        container2.hostForTesting(view2)
+
+        XCTAssertEqual(
+            view2.frame.height,
+            650.0,
+            accuracy: 0.001,
+            "Brand-new view mounted while hold.isOn must initialize with shared resting height"
+        )
+        XCTAssertEqual(view2.frame.width, 390.33, accuracy: 0.001)
+        XCTAssertEqual(view2.frame.maxY, 310.0, accuracy: 0.001)
+        XCTAssertTrue(container2.clipsToBounds)
+
+        vc.view.addSubview(container2)
+        container2.layoutIfNeeded()
+        XCTAssertEqual(view2.frame.height, 650.0, accuracy: 0.001)
+        XCTAssertEqual(view2.frame.maxY, 310.0, accuracy: 0.001)
+        XCTAssertTrue(container2.clipsToBounds)
+
+        // 4. Also verify a container created at `.zero` bounds (like SwiftUI `makeUIView`) that
+        //    receives keyboard-shrunk bounds on its very first `layoutSubviews` pass while held.
+        let container3 = IOSTerminalHostContainerView(hold: hold)
+        let view3 = UIView(frame: .zero)
+        container3.hostForTesting(view3)
+        vc.view.addSubview(container3)
+        container3.frame = CGRect(x: 0, y: 0, width: 390.0, height: 310.0)
+        container3.layoutIfNeeded()
+        XCTAssertEqual(view3.frame.height, 650.0, accuracy: 0.001)
+        XCTAssertEqual(view3.frame.minY, -340.0, accuracy: 0.001)
+        XCTAssertTrue(container3.clipsToBounds)
+
+        // 5. Releasing hold and restoring container bounds returns view2 to exact bounds unclipped.
+        hold.endedCompose("compose")
+        XCTAssertFalse(hold.isOn)
+        container2.frame = CGRect(x: 0, y: 0, width: 390.0, height: 650.0)
+        container2.layoutIfNeeded()
+        XCTAssertEqual(view2.frame, CGRect(x: 0, y: 0, width: 390.0, height: 650.0))
+        XCTAssertFalse(container2.clipsToBounds)
+    }
+
+    func testBecomeFirstResponderDoesNotFireUserInteractionWhileFocusForTypingDoes() {
+        let hold = TerminalHeightHold { true }
+        let terminalView = NyaIOSTerminalView(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
+        terminalView.heightHold = hold
+
+        var interactionCount = 0
+        var directFocusHistory: [Bool] = []
+        terminalView.onUserInteraction = { interactionCount += 1 }
+        terminalView.onDirectFocusChanged = { directFocusHistory.append($0) }
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let vc = UIViewController()
+        let hostA = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
+        let hostB = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
+        vc.view.addSubview(hostA)
+        vc.view.addSubview(hostB)
+        hostA.addSubview(terminalView)
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+        vc.view.layoutIfNeeded()
+
+        // 1. Direct `becomeFirstResponder()` (as invoked during mount/reparenting) must NOT claim
+        //    PTY control via `onUserInteraction`, though it still updates `onDirectFocusChanged`.
+        XCTAssertTrue(terminalView.becomeFirstResponder())
+        XCTAssertTrue(terminalView.isFirstResponder)
+        XCTAssertEqual(directFocusHistory.last, true)
+        XCTAssertEqual(
+            interactionCount,
+            0,
+            "becomeFirstResponder() must NOT fire onUserInteraction"
+        )
+
+        // 2. Reparenting the view between host containers and re-becoming first responder also
+        //    must NOT fire `onUserInteraction`.
+        terminalView.removeFromSuperview()
+        hostB.addSubview(terminalView)
+        XCTAssertTrue(terminalView.becomeFirstResponder())
+        XCTAssertTrue(terminalView.isFirstResponder)
+        XCTAssertEqual(
+            interactionCount,
+            0,
+            "Reparenting + becomeFirstResponder() must NOT fire onUserInteraction"
+        )
+
+        // 3. Resigning and invoking explicit `focusForTyping()` MUST fire `onUserInteraction`.
+        XCTAssertTrue(terminalView.resignFirstResponder())
+        XCTAssertFalse(terminalView.isFirstResponder)
+        XCTAssertEqual(directFocusHistory.last, false)
+        XCTAssertEqual(interactionCount, 0)
+
+        XCTAssertTrue(terminalView.focusForTyping())
+        XCTAssertTrue(terminalView.isFirstResponder)
+        XCTAssertEqual(directFocusHistory.last, true)
+        XCTAssertEqual(
+            interactionCount,
+            1,
+            "Explicit focusForTyping() must fire onUserInteraction"
+        )
+
+        // 4. Calling `focusForTyping()` while unmounted (`window == nil`) returns false and does
+        //    NOT fire `onUserInteraction`.
+        terminalView.removeFromSuperview()
+        XCTAssertNil(terminalView.window)
+        XCTAssertFalse(terminalView.focusForTyping())
+        XCTAssertEqual(interactionCount, 1)
     }
 
     private static func allDescendants(of view: UIView?) -> [UIView] {

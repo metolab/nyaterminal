@@ -190,6 +190,9 @@ pub struct HandoffWindow {
     /// Active OSC 7577 `ResumeTracker` state preserved across hot upgrade.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_handoff: Option<HandoffResumeState>,
+    /// Whether DEC private mode 2048 (in-band window resize notifications) is active.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_band_resize: bool,
 }
 
 impl Default for HandoffWindow {
@@ -217,6 +220,7 @@ impl Default for HandoffWindow {
             ring_bytes: Vec::new(),
             osc7577_token: None,
             resume_handoff: None,
+            in_band_resize: false,
         }
     }
 }
@@ -879,10 +883,30 @@ pub fn resize_pty_fd(fd: RawFd, cols: u16, rows: u16) -> std::io::Result<()> {
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
-    if unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &ws) } < 0 {
-        return Err(std::io::Error::last_os_error());
+    loop {
+        if unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &ws) } == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
     }
-    Ok(())
+}
+
+pub fn get_pty_winsize(raw_fd: RawFd) -> std::io::Result<(u16, u16)> {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    loop {
+        if unsafe { libc::ioctl(raw_fd, libc::TIOCGWINSZ, &mut ws) } == 0 {
+            return Ok((ws.ws_col, ws.ws_row));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
 }
 
 /// Non-blocking 3-state child exit check (`waitpid(pid, WNOHANG)`).
@@ -1061,6 +1085,7 @@ mod tests {
                     grace_resume: None,
                     grace_remaining_ms: 0,
                 }),
+                in_band_resize: true,
             }],
         };
 
@@ -1077,6 +1102,7 @@ mod tests {
             decoded.windows[0].resume_handoff.as_ref().unwrap().entries[0].argv[0],
             "claude"
         );
+        assert!(decoded.windows[0].in_band_resize);
 
         // Verify v0.4.0 backward compatibility: omitted optional fields decode to None and
         // serializing `None` omits the new map keys completely.
@@ -1091,9 +1117,11 @@ mod tests {
         let legacy_encoded = legacy_state.encode_versioned().unwrap();
         assert!(!legacy_encoded.windows(13).any(|w| w == b"osc7577_token"));
         assert!(!legacy_encoded.windows(14).any(|w| w == b"resume_handoff"));
+        assert!(!legacy_encoded.windows(14).any(|w| w == b"in_band_resize"));
         let legacy_decoded = UpgradeHandoffState::decode(&legacy_encoded).unwrap();
         assert!(legacy_decoded.windows[0].osc7577_token.is_none());
         assert!(legacy_decoded.windows[0].resume_handoff.is_none());
+        assert!(!legacy_decoded.windows[0].in_band_resize);
     }
 
     #[test]

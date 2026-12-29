@@ -20,8 +20,9 @@ use nyaterminal_proto::{
     encode_wire,
 };
 use nyaterminal_transport::{
-    DirectPeerConn, DirectServer, E2eeSession, RelayConnectConfig, RelayConnection, TlsTrustMode,
-    connect_relay_with_trust, discover_lan_endpoints, read_length_prefixed, write_length_prefixed,
+    DirectPeerConn, DirectServer, E2eeError, E2eeSession, RelayConnectConfig, RelayConnection,
+    TlsTrustMode, connect_relay_with_trust, discover_lan_endpoints, read_length_prefixed,
+    write_length_prefixed,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -42,6 +43,8 @@ pub const UNIX_MAGIC_CLIENT: u8 = 0x02;
 
 const IPC_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const ACK_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+
+type ActiveDirectMap = Arc<RwLock<HashMap<NodeId, Vec<(u64, DirectPeerConn)>>>>;
 
 /// Typed error returned by `start_daemon` when another daemon already holds the socket lock.
 #[derive(Debug)]
@@ -542,8 +545,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         Arc::new(RwLock::new((*static_trusted).clone()));
     let replay_cache = Arc::new(HandshakeReplayCache::new(4096, Duration::from_secs(300)));
 
-    let active_direct: Arc<RwLock<HashMap<NodeId, Vec<DirectPeerConn>>>> =
-        Arc::new(RwLock::new(HashMap::new()));
+    let active_direct: ActiveDirectMap = Arc::new(RwLock::new(HashMap::new()));
     let relay_status = Arc::new(RwLock::new(RelayRuntimeStatus {
         connected: false,
         carrier: None,
@@ -961,6 +963,7 @@ async fn handle_unix_conn(
             loop {
                 let frame_res = tokio::select! {
                     _ = cancel.cancelled() => break,
+                    _ = tx.closed() => break,
                     res = read_length_prefixed(&mut reader) => res,
                 };
                 match frame_res {
@@ -998,7 +1001,7 @@ async fn handle_direct_peer(
     identity: Arc<NodeIdentity>,
     manager: HostManager,
     trusted_peers: Arc<RwLock<HashMap<NodeId, [u8; 32]>>>,
-    active_direct: Arc<RwLock<HashMap<NodeId, Vec<DirectPeerConn>>>>,
+    active_direct: ActiveDirectMap,
     replay_cache: Arc<HandshakeReplayCache>,
     cancel: CancellationToken,
 ) {
@@ -1060,22 +1063,31 @@ async fn handle_direct_peer(
         conn.remote_addr()
     );
 
+    let sub_id = manager.next_sub_id();
     {
         let mut ad = active_direct.write().await;
         ad.entry(initiator_node.clone())
             .or_default()
-            .push(conn.clone());
+            .push((sub_id, conn.clone()));
     }
 
-    let sub_id = manager.next_sub_id();
     let (out_tx, mut out_rx) = mpsc::channel::<(LaneId, AppMessage)>(512);
     let conn_writer = conn.clone();
     let e2ee_writer = e2ee.clone();
+    let peer_writer = initiator_node.clone();
     let writer_task = tokio::spawn(async move {
         while let Some((lane, msg)) = out_rx.recv().await {
-            if let Ok(pkt) = e2ee_writer.seal(lane, msg)
-                && conn_writer.send(lane, &pkt).await.is_err()
-            {
+            let pkt = match e2ee_writer.seal(lane, msg) {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!(
+                        "direct seal failed for peer {}: {e}; disconnecting peer",
+                        peer_writer
+                    );
+                    break;
+                }
+            };
+            if conn_writer.send(lane, &pkt).await.is_err() {
                 break;
             }
         }
@@ -1083,10 +1095,12 @@ async fn handle_direct_peer(
 
     let mut ack_interval = tokio::time::interval(ACK_FLUSH_INTERVAL);
     ack_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut evicted_priors = false;
 
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
+            _ = out_tx.closed() => break,
             _ = ack_interval.tick(), if peer_proto >= 4 => {
                 let acks = e2ee.take_pending_acks();
                 if !acks.is_empty() {
@@ -1115,6 +1129,29 @@ async fn handle_direct_peer(
                     }
                     E2eePacket::Cipher { .. } => match e2ee.open_on_lane(lane, pkt) {
                         Ok(msgs) => {
+                            if !evicted_priors {
+                                evicted_priors = true;
+                                let stale: Vec<DirectPeerConn> = {
+                                    let mut ad = active_direct.write().await;
+                                    if let Some(list) = ad.get_mut(&initiator_node) {
+                                        let mut to_close = Vec::new();
+                                        list.retain(|(sid, c)| {
+                                            if *sid != sub_id {
+                                                to_close.push(c.clone());
+                                                false
+                                            } else {
+                                                true
+                                            }
+                                        });
+                                        to_close
+                                    } else {
+                                        Vec::new()
+                                    }
+                                };
+                                for old_conn in stale {
+                                    old_conn.close();
+                                }
+                            }
                             for (_l, msg) in msgs {
                                 manager
                                     .handle_app_message_with_proto(
@@ -1126,6 +1163,23 @@ async fn handle_direct_peer(
                                         out_tx.clone(),
                                     )
                                     .await;
+                            }
+                        }
+                        Err(E2eeError::LaneReorderOverflow(ov_lane)) => {
+                            if ov_lane.priority() >= 3 {
+                                warn!(
+                                    "direct peer {} bulk lane {} reorder overflow; closing lane",
+                                    initiator_node, ov_lane.0
+                                );
+                                e2ee.close_lane(ov_lane);
+                            } else {
+                                warn!(
+                                    "direct peer {} critical lane {} (prio {}) reorder overflow; disconnecting peer",
+                                    initiator_node,
+                                    ov_lane.0,
+                                    ov_lane.priority()
+                                );
+                                break;
                             }
                         }
                         Err(e) => debug!("direct decrypt error from {}: {e}", initiator_node),
@@ -1141,7 +1195,7 @@ async fn handle_direct_peer(
     {
         let mut ad = active_direct.write().await;
         if let Some(list) = ad.get_mut(&initiator_node) {
-            list.retain(|c| !c.is_closed());
+            list.retain(|(sid, c)| *sid != sub_id && !c.is_closed());
             if list.is_empty() {
                 ad.remove(&initiator_node);
             }
@@ -1176,7 +1230,7 @@ async fn run_relay_uplink(
     manager: HostManager,
     static_trusted: Arc<HashMap<NodeId, [u8; 32]>>,
     trusted_peers: Arc<RwLock<HashMap<NodeId, [u8; 32]>>>,
-    active_direct: Arc<RwLock<HashMap<NodeId, Vec<DirectPeerConn>>>>,
+    active_direct: ActiveDirectMap,
     relay_status: Arc<RwLock<RelayRuntimeStatus>>,
     replay_cache: Arc<HandshakeReplayCache>,
     cancel: CancellationToken,
@@ -1283,17 +1337,14 @@ async fn run_relay_uplink(
     }
 }
 
-async fn disconnect_direct_peers(
-    active_direct: &Arc<RwLock<HashMap<NodeId, Vec<DirectPeerConn>>>>,
-    removed: &[NodeId],
-) {
+async fn disconnect_direct_peers(active_direct: &ActiveDirectMap, removed: &[NodeId]) {
     if removed.is_empty() {
         return;
     }
     let mut ad = active_direct.write().await;
     for nid in removed {
         if let Some(conns) = ad.remove(nid) {
-            for c in conns {
+            for (_, c) in conns {
                 c.close();
             }
         }
@@ -1307,7 +1358,7 @@ async fn run_relay_session_loop(
     manager: &HostManager,
     static_trusted: &Arc<HashMap<NodeId, [u8; 32]>>,
     trusted_peers: &Arc<RwLock<HashMap<NodeId, [u8; 32]>>>,
-    active_direct: &Arc<RwLock<HashMap<NodeId, Vec<DirectPeerConn>>>>,
+    active_direct: &ActiveDirectMap,
     replay_cache: &Arc<HandshakeReplayCache>,
     cancel: &CancellationToken,
 ) {
@@ -1328,12 +1379,25 @@ async fn run_relay_session_loop(
                 break;
             }
             _ = ack_interval.tick() => {
-                for st in peers.values() {
+                let mut dead_peers = Vec::new();
+                for (nid, st) in &peers {
+                    if st.out_tx.is_closed() || st.in_tx.is_closed() {
+                        dead_peers.push(nid.clone());
+                        continue;
+                    }
                     if st.session.negotiated_protocol_version() >= 4 {
                         let acks = st.session.take_pending_acks();
                         if !acks.is_empty() {
                             let _ = st.out_tx.try_send((LaneId::CONTROL, AppMessage::LaneAckBatch { acks }));
                         }
+                    }
+                }
+                for nid in dead_peers {
+                    if let Some(st) = peers.remove(&nid) {
+                        warn!("pruning dead relayed peer {nid} (writer or worker task exited)");
+                        st.worker_task.abort();
+                        st.writer_task.abort();
+                        manager.detach_client_session(&nid, st.sub_id).await;
                     }
                 }
             }
@@ -1381,7 +1445,7 @@ async fn run_relay_session_loop(
                             manager.detach_client_session(&node_id, st.sub_id).await;
                         }
                         if let Some(conns) = active_direct.write().await.remove(&node_id) {
-                            for c in conns {
+                            for (_, c) in conns {
                                 c.close();
                             }
                         }
@@ -1438,14 +1502,32 @@ async fn run_relay_session_loop(
                                         let e2ee_w = e2ee.clone();
                                         let writer_task = tokio::spawn(async move {
                                             while let Some((l, m)) = rx.recv().await {
-                                                if let Ok(sealed) = e2ee_w.seal(l, m)
-                                                    && let Ok(b) = encode_wire(&sealed)
-                                                    && conn_w.send(&RelayWire::RelayEnvelope {
+                                                let sealed = match e2ee_w.seal(l, m) {
+                                                    Ok(s) => s,
+                                                    Err(e) => {
+                                                        warn!(
+                                                            "relayed seal failed for peer {}: {e}; disconnecting peer",
+                                                            dst_id
+                                                        );
+                                                        break;
+                                                    }
+                                                };
+                                                let Ok(b) = encode_wire(&sealed) else {
+                                                    warn!(
+                                                        "relayed encode_wire failed for peer {}; disconnecting peer",
+                                                        dst_id
+                                                    );
+                                                    break;
+                                                };
+                                                if conn_w
+                                                    .send(&RelayWire::RelayEnvelope {
                                                         src_node: my_id.clone(),
                                                         dst_node: dst_id.clone(),
                                                         lane: l,
                                                         payload: b,
-                                                    }).await.is_err()
+                                                    })
+                                                    .await
+                                                    .is_err()
                                                 {
                                                     break;
                                                 }
@@ -1514,25 +1596,48 @@ async fn run_relay_session_loop(
                                 }
                             }
                             E2eePacket::Cipher { .. } => {
-                                let mut overrun = false;
+                                let mut disconnect_peer = false;
                                 if let Some(st) = peers.get(&src_node) {
-                                    match st.session.open_on_lane(lane, pkt) {
-                                        Ok(msgs) => {
-                                            for (_l, m) in msgs {
-                                                if st.in_tx.try_send(m).is_err() {
-                                                    warn!(
-                                                        "relayed peer {} inbound queue saturated (256); detaching slow/overrun peer",
-                                                        src_node
-                                                    );
-                                                    overrun = true;
-                                                    break;
+                                    if st.out_tx.is_closed() || st.in_tx.is_closed() {
+                                        disconnect_peer = true;
+                                    } else {
+                                        match st.session.open_on_lane(lane, pkt) {
+                                            Ok(msgs) => {
+                                                for (_l, m) in msgs {
+                                                    if st.in_tx.try_send(m).is_err() {
+                                                        warn!(
+                                                            "relayed peer {} inbound queue saturated (256) or closed; detaching peer",
+                                                            src_node
+                                                        );
+                                                        disconnect_peer = true;
+                                                        break;
+                                                    }
                                                 }
                                             }
+                                            Err(E2eeError::LaneReorderOverflow(ov_lane)) => {
+                                                if ov_lane.priority() >= 3 {
+                                                    warn!(
+                                                        "relayed peer {} bulk lane {} reorder overflow; closing lane",
+                                                        src_node, ov_lane.0
+                                                    );
+                                                    st.session.close_lane(ov_lane);
+                                                } else {
+                                                    warn!(
+                                                        "relayed peer {} critical lane {} (prio {}) reorder overflow; detaching peer",
+                                                        src_node,
+                                                        ov_lane.0,
+                                                        ov_lane.priority()
+                                                    );
+                                                    disconnect_peer = true;
+                                                }
+                                            }
+                                            Err(e) => {
+                                                debug!("relayed decrypt error from {}: {e}", src_node);
+                                            }
                                         }
-                                        Err(e) => debug!("relayed decrypt error from {}: {e}", src_node),
                                     }
                                 }
-                                if overrun
+                                if disconnect_peer
                                     && let Some(st) = peers.remove(&src_node)
                                 {
                                     st.worker_task.abort();

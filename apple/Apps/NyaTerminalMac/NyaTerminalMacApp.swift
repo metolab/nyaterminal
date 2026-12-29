@@ -122,9 +122,9 @@ struct NyaTerminalMacApp: App {
                 }
             }
             .onOpenURL { url in
-                if AgentNotificationCoordinator.handleDeepLink(url, store: store) {
-                    ensureMainWindowVisible()
-                }
+                guard url.scheme?.lowercased() == "nyaterminal-v2" else { return }
+                activateMainWindowForForegroundInteraction()
+                _ = AgentNotificationCoordinator.handleDeepLink(url, store: store)
             }
             .onChange(of: store.nodes) { _, _ in menuState.sync(from: store) }
             .onChange(of: store.selection) { _, _ in menuState.sync(from: store) }
@@ -148,13 +148,23 @@ struct NyaTerminalMacApp: App {
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
                 guard let win = note.object as? NSWindow,
                       win.identifier == NyaTheme.mainWindowIdentifier else { return }
-                registry.setAppForeground(false)
+                let otherVisible = !NSApp.isHidden && NSApp.windows.contains {
+                    $0 !== win && $0.identifier == NyaTheme.mainWindowIdentifier && $0.isVisible && !$0.isMiniaturized
+                }
+                if !otherVisible {
+                    registry.setAppForeground(false)
+                }
                 menuState.syncKeyWindow()
             }
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { note in
                 guard let win = note.object as? NSWindow,
                       win.identifier == NyaTheme.mainWindowIdentifier else { return }
-                registry.setAppForeground(false)
+                let otherVisible = !NSApp.isHidden && NSApp.windows.contains {
+                    $0 !== win && $0.identifier == NyaTheme.mainWindowIdentifier && $0.isVisible && !$0.isMiniaturized
+                }
+                if !otherVisible {
+                    registry.setAppForeground(false)
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.didDeminiaturizeNotification)) { note in
                 guard let win = note.object as? NSWindow,
@@ -213,9 +223,7 @@ struct NyaTerminalMacApp: App {
             CommandGroup(replacing: .sidebar) {
                 Button(menuState.sidebarShown ? "Hide Sidebar" : "Show Sidebar") {
                     ensureMainWindowVisible()
-                    withAnimation(.easeInOut(duration: 0.14)) {
-                        store.sidebarShown.toggle()
-                    }
+                    store.sidebarShown.toggle()
                 }
                 .keyboardShortcut("s", modifiers: [.control, .command])
 
@@ -322,22 +330,53 @@ struct NyaTerminalMacApp: App {
     }
 
     private func syncMainWindowForegroundState() {
-        guard let mainWin = NSApp.windows.first(where: { $0.identifier == NyaTheme.mainWindowIdentifier }) else {
+        let mainWindows = NSApp.windows.filter { $0.identifier == NyaTheme.mainWindowIdentifier }
+        guard !mainWindows.isEmpty else {
             // Avoid forcing `isAppForeground = false` before `SeamlessWindowChrome` stamps the
             // initial main window on cold launch.
             return
         }
-        let mainVisible = !NSApp.isHidden && mainWin.isVisible && !mainWin.isMiniaturized
+        let mainVisible = !NSApp.isHidden && mainWindows.contains { $0.isVisible && !$0.isMiniaturized }
         registry.setAppForeground(mainVisible)
     }
 
+    private func preferredMainWindow() -> NSWindow? {
+        let mainWindows = NSApp.windows.filter { $0.identifier == NyaTheme.mainWindowIdentifier }
+        return mainWindows.first(where: { $0.isVisible && !$0.isMiniaturized })
+            ?? mainWindows.first(where: { $0.isMiniaturized })
+            ?? mainWindows.first(where: { $0.isVisible })
+    }
+
     private func ensureMainWindowVisible() {
-        let hasVisibleMain = NSApp.windows.contains {
-            $0.identifier == NyaTheme.mainWindowIdentifier && $0.isVisible
-        }
-        if !hasVisibleMain {
+        if let mainWin = preferredMainWindow() {
+            if mainWin.isMiniaturized {
+                mainWin.deminiaturize(nil)
+            }
+            mainWin.makeKeyAndOrderFront(nil)
+        } else {
             openWindow(id: "main")
         }
+    }
+
+    private func activateMainWindowForForegroundInteraction() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let mainWin = preferredMainWindow() {
+            if mainWin.isMiniaturized {
+                mainWin.deminiaturize(nil)
+            }
+            mainWin.makeKeyAndOrderFront(nil)
+        } else {
+            openWindow(id: "main")
+            if let mainWin = preferredMainWindow() {
+                if mainWin.isMiniaturized {
+                    mainWin.deminiaturize(nil)
+                }
+                mainWin.makeKeyAndOrderFront(nil)
+            }
+        }
+        // Mark foreground BEFORE triggering window selection / deep links so explicit
+        // user selection claims are never dropped while `isAppForeground` is still false.
+        registry.setAppForeground(true)
     }
 
     private func isMainWindowContext() -> Bool {
@@ -389,15 +428,8 @@ struct NyaTerminalMacApp: App {
 
         notifier.setSelectWindowHandler { nodeId, windowId in
             Task { @MainActor in
-                openWindow(id: "main")
-                if let mainWin = NSApp.windows.first(where: { $0.identifier == NyaTheme.mainWindowIdentifier }) {
-                    if mainWin.isMiniaturized {
-                        mainWin.deminiaturize(nil)
-                    }
-                    mainWin.makeKeyAndOrderFront(nil)
-                }
+                activateMainWindowForForegroundInteraction()
                 store.selectWindowOrDefer(WindowSelection(nodeId: nodeId, windowId: windowId))
-                NSApp.activate(ignoringOtherApps: true)
                 notifier.withdraw(nodeId: nodeId, windowId: windowId)
             }
         }

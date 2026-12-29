@@ -431,10 +431,29 @@ public struct QuickSwitcherView: View {
 #if canImport(AppKit)
 private final class QuickSwitcherWindowObserverNSView: NSView {
     var onWindow: ((NSWindow?) -> Void)?
+    private weak var lastReportedWindow: NSWindow?
+    private var lastReportedWasNonNil: Bool = false
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        onWindow?(window)
+        reportWindowIfChanged()
+    }
+
+    func reportWindowIfChanged() {
+        let current = window
+        if let current {
+            guard lastReportedWindow !== current else { return }
+            lastReportedWindow = current
+            lastReportedWasNonNil = true
+        } else {
+            guard lastReportedWasNonNil else { return }
+            lastReportedWindow = nil
+            lastReportedWasNonNil = false
+        }
+        DispatchQueue.main.async { [weak self, weak current] in
+            guard let self, self.window === current else { return }
+            self.onWindow?(current)
+        }
     }
 }
 
@@ -449,9 +468,7 @@ private struct QuickSwitcherWindowObserver: NSViewRepresentable {
 
     func updateNSView(_ nsView: QuickSwitcherWindowObserverNSView, context: Context) {
         nsView.onWindow = onWindow
-        if let win = nsView.window {
-            onWindow(win)
-        }
+        nsView.reportWindowIfChanged()
     }
 }
 #endif

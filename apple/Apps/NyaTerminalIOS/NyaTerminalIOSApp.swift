@@ -1,5 +1,6 @@
 import NyaApp
 import NyaCore
+import NyaTerminalUI
 import SwiftUI
 import UIKit
 
@@ -48,15 +49,15 @@ struct NyaTerminalIOSApp: App {
                 .onChange(of: scenePhase) { _, phase in
                     switch phase {
                     case .active:
-                        registry.setAppForeground(true)
                         store.setAppSuspended(false)
-                        store.pokeConnectivity()
+                        registry.setAppForeground(true)
                         store.refreshSnapshot()
                     case .inactive:
                         registry.setAppForeground(false)
                     case .background:
                         registry.setAppForeground(false)
                         store.setAppSuspended(true)
+                        SoftwareKeyboard.dismiss()
                     @unknown default:
                         registry.setAppForeground(false)
                     }
@@ -96,7 +97,7 @@ struct NyaTerminalIOSApp: App {
                 Button("Close Window") {
                     guard let sel = store.selection else { return }
                     registry.detachAndRemove(sel)
-                    Task { try? await store.closeWindow(nodeId: sel.nodeId, windowId: sel.windowId) }
+                    Task { try? await store.closeWindow(nodeId: sel.nodeId, windowId: sel.windowId, claimFallback: false) }
                 }
                 .keyboardShortcut("w", modifiers: .command)
                 .disabled(store.selection == nil)

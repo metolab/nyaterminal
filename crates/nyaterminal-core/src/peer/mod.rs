@@ -122,6 +122,7 @@ pub struct PeerClient {
     pub(crate) next_attach_id: Arc<AtomicU64>,
     pub(crate) pending_rpcs: PendingRpcsMap,
     pub(crate) terminal_subs: TerminalSubsMap,
+    pub(crate) terminal_op_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) downloads: DownloadsMap,
     pub(crate) lifecycle: Arc<PeerLifecycle>,
 }

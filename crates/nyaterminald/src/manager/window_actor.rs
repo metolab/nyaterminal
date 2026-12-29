@@ -5,14 +5,14 @@ use crate::agent::{
 use crate::manager::{ClientSink, WindowCommand, WindowHandle};
 use crate::osc::{
     ColorQueryCache, OscEvent, ShellMarker, format_osc7501_probe_reply,
-    is_genuine_user_input_with_context, strip_client_osc7501_replies,
+    is_genuine_user_input_with_context, strip_client_osc7501_replies, strip_in_band_resize_reports,
 };
 use crate::resume::{Osc7577Report, ResumeTracker, verify_osc7577_report};
 use crate::session_store::{SessionStore, WindowPersistMeta};
 use crate::terminal::{DualTrackTerminal, clamp_terminal_size};
 use crate::upgrade::{
-    HandoffWindow, ReapOutcome, dup_cloexec_nonblock, dup_for_exec_handoff, reap_orphan_pids,
-    register_orphan_pid, resize_pty_fd, try_reap_child_status,
+    HandoffWindow, ReapOutcome, dup_cloexec_nonblock, dup_for_exec_handoff, get_pty_winsize,
+    reap_orphan_pids, register_orphan_pid, resize_pty_fd, try_reap_child_status,
 };
 use chrono::Utc;
 use nyaterminal_proto::{
@@ -37,6 +37,7 @@ const MAX_SUBSCRIBERS_PER_WINDOW: usize = 64;
 const TITLE_SETTLE_DELAY: Duration = Duration::from_millis(500);
 const CPR_EXPECT_WINDOW: Duration = Duration::from_secs(2);
 const ACTOR_CONTROL_SEND_TIMEOUT: Duration = Duration::from_millis(80);
+const IN_BAND_RESIZE_DEDUP_WINDOW: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct WindowPollResult {
@@ -50,6 +51,8 @@ struct Subscriber {
     lane: LaneId,
     cols: u16,
     rows: u16,
+    dims_explicit: bool,
+    dims_valid: bool,
     credits: u32,
     sent_seq: u64,
     sent_resize_gen: u64,
@@ -87,6 +90,7 @@ pub(crate) async fn run_window_actor(
     let mut input_queue: VecDeque<u8> = VecDeque::new();
     let mut pending_title: Option<(String, tokio::time::Instant)> = None;
     let mut pending_cpr_until: Option<Instant> = None;
+    let mut last_client_in_band_resize: Option<(u16, u16, Instant)> = None;
     let mut color_cache = ColorQueryCache::new();
     let mut frozen_for_upgrade = false;
     let mut shutting_down = false;
@@ -221,6 +225,7 @@ pub(crate) async fn run_window_actor(
                                 ring_bytes,
                                 osc7577_token: osc7577_token.clone(),
                                 resume_handoff: Some(resume_tracker.export_handoff(Instant::now())),
+                                in_band_resize: term.in_band_resize_enabled(),
                             }
                         });
                         if res.is_ok() {
@@ -243,11 +248,25 @@ pub(crate) async fn run_window_actor(
                         resume_epoch,
                         take_control,
                     } => {
-                        let (cols, rows) = clamp_terminal_size(cols, rows);
                         if !subs.contains_key(&sub_id) && subs.len() >= MAX_SUBSCRIBERS_PER_WINDOW {
                             warn!(window_id = %window_id, "rejecting attach: max subscribers ({MAX_SUBSCRIBERS_PER_WINDOW}) reached");
                             continue;
                         }
+
+                        // Check existing subscriber FIRST so passive `0x0` or stale resync attaches
+                        // never clobber previously confirmed explicit dimensions.
+                        let (eff_cols, eff_rows, dims_valid, dims_explicit) = if !take_control
+                            && let Some(existing) = subs.get(&sub_id)
+                            && existing.dims_explicit
+                            && existing.dims_valid
+                        {
+                            (existing.cols, existing.rows, true, true)
+                        } else if cols == 0 || rows == 0 {
+                            (0, 0, false, false)
+                        } else {
+                            let (c, r) = clamp_terminal_size(cols, rows);
+                            (c, r, true, take_control)
+                        };
 
                         let is_virgin_window =
                             active_sub_id.is_none() && last_input_client_id.is_none();
@@ -266,24 +285,29 @@ pub(crate) async fn run_window_actor(
                             let prev_rows = term.rows();
                             active_sub_id = Some(sub_id);
                             last_input_client_id = Some(client_id.clone());
-                            if take_control && (cols != prev_cols || rows != prev_rows) {
+                            if take_control
+                                && dims_valid
+                                && (eff_cols != prev_cols || eff_rows != prev_rows)
+                            {
                                 info!(
                                     window_id = %window_id,
                                     trigger = "attach",
                                     client_id = %client_id,
                                     old_cols = prev_cols,
                                     old_rows = prev_rows,
-                                    new_cols = cols,
-                                    new_rows = rows,
+                                    new_cols = eff_cols,
+                                    new_rows = eff_rows,
                                     old_controller = ?prev_controller,
                                     "terminal ownership/resize update"
                                 );
-                                let _ = resize_pty_fd(raw_fd, cols, rows);
+                                if let Err(e) = resize_pty_fd(raw_fd, eff_cols, eff_rows) {
+                                    warn!(window_id = %window_id, "resize_pty_fd failed on attach: {e}");
+                                }
                                 apply_resize(
                                     &window_id,
                                     &mut term,
-                                    cols,
-                                    rows,
+                                    eff_cols,
+                                    eff_rows,
                                     Some(client_id.clone()),
                                     &info_shared,
                                     &mut subs,
@@ -292,25 +316,34 @@ pub(crate) async fn run_window_actor(
                                     &session_store,
                                 )
                                 .await;
+                                maybe_synthesize_in_band_resize(
+                                    &term,
+                                    raw_fd,
+                                    eff_cols,
+                                    eff_rows,
+                                    &last_client_in_band_resize,
+                                    &mut input_queue,
+                                );
                             } else {
                                 update_controller_and_notify(
                                     &window_id,
-                                    &term,
+                                    &mut term,
                                     Some(client_id.clone()),
                                     &info_shared,
                                     &mut subs,
                                     &mut active_sub_id,
                                     &events_tx,
+                                    None,
                                 )
                                 .await;
                             }
                         }
 
                         // Only allow fast-resume if `last_seq` is inside the ring AND no resize
-                        // happened after `last_seq` (otherwise degrade cleanly to full snapshot!).
+                        // happened at or after `last_seq` (otherwise degrade cleanly to full snapshot!).
                         let can_fast_resume = resume_epoch == Some(term.epoch())
                             && last_seq.is_some_and(|s| {
-                                s >= term.last_resize_seq()
+                                !term.has_resize_at_or_after(s)
                                     && term.read_ring_from_bounded(s, 1).is_some()
                             });
 
@@ -368,8 +401,10 @@ pub(crate) async fn run_window_actor(
                                 Subscriber {
                                     sink,
                                     lane,
-                                    cols,
-                                    rows,
+                                    cols: eff_cols,
+                                    rows: eff_rows,
+                                    dims_explicit,
+                                    dims_valid,
                                     credits: INITIAL_SUBSCRIBER_CREDITS,
                                     sent_seq: initial_sent_seq,
                                     sent_resize_gen,
@@ -386,8 +421,8 @@ pub(crate) async fn run_window_actor(
                                 )
                                 .await;
                             }
-                        } else if active_sub_id == Some(sub_id) {
-                            active_sub_id = None;
+                        } else {
+                            remove_subscriber(sub_id, &mut subs, &mut active_sub_id);
                         }
                     }
 
@@ -400,20 +435,29 @@ pub(crate) async fn run_window_actor(
                             .is_some_and(|until| Instant::now() <= until);
                         let genuine_user_input =
                             is_genuine_user_input_with_context(&data, expect_cpr);
+                        let is_subscribed = subs.contains_key(&sub_id);
                         if genuine_user_input {
                             let prev_controller = last_input_client_id.clone();
                             let prev_cols = term.cols();
                             let prev_rows = term.rows();
-                            let writer_dims = subs.get(&sub_id).map(|s| (s.cols, s.rows));
+                            let sub_dims = subs
+                                .get(&sub_id)
+                                .filter(|s| s.dims_valid)
+                                .map(|s| (s.cols, s.rows, s.dims_explicit));
                             let controller_changed = active_sub_id != Some(sub_id);
-                            let dims_mismatch =
-                                writer_dims.is_some_and(|(c, r)| c != prev_cols || r != prev_rows);
+                            let should_resize_dims = sub_dims.and_then(|(c, r, explicit)| {
+                                ((c != prev_cols || r != prev_rows)
+                                    && (controller_changed || explicit))
+                                    .then_some((c, r))
+                            });
                             last_input_client_id = Some(client_id.clone());
-                            if controller_changed || dims_mismatch {
-                                active_sub_id = Some(sub_id);
-                                if let Some((c, r)) = writer_dims
-                                    && (c != prev_cols || r != prev_rows)
-                                {
+                            if controller_changed || should_resize_dims.is_some() {
+                                if is_subscribed {
+                                    active_sub_id = Some(sub_id);
+                                } else if controller_changed {
+                                    active_sub_id = None;
+                                }
+                                if let Some((c, r)) = should_resize_dims {
                                     info!(
                                         window_id = %window_id,
                                         trigger = "input",
@@ -425,7 +469,9 @@ pub(crate) async fn run_window_actor(
                                         old_controller = ?prev_controller,
                                         "terminal ownership/resize update"
                                     );
-                                    let _ = resize_pty_fd(raw_fd, c, r);
+                                    if let Err(e) = resize_pty_fd(raw_fd, c, r) {
+                                        warn!(window_id = %window_id, "resize_pty_fd failed on input: {e}");
+                                    }
                                     apply_resize(
                                         &window_id,
                                         &mut term,
@@ -439,15 +485,24 @@ pub(crate) async fn run_window_actor(
                                         &session_store,
                                     )
                                     .await;
+                                    maybe_synthesize_in_band_resize(
+                                        &term,
+                                        raw_fd,
+                                        c,
+                                        r,
+                                        &last_client_in_band_resize,
+                                        &mut input_queue,
+                                    );
                                 } else {
                                     update_controller_and_notify(
                                         &window_id,
-                                        &term,
+                                        &mut term,
                                         Some(client_id.clone()),
                                         &info_shared,
                                         &mut subs,
                                         &mut active_sub_id,
                                         &events_tx,
+                                        None,
                                     )
                                     .await;
                                 }
@@ -466,7 +521,32 @@ pub(crate) async fn run_window_actor(
                                 || active_sub_id == Some(sub_id)
                                 || is_proxy_responder;
                             if allow_pty_write {
-                                let cleaned = strip_client_osc7501_replies(&data);
+                                let mut cleaned = strip_client_osc7501_replies(&data);
+                                if !cleaned.is_empty()
+                                    && cleaned.windows(5).any(|w| w == b"\x1b[48;")
+                                {
+                                    let (stripped, reports) =
+                                        strip_in_band_resize_reports(&cleaned);
+                                    if !reports.is_empty() {
+                                        let allow_csi48 = active_sub_id == Some(sub_id)
+                                            && (subs.get(&sub_id).is_some_and(|s| s.dims_explicit)
+                                                || reports.iter().all(|&(c, r)| {
+                                                    c == term.cols() && r == term.rows()
+                                                }));
+                                        if allow_csi48 {
+                                            if let Some(&(c, r)) = reports
+                                                .iter()
+                                                .rev()
+                                                .find(|&&(c, r)| c > 0 && r > 0)
+                                            {
+                                                last_client_in_band_resize =
+                                                    Some((c, r, Instant::now()));
+                                            }
+                                        } else {
+                                            cleaned = std::borrow::Cow::Owned(stripped);
+                                        }
+                                    }
+                                }
                                 if !cleaned.is_empty() {
                                     let avail =
                                         MAX_PTY_INPUT_QUEUE_BYTES.saturating_sub(input_queue.len());
@@ -493,25 +573,50 @@ pub(crate) async fn run_window_actor(
                     }
 
                     WindowCommand::Resize { client_id, sub_id, cols, rows, take_control } => {
+                        if cols == 0 || rows == 0 {
+                            debug!(
+                                window_id = %window_id,
+                                client_id = %client_id,
+                                sub_id,
+                                cols,
+                                rows,
+                                "ignoring zero-dimension resize request"
+                            );
+                            continue;
+                        }
                         let (cols, rows) = clamp_terminal_size(cols, rows);
+                        let is_subscribed = subs.contains_key(&sub_id);
                         if let Some(s) = subs.get_mut(&sub_id) {
                             s.cols = cols;
                             s.rows = rows;
+                            s.dims_explicit = true;
+                            s.dims_valid = true;
+                        }
+                        if !is_subscribed && !take_control {
+                            continue;
                         }
                         let is_virgin_window =
                             active_sub_id.is_none() && last_input_client_id.is_none();
                         let can_resize = take_control
-                            || active_sub_id == Some(sub_id)
-                            || is_virgin_window;
+                            || (is_subscribed
+                                && (active_sub_id == Some(sub_id) || is_virgin_window));
                         if can_resize {
                             let prev_cols = term.cols();
                             let prev_rows = term.rows();
-                            active_sub_id = Some(sub_id);
+                            let controller_changed =
+                                active_sub_id != Some(sub_id) || is_virgin_window;
+                            if is_subscribed {
+                                active_sub_id = Some(sub_id);
+                            } else {
+                                active_sub_id = None;
+                            }
                             if take_control || is_virgin_window {
                                 last_input_client_id = Some(client_id.clone());
                             }
                             if cols != prev_cols || rows != prev_rows {
-                                let _ = resize_pty_fd(raw_fd, cols, rows);
+                                if let Err(e) = resize_pty_fd(raw_fd, cols, rows) {
+                                    warn!(window_id = %window_id, "resize_pty_fd failed on resize: {e}");
+                                }
                                 apply_resize(
                                     &window_id,
                                     &mut term,
@@ -525,17 +630,56 @@ pub(crate) async fn run_window_actor(
                                     &session_store,
                                 )
                                 .await;
-                            } else if take_control {
-                                update_controller_and_notify(
-                                    &window_id,
+                                maybe_synthesize_in_band_resize(
                                     &term,
-                                    Some(client_id),
-                                    &info_shared,
-                                    &mut subs,
-                                    &mut active_sub_id,
-                                    &events_tx,
-                                )
-                                .await;
+                                    raw_fd,
+                                    cols,
+                                    rows,
+                                    &last_client_in_band_resize,
+                                    &mut input_queue,
+                                );
+                            } else {
+                                if take_control
+                                    && let Ok((kc, kr)) = get_pty_winsize(raw_fd)
+                                    && (kc, kr) != (cols, rows)
+                                {
+                                    warn!(
+                                        window_id = %window_id,
+                                        kernel_cols = kc,
+                                        kernel_rows = kr,
+                                        target_cols = cols,
+                                        target_rows = rows,
+                                        "kernel PTY winsize drifted; re-issuing TIOCSWINSZ"
+                                    );
+                                    if let Err(e) = resize_pty_fd(raw_fd, cols, rows) {
+                                        warn!(window_id = %window_id, "resize_pty_fd re-issue failed: {e}");
+                                    }
+                                    maybe_synthesize_in_band_resize(
+                                        &term,
+                                        raw_fd,
+                                        cols,
+                                        rows,
+                                        &last_client_in_band_resize,
+                                        &mut input_queue,
+                                    );
+                                }
+                                if take_control || controller_changed {
+                                    update_controller_and_notify(
+                                        &window_id,
+                                        &mut term,
+                                        Some(client_id),
+                                        &info_shared,
+                                        &mut subs,
+                                        &mut active_sub_id,
+                                        &events_tx,
+                                        if take_control && is_subscribed {
+                                            Some(sub_id)
+                                        } else {
+                                            None
+                                        },
+                                    )
+                                    .await;
+                                }
                             }
                         }
                     }
@@ -748,6 +892,7 @@ pub(crate) async fn run_window_actor(
                     let mut cwd_changed = false;
                     let mut resume_changed = false;
                     let mut saw_prompt_start = false;
+                    let mut saw_command_end = false;
                     let mut pty_replies: Vec<Vec<u8>> = Vec::new();
                     let mut new_cwd_for_git: Option<String> = None;
                     {
@@ -780,6 +925,7 @@ pub(crate) async fn run_window_actor(
                                 }
                                 OscEvent::ShellIntegration(marker) => match marker {
                                     ShellMarker::CommandEnd { exit_code } => {
+                                        saw_command_end = true;
                                         if let Some(code) = *exit_code
                                             && info.last_command_exit_code != Some(code)
                                         {
@@ -855,10 +1001,9 @@ pub(crate) async fn run_window_actor(
                     } else if cwd_changed {
                         mark_session_dirty(&session_store);
                     }
-                    if saw_prompt_start
-                        && resume_tracker.has_entries()
-                        && let Some(pid) = child_pid
-                    {
+                    let trigger_early_poll = (saw_prompt_start && resume_tracker.has_entries())
+                        || ((saw_prompt_start || saw_command_end) && agent.has_active_l2_agent());
+                    if trigger_early_poll && let Some(pid) = child_pid {
                         if poll_in_flight {
                             poll_requested_early = true;
                         } else {
@@ -1086,7 +1231,7 @@ pub(crate) async fn run_window_actor(
                 if poll_requested_early {
                     poll_requested_early = false;
                     if let Some(pid) = child_pid
-                        && resume_tracker.has_entries()
+                        && (resume_tracker.has_entries() || agent.has_active_l2_agent())
                     {
                         poll_in_flight = true;
                         spawn_window_poll(
@@ -1295,6 +1440,32 @@ fn safe_utf8_truncate_len(bytes: &[u8], max_len: usize) -> usize {
     }
 }
 
+fn maybe_synthesize_in_band_resize(
+    term: &DualTrackTerminal,
+    raw_fd: i32,
+    cols: u16,
+    rows: u16,
+    last_client_in_band_resize: &Option<(u16, u16, Instant)>,
+    input_queue: &mut VecDeque<u8>,
+) {
+    if !term.in_band_resize_enabled() {
+        return;
+    }
+    if let Some((lc, lr, at)) = *last_client_in_band_resize
+        && lc == cols
+        && lr == rows
+        && at.elapsed() <= IN_BAND_RESIZE_DEDUP_WINDOW
+    {
+        return;
+    }
+    let seq = format!("\x1b[48;{rows};{cols};0;0t");
+    let avail = MAX_PTY_INPUT_QUEUE_BYTES.saturating_sub(input_queue.len());
+    if avail >= seq.len() {
+        input_queue.extend(seq.as_bytes());
+        drain_pty_input_nonblocking(raw_fd, input_queue);
+    }
+}
+
 fn drain_pty_input_nonblocking(raw_fd: i32, queue: &mut VecDeque<u8>) -> bool {
     while !queue.is_empty() {
         let (front, _) = queue.as_slices();
@@ -1307,6 +1478,8 @@ fn drain_pty_input_nonblocking(raw_fd: i32, queue: &mut VecDeque<u8>) -> bool {
         let n = unsafe { libc::write(raw_fd, slice.as_ptr() as *const libc::c_void, slice.len()) };
         if n > 0 {
             queue.drain(..n as usize);
+        } else if n == 0 {
+            return false;
         } else {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -1390,45 +1563,86 @@ fn same_client_identity(a: &NodeId, b: &NodeId) -> bool {
 #[allow(clippy::too_many_arguments)]
 async fn update_controller_and_notify(
     window_id: &WindowId,
-    term: &DualTrackTerminal,
+    term: &mut DualTrackTerminal,
     controller: Option<NodeId>,
     info_shared: &Arc<RwLock<WindowInfo>>,
     subs: &mut HashMap<u64, Subscriber>,
     active_sub_id: &mut Option<u64>,
     events_tx: &broadcast::Sender<HostEvent>,
+    force_unicast_sub: Option<u64>,
 ) {
-    let updated = {
+    let changed_snapshot = {
         let mut info = info_shared.write().await;
-        if info.active_controller == controller {
-            return;
+        if info.active_controller != controller {
+            info.active_controller = controller.clone();
+            Some(info.clone())
+        } else {
+            None
         }
-        info.active_controller = controller.clone();
-        info.clone()
     };
-    let _ = events_tx.send(HostEvent::WindowUpserted(updated));
 
-    let marker = AppMessage::TerminalResizeMarker {
-        window_id: window_id.clone(),
-        epoch: term.epoch(),
-        seq: term.seq(),
-        resize_gen: term.resize_gen(),
-        cols: term.cols(),
-        rows: term.rows(),
-        active_controller: controller,
-    };
-    let targets: Vec<(u64, LaneId, ClientSink)> = subs
-        .iter()
-        .filter(|(_, s)| s.sent_seq >= term.seq() && s.sent_resize_gen >= term.resize_gen())
-        .map(|(&id, s)| (id, s.lane, s.sink.clone()))
-        .collect();
-    let mut dead = Vec::new();
-    for (sid, lane, sink) in targets {
-        if !send_control_bounded(&sink, (lane, marker.clone())).await && sink.is_closed() {
-            dead.push(sid);
+    if let Some(updated) = changed_snapshot {
+        let resize_gen = term.bump_controller_gen();
+        let seq = term.seq();
+        let _ = events_tx.send(HostEvent::WindowUpserted(updated));
+
+        let marker = AppMessage::TerminalResizeMarker {
+            window_id: window_id.clone(),
+            epoch: term.epoch(),
+            seq,
+            resize_gen,
+            cols: term.cols(),
+            rows: term.rows(),
+            active_controller: controller,
+        };
+        let targets: Vec<(u64, LaneId, ClientSink)> = subs
+            .iter()
+            .filter(|(_, s)| s.sent_seq >= seq)
+            .map(|(&id, s)| (id, s.lane, s.sink.clone()))
+            .collect();
+        let mut dead = Vec::new();
+        for (sid, lane, sink) in targets {
+            if send_control_bounded(&sink, (lane, marker.clone())).await {
+                if let Some(s) = subs.get_mut(&sid) {
+                    s.sent_resize_gen = resize_gen;
+                }
+            } else if sink.is_closed() {
+                dead.push(sid);
+            }
         }
-    }
-    for sid in dead {
-        remove_subscriber(sid, subs, active_sub_id);
+        for sid in dead {
+            remove_subscriber(sid, subs, active_sub_id);
+        }
+    } else if let Some(req_sid) = force_unicast_sub {
+        let seq = term.seq();
+        let target = subs
+            .get(&req_sid)
+            .map(|s| (s.sent_seq >= seq, s.lane, s.sink.clone()));
+        if let Some((caught_up, lane, sink)) = target {
+            if caught_up {
+                let resize_gen = term.resize_gen();
+                let marker = AppMessage::TerminalResizeMarker {
+                    window_id: window_id.clone(),
+                    epoch: term.epoch(),
+                    seq,
+                    resize_gen,
+                    cols: term.cols(),
+                    rows: term.rows(),
+                    active_controller: controller,
+                };
+                if send_control_bounded(&sink, (lane, marker)).await {
+                    if let Some(s) = subs.get_mut(&req_sid) {
+                        s.sent_resize_gen = resize_gen;
+                    }
+                } else if sink.is_closed() {
+                    remove_subscriber(req_sid, subs, active_sub_id);
+                } else {
+                    let _ = term.bump_controller_gen();
+                }
+            } else {
+                let _ = term.bump_controller_gen();
+            }
+        }
     }
 }
 

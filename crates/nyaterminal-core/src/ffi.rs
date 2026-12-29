@@ -254,7 +254,7 @@ impl NyaTerminalClient {
         init_core_logging();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .worker_threads(2)
+            .worker_threads(4)
             .build()
             .map_err(|e| CoreError::Message(e.to_string()))?;
         let identity = load_or_create_client_identity(&PathBuf::from(data_dir))?;
@@ -376,12 +376,16 @@ impl NyaTerminalClient {
                             break;
                         }
                     }
+                    Ok(FleetUpdate::UpgradeProgress { .. }) => {}
                     Ok(other) => {
                         if tx.send(other).is_err() {
                             break;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::warn!(
+                            "FFI fleet update bridge lagged by {n} events; forcing snapshot refresh"
+                        );
                         if !snapshot_pending.swap(true, Ordering::AcqRel)
                             && tx.send(FleetUpdate::SnapshotChanged).is_err()
                         {

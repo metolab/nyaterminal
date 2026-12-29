@@ -686,15 +686,28 @@ public final class FleetStore {
         }
     }
 
-    public func resizeTerminal(streamToken: UInt64, cols: UInt16, rows: UInt16, takeControl: Bool) {
-        guard let client else { return }
-        Task {
-            try? await client.resizeTerminal(
-                streamToken: streamToken,
-                cols: cols,
-                rows: rows,
-                takeControl: takeControl
-            )
+    public func resizeTerminal(
+        streamToken: UInt64,
+        cols: UInt16,
+        rows: UInt16,
+        takeControl: Bool,
+        onFailure: (@MainActor () -> Void)? = nil
+    ) {
+        guard !isAppSuspended, let client else {
+            onFailure?()
+            return
+        }
+        Task { @MainActor in
+            do {
+                try await client.resizeTerminal(
+                    streamToken: streamToken,
+                    cols: cols,
+                    rows: rows,
+                    takeControl: takeControl
+                )
+            } catch {
+                onFailure?()
+            }
         }
     }
 

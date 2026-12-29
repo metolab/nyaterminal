@@ -104,11 +104,15 @@ public final class AppSessionRegistry {
 
     private func flushPendingReattachForActiveSelection() {
         guard let active = activeSelection,
-              pendingReattachSelections.remove(active) != nil,
               let sess = sessions[active]
         else { return }
+        let wasPending = pendingReattachSelections.remove(active) != nil
+        let needsReattach = sess.consumeNeedsReattachWhenActive()
+        guard wasPending || needsReattach else { return }
         sess.reattach()
-        onReattachSession?(active)
+        if wasPending {
+            onReattachSession?(active)
+        }
     }
 
     public func activeViewportSize(for selection: WindowSelection?) -> (cols: UInt16, rows: UInt16)? {
@@ -140,6 +144,7 @@ public final class AppSessionRegistry {
         for sel in lruOrder.reversed() where sel.nodeId == nodeId {
             if isAppForeground && sel == activeSelection {
                 pendingReattachSelections.remove(sel)
+                _ = sessions[sel]?.consumeNeedsReattachWhenActive()
                 sessions[sel]?.reattach()
                 onReattachSession?(sel)
             } else {
@@ -236,6 +241,9 @@ public struct NyaRootView: View {
     @AppStorage("nyaterminal.v2.filesWidth") private var savedFilesWidth: Double = 360
     @State private var liveSidebarWidth: CGFloat = 200
     @State private var liveFilesWidth: CGFloat = 360
+    #if os(macOS)
+    @State private var macRootWidth: CGFloat = 0
+    #endif
 
     @MainActor
     public init(
@@ -361,8 +369,65 @@ public struct NyaRootView: View {
         previewCoordinator.openFromTerminalLink(nodeId: req.nodeId, path: req.path, line: req.line)
     }
 
+    private func detachAndRemoveSession(_ sel: WindowSelection) {
+        registry.detachAndRemove(sel)
+        if activeSession?.nodeId == sel.nodeId && activeSession?.windowId == sel.windowId {
+            activeSession = nil
+        }
+    }
+
+    #if os(macOS)
+    private var hasActiveMacOverlay: Bool {
+        showSettingsSheet || store.showQuickSwitcher || labelEditorTarget != nil
+    }
+
+    private var isMacFilesTextInputActive: Bool {
+        guard store.filesShown,
+              let keyWin = NSApp.keyWindow,
+              keyWin.identifier == NyaTheme.mainWindowIdentifier
+        else { return false }
+        return keyWin.firstResponder is NSTextView
+    }
+
+    private var shouldAutoFocusTerminalOnAppear: Bool {
+        guard !hasActiveMacOverlay, !isMacFilesTextInputActive else {
+            return false
+        }
+        if let mainWin = NSApp.windows.first(where: { $0.identifier == NyaTheme.mainWindowIdentifier }),
+           mainWin.attachedSheet != nil {
+            return false
+        }
+        if let keyWin = NSApp.keyWindow,
+           keyWin.identifier != NyaTheme.mainWindowIdentifier {
+            return false
+        }
+        return true
+    }
+
+    private func isCurrentMouseClickInsideTerminal(_ surfaceView: NSView, in window: NSWindow) -> Bool {
+        guard !surfaceView.isHiddenOrHasHiddenAncestor,
+              surfaceView.window === window,
+              let event = NSApp.currentEvent
+        else { return false }
+        switch event.type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            let pointInWindow: NSPoint
+            if event.window === window {
+                pointInWindow = event.locationInWindow
+            } else {
+                pointInWindow = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+            }
+            let pointInSurface = surfaceView.convert(pointInWindow, from: nil)
+            return surfaceView.bounds.contains(pointInSurface)
+        default:
+            return false
+        }
+    }
+    #endif
+
     private func focusActiveTerminal() {
         #if os(macOS)
+        guard !hasActiveMacOverlay, !isMacFilesTextInputActive else { return }
         guard let sel = store.selection else { return }
         DispatchQueue.main.async {
             registry.currentSession(for: sel)?.focusTerminal()
@@ -371,8 +436,8 @@ public struct NyaRootView: View {
     }
 
     private func handleOnAppear() {
-        liveSidebarWidth = CGFloat(savedSidebarWidth)
-        liveFilesWidth = CGFloat(savedFilesWidth)
+        liveSidebarWidth = min(max(CGFloat(savedSidebarWidth), 168), 320)
+        liveFilesWidth = min(max(CGFloat(savedFilesWidth), 240), 560)
         BundledFonts.register()
         previewCoordinator.onOpenDirectory = { nodeId, path in
             openDirectoryInFiles(nodeId: nodeId, path: path)
@@ -405,10 +470,8 @@ public struct NyaRootView: View {
         }
         SharedGhosttyController.shared.apply(store.preferences)
         #if !os(macOS)
+        store.setAppSuspended(scenePhase == .background)
         registry.setAppForeground(scenePhase == .active)
-        if scenePhase == .background {
-            store.setAppSuspended(true)
-        }
         #endif
         store.start()
         syncActiveSession(for: store.selection)
@@ -440,7 +503,11 @@ public struct NyaRootView: View {
             if store.filesShown {
                 syncFileWorkspace()
             }
-            focusActiveTerminal()
+            #if os(macOS)
+            if shouldClaim && !hasActiveMacOverlay && !isMacFilesTextInputActive {
+                focusActiveTerminal()
+            }
+            #endif
         }
     }
 
@@ -504,6 +571,11 @@ public struct NyaRootView: View {
             .onChange(of: labelEditorTarget?.id) { _, id in
                 if id == nil { focusActiveTerminal() }
             }
+            #if os(macOS)
+            .onChange(of: showSettingsSheet) { _, open in
+                if !open { focusActiveTerminal() }
+            }
+            #endif
             .onChange(of: store.fileJump?.id) { _, _ in
                 guard let req = store.fileJump else { return }
                 store.fileJump = nil
@@ -621,8 +693,13 @@ public struct NyaRootView: View {
                 SharedGhosttyController.shared.apply(store.preferences)
             }
             .onChange(of: store.flatOrderedWindows()) { _, valid in
-                registry.pruneDeadSessions(validSelections: Set(valid))
-                if let sel = store.selection, activeSession == nil {
+                let validSet = Set(valid)
+                registry.pruneDeadSessions(validSelections: validSet)
+                if let current = activeSession,
+                   !validSet.contains(WindowSelection(nodeId: current.nodeId, windowId: current.windowId)) {
+                    activeSession = nil
+                }
+                if let sel = store.selection, registry.currentSession(for: sel) == nil {
                     syncActiveSession(for: sel)
                 }
             }
@@ -644,9 +721,43 @@ public struct NyaRootView: View {
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
                 guard let win = note.object as? NSWindow,
                       win.identifier == NyaTheme.mainWindowIdentifier else { return }
-                if !showSettingsSheet && !store.showQuickSwitcher && labelEditorTarget == nil {
-                    activeSession?.claimControl()
+                let mainVisible = !NSApp.isHidden && win.isVisible && !win.isMiniaturized
+                registry.setAppForeground(mainVisible)
+                guard mainVisible,
+                      win.attachedSheet == nil,
+                      !hasActiveMacOverlay,
+                      let session = registry.currentSession(for: store.selection)
+                else { return }
+                let responder = win.firstResponder
+                if responder is NSTextView || responder is NSTableView {
+                    let sv = session.surfaceView
+                    if isCurrentMouseClickInsideTerminal(sv, in: win) {
+                        _ = win.makeFirstResponder(sv)
+                        session.claimControl()
+                    }
+                    return
                 }
+                session.claimControl()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.willStartLiveResizeNotification)) { note in
+                guard let win = note.object as? NSWindow,
+                      win.identifier == NyaTheme.mainWindowIdentifier else { return }
+                registry.currentSession(for: store.selection)?.noteExplicitUserResizeStarted()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndLiveResizeNotification)) { note in
+                guard let win = note.object as? NSWindow,
+                      win.identifier == NyaTheme.mainWindowIdentifier else { return }
+                registry.currentSession(for: store.selection)?.noteExplicitUserResizeEnded()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { note in
+                guard let win = note.object as? NSWindow,
+                      win.identifier == NyaTheme.mainWindowIdentifier else { return }
+                registry.currentSession(for: store.selection)?.noteExplicitUserResizeEnded()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { note in
+                guard let win = note.object as? NSWindow,
+                      win.identifier == NyaTheme.mainWindowIdentifier else { return }
+                registry.currentSession(for: store.selection)?.noteExplicitUserResizeEnded()
             }
             #else
             .onChange(of: iosCompactColumn) { _, column in
@@ -657,15 +768,12 @@ public struct NyaRootView: View {
                     registry.setActiveSelection(isIOSTerminalDetailVisible ? sel : nil)
                 }
             }
-            .onChange(of: scenePhase) { _, newPhase in
-                // Never auto-claim terminal control on `scenePhase == .active` (prevents Face ID
-                // unlocks, brief App Switcher peeks, or Control Center dismissals from shrinking
-                // desktop PTYs). Explicit user interactions (tapping terminal, focusing compose bar,
-                // selecting a window) claim control immediately.
-                registry.setAppForeground(newPhase == .active)
-            }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
                 registry.handleMemoryWarning()
+                if let current = activeSession,
+                   registry.currentSession(for: WindowSelection(nodeId: current.nodeId, windowId: current.windowId)) == nil {
+                    activeSession = nil
+                }
             }
             #endif
     }
@@ -673,31 +781,117 @@ public struct NyaRootView: View {
     // MARK: - Original NyaTerminal macOS Layout (Full-Bleed Terminal to Top Edge, No Header, No Tabs)
 
     #if os(macOS)
+    private struct MacPanelLayout {
+        let sidebarWidth: CGFloat
+        let sidebarRange: ClosedRange<CGFloat>
+        let filesWidth: CGFloat
+        let filesRange: ClosedRange<CGFloat>
+    }
+
+    private func resolvedMacPanelLayout(hasFilesPanel: Bool) -> MacPanelLayout {
+        let minSidebar: CGFloat = 168
+        let maxSidebar: CGFloat = 320
+        let minFiles: CGFloat = 240
+        let maxFiles: CGFloat = 560
+        let minTerminal: CGFloat = 260
+
+        let clampedSidebar = min(max(liveSidebarWidth, minSidebar), maxSidebar)
+        let clampedFiles = min(max(liveFilesWidth, minFiles), maxFiles)
+
+        guard macRootWidth > 0 else {
+            return MacPanelLayout(
+                sidebarWidth: clampedSidebar,
+                sidebarRange: minSidebar...maxSidebar,
+                filesWidth: clampedFiles,
+                filesRange: minFiles...maxFiles
+            )
+        }
+
+        let dividerWidth: CGFloat = (store.sidebarShown ? 1 : 0) + (hasFilesPanel ? 1 : 0)
+        let available = max(0, macRootWidth - minTerminal - dividerWidth)
+
+        if store.sidebarShown && hasFilesPanel {
+            let sidebarUpper = min(maxSidebar, max(minSidebar, available - minFiles))
+            let effectiveSidebar = min(clampedSidebar, sidebarUpper)
+            let filesUpper = min(maxFiles, max(minFiles, available - effectiveSidebar))
+            let effectiveFiles = min(clampedFiles, filesUpper)
+            let liveSidebarMax = min(maxSidebar, max(minSidebar, available - effectiveFiles))
+            let liveFilesMax = min(maxFiles, max(minFiles, available - effectiveSidebar))
+            return MacPanelLayout(
+                sidebarWidth: effectiveSidebar,
+                sidebarRange: minSidebar...liveSidebarMax,
+                filesWidth: effectiveFiles,
+                filesRange: minFiles...liveFilesMax
+            )
+        } else if store.sidebarShown {
+            let sidebarUpper = min(maxSidebar, max(minSidebar, available))
+            let effectiveSidebar = min(clampedSidebar, sidebarUpper)
+            return MacPanelLayout(
+                sidebarWidth: effectiveSidebar,
+                sidebarRange: minSidebar...sidebarUpper,
+                filesWidth: clampedFiles,
+                filesRange: minFiles...maxFiles
+            )
+        } else if hasFilesPanel {
+            let filesUpper = min(maxFiles, max(minFiles, available))
+            let effectiveFiles = min(clampedFiles, filesUpper)
+            return MacPanelLayout(
+                sidebarWidth: clampedSidebar,
+                sidebarRange: minSidebar...maxSidebar,
+                filesWidth: effectiveFiles,
+                filesRange: minFiles...filesUpper
+            )
+        } else {
+            return MacPanelLayout(
+                sidebarWidth: clampedSidebar,
+                sidebarRange: minSidebar...maxSidebar,
+                filesWidth: clampedFiles,
+                filesRange: minFiles...maxFiles
+            )
+        }
+    }
+
     private var macOSBody: some View {
-        HStack(spacing: 0) {
+        let activeFilesModel = store.filesShown ? fileWorkspace.activeModel : nil
+        let layout = resolvedMacPanelLayout(hasFilesPanel: activeFilesModel != nil)
+        let sidebarWidthBinding = Binding<CGFloat>(
+            get: { layout.sidebarWidth },
+            set: { liveSidebarWidth = $0 }
+        )
+        let filesWidthBinding = Binding<CGFloat>(
+            get: { layout.filesWidth },
+            set: { liveFilesWidth = $0 }
+        )
+
+        return HStack(spacing: 0) {
             if store.sidebarShown {
                 macSidebar
-                    .frame(width: liveSidebarWidth)
+                    .frame(width: layout.sidebarWidth)
                     .background(NyaTheme.terminalBackground.ignoresSafeArea())
-                    .transition(.move(edge: .leading))
                 ColumnResizeEdge(
-                    width: $liveSidebarWidth,
-                    range: 168...320,
+                    width: sidebarWidthBinding,
+                    range: layout.sidebarRange,
                     growsRight: true,
-                    onCommit: { savedSidebarWidth = Double($0) }
+                    onCommit: { committed in
+                        savedSidebarWidth = Double(committed)
+                        registry.currentSession(for: store.selection)?.noteExplicitUserResizeEnded()
+                    }
                 )
                 .ignoresSafeArea(.container, edges: [.top, .bottom])
             }
 
             terminalDetailArea
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
 
-            if store.filesShown, let model = fileWorkspace.activeModel {
+            if let model = activeFilesModel {
                 ColumnResizeEdge(
-                    width: $liveFilesWidth,
-                    range: 240...560,
+                    width: filesWidthBinding,
+                    range: layout.filesRange,
                     growsRight: false,
-                    onCommit: { savedFilesWidth = Double($0) }
+                    onCommit: { committed in
+                        savedFilesWidth = Double(committed)
+                        registry.currentSession(for: store.selection)?.noteExplicitUserResizeEnded()
+                    }
                 )
                 .ignoresSafeArea(.container, edges: [.top, .bottom])
                 FileBrowserView(
@@ -716,8 +910,19 @@ public struct NyaRootView: View {
                         store.filesShown = false
                     }
                 )
-                .frame(width: liveFilesWidth)
+                .frame(width: layout.filesWidth)
                 .background(NyaTheme.terminalBackground.ignoresSafeArea())
+            }
+        }
+        .background {
+            GeometryReader { geo in
+                Color.clear
+                    .preference(key: MacRootWidthPreferenceKey.self, value: geo.size.width)
+            }
+        }
+        .onPreferenceChange(MacRootWidthPreferenceKey.self) { width in
+            if width > 0, abs(macRootWidth - width) > 0.5 {
+                macRootWidth = width
             }
         }
         .background(NyaTheme.terminalBackground.ignoresSafeArea())
@@ -799,8 +1004,8 @@ public struct NyaRootView: View {
                 store.selectWindow(sel)
             },
             onCloseWindow: { sel in
+                detachAndRemoveSession(sel)
                 Task {
-                    registry.detachAndRemove(sel)
                     try? await store.closeWindow(nodeId: sel.nodeId, windowId: sel.windowId)
                 }
             },
@@ -835,11 +1040,10 @@ public struct NyaRootView: View {
     @ViewBuilder
     private var terminalDetailArea: some View {
         if let sel = store.selection {
+            let _ = activeSession
             let node = store.nodes.first(where: { $0.nodeId == sel.nodeId })
             let hasNotice = (node != nil && !(node?.connected ?? true))
-            let session = (activeSession?.nodeId == sel.nodeId && activeSession?.windowId == sel.windowId)
-                ? activeSession
-                : registry.currentSession(for: sel)
+            let session = registry.currentSession(for: sel)
 
             VStack(spacing: 0) {
                 if let node, !node.connected {
@@ -863,8 +1067,9 @@ public struct NyaRootView: View {
                 if let session {
                     NyaTerminalSurface(
                         session: session,
+                        shouldAutoFocusOnAppear: shouldAutoFocusTerminalOnAppear,
                         onCloseWindow: {
-                            registry.detachAndRemove(sel)
+                            detachAndRemoveSession(sel)
                             Task { try? await store.closeWindow(nodeId: sel.nodeId, windowId: sel.windowId) }
                         },
                         onNewWindow: {
@@ -902,13 +1107,12 @@ public struct NyaRootView: View {
                     store.selectWindow(sel)
                 },
                 onCloseWindow: { sel in
-                    let detailVisible = isIOSTerminalDetailVisible
-                    registry.detachAndRemove(sel)
+                    detachAndRemoveSession(sel)
                     Task {
                         try? await store.closeWindow(
                             nodeId: sel.nodeId,
                             windowId: sel.windowId,
-                            claimFallback: detailVisible
+                            claimFallback: false
                         )
                     }
                 },
@@ -958,10 +1162,9 @@ public struct NyaRootView: View {
             }
             return node.displayName
         }()
+        let _ = activeSession
         let isPinned = win?.labels[LabelKey.pinned] == "true"
-        let session = (activeSession?.nodeId == sel.nodeId && activeSession?.windowId == sel.windowId)
-            ? activeSession
-            : registry.currentSession(for: sel)
+        let session = registry.currentSession(for: sel)
 
         VStack(spacing: 0) {
             if let node, !node.connected {
@@ -988,8 +1191,14 @@ public struct NyaRootView: View {
                 NyaTerminalSurface(
                     session: session,
                     onCloseWindow: {
-                        registry.detachAndRemove(sel)
-                        Task { try? await store.closeWindow(nodeId: sel.nodeId, windowId: sel.windowId) }
+                        detachAndRemoveSession(sel)
+                        Task {
+                            try? await store.closeWindow(
+                                nodeId: sel.nodeId,
+                                windowId: sel.windowId,
+                                claimFallback: false
+                            )
+                        }
                     },
                     onNewWindow: {
                         createWindowUsingActiveViewport(
@@ -1013,7 +1222,9 @@ public struct NyaRootView: View {
         .nyaIOSSubtitle(subtitle)
         .navigationBarTitleDisplayMode(.inline)
         .task(id: sel) {
-            if activeSession?.nodeId != sel.nodeId || activeSession?.windowId != sel.windowId {
+            if registry.currentSession(for: sel) == nil
+                || activeSession?.nodeId != sel.nodeId
+                || activeSession?.windowId != sel.windowId {
                 syncActiveSession(for: sel)
             }
         }
@@ -1095,8 +1306,14 @@ public struct NyaRootView: View {
                         triggerSettings()
                     },
                     onCloseWindow: {
-                        registry.detachAndRemove(sel)
-                        Task { try? await store.closeWindow(nodeId: sel.nodeId, windowId: sel.windowId) }
+                        detachAndRemoveSession(sel)
+                        Task {
+                            try? await store.closeWindow(
+                                nodeId: sel.nodeId,
+                                windowId: sel.windowId,
+                                claimFallback: false
+                            )
+                        }
                     }
                 )
                 .equatable()
@@ -1341,6 +1558,17 @@ private struct HostUpgradeToolbarButton: View {
 }
 
 #if os(macOS)
+private struct MacRootWidthPreferenceKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 {
+            value = next
+        }
+    }
+}
+
 // MARK: - Original NyaTerminal Chromeless Floating macOS Toolbar (No Sidebar Toggle Button)
 
 private struct ChromelessMacToolbar<MoreMenu: View>: ViewModifier {

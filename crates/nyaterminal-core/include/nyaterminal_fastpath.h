@@ -31,6 +31,10 @@ typedef void (*nyaterminal_on_closed_fn)(
     int32_t exit_code
 );
 
+typedef void (*nyaterminal_on_disconnected_fn)(
+    void *ctx
+);
+
 typedef void (*nyaterminal_on_drop_fn)(
     void *ctx
 );
@@ -41,12 +45,15 @@ void nyaterminal_register_stream_sink(
     nyaterminal_on_bytes_fn on_bytes,
     nyaterminal_on_resize_fn on_resize,
     nyaterminal_on_closed_fn on_closed,
+    nyaterminal_on_disconnected_fn on_disconnected,
     nyaterminal_on_drop_fn on_drop
 );
 
 void nyaterminal_unregister_stream_sink(uint64_t stream_token);
 
 void nyaterminal_set_stream_paused(uint64_t stream_token, bool paused);
+
+bool nyaterminal_is_stream_alive(uint64_t stream_token);
 
 bool nyaterminal_write_input(
     uint64_t stream_token,

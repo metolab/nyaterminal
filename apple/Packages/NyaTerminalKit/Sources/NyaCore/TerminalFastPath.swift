@@ -15,33 +15,63 @@ public final class TerminalFastPathBridge: @unchecked Sendable {
         let onBytes: (Data, Bool, Bool, UInt64, UInt64) -> Void
         let onResize: (UInt16, UInt16, String?) -> Void
         let onClosed: (Int32) -> Void
+        let onDisconnected: () -> Void
 
         init(
             onBytes: @escaping (Data, Bool, Bool, UInt64, UInt64) -> Void,
             onResize: @escaping (UInt16, UInt16, String?) -> Void,
-            onClosed: @escaping (Int32) -> Void
+            onClosed: @escaping (Int32) -> Void,
+            onDisconnected: @escaping () -> Void
         ) {
             self.onBytes = onBytes
             self.onResize = onResize
             self.onClosed = onClosed
+            self.onDisconnected = onDisconnected
         }
     }
 
+    private let initialPaused: Bool
+    private var sinkBox: SinkBox?
+    private var activated = false
     private var invalidated = false
     private let lock = NSLock()
 
+    /// Creates an inactive fast-path bridge. Call `activate()` ONLY AFTER publishing the bridge
+    /// into caller-side state (e.g. `fastPathBox`) so synchronous pending-event replay inside
+    /// `nyaterminal_register_stream_sink` observes the installed bridge immediately.
     public init(
         streamToken: UInt64,
         initialPaused: Bool = false,
         onBytes: @escaping (Data, Bool, Bool, UInt64, UInt64) -> Void,
         onResize: @escaping (UInt16, UInt16, String?) -> Void,
-        onClosed: @escaping (Int32) -> Void
+        onClosed: @escaping (Int32) -> Void,
+        onDisconnected: @escaping () -> Void = {}
     ) {
         self.streamToken = streamToken
+        self.initialPaused = initialPaused
+        self.sinkBox = SinkBox(
+            onBytes: onBytes,
+            onResize: onResize,
+            onClosed: onClosed,
+            onDisconnected: onDisconnected
+        )
+    }
+
+    /// Registers the C-ABI stream sink with Rust and transfers `SinkBox` ownership to Rust.
+    /// Idempotent and no-op if already activated or invalidated.
+    public func activate() {
+        lock.lock()
+        guard !activated, !invalidated, let box = sinkBox else {
+            lock.unlock()
+            return
+        }
+        activated = true
+        sinkBox = nil
+        lock.unlock()
+
         if initialPaused {
             nyaterminal_set_stream_paused(streamToken, true)
         }
-        let box = SinkBox(onBytes: onBytes, onResize: onResize, onClosed: onClosed)
         let unmanaged = Unmanaged.passRetained(box)
 
         nyaterminal_register_stream_sink(
@@ -72,9 +102,29 @@ public final class TerminalFastPathBridge: @unchecked Sendable {
             },
             { ctx in
                 guard let ctx else { return }
+                let sink = Unmanaged<SinkBox>.fromOpaque(ctx).takeUnretainedValue()
+                sink.onDisconnected()
+            },
+            { ctx in
+                guard let ctx else { return }
                 Unmanaged<SinkBox>.fromOpaque(ctx).release()
             }
         )
+
+        // If `invalidate()` raced after releasing `lock` and before `nyaterminal_register_stream_sink`
+        // published the sink, unregister now so no orphaned sink remains registered.
+        lock.lock()
+        let invalidatedDuringActivate = invalidated
+        lock.unlock()
+        if invalidatedDuringActivate {
+            nyaterminal_unregister_stream_sink(streamToken)
+        }
+    }
+
+    /// Returns `true` while the underlying Rust stream writer is still registered and its peer
+    /// transport is open. Used to distinguish dead streams from transient backpressure (`Full`).
+    public var isAlive: Bool {
+        nyaterminal_is_stream_alive(streamToken)
     }
 
     @discardableResult
@@ -103,11 +153,12 @@ public final class TerminalFastPathBridge: @unchecked Sendable {
 
     public func invalidate() {
         lock.lock()
-        let already = invalidated
+        let shouldUnregister = !invalidated && activated
         invalidated = true
+        sinkBox = nil
         lock.unlock()
 
-        guard !already else { return }
+        guard shouldUnregister else { return }
         nyaterminal_unregister_stream_sink(streamToken)
     }
 

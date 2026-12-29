@@ -118,9 +118,13 @@ public final class NyaIOSTerminalView: TerminalView {
     }
 
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        // Do NOT call `onUserInteraction` here: scroll drags and swipe-back gestures begin with
-        // `touchesBegan` and must never steal Mac PTY ownership.
+        // Do NOT call `onUserInteraction` for direct finger touches: scroll drags and swipe-back
+        // gestures begin with `touchesBegan` and must never steal Mac PTY ownership.
+        // Indirect pointer clicks (iPad trackpad / mouse) are explicit clicks and claim immediately.
         onTouchDown?()
+        if touches.contains(where: { $0.type == .indirectPointer }) {
+            onUserInteraction?()
+        }
         super.touchesBegan(touches, with: event)
     }
 
@@ -139,7 +143,9 @@ public final class NyaIOSTerminalView: TerminalView {
     /// bottom compose bar's `⌨` keyboard button or `⇧⌘E`).
     @discardableResult
     public func focusForTyping() -> Bool {
-        window != nil && acquireProgrammaticFocus()
+        guard window != nil, acquireProgrammaticFocus() else { return false }
+        onUserInteraction?()
+        return true
     }
 
     @discardableResult
@@ -150,7 +156,6 @@ public final class NyaIOSTerminalView: TerminalView {
         let ok = super.becomeFirstResponder()
         if ok {
             onDirectFocusChanged?(true)
-            onUserInteraction?()
         } else if !isFirstResponder {
             heightHold?.endedSurface(surfaceWriter)
         }

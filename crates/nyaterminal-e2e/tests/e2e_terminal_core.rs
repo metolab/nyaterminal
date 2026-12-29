@@ -794,6 +794,7 @@ async fn test_18_fast_path_reattach_resumes_delta_without_ris_snapshot() {
         Some(on_bytes),
         Some(on_resize),
         Some(on_closed),
+        None,
         Some(on_drop),
     );
     let guard1 = FastPathSinkGuard(token1);
@@ -877,6 +878,7 @@ async fn test_18_fast_path_reattach_resumes_delta_without_ris_snapshot() {
         Some(on_bytes),
         Some(on_resize),
         Some(on_closed),
+        None,
         Some(on_drop),
     );
     let guard2 = FastPathSinkGuard(token2);
@@ -934,6 +936,7 @@ async fn test_18_fast_path_reattach_resumes_delta_without_ris_snapshot() {
         Some(on_bytes),
         Some(on_resize),
         Some(on_closed),
+        None,
         Some(on_drop),
     );
     let guard3 = FastPathSinkGuard(token3);
@@ -1216,4 +1219,932 @@ async fn test_20_background_suspend_and_passive_attach_never_shrink_or_steal() {
     fleet_ios.detach_terminal_fast_path(ios_token2).await;
     daemon.shutdown();
     relay.shutdown();
+}
+
+/// 21. Mode 2048 (`?2048h`) end-to-end: full snapshot replay (`\x1bc` RIS) restores `\x1b[?2048h`,
+/// daemon takeover resize synthesizes `\x1b[48;<rows>;<cols>;0;0t` into the PTY without client
+/// CSI 48 input, and a sole passive viewer / proxy responder sending `\x1b[48;...t` is stripped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_21_mode_2048_in_band_resize_snapshot_synthesis_and_passive_strip() {
+    let tmp = TempDirGuard::new("mode2048");
+    let db = RelayDb::open(&tmp.path().join("relay.sqlite")).unwrap();
+    let relay = start_relay_server(db.clone(), default_relay_config(true, None, vec![]))
+        .await
+        .unwrap();
+    let relay_url = format!("https://127.0.0.1:{}", relay.local_addr.port());
+
+    let host_id = NodeIdentity::generate();
+    let mac_id = NodeIdentity::generate();
+    let ios_id = NodeIdentity::generate();
+    approve(&db, &host_id, "host-2048", true, false);
+    approve(&db, &mac_id, "mac-2048", false, true);
+    approve(&db, &ios_id, "ios-2048", false, true);
+
+    let daemon = start_daemon(default_daemon_options(
+        host_id.clone(),
+        tmp.path().join("daemon"),
+        tmp.path().join("daemon/nyaterminald.sock"),
+        Some(relay_url.clone()),
+        true,
+    ))
+    .await
+    .unwrap();
+
+    let fleet_mac = FleetEngine::new(mac_id.clone(), "0.4.0");
+    let fleet_ios = FleetEngine::new(ios_id.clone(), "0.4.0");
+    fleet_mac.connect_relay_loop(relay_url.clone(), true).await;
+    fleet_ios.connect_relay_loop(relay_url.clone(), true).await;
+
+    let peer_mac = wait_peer_connected(&fleet_mac, host_id.node_id()).await;
+    let peer_ios = wait_peer_connected(&fleet_ios, host_id.node_id()).await;
+
+    // Raw-stdin PTY probe that enables Mode 2048 (`\x1b[?2048h`) and logs every byte received on stdin.
+    let probe_script = tmp.path().join("mode2048_probe.py");
+    let stdin_log = tmp.path().join("stdin_2048.bin");
+    std::fs::write(
+        &probe_script,
+        r#"import os, select, sys, termios, tty
+log_path = sys.argv[1]
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+try:
+    tty.setraw(fd)
+    os.write(sys.stdout.fileno(), b"\x1b[?2048hMODE2048_READY\r\n")
+    with open(log_path, "ab", buffering=0) as log:
+        while True:
+            r, _, _ = select.select([fd], [], [], 0.5)
+            if r:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                log.write(chunk)
+finally:
+    try:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    except Exception:
+        pass
+"#,
+    )
+    .unwrap();
+
+    let win = peer_mac
+        .create_window(
+            160,
+            48,
+            None,
+            Some(vec![
+                "python3".into(),
+                probe_script.to_string_lossy().into_owned(),
+                stdin_log.to_string_lossy().into_owned(),
+            ]),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+
+    let mut rx_mac = peer_mac
+        .attach_terminal(win.window_id.clone(), 160, 48, None, None, true)
+        .await
+        .unwrap();
+    let mut vt_mac = vt100::Parser::new(
+        NonZeroU16::new(48).unwrap(),
+        NonZeroU16::new(160).unwrap(),
+        500,
+    );
+    assert!(
+        wait_for_text(
+            &mut rx_mac,
+            &mut vt_mac,
+            "MODE2048_READY",
+            Duration::from_secs(5)
+        )
+        .await,
+        "Mode 2048 probe did not become ready"
+    );
+
+    // 1. Cold-attaching iPhone receives a full RIS (`\x1bc`) snapshot containing `\x1b[?2048h`.
+    let mut rx_ios = peer_ios
+        .attach_terminal(win.window_id.clone(), 46, 48, None, None, false)
+        .await
+        .unwrap();
+    let snap_ios = tokio::time::timeout(Duration::from_secs(4), rx_ios.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match snap_ios {
+        TerminalStreamEvent::Snapshot {
+            cols,
+            rows,
+            init_vt_bytes,
+            ..
+        } => {
+            assert_eq!((cols, rows), (160, 48));
+            assert!(
+                init_vt_bytes.starts_with(b"\x1bc"),
+                "full snapshot must begin with RIS (\\x1bc)"
+            );
+            assert!(
+                init_vt_bytes.windows(8).any(|w| w == b"\x1b[?2048h"),
+                "full snapshot replay must restore Mode 2048 (\\x1b[?2048h)"
+            );
+        }
+        other => panic!("expected Snapshot for iPhone, got {other:?}"),
+    }
+
+    // 2. iPhone takes narrow control (46x48), then Mac takes control back (160x48) without
+    //    sending any client CSI 48 -> daemon must synthesize `\x1b[48;48;160;0;0t` into PTY.
+    peer_ios
+        .send_resize(win.window_id.clone(), 46, 48, true)
+        .await
+        .unwrap();
+    let mut saw_narrow = false;
+    let d1 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d1 {
+        if let Ok(Some(TerminalStreamEvent::Resize {
+            cols: 46, rows: 48, ..
+        })) = tokio::time::timeout(Duration::from_millis(150), rx_mac.recv()).await
+        {
+            saw_narrow = true;
+            break;
+        }
+    }
+    assert!(saw_narrow, "Mac must observe iPhone takeover resize 46x48");
+    let got_narrow_csi48 = wait_until(
+        Duration::from_secs(4),
+        Duration::from_millis(40),
+        || async {
+            let data = std::fs::read(&stdin_log).ok()?;
+            data.windows(b"\x1b[48;48;46;0;0t".len())
+                .any(|w| w == b"\x1b[48;48;46;0;0t")
+                .then_some(())
+        },
+    )
+    .await;
+    assert!(
+        got_narrow_csi48.is_some(),
+        "daemon must synthesize CSI 48;48;46;0;0t on iPhone takeover"
+    );
+
+    peer_mac
+        .send_resize(win.window_id.clone(), 160, 48, true)
+        .await
+        .unwrap();
+    let mut saw_wide = false;
+    let d2 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d2 {
+        if let Ok(Some(TerminalStreamEvent::Resize {
+            cols: 160,
+            rows: 48,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(150), rx_ios.recv()).await
+        {
+            saw_wide = true;
+            break;
+        }
+    }
+    assert!(saw_wide, "iPhone must observe Mac takeover resize 160x48");
+    let got_wide_csi48 = wait_until(
+        Duration::from_secs(4),
+        Duration::from_millis(40),
+        || async {
+            let data = std::fs::read(&stdin_log).ok()?;
+            data.windows(b"\x1b[48;48;160;0;0t".len())
+                .any(|w| w == b"\x1b[48;48;160;0;0t")
+                .then_some(())
+        },
+    )
+    .await;
+    assert!(
+        got_wide_csi48.is_some(),
+        "daemon takeover resize back to 160x48 must synthesize \\x1b[48;48;160;0;0t into PTY"
+    );
+
+    // 3. Mac detaches -> iPhone becomes the sole passive viewer / proxy responder (`active_sub_id == None`).
+    //    Confirm proxy responder is active via an allowed DA1 reply, then send poisoned CSI 48
+    //    bundled with a second DA1 sentinel and verify CSI 48 is STRIPPED while DA1 passes through.
+    peer_mac.detach_terminal(&win.window_id).await;
+    drop(rx_mac);
+
+    let proxy_active = wait_until(
+        Duration::from_secs(4),
+        Duration::from_millis(60),
+        || async {
+            let _ = peer_ios
+                .send_input(win.window_id.clone(), b"\x1b[?62;1c".to_vec())
+                .await;
+            let data = std::fs::read(&stdin_log).ok()?;
+            data.windows(b"\x1b[?62;1c".len())
+                .any(|w| w == b"\x1b[?62;1c")
+                .then_some(())
+        },
+    )
+    .await;
+    assert!(
+        proxy_active.is_some(),
+        "sole passive iPhone viewer must act as proxy responder for allowed DA1 replies after Mac detaches"
+    );
+
+    peer_ios
+        .send_input(
+            win.window_id.clone(),
+            b"\x1b[48;38;46;0;0t\x1b[?62;99c".to_vec(),
+        )
+        .await
+        .unwrap();
+    let sentinel_arrived = wait_until(
+        Duration::from_secs(4),
+        Duration::from_millis(40),
+        || async {
+            let data = std::fs::read(&stdin_log).ok()?;
+            data.windows(b"\x1b[?62;99c".len())
+                .any(|w| w == b"\x1b[?62;99c")
+                .then_some(data)
+        },
+    )
+    .await
+    .expect("proxy responder DA1 sentinel did not reach PTY");
+
+    assert!(
+        !sentinel_arrived
+            .windows(b"\x1b[48;38;46;0;0t".len())
+            .any(|w| w == b"\x1b[48;38;46;0;0t"),
+        "passive proxy responder CSI 48;38;46;0;0t must be STRIPPED and never reach PTY (got: {:?})",
+        String::from_utf8_lossy(&sentinel_arrived)
+    );
+    let wins = peer_mac.list_windows().await.unwrap();
+    let w = wins.iter().find(|w| w.window_id == win.window_id).unwrap();
+    assert_eq!((w.size.cols, w.size.rows), (160, 48));
+
+    drop(rx_ios);
+    fleet_mac.shutdown().await;
+    fleet_ios.shutdown().await;
+    daemon.shutdown();
+    relay.shutdown();
+}
+
+/// 22. Regression suite for ghost `active_sub_id`, zero-dim rejection, returning-owner passive
+/// fallback click safety, and unicast controller confirmation + kernel `stty` drift healing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_22_ghost_active_sub_zero_dims_passive_click_and_controller_confirm() {
+    let tmp = TempDirGuard::new("ghost-zero-click");
+    let sock = tmp.path().join("nyaterminald.sock");
+    let daemon = start_daemon(default_daemon_options(
+        NodeIdentity::generate(),
+        tmp.path().join("daemon"),
+        sock.clone(),
+        None,
+        true,
+    ))
+    .await
+    .unwrap();
+
+    let (ev_tx1, _) = tokio::sync::mpsc::channel(64);
+    let (ev_tx2, _) = tokio::sync::mpsc::channel(64);
+    let unix_detached = PeerClient::connect_local_unix(&sock, NodeId("detached".into()), ev_tx1)
+        .await
+        .unwrap();
+    let unix_mac = PeerClient::connect_local_unix(&sock, NodeId("mac".into()), ev_tx2)
+        .await
+        .unwrap();
+
+    let win = unix_detached
+        .create_window(160, 50, None, Some(vec!["/bin/sh".into()]), BTreeMap::new())
+        .await
+        .unwrap();
+
+    // 1. Detached client sending Resize(take_control=true) and Input must NOT lock ghost `active_sub_id`.
+    unix_detached
+        .send_resize(win.window_id.clone(), 150, 48, true)
+        .await
+        .unwrap();
+    unix_detached
+        .send_input(
+            win.window_id.clone(),
+            b"printf 'GHOST_%s\\n' INPUT_OK\n".to_vec(),
+        )
+        .await
+        .unwrap();
+
+    let detached_applied = wait_until(
+        Duration::from_secs(4),
+        Duration::from_millis(40),
+        || async {
+            let wins = unix_detached.list_windows().await.ok()?;
+            let w = wins.iter().find(|w| w.window_id == win.window_id)?;
+            if (w.size.cols, w.size.rows) != (150, 48) {
+                return None;
+            }
+            match unix_detached
+                .rpc(RpcOp::ReadHistory {
+                    window_id: win.window_id.clone(),
+                    before_line: None,
+                    max_lines: 60,
+                })
+                .await
+            {
+                Ok(nyaterminal_proto::RpcValue::History { lines, .. })
+                    if lines.iter().any(|l| l.contains("GHOST_INPUT_OK")) =>
+                {
+                    Some(())
+                }
+                _ => None,
+            }
+        },
+    )
+    .await;
+    assert!(
+        detached_applied.is_some(),
+        "detached Resize(true) and Input must apply before Mac attaches"
+    );
+
+    // Attached Mac client (`same_client_identity` local connection) must latch cleanly on passive
+    // attach (not blocked by a ghost `active_sub_id`) and be able to passive-resize to 171x58.
+    let mut rx_mac = unix_mac
+        .attach_terminal(win.window_id.clone(), 150, 48, None, None, false)
+        .await
+        .unwrap();
+    let mut vt_mac = vt100::Parser::new(
+        NonZeroU16::new(48).unwrap(),
+        NonZeroU16::new(150).unwrap(),
+        500,
+    );
+    let snap = tokio::time::timeout(Duration::from_secs(3), rx_mac.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match snap {
+        TerminalStreamEvent::Snapshot {
+            cols,
+            rows,
+            init_vt_bytes,
+            ..
+        } => {
+            assert_eq!((cols, rows), (150, 48));
+            vt_mac.process(&init_vt_bytes);
+        }
+        other => panic!("expected Snapshot on Mac attach, got {other:?}"),
+    }
+
+    unix_mac
+        .send_resize(win.window_id.clone(), 171, 58, false)
+        .await
+        .unwrap();
+    let mut saw_passive_171 = false;
+    let d_pass = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d_pass {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(150), rx_mac.recv()).await
+        {
+            match ev {
+                TerminalStreamEvent::Resize {
+                    cols: 171,
+                    rows: 58,
+                    ..
+                } => {
+                    vt_mac.set_size(NonZeroU16::new(58).unwrap(), NonZeroU16::new(171).unwrap());
+                    saw_passive_171 = true;
+                    break;
+                }
+                TerminalStreamEvent::Data { bytes, .. } => vt_mac.process(&bytes),
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_passive_171,
+        "attached Mac client must own cleanly and passive-resize to 171x58 when no ghost active_sub_id was locked"
+    );
+
+    // 2. Zero-dimension Resize(0, 48, true) (and (171, 0) / (0, 0)) must be ignored and NEVER shrink PTY to 10x48.
+    unix_mac
+        .send_resize(win.window_id.clone(), 0, 48, true)
+        .await
+        .unwrap();
+    unix_mac
+        .send_resize(win.window_id.clone(), 171, 0, true)
+        .await
+        .unwrap();
+    unix_mac
+        .send_resize(win.window_id.clone(), 0, 0, true)
+        .await
+        .unwrap();
+    unix_mac
+        .send_input(
+            win.window_id.clone(),
+            b"printf 'AFTER_ZERO=' && stty size\n".to_vec(),
+        )
+        .await
+        .unwrap();
+    let mut saw_after_zero = false;
+    let d_zero = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d_zero {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(150), rx_mac.recv()).await
+        {
+            match ev {
+                TerminalStreamEvent::Resize { cols, rows, .. } if cols != 171 || rows != 58 => {
+                    panic!(
+                        "zero-dim resize must be ignored and never shrink PTY (got {cols}x{rows})"
+                    );
+                }
+                TerminalStreamEvent::Data { bytes, .. } => vt_mac.process(&bytes),
+                _ => {}
+            }
+            if vt_mac.screen().contents().contains("AFTER_ZERO=58 171") {
+                saw_after_zero = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_after_zero,
+        "PTY must remain 58 171 after Resize(0, 48, true); screen:\n{}",
+        vt_mac.screen().contents()
+    );
+
+    // 3. Returning owner passively attaches with fallback (100, 30, false) and immediately sends
+    //    SGR mouse click `\x1b[<0;10;10M` before any layout resize -> PTY must remain 171x58.
+    unix_mac
+        .send_input(
+            win.window_id.clone(),
+            b"printf 'READY_FOR_%s\\n' CLICK; read -r _click; printf 'CLICK_SAFE='; stty size\n"
+                .to_vec(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        wait_for_text(
+            &mut rx_mac,
+            &mut vt_mac,
+            "READY_FOR_CLICK",
+            Duration::from_secs(4)
+        )
+        .await
+    );
+
+    unix_mac.detach_terminal(&win.window_id).await;
+    drop(rx_mac);
+    unix_mac.rpc(RpcOp::Ping).await.unwrap();
+
+    let mut rx_mac2 = unix_mac
+        .attach_terminal(win.window_id.clone(), 100, 30, None, None, false)
+        .await
+        .unwrap();
+    let mut vt_mac2 = vt100::Parser::new(
+        NonZeroU16::new(58).unwrap(),
+        NonZeroU16::new(171).unwrap(),
+        500,
+    );
+    let snap2 = tokio::time::timeout(Duration::from_secs(3), rx_mac2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match snap2 {
+        TerminalStreamEvent::Snapshot {
+            cols,
+            rows,
+            init_vt_bytes,
+            ..
+        } => {
+            assert_eq!(
+                (cols, rows),
+                (171, 58),
+                "passive fallback attach must preserve 171x58"
+            );
+            vt_mac2.process(&init_vt_bytes);
+        }
+        other => panic!("expected Snapshot for returning owner, got {other:?}"),
+    }
+
+    // Send pure SGR mouse click before layout resize, then newline to complete `read -r _click`.
+    unix_mac
+        .send_input(win.window_id.clone(), b"\x1b[<0;10;10M".to_vec())
+        .await
+        .unwrap();
+    unix_mac
+        .send_input(win.window_id.clone(), b"\n".to_vec())
+        .await
+        .unwrap();
+
+    let mut saw_click_safe = false;
+    let d_click = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d_click {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(150), rx_mac2.recv()).await
+        {
+            match ev {
+                TerminalStreamEvent::Resize { cols, rows, .. } if cols != 171 || rows != 58 => {
+                    panic!(
+                        "SGR mouse click after passive fallback attach must NOT shrink PTY (got {cols}x{rows})"
+                    );
+                }
+                TerminalStreamEvent::Data { bytes, .. } => vt_mac2.process(&bytes),
+                _ => {}
+            }
+            if vt_mac2.screen().contents().contains("CLICK_SAFE=58 171") {
+                saw_click_safe = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_click_safe,
+        "PTY must remain 171x58 after SGR mouse click on passive fallback attach; screen:\n{}",
+        vt_mac2.screen().contents()
+    );
+    let w_click = unix_mac
+        .list_windows()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|w| w.window_id == win.window_id)
+        .unwrap();
+    assert_eq!((w_click.size.cols, w_click.size.rows), (171, 58));
+
+    // 4. `take_control=true` at matching dims (171x58) still delivers unicast `TerminalResizeMarker`
+    //    confirmation AND heals kernel `stty cols 40` drift back to `58 171`.
+    unix_mac
+        .send_input(
+            win.window_id.clone(),
+            b"stty cols 40 && printf 'DRIFTED=' && stty size\n".to_vec(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        wait_for_text(
+            &mut rx_mac2,
+            &mut vt_mac2,
+            "DRIFTED=58 40",
+            Duration::from_secs(4)
+        )
+        .await,
+        "expected kernel winsize drift to 58 40; screen:\n{}",
+        vt_mac2.screen().contents()
+    );
+
+    while rx_mac2.try_recv().is_ok() {}
+    unix_mac
+        .send_resize(win.window_id.clone(), 171, 58, true)
+        .await
+        .unwrap();
+
+    let mut saw_confirm_1 = false;
+    let d_c1 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d_c1 {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(150), rx_mac2.recv()).await
+        {
+            match ev {
+                TerminalStreamEvent::Resize {
+                    cols: 171,
+                    rows: 58,
+                    active_controller: Some(_),
+                    ..
+                } => {
+                    saw_confirm_1 = true;
+                    break;
+                }
+                TerminalStreamEvent::Data { bytes, .. } => vt_mac2.process(&bytes),
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_confirm_1,
+        "take_control=true at matching dims must still deliver TerminalResizeMarker confirmation"
+    );
+
+    unix_mac
+        .send_input(
+            win.window_id.clone(),
+            b"printf 'HEALED=' && stty size\n".to_vec(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        wait_for_text(
+            &mut rx_mac2,
+            &mut vt_mac2,
+            "HEALED=58 171",
+            Duration::from_secs(4)
+        )
+        .await,
+        "take_control=true at matching dims must heal kernel stty drift back to 58 171; screen:\n{}",
+        vt_mac2.screen().contents()
+    );
+
+    // Unicast confirmation retry must also work when kernel dims already match (no drift).
+    while rx_mac2.try_recv().is_ok() {}
+    unix_mac
+        .send_resize(win.window_id.clone(), 171, 58, true)
+        .await
+        .unwrap();
+    let mut saw_confirm_2 = false;
+    let d_c2 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < d_c2 {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(150), rx_mac2.recv()).await
+        {
+            match ev {
+                TerminalStreamEvent::Resize {
+                    cols: 171,
+                    rows: 58,
+                    active_controller: Some(_),
+                    ..
+                } => {
+                    saw_confirm_2 = true;
+                    break;
+                }
+                TerminalStreamEvent::Data { bytes, .. } => vt_mac2.process(&bytes),
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_confirm_2,
+        "repeated take_control=true at matching dims must deliver unicast TerminalResizeMarker retry"
+    );
+
+    drop(rx_mac2);
+    drop(unix_mac);
+    drop(unix_detached);
+    daemon.shutdown();
+}
+
+/// 23. Fast-path `on_disconnected` + `nyaterminal_is_stream_alive` + 10-way concurrent
+/// overlapping `attach_terminal_fast_path` / `detach_terminal_fast_path` TOCTOU stress test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_23_fast_path_disconnected_alive_flag_and_concurrent_attach_detach_stress() {
+    use nyaterminal_core::fast_path::{
+        nyaterminal_is_stream_alive, nyaterminal_register_stream_sink, nyaterminal_resize_terminal,
+        nyaterminal_unregister_stream_sink, nyaterminal_write_input,
+    };
+    use std::ffi::{c_char, c_void};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct DisconnectRecorder {
+        bytes: Mutex<Vec<u8>>,
+        resizes: AtomicUsize,
+        closed: AtomicUsize,
+        disconnected: AtomicUsize,
+    }
+
+    struct SinkGuard(u64);
+    impl Drop for SinkGuard {
+        fn drop(&mut self) {
+            nyaterminal_unregister_stream_sink(self.0);
+        }
+    }
+
+    extern "C" fn on_bytes(
+        ctx: *mut c_void,
+        ptr: *const u8,
+        len: usize,
+        _is_snapshot: bool,
+        _resync: bool,
+        _epoch: u64,
+        _seq: u64,
+    ) {
+        let rec = unsafe { &*(ctx as *const DisconnectRecorder) };
+        if !ptr.is_null() && len > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+            if let Ok(mut buf) = rec.bytes.lock() {
+                buf.extend_from_slice(slice);
+            }
+        }
+    }
+
+    extern "C" fn on_resize(ctx: *mut c_void, _cols: u16, _rows: u16, _ctrl: *const c_char) {
+        let rec = unsafe { &*(ctx as *const DisconnectRecorder) };
+        rec.resizes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    extern "C" fn on_closed(ctx: *mut c_void, _code: i32) {
+        let rec = unsafe { &*(ctx as *const DisconnectRecorder) };
+        rec.closed.fetch_add(1, Ordering::AcqRel);
+    }
+
+    extern "C" fn on_disconnected(ctx: *mut c_void) {
+        let rec = unsafe { &*(ctx as *const DisconnectRecorder) };
+        rec.disconnected.fetch_add(1, Ordering::AcqRel);
+    }
+
+    extern "C" fn on_drop(ctx: *mut c_void) {
+        unsafe {
+            drop(Arc::from_raw(ctx as *const DisconnectRecorder));
+        }
+    }
+
+    let tmp = TempDirGuard::new("fastpath-disc");
+    let sock = tmp.path().join("nyaterminald.sock");
+    let daemon = start_daemon(default_daemon_options(
+        NodeIdentity::generate(),
+        tmp.path().join("daemon"),
+        sock.clone(),
+        None,
+        true,
+    ))
+    .await
+    .unwrap();
+
+    let fleet = FleetEngine::new(NodeIdentity::generate(), "0.4.0");
+    let local_id = fleet.connect_local_unix(&sock, "Local").await.unwrap();
+    let win = fleet
+        .create_window(
+            &local_id,
+            80,
+            24,
+            None,
+            Some(vec!["/bin/sh".into()]),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+
+    // 1. Intentional `detach_terminal_fast_path` must NOT fire `on_disconnected` and flips alive -> false.
+    let token1 = fleet
+        .attach_terminal_fast_path(&local_id, &win.window_id, 80, 24, true, None, None)
+        .await
+        .unwrap();
+    assert!(
+        nyaterminal_is_stream_alive(token1),
+        "fresh fast-path stream must report alive=true"
+    );
+    assert!(
+        !nyaterminal_resize_terminal(token1, 0, 24, true),
+        "C-ABI zero-dim resize must return false"
+    );
+
+    let rec1 = Arc::new(DisconnectRecorder::default());
+    nyaterminal_register_stream_sink(
+        token1,
+        Arc::into_raw(rec1.clone()) as *mut c_void,
+        Some(on_bytes),
+        Some(on_resize),
+        Some(on_closed),
+        Some(on_disconnected),
+        Some(on_drop),
+    );
+    let guard1 = SinkGuard(token1);
+    let got_snap1 = wait_until(
+        Duration::from_secs(4),
+        Duration::from_millis(30),
+        || async { (rec1.resizes.load(Ordering::Acquire) >= 1).then_some(()) },
+    )
+    .await;
+    assert!(got_snap1.is_some(), "initial stream must receive snapshot");
+
+    fleet.detach_terminal_fast_path(token1).await;
+    assert!(
+        !nyaterminal_is_stream_alive(token1),
+        "detached fast-path stream must report alive=false"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        rec1.disconnected.load(Ordering::Acquire),
+        0,
+        "intentional detach_terminal_fast_path must NOT fire on_disconnected"
+    );
+    assert_eq!(rec1.closed.load(Ordering::Acquire), 0);
+    drop(guard1);
+
+    // 2. 10 concurrent overlapping `attach_terminal_fast_path` / `detach_terminal_fast_path`
+    //    calls on the same `(node_id, window_id)` followed by a stale-detach vs fresh-attach race
+    //    must leave the final stream live and responsive (PTY echo succeeds).
+    let barrier = Arc::new(tokio::sync::Barrier::new(10));
+    let mut stress_tasks = Vec::with_capacity(10);
+    for i in 0..10usize {
+        let fleet_c = fleet.clone();
+        let node_c = local_id.clone();
+        let wid_c = win.window_id.clone();
+        let b = barrier.clone();
+        stress_tasks.push(tokio::spawn(async move {
+            b.wait().await;
+            let tok = fleet_c
+                .attach_terminal_fast_path(&node_c, &wid_c, 80, 24, false, None, None)
+                .await
+                .unwrap();
+            if i % 2 == 0 {
+                fleet_c.detach_terminal_fast_path(tok).await;
+            } else {
+                let tok2 = fleet_c
+                    .attach_terminal_fast_path(&node_c, &wid_c, 80, 24, false, None, None)
+                    .await
+                    .unwrap();
+                fleet_c.detach_terminal_fast_path(tok).await;
+                fleet_c.detach_terminal_fast_path(tok2).await;
+            }
+        }));
+    }
+    for task in stress_tasks {
+        task.await.unwrap();
+    }
+
+    // Explicitly race stale detach against the final attach on the same `(node_id, window_id)`.
+    let stale_tok = fleet
+        .attach_terminal_fast_path(&local_id, &win.window_id, 80, 24, false, None, None)
+        .await
+        .unwrap();
+    let race_barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let detach_task = {
+        let fleet_c = fleet.clone();
+        let b = race_barrier.clone();
+        tokio::spawn(async move {
+            b.wait().await;
+            fleet_c.detach_terminal_fast_path(stale_tok).await;
+        })
+    };
+    let final_attach_task = {
+        let fleet_c = fleet.clone();
+        let node_c = local_id.clone();
+        let wid_c = win.window_id.clone();
+        let b = race_barrier.clone();
+        tokio::spawn(async move {
+            b.wait().await;
+            fleet_c
+                .attach_terminal_fast_path(&node_c, &wid_c, 80, 24, true, None, None)
+                .await
+                .unwrap()
+        })
+    };
+    detach_task.await.unwrap();
+    let final_token = final_attach_task.await.unwrap();
+
+    assert!(
+        nyaterminal_is_stream_alive(final_token),
+        "final stream after concurrent attach/detach stress must remain alive"
+    );
+    let rec_final = Arc::new(DisconnectRecorder::default());
+    nyaterminal_register_stream_sink(
+        final_token,
+        Arc::into_raw(rec_final.clone()) as *mut c_void,
+        Some(on_bytes),
+        Some(on_resize),
+        Some(on_closed),
+        Some(on_disconnected),
+        Some(on_drop),
+    );
+    let guard_final = SinkGuard(final_token);
+
+    let snap_final = wait_until(
+        Duration::from_secs(4),
+        Duration::from_millis(30),
+        || async { (rec_final.resizes.load(Ordering::Acquire) >= 1).then_some(()) },
+    )
+    .await;
+    assert!(
+        snap_final.is_some(),
+        "final stream after TOCTOU stress must receive initial snapshot"
+    );
+
+    let echo_cmd = b"printf 'STRESS_%s\\n' ECHO_OK_23\n";
+    assert!(
+        nyaterminal_write_input(final_token, echo_cmd.as_ptr(), echo_cmd.len()),
+        "nyaterminal_write_input must succeed on final surviving stream"
+    );
+    let got_echo = wait_until(
+        Duration::from_secs(4),
+        Duration::from_millis(30),
+        || async {
+            let buf = rec_final.bytes.lock().unwrap();
+            String::from_utf8_lossy(&buf)
+                .contains("STRESS_ECHO_OK_23")
+                .then_some(())
+        },
+    )
+    .await;
+    assert!(
+        got_echo.is_some(),
+        "final stream after 10-way attach/detach stress must deliver PTY echo"
+    );
+    assert_eq!(rec_final.disconnected.load(Ordering::Acquire), 0);
+
+    // 3. Unexpected daemon stop MUST fire `on_disconnected` and flip `nyaterminal_is_stream_alive` to false.
+    assert!(nyaterminal_is_stream_alive(final_token));
+    daemon.shutdown();
+
+    let disconnected_ok = wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(30),
+        || async {
+            (rec_final.disconnected.load(Ordering::Acquire) >= 1
+                && !nyaterminal_is_stream_alive(final_token))
+            .then_some(())
+        },
+    )
+    .await;
+    assert!(
+        disconnected_ok.is_some(),
+        "unexpected daemon stop must fire on_disconnected and flip nyaterminal_is_stream_alive to false (disconnected={}, alive={})",
+        rec_final.disconnected.load(Ordering::Acquire),
+        nyaterminal_is_stream_alive(final_token)
+    );
+    assert_eq!(
+        rec_final.closed.load(Ordering::Acquire),
+        0,
+        "unexpected daemon disconnect must fire on_disconnected, not on_closed"
+    );
+
+    drop(guard_final);
+    fleet.shutdown().await;
 }

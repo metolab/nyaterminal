@@ -30,6 +30,11 @@ public struct SteadyHeight: Sendable {
 
     public init() {}
 
+    public mutating func seedKept(_ size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        kept = size
+    }
+
     public mutating func frame(
         in bounds: CGRect,
         holding: Bool,
@@ -41,7 +46,7 @@ public struct SteadyHeight: Sendable {
             }
             return bounds
         }
-        guard let kept, kept.width == bounds.width, kept.height > bounds.height else {
+        guard let kept, abs(kept.width - bounds.width) <= 0.5, kept.height > bounds.height else {
             return bounds
         }
         let maxShift = kept.height - bounds.height
@@ -159,6 +164,10 @@ public final class TerminalHeightHold: NSObject {
     private var composeWriters: Set<AnyHashable> = []
     private var surfaceWriters: Set<AnyHashable> = []
     private var wasOn = false
+    /// Shared resting container heights keyed by width (matched within `0.5pt` epsilon) so
+    /// switching to a cached or brand-new session while `isOn == true` mounts at resting height
+    /// instead of shrinking to the keyboard-reduced container height.
+    private var keptHeightByWidth: [(width: CGFloat, height: CGFloat)] = []
     private let fastPathState = OSAllocatedUnfairLock(initialState: FastPathCursorState())
     private let containers = NSHashTable<UIView>.weakObjects()
 
@@ -245,6 +254,23 @@ public final class TerminalHeightHold: NSObject {
         containers.add(container)
     }
 
+    func recordRestingSize(_ size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+        if let idx = keptHeightByWidth.firstIndex(where: { abs($0.width - size.width) <= 0.5 }) {
+            keptHeightByWidth[idx] = (width: size.width, height: size.height)
+        } else {
+            keptHeightByWidth.append((width: size.width, height: size.height))
+            if keptHeightByWidth.count > 16 {
+                keptHeightByWidth.removeFirst()
+            }
+        }
+    }
+
+    public func keptHeight(forWidth width: CGFloat) -> CGFloat? {
+        guard width > 0 else { return nil }
+        return keptHeightByWidth.first(where: { abs($0.width - width) <= 0.5 })?.height
+    }
+
     /// Lock-guarded, zero-allocation relayout hint safe to call from the C-ABI PTY pump thread:
     /// does zero heap allocations and zero MainActor dispatches when the hold is off or a relayout
     /// is already queued.
@@ -324,13 +350,29 @@ public final class TerminalHeightHold: NSObject {
         reconsider()
     }
 
+    private func resolveScreenHeight() -> CGFloat {
+        let containerScenes = containers.allObjects.compactMap { $0.window?.windowScene }
+        if let active = containerScenes.first(where: { $0.activationState == .foregroundActive }) {
+            return active.screen.bounds.height
+        }
+        if let first = containerScenes.first {
+            return first.screen.bounds.height
+        }
+        let connectedScenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        if let active = connectedScenes.first(where: { $0.activationState == .foregroundActive }) {
+            return active.screen.bounds.height
+        }
+        if let first = connectedScenes.first {
+            return first.screen.bounds.height
+        }
+        return UIScreen.main.bounds.height
+    }
+
     private func updateSoftwareKeyboardVisibility(from notification: Notification) {
         guard let endFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else {
             return
         }
-        let screenHeight = UIApplication.shared.connectedScenes
-            .compactMap { ($0 as? UIWindowScene)?.screen.bounds.height }
-            .first ?? UIScreen.main.bounds.height
+        let screenHeight = resolveScreenHeight()
         let visibleOverlap = max(0, screenHeight - endFrame.minY)
         let effectiveHeight = min(endFrame.height, visibleOverlap)
         if effectiveHeight > Self.softwareKeyboardMinHeight {
@@ -420,8 +462,14 @@ struct IOSTerminalHostView: UIViewRepresentable {
             // A held view is positioned strictly by `IOSTerminalHostContainerView.layoutSubviews`
             // via `SteadyHeight`, never auto-shrunk during placement.
             view.autoresizingMask = []
-            if view.frame == .zero, !container.bounds.isEmpty {
-                view.frame = container.bounds
+            if container.bounds.width > 0,
+               view.frame == .zero || abs(view.frame.width - container.bounds.width) > 0.5
+            {
+                let initial = container.initialFrame(for: container.bounds)
+                if !initial.isEmpty {
+                    view.frame = initial
+                    container.clipsToBounds = initial != container.bounds
+                }
             }
             container.setNeedsLayout()
         } else {
@@ -458,8 +506,47 @@ final class IOSTerminalHostContainerView: UIView {
         IOSHostContainers.setHosted(view, by: self)
         view.removeFromSuperview()
         view.autoresizingMask = []
+        if bounds.width > 0,
+           view.frame == .zero || abs(view.frame.width - bounds.width) > 0.5
+        {
+            let initial = initialFrame(for: bounds)
+            if !initial.isEmpty {
+                view.frame = initial
+                clipsToBounds = initial != bounds
+            }
+        }
         addSubview(view)
         setNeedsLayout()
+    }
+
+    func initialFrame(for bounds: CGRect) -> CGRect {
+        guard let hold else { return bounds }
+        if hold.isOn {
+            seedSteadyFromSharedHoldIfNeeded(for: bounds)
+        }
+        let frame = steady.frame(in: bounds, holding: hold.isOn, cursorBottomY: nil)
+        if !hold.isOn, bounds.width > 0, bounds.height > 0 {
+            hold.recordRestingSize(bounds.size)
+        }
+        return frame
+    }
+
+    private func seedSteadyFromSharedHoldIfNeeded(
+        for bounds: CGRect,
+        fallbackViewSize: CGSize = .zero
+    ) {
+        guard let hold, bounds.width > 0 else { return }
+        if let kept = steady.kept, abs(kept.width - bounds.width) <= 0.5 {
+            return
+        }
+        if let sharedHeight = hold.keptHeight(forWidth: bounds.width), sharedHeight > 0 {
+            steady.seedKept(CGSize(width: bounds.width, height: sharedHeight))
+        } else if fallbackViewSize.width > 0,
+                  fallbackViewSize.height > bounds.height,
+                  abs(fallbackViewSize.width - bounds.width) <= 0.5
+        {
+            steady.seedKept(fallbackViewSize)
+        }
     }
 
     override func layoutSubviews() {
@@ -468,6 +555,9 @@ final class IOSTerminalHostContainerView: UIView {
               let view = IOSHostContainers.hosted(by: self),
               view.superview === self
         else { return }
+        if hold.isOn {
+            seedSteadyFromSharedHoldIfNeeded(for: bounds, fallbackViewSize: view.frame.size)
+        }
         let cursorBottomY: CGFloat? = {
             guard hold.isOn, let textInput = view as? any UITextInput else { return nil }
             let caret = textInput.caretRect(for: textInput.beginningOfDocument)
@@ -479,6 +569,9 @@ final class IOSTerminalHostContainerView: UIView {
             return caret.minY
         }()
         let frame = steady.frame(in: bounds, holding: hold.isOn, cursorBottomY: cursorBottomY)
+        if !hold.isOn, bounds.width > 0, bounds.height > 0 {
+            hold.recordRestingSize(bounds.size)
+        }
         if view.frame != frame {
             view.frame = frame
         }

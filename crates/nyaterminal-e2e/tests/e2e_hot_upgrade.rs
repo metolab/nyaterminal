@@ -2088,3 +2088,202 @@ async fn test_19_systemd_minimal_env_resolves_passwd_shell_and_sanitizes_pty_env
         assert_eq!(actual_bin, expected_bin);
     }
 }
+
+/// 20. Mode 2048 (`?2048h`) preservation across zero-downtime hot upgrade:
+/// a live window enabling `\x1b[?2048h` keeps Mode 2048 across `execve`, reattaching client's
+/// snapshot restores `\x1b[?2048h`, and post-upgrade daemon resize still synthesizes `\x1b[48;...t`.
+#[tokio::test]
+async fn test_20_hot_upgrade_preserves_mode_2048_snapshot_and_in_band_resize_synthesis() {
+    let tmp = TempDirGuard::new("upg-2048");
+    let cfg_dir = tmp.path().join("daemon-cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let sock = cfg_dir.join("nyaterminald.sock");
+
+    let bin_v1 = tmp.path().join("nyaterminald-v1");
+    let bin_v2 = tmp.path().join("nyaterminald-v2");
+    let built_bin = workspace_bin("nyaterminald");
+    std::fs::copy(&built_bin, &bin_v1).unwrap();
+    std::fs::copy(&built_bin, &bin_v2).unwrap();
+
+    let probe_script = tmp.path().join("mode2048_upg_probe.py");
+    let stdin_log = tmp.path().join("stdin_upg_2048.bin");
+    std::fs::write(
+        &probe_script,
+        r#"import os, select, sys, termios, tty
+log_path = sys.argv[1]
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+try:
+    tty.setraw(fd)
+    os.write(sys.stdout.fileno(), b"\x1b[?2048hUPG2048_READY\r\n")
+    with open(log_path, "ab", buffering=0) as log:
+        while True:
+            r, _, _ = select.select([fd], [], [], 0.5)
+            if r:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                log.write(chunk)
+finally:
+    try:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    except Exception:
+        pass
+"#,
+    )
+    .unwrap();
+
+    let daemon_child = Command::new(&bin_v1)
+        .args([
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .spawn()
+        .unwrap();
+    let daemon_pid = daemon_child.id();
+    let _guard = KillOnDrop(daemon_child);
+
+    wait_socket_ready(&sock, Duration::from_secs(5)).await;
+
+    let (ev_tx1, _) = tokio::sync::mpsc::channel(64);
+    let client1 = PeerClient::connect_local_unix(&sock, NodeId("local1".into()), ev_tx1)
+        .await
+        .unwrap();
+    let win = client1
+        .create_window(
+            90,
+            26,
+            None,
+            Some(vec![
+                "python3".into(),
+                probe_script.to_string_lossy().into_owned(),
+                stdin_log.to_string_lossy().into_owned(),
+            ]),
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+
+    let mut rx1 = client1
+        .attach_terminal(win.window_id.clone(), 90, 26, None, None, true)
+        .await
+        .unwrap();
+    let mut vt1 = vt100::Parser::new(
+        NonZeroU16::new(26).unwrap(),
+        NonZeroU16::new(90).unwrap(),
+        500,
+    );
+    assert!(
+        wait_for_text(&mut rx1, &mut vt1, "UPG2048_READY", Duration::from_secs(5)).await,
+        "Mode 2048 probe did not become ready before hot upgrade"
+    );
+
+    drop(rx1);
+    drop(client1);
+
+    // Zero-downtime hot upgrade (generation 1 -> 2)
+    let upg_out = Command::new(&bin_v2)
+        .args([
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "upgrade",
+            "--binary",
+            bin_v2.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        upg_out.status.success(),
+        "hot upgrade failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&upg_out.stdout),
+        String::from_utf8_lossy(&upg_out.stderr)
+    );
+    let upg_stdout = String::from_utf8_lossy(&upg_out.stdout);
+    assert!(
+        upg_stdout.contains(&format!("pid={daemon_pid}"))
+            && upg_stdout.contains("generation 1 -> 2")
+            && upg_stdout.contains("live_windows=1"),
+        "unexpected hot upgrade output: {upg_stdout}"
+    );
+
+    // Reattach after hot upgrade -> snapshot must contain `\x1b[?2048h`!
+    let (ev_tx2, _) = tokio::sync::mpsc::channel(64);
+    let client2 = PeerClient::connect_local_unix(&sock, NodeId("local2".into()), ev_tx2)
+        .await
+        .unwrap();
+    let mut rx2 = client2
+        .attach_terminal(win.window_id.clone(), 90, 26, None, None, true)
+        .await
+        .unwrap();
+    let snap2 = tokio::time::timeout(Duration::from_secs(4), rx2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match snap2 {
+        TerminalStreamEvent::Snapshot {
+            cols,
+            rows,
+            init_vt_bytes,
+            ..
+        } => {
+            assert_eq!((cols, rows), (90, 26));
+            assert!(
+                init_vt_bytes.starts_with(b"\x1bc"),
+                "post-upgrade snapshot must begin with RIS (\\x1bc)"
+            );
+            assert!(
+                init_vt_bytes.windows(8).any(|w| w == b"\x1b[?2048h"),
+                "post-upgrade snapshot must preserve Mode 2048 (\\x1b[?2048h)"
+            );
+        }
+        other => panic!("expected Snapshot after hot upgrade, got {other:?}"),
+    }
+
+    // Post-upgrade daemon resize must still synthesize `\x1b[48;42;140;0;0t` into the surviving PTY!
+    client2
+        .send_resize(win.window_id.clone(), 140, 42, true)
+        .await
+        .unwrap();
+    let mut saw_post_upgrade_resize = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if let Ok(Some(TerminalStreamEvent::Resize {
+            cols: 140,
+            rows: 42,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(150), rx2.recv()).await
+        {
+            saw_post_upgrade_resize = true;
+            break;
+        }
+    }
+    assert!(
+        saw_post_upgrade_resize,
+        "client must observe post-upgrade ResizeMarker(140, 42)"
+    );
+
+    let synthesized = wait_until(
+        Duration::from_secs(4),
+        Duration::from_millis(40),
+        || async {
+            let data = std::fs::read(&stdin_log).ok()?;
+            data.windows(b"\x1b[48;42;140;0;0t".len())
+                .any(|w| w == b"\x1b[48;42;140;0;0t")
+                .then_some(())
+        },
+    )
+    .await;
+    assert!(
+        synthesized.is_some(),
+        "post-upgrade daemon resize must still synthesize \\x1b[48;42;140;0;0t into PTY"
+    );
+
+    drop(rx2);
+    drop(client2);
+}

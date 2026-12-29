@@ -60,6 +60,8 @@ pub struct AgentDetector {
     /// True after an OSC 7501 program exited back to an interactive shell leaving only persistent
     /// `Done`/`Error` records; cleared on acknowledge, next `OSC 133;C`, or next non-shell process.
     exited_records_pending_cleanup: bool,
+    osc7501_last_record_at: Option<Instant>,
+    osc7501_shell_ticks: u8,
     records: BTreeMap<String, ProgramStatusEntry>,
     next_record_seq: u64,
 }
@@ -77,6 +79,8 @@ impl AgentDetector {
             awaiting_user_input_for_l2_resume: false,
             saw_non_shell_with_records: false,
             exited_records_pending_cleanup: false,
+            osc7501_last_record_at: None,
+            osc7501_shell_ticks: 0,
             records: BTreeMap::new(),
             next_record_seq: 1,
         }
@@ -88,6 +92,10 @@ impl AgentDetector {
 
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
+    }
+
+    pub fn has_active_l2_agent(&self) -> bool {
+        self.l2_known_agent.is_some()
     }
 
     fn explicit_hook_active(&self) -> bool {
@@ -117,11 +125,19 @@ impl AgentDetector {
             }
             if self.records.is_empty() {
                 self.saw_non_shell_with_records = false;
+                self.osc7501_last_record_at = None;
+                self.osc7501_shell_ticks = 0;
+            } else {
+                self.osc7501_last_record_at = Some(Instant::now());
+                self.osc7501_shell_ticks = 0;
             }
             return self.reconcile_program_status(now, false)
                 || self.title != prev_title
                 || self.state.agent_name != prev_agent_name;
         }
+
+        self.osc7501_last_record_at = Some(Instant::now());
+        self.osc7501_shell_ticks = 0;
 
         if !self.records.contains_key(&report.id)
             && self.records.len() >= MAX_PROGRAM_STATUS_RECORDS
@@ -276,6 +292,8 @@ impl AgentDetector {
         if self.records.is_empty() {
             self.saw_non_shell_with_records = false;
             self.exited_records_pending_cleanup = false;
+            self.osc7501_last_record_at = None;
+            self.osc7501_shell_ticks = 0;
         }
         if self.records.len() != before {
             self.reconcile_program_status(now, false)
@@ -297,6 +315,10 @@ impl AgentDetector {
         });
         self.saw_non_shell_with_records = false;
         self.exited_records_pending_cleanup = !self.records.is_empty();
+        if self.records.is_empty() {
+            self.osc7501_last_record_at = None;
+            self.osc7501_shell_ticks = 0;
+        }
         if self.records.len() != before {
             self.reconcile_program_status(now, false)
         } else {
@@ -378,13 +400,16 @@ impl AgentDetector {
                 // clear leftover exited `Done`/`Error` records so L2/L3 works for the new command!
                 self.records.clear();
                 self.exited_records_pending_cleanup = false;
+                self.osc7501_last_record_at = None;
+                self.osc7501_shell_ticks = 0;
                 self.reconcile_program_status(now, false);
                 return true;
             }
             if matches!(
                 marker,
                 ShellMarker::PromptStart | ShellMarker::CommandEnd { .. }
-            ) {
+            ) && self.l2_known_agent.is_none()
+            {
                 return self.drop_transient_program_statuses(now);
             }
             return false;
@@ -407,6 +432,9 @@ impl AgentDetector {
                 }
             }
             ShellMarker::CommandEnd { .. } | ShellMarker::PromptStart => {
+                if self.l2_known_agent.is_some() {
+                    return false;
+                }
                 self.l3_inferred_waiting = false;
                 if matches!(
                     self.state.status,
@@ -504,6 +532,8 @@ impl AgentDetector {
             // subsequent legacy agents in this shell are never blocked!
             self.records.clear();
             self.exited_records_pending_cleanup = false;
+            self.osc7501_last_record_at = None;
+            self.osc7501_shell_ticks = 0;
             self.reconcile_program_status(now, false);
             return true;
         }
@@ -558,14 +588,30 @@ impl AgentDetector {
                 // clear leftover exited Done/Error records and hand over to L2 detection!
                 self.records.clear();
                 self.exited_records_pending_cleanup = false;
+                self.osc7501_last_record_at = None;
+                self.osc7501_shell_ticks = 0;
                 self.reconcile_program_status(now, false);
             } else {
                 self.l2_known_agent = detected_agent;
                 if !fg_is_shell {
                     self.saw_non_shell_with_records = true;
+                    self.osc7501_shell_ticks = 0;
                     return false;
                 }
                 if self.saw_non_shell_with_records {
+                    self.osc7501_shell_ticks = 0;
+                    return self.drop_exited_program_statuses(now);
+                }
+                // Fast (<1.2s) SIGKILLed OSC 7501 processes that exited before a poll tick ever
+                // observed `!fg_is_shell`: clean up after >= 2 consecutive `fg_is_shell` ticks
+                // AND >= 3s since `osc7501_last_record_at` (never flaking fast `printf` tests).
+                self.osc7501_shell_ticks = self.osc7501_shell_ticks.saturating_add(1);
+                if self.osc7501_shell_ticks >= 2
+                    && self
+                        .osc7501_last_record_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                {
+                    self.osc7501_shell_ticks = 0;
                     return self.drop_exited_program_statuses(now);
                 }
                 // Even if a fast (<1.2s) OSC 7501 program exited before a poll tick observed
@@ -725,6 +771,8 @@ impl AgentDetector {
             self.awaiting_user_input_for_l2_resume = h.awaiting_user_input_for_l2_resume
                 || (self.records.is_empty() && info.status == AgentStatus::Idle);
             self.exited_records_pending_cleanup = h.exited_records_pending_cleanup;
+            self.osc7501_last_record_at = (!self.records.is_empty()).then(Instant::now);
+            self.osc7501_shell_ticks = 0;
             self.title = h.title.or(saved_title);
             self.state = info;
             return;
@@ -785,6 +833,8 @@ impl AgentDetector {
                     self.state = replayed.state;
                     self.saw_non_shell_with_records = !fg_is_shell;
                     self.exited_records_pending_cleanup = replayed.exited_records_pending_cleanup;
+                    self.osc7501_last_record_at = (!self.records.is_empty()).then(Instant::now);
+                    self.osc7501_shell_ticks = 0;
                     self.awaiting_user_input_for_l2_resume = false;
                     return;
                 }
@@ -837,6 +887,8 @@ impl AgentDetector {
             self.saw_non_shell_with_records = fg_process
                 .map(|p| !is_interactive_shell(p))
                 .unwrap_or(false);
+            self.osc7501_last_record_at = Some(Instant::now());
+            self.osc7501_shell_ticks = 0;
         }
         self.awaiting_user_input_for_l2_resume =
             self.records.is_empty() && info.status == AgentStatus::Idle;
@@ -1755,5 +1807,54 @@ mod tests {
     fn macos_or_linux_self_process_inspection_works_without_forking_ps() {
         let info = inspect_foreground_process_pty(std::process::id(), None);
         assert!(info.cmdline.is_some());
+    }
+
+    #[test]
+    fn osc133_guarded_while_l2_agent_active() {
+        let mut det = AgentDetector::new();
+        assert!(!det.has_active_l2_agent());
+        assert!(det.on_poll_tick(Some("node /usr/local/bin/claude"), ""));
+        assert!(det.has_active_l2_agent());
+        assert_eq!(det.info().status, AgentStatus::Working);
+
+        // Nested subshell OSC 133;D / 133;A must NOT falsely mark active L2 agent as Done
+        assert!(!det.on_osc_133(ShellMarker::CommandEnd { exit_code: Some(0) }));
+        assert!(!det.on_osc_133(ShellMarker::PromptStart));
+        assert_eq!(det.info().status, AgentStatus::Working);
+
+        // Same guard applies to OSC 7501 transient records while L2 agent is still alive
+        assert!(det.on_program_status(ProgramStatusReport {
+            id: String::new(),
+            state: ProgramStatusState::Working,
+            kind: None,
+            progress: Some(50),
+            app: Some("claude".into()),
+            title: None,
+            msg: Some("Running tool".into()),
+        }));
+        assert!(!det.on_osc_133(ShellMarker::PromptStart));
+        assert_eq!(det.info().status, AgentStatus::Working);
+    }
+
+    #[test]
+    fn fast_sigkilled_osc7501_cleans_up_after_two_shell_ticks_and_3s() {
+        let mut det = AgentDetector::new();
+        assert!(det.on_program_status(ProgramStatusReport {
+            id: String::new(),
+            state: ProgramStatusState::Working,
+            kind: None,
+            progress: None,
+            app: Some("mytool".into()),
+            title: None,
+            msg: Some("Compiling".into()),
+        }));
+        // Backdate last record > 3s, but 1st shell tick alone must NOT clear yet
+        det.osc7501_last_record_at = Some(Instant::now() - Duration::from_secs(4));
+        assert!(!det.on_poll_tick(Some("/bin/zsh -l"), ""));
+        assert_eq!(det.info().status, AgentStatus::Working);
+
+        // 2nd consecutive shell tick with >= 3s elapsed cleans up stale Working record
+        assert!(det.on_poll_tick(Some("/bin/zsh -l"), ""));
+        assert_eq!(det.info().status, AgentStatus::Idle);
     }
 }

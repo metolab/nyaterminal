@@ -1028,3 +1028,184 @@ async fn test_ctrl_c_on_restored_command_config_disable_and_corrupt_sessions() {
     stop_daemon(&bin, &cfg_dir, false);
     let _ = d3.0.wait();
 }
+
+/// 7. Passive attach (`take_control: false`) on a cold-restored window with fallback `(100, 30)`
+///    preserves restored dimensions (even across input), and explicit `Resize(160, 48, take_control: true)`
+///    cleanly resizes the kernel PTY to `48 160`.
+#[tokio::test]
+async fn test_cold_restore_passive_attach_preserves_dims_and_explicit_takeover_resizes_pty() {
+    let tmp = TempDirGuard::new("cold-passive-dims");
+    let cfg_dir = tmp.path().join("cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let sock = cfg_dir.join("nyaterminald.sock");
+    let bin = workspace_bin("nyaterminald");
+
+    let mut d1 = spawn_daemon(&bin, &cfg_dir, &[]);
+    wait_socket_ready(&sock, Duration::from_secs(5)).await;
+
+    let (ev_tx1, _) = tokio::sync::mpsc::channel(64);
+    let client1 = PeerClient::connect_local_unix(&sock, NodeId("local".into()), ev_tx1)
+        .await
+        .unwrap();
+    let win = client1
+        .create_window(142, 44, None, Some(vec!["/bin/sh".into()]), BTreeMap::new())
+        .await
+        .unwrap();
+    let mut rx1 = client1
+        .attach_terminal(win.window_id.clone(), 142, 44, None, None, true)
+        .await
+        .unwrap();
+    let mut vt1 = vt100::Parser::new(
+        NonZeroU16::new(44).unwrap(),
+        NonZeroU16::new(142).unwrap(),
+        500,
+    );
+    assert!(wait_for_text(&mut rx1, &mut vt1, "$", Duration::from_secs(4)).await);
+    drop(rx1);
+    drop(client1);
+
+    stop_daemon(&bin, &cfg_dir, false);
+    let _ = d1.0.wait();
+
+    let persisted = SessionStore::load(&default_sessions_path(&cfg_dir))
+        .unwrap()
+        .expect("sessions.json should exist");
+    assert_eq!(persisted.windows.len(), 1);
+    assert_eq!(
+        (persisted.windows[0].cols, persisted.windows[0].rows),
+        (142, 44)
+    );
+
+    // Cold restart daemon
+    let mut d2 = spawn_daemon(&bin, &cfg_dir, &[]);
+    wait_socket_ready(&sock, Duration::from_secs(5)).await;
+
+    let (ev_tx2, _) = tokio::sync::mpsc::channel(64);
+    let client2 = PeerClient::connect_local_unix(&sock, NodeId("local".into()), ev_tx2)
+        .await
+        .unwrap();
+    let wins = client2.list_windows().await.unwrap();
+    assert_eq!(wins.len(), 1);
+    assert_eq!(wins[0].window_id, win.window_id);
+    assert_eq!((wins[0].size.cols, wins[0].size.rows), (142, 44));
+
+    // Passive attach with fallback `(100, 30, take_control: false)` must preserve restored `142x44`.
+    let mut rx2 = client2
+        .attach_terminal(win.window_id.clone(), 100, 30, None, None, false)
+        .await
+        .unwrap();
+    let mut vt2 = vt100::Parser::new(
+        NonZeroU16::new(44).unwrap(),
+        NonZeroU16::new(142).unwrap(),
+        500,
+    );
+    let snap = tokio::time::timeout(Duration::from_secs(4), rx2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match snap {
+        TerminalStreamEvent::Snapshot {
+            cols,
+            rows,
+            init_vt_bytes,
+            ..
+        } => {
+            assert_eq!(
+                (cols, rows),
+                (142, 44),
+                "passive attach with fallback (100, 30) must preserve cold-restored 142x44 dims"
+            );
+            vt2.process(&init_vt_bytes);
+        }
+        other => panic!("expected Snapshot on passive attach, got {other:?}"),
+    }
+
+    let wins_after_passive = client2.list_windows().await.unwrap();
+    assert_eq!(
+        (
+            wins_after_passive[0].size.cols,
+            wins_after_passive[0].size.rows
+        ),
+        (142, 44)
+    );
+
+    // Wait briefly for restored shell prompt, then verify kernel PTY `stty size` is still `44 142`.
+    let _ = wait_for_text(&mut rx2, &mut vt2, "$", Duration::from_secs(2)).await;
+    client2
+        .send_input(
+            win.window_id.clone(),
+            b"printf 'RESTORED_SIZE=' && stty size\n".to_vec(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        wait_for_text(
+            &mut rx2,
+            &mut vt2,
+            "RESTORED_SIZE=44 142",
+            Duration::from_secs(5)
+        )
+        .await,
+        "kernel PTY must remain 44 142 after passive fallback attach; screen:\n{}",
+        vt2.screen().contents()
+    );
+
+    // Explicit `Resize(160, 48, take_control: true)` cleanly resizes kernel PTY to `48 160`.
+    client2
+        .send_resize(win.window_id.clone(), 160, 48, true)
+        .await
+        .unwrap();
+    let mut saw_160 = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(150), rx2.recv()).await {
+            match ev {
+                TerminalStreamEvent::Resize {
+                    cols: 160,
+                    rows: 48,
+                    ..
+                } => {
+                    vt2.set_size(NonZeroU16::new(48).unwrap(), NonZeroU16::new(160).unwrap());
+                    saw_160 = true;
+                    break;
+                }
+                TerminalStreamEvent::Data { bytes, .. } => vt2.process(&bytes),
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_160,
+        "explicit Resize(160, 48, take_control: true) must emit TerminalResizeMarker(160, 48)"
+    );
+
+    client2
+        .send_input(
+            win.window_id.clone(),
+            b"printf 'TAKEN_SIZE=' && stty size\n".to_vec(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        wait_for_text(
+            &mut rx2,
+            &mut vt2,
+            "TAKEN_SIZE=48 160",
+            Duration::from_secs(5)
+        )
+        .await,
+        "explicit Resize(160, 48, true) must resize kernel PTY to 48 160; screen:\n{}",
+        vt2.screen().contents()
+    );
+
+    let wins_final = client2.list_windows().await.unwrap();
+    assert_eq!(
+        (wins_final[0].size.cols, wins_final[0].size.rows),
+        (160, 48)
+    );
+
+    drop(rx2);
+    drop(client2);
+    stop_daemon(&bin, &cfg_dir, false);
+    let _ = d2.0.wait();
+}

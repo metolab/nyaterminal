@@ -120,7 +120,10 @@ impl FleetEngine {
             let mut peers = self.peers.write().await;
             let mut envs = self.relay_envelopes.write().await;
             for id in &to_close {
-                if let Some(p) = peers.remove(id) {
+                let keep_direct = peers
+                    .get(id)
+                    .is_some_and(|p| !p.is_closed() && p.carrier() == CarrierKind::DirectTcp);
+                if !keep_direct && let Some(p) = peers.remove(id) {
                     p.close();
                 }
                 envs.remove(id);
@@ -298,6 +301,9 @@ impl FleetEngine {
             .insert(node.node_id.clone(), peer.clone())
         {
             old.close();
+        }
+        if !used_relay {
+            self.relay_envelopes.write().await.remove(&node.node_id);
         }
         self.windows
             .write()
@@ -479,19 +485,23 @@ impl FleetEngine {
     }
 
     pub(crate) async fn handle_peer_disconnected(&self, node_id: NodeId) {
-        let removed_dead = {
+        let removed_carrier = {
             let mut peers = self.peers.write().await;
             if peers.get(&node_id).is_some_and(|p| p.is_closed()) {
-                peers.remove(&node_id);
-                true
+                peers.remove(&node_id).map(|p| p.carrier())
             } else {
-                false
+                None
             }
         };
-        if !removed_dead {
+        let Some(carrier) = removed_carrier else {
             return;
+        };
+        if carrier == CarrierKind::RelayWss {
+            let connecting = self.connecting.lock().await;
+            if !connecting.contains(&node_id) {
+                self.relay_envelopes.write().await.remove(&node_id);
+            }
         }
-        self.relay_envelopes.write().await.remove(&node_id);
         self.notify_snapshot_changed();
 
         if self.is_suspended() || self.shutdown_token.is_cancelled() {

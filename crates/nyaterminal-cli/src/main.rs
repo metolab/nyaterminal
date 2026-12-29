@@ -976,8 +976,19 @@ async fn main() -> Result<()> {
             if let Some(g) = group {
                 labels.insert(LABEL_GROUP.into(), g.clone());
             }
+            let (cols, rows) = crossterm::terminal::size()
+                .ok()
+                .filter(|&(c, r)| c > 0 && r > 0)
+                .unwrap_or((100, 30));
             let w = engine
-                .create_window(&NodeId(node_id.clone()), 100, 30, cwd.clone(), None, labels)
+                .create_window(
+                    &NodeId(node_id.clone()),
+                    cols,
+                    rows,
+                    cwd.clone(),
+                    None,
+                    labels,
+                )
                 .await?;
             println!("Created window {} on {}", w.window_id, node_id);
         }
@@ -985,7 +996,10 @@ async fn main() -> Result<()> {
             let engine = setup_engine(&cli, &data_dir, Some(node_id)).await?;
             let peer = engine.peer_for(&NodeId(node_id.clone())).await?;
             let wid = WindowId(window_id.clone());
-            let (cols, rows) = crossterm::terminal::size().unwrap_or((100, 30));
+            let (cols, rows) = crossterm::terminal::size()
+                .ok()
+                .filter(|&(c, r)| c > 0 && r > 0)
+                .unwrap_or((100, 30));
             let mut rx = peer
                 .attach_terminal(wid.clone(), cols, rows, None, None, true)
                 .await?;
@@ -1064,8 +1078,11 @@ async fn main() -> Result<()> {
                         #[cfg(not(unix))]
                         { std::future::pending::<()>().await; }
                     } => {
-                        if let Ok((new_c, new_r)) = crossterm::terminal::size() {
-                            let _ = peer.send_resize(wid.clone(), new_c, new_r, true).await;
+                        if let Ok((new_c, new_r)) = crossterm::terminal::size()
+                            && new_c > 0
+                            && new_r > 0
+                        {
+                            let _ = peer.send_resize(wid.clone(), new_c, new_r, false).await;
                         }
                     }
                     ev = rx.recv() => {

@@ -879,68 +879,102 @@ private struct MacLongPressDragModifier: ViewModifier {
     let previewBadge: String?
 
     @GestureState private var gestureAlive: Bool = false
+    @State private var isHoldingMeasureRef: Bool = false
 
     func body(content: Content) -> some View {
-        if enabled {
-            content
-                .simultaneousGesture(
-                    LongPressGesture(minimumDuration: 0.25, maximumDistance: 8)
-                        .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named(MacSidebarCoordSpace.content)))
-                        .updating($gestureAlive) { _, state, _ in
-                            state = true
-                        }
-                        .onChanged { value in
-                            switch value {
-                            case .first(true):
-                                break
-                            case .second(true, let dragValue):
-                                guard !drag.gestureCancelled else { return }
-                                if !drag.isDragging {
-                                    hoverState.clear()
-                                    drag.beginDrag(
-                                        item: item,
-                                        title: previewTitle,
-                                        icon: previewIcon,
-                                        badge: previewBadge,
-                                        initialPointerY: dragValue?.location.y
-                                    )
-                                }
-                                if let dragValue {
-                                    drag.updateDrag(pointerY: dragValue.location.y)
-                                }
-                            default:
-                                break
+        Group {
+            if enabled {
+                content
+                    .simultaneousGesture(
+                        LongPressGesture(minimumDuration: 0.25, maximumDistance: 8)
+                            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named(MacSidebarCoordSpace.content)))
+                            .updating($gestureAlive) { _, state, _ in
+                                state = true
                             }
-                        }
-                        .onEnded { value in
-                            if case .second(true, _) = value {
-                                drag.commitDrag()
-                            } else if drag.isDragging {
-                                drag.cancelDrag()
+                            .onChanged { value in
+                                switch value {
+                                case .first(true):
+                                    break
+                                case .second(true, let dragValue):
+                                    guard !drag.gestureCancelled else { return }
+                                    if !drag.isDragging {
+                                        hoverState.clear()
+                                        drag.beginDrag(
+                                            item: item,
+                                            title: previewTitle,
+                                            icon: previewIcon,
+                                            badge: previewBadge,
+                                            initialPointerY: dragValue?.location.y
+                                        )
+                                    }
+                                    if let dragValue {
+                                        drag.updateDrag(pointerY: dragValue.location.y)
+                                    }
+                                default:
+                                    break
+                                }
                             }
-                            drag.resetGestureCancellation()
-                        }
-                )
-                .onChange(of: gestureAlive) { wasAlive, nowAlive in
-                    if nowAlive && !wasAlive {
-                        // Ref-counted measurement so overlapping press/release transitions between
-                        // rows never unmount `GeometryReader`s mid-long-press.
-                        drag.beginMeasuringFrames()
-                    } else if wasAlive && !nowAlive {
-                        // Safety net: if SwiftUI cancels the gesture mid-drag (without firing onEnded),
-                        // clean up drag state & cursor on the next main-queue tick.
-                        DispatchQueue.main.async {
-                            if drag.activeItem == item {
-                                drag.cancelDrag()
+                            .onEnded { value in
+                                if case .second(true, _) = value {
+                                    drag.commitDrag()
+                                } else if drag.isDragging {
+                                    drag.cancelDrag()
+                                }
                                 drag.resetGestureCancellation()
                             }
-                            drag.endMeasuringFrames()
-                        }
+                    )
+            } else {
+                content
+            }
+        }
+        .onChange(of: gestureAlive) { wasAlive, nowAlive in
+            if nowAlive && !wasAlive {
+                // Ref-counted measurement so overlapping press/release transitions between
+                // rows never unmount `GeometryReader`s mid-long-press.
+                acquireMeasureRefIfNeeded()
+            } else if wasAlive && !nowAlive {
+                // Safety net: if SwiftUI cancels the gesture mid-drag (without firing onEnded),
+                // clean up drag state & cursor on the next main-queue tick.
+                releaseMeasureRefIfNeeded()
+                DispatchQueue.main.async {
+                    if drag.activeItem == item {
+                        drag.cancelDrag()
+                        drag.resetGestureCancellation()
                     }
                 }
-        } else {
-            content
+            }
         }
+        .onChange(of: enabled) { _, isEnabled in
+            if !isEnabled {
+                cleanupForTeardown()
+            }
+        }
+        .onDisappear {
+            cleanupForTeardown()
+        }
+    }
+
+    private func acquireMeasureRefIfNeeded() {
+        guard !isHoldingMeasureRef else { return }
+        isHoldingMeasureRef = true
+        drag.beginMeasuringFrames()
+    }
+
+    private func releaseMeasureRefIfNeeded() {
+        guard isHoldingMeasureRef else { return }
+        isHoldingMeasureRef = false
+        drag.endMeasuringFrames()
+    }
+
+    private func cleanupForTeardown() {
+        let wasActive = drag.activeItem == item
+        if wasActive {
+            drag.cancelDrag()
+        }
+        if wasActive || isHoldingMeasureRef {
+            drag.resetGestureCancellation()
+        }
+        releaseMeasureRefIfNeeded()
     }
 }
 

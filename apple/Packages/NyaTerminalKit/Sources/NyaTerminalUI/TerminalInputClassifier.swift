@@ -162,8 +162,42 @@ public enum TerminalInputClassifier {
                 isAuto = false
             }
 
-        case 0x4D, 0x6D: // 'M' / 'm' SGR mouse passive hover & XTQMODKEYS (CSI > 4 ; n m)
-            if finalByte == 0x6D, bodyCount >= 2, bytes[bodyStart] == 0x3E /* '>' */ {
+        case 0x4D, 0x6D: // 'M' / 'm' SGR mouse passive hover, legacy X10/UTF-8 ?1003h hover, & XTQMODKEYS (CSI > 4 ; n m)
+            if finalByte == 0x4D, bodyCount == 0 {
+                // Legacy X10 / UTF-8 (?1005h) passive hover (`CSI M Cb Cx Cy`):
+                // Cb = 0x20 + button_bits; bit 5 (0x20) = motion, bits 0..1 (0x03) = no button,
+                // bit 6 (0x40) = 0 (not scroll wheel).
+                guard next < bytes.count else { return nil }
+                let cb = bytes[next]
+                guard cb >= 0x20, ((cb - 0x20) & 0x63) == 0x23 else { return nil }
+                let coordStart = next + 1
+
+                func decodeUTF8Coord(_ pos: Int) -> Int? {
+                    guard pos < bytes.count else { return nil }
+                    let b0 = bytes[pos]
+                    if b0 >= 0x20 && b0 <= 0x7F {
+                        return pos + 1
+                    }
+                    if b0 >= 0xC2 && b0 <= 0xDF,
+                       pos + 1 < bytes.count,
+                       bytes[pos + 1] >= 0x80 && bytes[pos + 1] <= 0xBF {
+                        return pos + 2
+                    }
+                    return nil
+                }
+
+                if let afterCx = decodeUTF8Coord(coordStart),
+                   let afterCy = decodeUTF8Coord(afterCx),
+                   afterCy == bytes.count || bytes[afterCy] == 0x1B {
+                    return afterCy
+                }
+                if coordStart + 1 < bytes.count,
+                   bytes[coordStart] >= 0x20,
+                   bytes[coordStart + 1] >= 0x20 {
+                    return coordStart + 2
+                }
+                return nil
+            } else if finalByte == 0x6D, bodyCount >= 2, bytes[bodyStart] == 0x3E /* '>' */ {
                 isAuto = allDigitsOrSemi(from: bodyStart + 1, to: i)
             } else if bodyCount >= 2, bytes[bodyStart] == 0x3C /* '<' */ {
                 var cb: UInt32 = 0
@@ -522,6 +556,71 @@ public struct TerminalControlClaimState: Sendable {
         unconfirmedClaimDeadline = nil
         lastClaimSentAt = nil
         lastClaimSentDims = nil
+    }
+
+    /// Marks the stream unexpectedly disconnected without clearing any pending or recently armed
+    /// interaction claim (`pendingTakeControl` / `unconfirmedClaimDeadline`) so an immediate
+    /// reconnect within `reconnectCarryWindow` still carries `takeControl: true`.
+    public mutating func markDisconnected() {
+        isAttached = false
+        isConfirmedController = false
+        lastClaimSentAt = nil
+        lastClaimSentDims = nil
+    }
+
+    /// Rolls back optimistic send/claim bookkeeping when a `resizeTerminal` RPC fails (or is
+    /// skipped while suspended) so subsequent resizes or claims are not suppressed by stale dedupe.
+    public mutating func rollbackFailedSend(cols: UInt16, rows: UInt16, wasClaim: Bool) {
+        let failedDims = Dimensions(cols: cols, rows: rows)
+        if lastSentDims == failedDims {
+            lastSentDims = Dimensions(cols: 0, rows: 0)
+        }
+        if wasClaim {
+            lastClaimSentAt = nil
+            lastClaimSentDims = nil
+        }
+    }
+
+    /// Records an explicit user-driven viewport resize (such as macOS live resize, fullscreen
+    /// transition, or column divider commit) and claims PTY control with the updated dimensions
+    /// when this session is active in the UI and attached.
+    public mutating func requestExplicitResizeClaim(
+        cols: UInt16,
+        rows: UInt16,
+        now: Date = Date()
+    ) -> ClaimAction {
+        let target = Dimensions(cols: cols, rows: rows)
+        localDims = target
+        hasMeasuredViewport = true
+
+        guard isActiveInUI else { return .none }
+
+        guard isAttached else {
+            pendingTakeControl = true
+            unconfirmedClaimDeadline = now.addingTimeInterval(Self.reconnectCarryWindow)
+            return .none
+        }
+
+        if isConfirmedController,
+           remoteDims == target,
+           lastSentDims == target,
+           !pendingTakeControl {
+            unconfirmedClaimDeadline = now.addingTimeInterval(Self.reconnectCarryWindow)
+            return .none
+        }
+
+        if let lastAt = lastClaimSentAt,
+           now.timeIntervalSince(lastAt) < Self.dedupeInterval,
+           lastClaimSentDims == target {
+            return .none
+        }
+
+        pendingTakeControl = false
+        unconfirmedClaimDeadline = now.addingTimeInterval(Self.reconnectCarryWindow)
+        lastClaimSentAt = now
+        lastClaimSentDims = target
+        lastSentDims = target
+        return .sendResize(cols: cols, rows: rows, takeControl: true)
     }
 }
 

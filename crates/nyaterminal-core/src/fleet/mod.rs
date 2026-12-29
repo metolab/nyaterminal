@@ -72,7 +72,26 @@ pub(crate) struct ActiveStream {
     pub(crate) window_id: WindowId,
     pub(crate) attach_id: u64,
     pub(crate) peer: PeerClient,
+    pub(crate) stream_cancel: CancellationToken,
     pub(crate) pump_task: tokio::task::JoinHandle<()>,
+}
+
+type StreamOpLocksMap = Arc<SyncMutex<HashMap<(NodeId, WindowId), Arc<tokio::sync::Mutex<()>>>>>;
+
+struct StreamOpLockPruneGuard {
+    locks: StreamOpLocksMap,
+    key: (NodeId, WindowId),
+}
+
+impl Drop for StreamOpLockPruneGuard {
+    fn drop(&mut self) {
+        let mut map = self.locks.lock();
+        if let Some(existing) = map.get(&self.key)
+            && Arc::strong_count(existing) == 1
+        {
+            map.remove(&self.key);
+        }
+    }
 }
 
 pub(crate) fn jittered_duration(base: Duration) -> Duration {
@@ -104,7 +123,7 @@ pub struct FleetEngine {
     pub(crate) peer_closed_tx: mpsc::UnboundedSender<NodeId>,
     pub(crate) update_tx: tokio::sync::broadcast::Sender<FleetUpdate>,
     pub(crate) streams: Arc<RwLock<HashMap<u64, ActiveStream>>>,
-    pub(crate) next_stream_token: Arc<AtomicU64>,
+    pub(crate) stream_op_locks: StreamOpLocksMap,
     pub(crate) snapshot_version: Arc<AtomicU64>,
     pub(crate) snapshot_dirty: Arc<AtomicBool>,
     pub(crate) snapshot_wake: Arc<Notify>,
@@ -119,7 +138,7 @@ impl FleetEngine {
     pub fn new(identity: NodeIdentity, client_version: impl Into<String>) -> Self {
         let (host_event_tx, mut host_event_rx) = mpsc::channel::<(NodeId, HostEvent)>(512);
         let (peer_closed_tx, mut peer_closed_rx) = mpsc::unbounded_channel::<NodeId>();
-        let (update_tx, _) = tokio::sync::broadcast::channel(256);
+        let (update_tx, _) = tokio::sync::broadcast::channel(1024);
         let (resume_tx, _) = watch::channel(0u64);
         let shutdown_token = CancellationToken::new();
 
@@ -143,7 +162,7 @@ impl FleetEngine {
             peer_closed_tx,
             update_tx,
             streams: Arc::new(RwLock::new(HashMap::new())),
-            next_stream_token: Arc::new(AtomicU64::new(1)),
+            stream_op_locks: Arc::new(SyncMutex::new(HashMap::new())),
             snapshot_version: Arc::new(AtomicU64::new(1)),
             snapshot_dirty: Arc::new(AtomicBool::new(false)),
             snapshot_wake: Arc::new(Notify::new()),
@@ -309,6 +328,7 @@ impl FleetEngine {
             p.close();
         }
         for (token, st) in self.streams.write().await.drain() {
+            st.stream_cancel.cancel();
             crate::fast_path::unregister_stream_writer(token);
             st.pump_task.abort();
         }
@@ -369,7 +389,9 @@ impl FleetEngine {
         for node in candidates {
             let eng = self.clone();
             tokio::spawn(async move {
-                let _ = eng.connect_host_peer(node).await;
+                if eng.connect_host_peer(node.clone()).await.is_err() {
+                    eng.spawn_peer_reconnect_loop(node.node_id);
+                }
             });
         }
     }
@@ -660,6 +682,13 @@ impl FleetEngine {
         Ok(())
     }
 
+    fn stream_op_lock_for(&self, key: &(NodeId, WindowId)) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.stream_op_locks.lock();
+        map.entry(key.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     /// Attaches a terminal stream and pumps events into the C-ABI fast-path registry (`fast_path.rs`).
     /// Uses `watch::Receiver<bool>` for `sink_ready` and `paused`, waiting for the Swift C-ABI sink
     /// BEFORE consuming `rx` so zero early events are dropped, and triggering a fresh snapshot
@@ -678,6 +707,19 @@ impl FleetEngine {
         if self.is_suspended() || self.shutdown_token.is_cancelled() {
             return Err(anyhow!("fleet engine is suspended"));
         }
+
+        let op_key = (node_id.clone(), window_id.clone());
+        let _prune_guard = StreamOpLockPruneGuard {
+            locks: self.stream_op_locks.clone(),
+            key: op_key.clone(),
+        };
+        let op_lock = self.stream_op_lock_for(&op_key);
+        let _op_guard = op_lock.lock().await;
+
+        if self.is_suspended() || self.shutdown_token.is_cancelled() {
+            return Err(anyhow!("fleet engine is suspended"));
+        }
+
         // Clean up any stale ActiveStream referencing the exact same `(node_id, window_id)`.
         let stale_tokens: Vec<u64> = {
             let map = self.streams.read().await;
@@ -687,7 +729,7 @@ impl FleetEngine {
                 .collect()
         };
         for tok in stale_tokens {
-            self.detach_terminal_fast_path(tok).await;
+            self.detach_terminal_fast_path_locked(tok).await;
         }
 
         let peer = self.peer_for(node_id).await?;
@@ -701,18 +743,25 @@ impl FleetEngine {
                 take_control,
             )
             .await?;
-        let token = self.next_stream_token.fetch_add(1, Ordering::Relaxed);
+        // Stream tokens index a process-global C-ABI `fast_path` registry, so allocate them
+        // from a process-global atomic counter to prevent cross-engine token collisions.
+        static NEXT_STREAM_TOKEN: AtomicU64 = AtomicU64::new(1);
+        let token = NEXT_STREAM_TOKEN.fetch_add(1, Ordering::Relaxed);
         let mut handles = crate::fast_path::register_stream_writer(
             token,
             peer.clone(),
             window_id.clone(),
             self.suspended.clone(),
+            cols,
+            rows,
         );
 
         let wid = window_id.clone();
         let peer_credit = peer.clone();
         let streams_ref = self.streams.clone();
         let shutdown = self.shutdown_token.clone();
+        let stream_cancel = CancellationToken::new();
+        let stream_cancel_task = stream_cancel.clone();
         let init_cols = cols;
         let init_rows = rows;
 
@@ -722,24 +771,39 @@ impl FleetEngine {
         let pump_task = tokio::spawn(async move {
             // RAII guard ensures global `fast_path` writer + control registration is ALWAYS
             // released even if `pump_task` is aborted on detach or `rt.shutdown_background()`.
-            struct FastPathWriterGuard(u64);
+            struct FastPathWriterGuard {
+                token: u64,
+                preserve_terminal: bool,
+            }
             impl Drop for FastPathWriterGuard {
                 fn drop(&mut self) {
-                    crate::fast_path::unregister_stream_writer(self.0);
+                    if self.preserve_terminal {
+                        crate::fast_path::finish_stream_writer_preserve_terminal(self.token);
+                    } else {
+                        crate::fast_path::unregister_stream_writer(self.token);
+                    }
                 }
             }
-            let _writer_guard = FastPathWriterGuard(token);
+            let mut writer_guard = FastPathWriterGuard {
+                token,
+                preserve_terminal: false,
+            };
+
+            let mut sink_ready_open = true;
+            let mut paused_open = true;
 
             // Wait until Swift registers its C-ABI sink (with 5s safety ceiling) BEFORE
-            // consuming `rx`, while immediately exiting if shutdown fires!
+            // consuming `rx`, while immediately exiting if stream_cancel or shutdown fires!
             if !*handles.sink_ready_rx.borrow() {
                 let _ = tokio::time::timeout(Duration::from_secs(5), async {
                     while !*handles.sink_ready_rx.borrow() {
                         tokio::select! {
                             biased;
+                            _ = stream_cancel_task.cancelled() => return,
                             _ = shutdown.cancelled() => return,
                             res = handles.sink_ready_rx.changed() => {
                                 if res.is_err() {
+                                    sink_ready_open = false;
                                     return;
                                 }
                             }
@@ -748,33 +812,53 @@ impl FleetEngine {
                 })
                 .await;
             }
-            if shutdown.is_cancelled() {
+            if stream_cancel_task.is_cancelled() || shutdown.is_cancelled() {
                 streams_ref.write().await.remove(&token);
                 return;
             }
 
+            let mut awaiting_snapshot = last_seq.is_none();
+            let mut fast_resume_floor = resume_epoch.zip(last_seq);
             let mut owed_credits = 0u32;
             loop {
                 let should_watch_unpause = owed_credits > 0;
                 tokio::select! {
                     biased;
+                    _ = stream_cancel_task.cancelled() => break,
                     _ = shutdown.cancelled() => break,
-                    Ok(()) = handles.sink_ready_rx.changed() => {
-                        if *handles.sink_ready_rx.borrow() && crate::fast_path::take_resync_needed(token) {
-                            peer_credit
-                                .request_terminal_resync(wid.clone(), init_cols, init_rows)
-                                .await;
+                    res = handles.sink_ready_rx.changed(), if sink_ready_open => {
+                        if res.is_err() {
+                            sink_ready_open = false;
+                        } else if *handles.sink_ready_rx.borrow()
+                            && crate::fast_path::take_resync_needed(token)
+                        {
+                            let (c, r) = crate::fast_path::current_stream_dims(token)
+                                .unwrap_or((init_cols, init_rows));
+                            if peer_credit
+                                .request_terminal_resync(wid.clone(), attach_id, c, r)
+                                .await
+                            {
+                                awaiting_snapshot = true;
+                                fast_resume_floor = None;
+                            }
                         }
                     }
-                    Ok(()) = handles.paused_rx.changed(), if should_watch_unpause => {
-                        if !*handles.paused_rx.borrow() && owed_credits > 0
-                            && peer_credit.send_credit(wid.clone(), owed_credits).await.is_ok()
+                    res = handles.paused_rx.changed(), if paused_open && should_watch_unpause => {
+                        if res.is_err() {
+                            paused_open = false;
+                        } else if !*handles.paused_rx.borrow()
+                            && owed_credits > 0
+                            && peer_credit.try_send_credit(wid.clone(), owed_credits)
                         {
                             owed_credits = 0;
                         }
                     }
                     maybe_ev = rx.recv() => {
                         let Some(ev) = maybe_ev else {
+                            if !stream_cancel_task.is_cancelled() && !shutdown.is_cancelled() {
+                                crate::fast_path::dispatch_disconnected(token);
+                                writer_guard.preserve_terminal = true;
+                            }
                             break;
                         };
                         match ev {
@@ -788,6 +872,8 @@ impl FleetEngine {
                                 resync,
                                 ..
                             } => {
+                                awaiting_snapshot = false;
+                                fast_resume_floor = None;
                                 crate::fast_path::dispatch_resize(
                                     token,
                                     cols,
@@ -812,6 +898,14 @@ impl FleetEngine {
                                 bytes,
                                 ..
                             } => {
+                                if awaiting_snapshot {
+                                    continue;
+                                }
+                                if fast_resume_floor
+                                    .is_some_and(|(req_epoch, req_seq)| epoch == req_epoch && seq_end <= req_seq)
+                                {
+                                    continue;
+                                }
                                 crate::fast_path::dispatch_bytes(
                                     token, &bytes, false, false, epoch, seq_end,
                                 );
@@ -823,6 +917,9 @@ impl FleetEngine {
                                 active_controller,
                                 ..
                             } => {
+                                if awaiting_snapshot {
+                                    continue;
+                                }
                                 crate::fast_path::dispatch_resize(
                                     token,
                                     cols,
@@ -832,12 +929,16 @@ impl FleetEngine {
                             }
                             TerminalStreamEvent::Closed { exit_code } => {
                                 crate::fast_path::dispatch_closed(token, exit_code.unwrap_or(-1));
+                                if !stream_cancel_task.is_cancelled() && !shutdown.is_cancelled() {
+                                    writer_guard.preserve_terminal = true;
+                                }
                                 break;
                             }
                         }
 
-                        if owed_credits >= 16 && !handles.paused.load(Ordering::Acquire)
-                            && peer_credit.send_credit(wid.clone(), owed_credits).await.is_ok()
+                        if owed_credits >= 16
+                            && !handles.paused.load(Ordering::Acquire)
+                            && peer_credit.try_send_credit(wid.clone(), owed_credits)
                         {
                             owed_credits = 0;
                         }
@@ -854,6 +955,7 @@ impl FleetEngine {
                 window_id: window_id.clone(),
                 attach_id,
                 peer,
+                stream_cancel,
                 pump_task,
             },
         );
@@ -861,13 +963,35 @@ impl FleetEngine {
         Ok(token)
     }
 
-    pub async fn detach_terminal_fast_path(&self, token: u64) {
-        crate::fast_path::unregister_stream_writer(token);
+    async fn detach_terminal_fast_path_locked(&self, token: u64) {
         if let Some(st) = self.streams.write().await.remove(&token) {
+            st.stream_cancel.cancel();
+            crate::fast_path::unregister_stream_writer(token);
             st.pump_task.abort();
             st.peer
                 .detach_terminal_tracked(&st.window_id, st.attach_id)
                 .await;
+        } else {
+            crate::fast_path::unregister_stream_writer(token);
+        }
+    }
+
+    pub async fn detach_terminal_fast_path(&self, token: u64) {
+        let key = {
+            let map = self.streams.read().await;
+            map.get(&token)
+                .map(|st| (st.node_id.clone(), st.window_id.clone()))
+        };
+        if let Some(op_key) = key {
+            let _prune_guard = StreamOpLockPruneGuard {
+                locks: self.stream_op_locks.clone(),
+                key: op_key.clone(),
+            };
+            let op_lock = self.stream_op_lock_for(&op_key);
+            let _op_guard = op_lock.lock().await;
+            self.detach_terminal_fast_path_locked(token).await;
+        } else {
+            crate::fast_path::unregister_stream_writer(token);
         }
     }
 
@@ -891,7 +1015,7 @@ impl FleetEngine {
         rows: u16,
         take_control: bool,
     ) -> Result<()> {
-        if self.is_suspended() {
+        if self.is_suspended() || cols == 0 || rows == 0 {
             return Ok(());
         }
         let (peer, wid) = {
@@ -901,6 +1025,7 @@ impl FleetEngine {
                 .ok_or_else(|| anyhow!("unknown stream token {token}"))?;
             (st.peer.clone(), st.window_id.clone())
         };
+        crate::fast_path::update_stream_dims(token, cols, rows);
         peer.send_resize(wid, cols, rows, take_control).await
     }
 }

@@ -382,7 +382,11 @@ extension FleetStore {
                     let oldVer = Self.normalizeVersion(beforeVer)
                     if !newVer.isEmpty && !oldVer.isEmpty && newVer != oldVer {
                         nodeUpgradeMessages[nodeId] = "Upgraded v\(oldVer) → v\(newVer)"
-                        onNodeReconnected?(nodeId)
+                        if isAppSuspended {
+                            deferReattach(nodeId: nodeId)
+                        } else {
+                            onNodeReconnected?(nodeId)
+                        }
                         return .completed
                     }
                 }
@@ -402,7 +406,11 @@ extension FleetStore {
                         let fromText = beforeVer.isEmpty ? "" : "v\(Self.normalizeVersion(beforeVer)) → "
                         nodeUpgradeMessages[nodeId] = "Upgraded \(fromText)v\(after.version) (gen \(after.generation))"
                         await refreshSnapshotNow()
-                        onNodeReconnected?(nodeId)
+                        if isAppSuspended {
+                            deferReattach(nodeId: nodeId)
+                        } else {
+                            onNodeReconnected?(nodeId)
+                        }
                         return .completed
                     }
                 }
