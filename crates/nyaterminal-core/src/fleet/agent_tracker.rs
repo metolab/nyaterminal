@@ -1,4 +1,7 @@
-use nyaterminal_proto::{AgentStatus, BlockedKind, NodeId, WindowId, WindowInfo};
+use nyaterminal_proto::{
+    AgentInfo, AgentSessionId, AgentSessionInfo, AgentStatus, BlockedKind, NodeId, WindowId,
+    WindowInfo,
+};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -23,11 +26,15 @@ struct TrackedAgentState {
 
 impl TrackedAgentState {
     fn from_window(w: &WindowInfo) -> Self {
+        Self::from_agent_info(&w.agent)
+    }
+
+    fn from_agent_info(agent: &AgentInfo) -> Self {
         Self {
-            status: w.agent.status,
-            unread: w.agent.unread,
-            blocked_kind: w.agent.blocked_kind,
-            summary: w.agent.summary.clone(),
+            status: agent.status,
+            unread: agent.unread,
+            blocked_kind: agent.blocked_kind,
+            summary: agent.summary.clone(),
         }
     }
 }
@@ -88,8 +95,63 @@ impl AgentStateTracker {
         }
     }
 
+    pub(crate) fn seed_agent_sessions(&mut self, node_id: &NodeId, sessions: &[AgentSessionInfo]) {
+        for s in sessions {
+            self.known
+                .entry((node_id.clone(), WindowId(s.session_id.0.clone())))
+                .or_insert_with(|| TrackedAgentState::from_agent_info(&s.agent));
+        }
+    }
+
+    pub(crate) fn observe_agent_session(
+        &mut self,
+        node_id: &NodeId,
+        node_name: &str,
+        session: &AgentSessionInfo,
+    ) -> Option<AgentAlert> {
+        let wid = WindowId(session.session_id.0.clone());
+        let key = (node_id.clone(), wid.clone());
+        let new_state = TrackedAgentState::from_agent_info(&session.agent);
+        let prev = self.known.insert(key, new_state.clone());
+        // Never fire alerts on the very first observation of an existing session.
+        let prev = prev?;
+        let is_alert_status = matches!(
+            session.agent.status,
+            AgentStatus::Done | AgentStatus::Waiting | AgentStatus::Error
+        );
+        let transitioned_to_alert = session.agent.unread
+            && is_alert_status
+            && (prev.status != new_state.status
+                || !prev.unread
+                || prev.blocked_kind != new_state.blocked_kind
+                || prev.summary != new_state.summary);
+        if transitioned_to_alert {
+            Some(AgentAlert {
+                node_id: node_id.clone(),
+                node_name: node_name.to_string(),
+                window_id: wid,
+                window_title: session.title.clone(),
+                status: session.agent.status,
+                blocked_kind: session.agent.blocked_kind,
+                agent_name: session
+                    .agent
+                    .agent_name
+                    .clone()
+                    .or_else(|| Some(session.provider.display_name().to_string())),
+                summary: session.agent.summary.clone(),
+            })
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn remove_window(&mut self, node_id: &NodeId, window_id: &WindowId) {
         self.known.remove(&(node_id.clone(), window_id.clone()));
+    }
+
+    pub(crate) fn remove_agent_session(&mut self, node_id: &NodeId, session_id: &AgentSessionId) {
+        self.known
+            .remove(&(node_id.clone(), WindowId(session_id.0.clone())));
     }
 
     pub(crate) fn remove_node(&mut self, node_id: &NodeId) {
@@ -243,5 +305,90 @@ mod tests {
         tracker.seed(&node, std::slice::from_ref(&done));
         assert!(tracker.observe(&node, "Mac", &done).is_some());
         assert!(tracker.observe(&node, "Mac", &done).is_none());
+    }
+
+    #[test]
+    fn tracker_observes_native_agent_session_transitions() {
+        use nyaterminal_proto::{AgentCapabilities, AgentProviderId};
+
+        let make_session = |sid: &str,
+                            status: AgentStatus,
+                            unread: bool,
+                            blocked_kind: Option<BlockedKind>,
+                            summary: Option<&str>| {
+            AgentSessionInfo {
+                session_id: AgentSessionId(sid.to_string()),
+                node_id: NodeId("host-1".into()),
+                provider: AgentProviderId::Codex,
+                title: "Refactor tests".into(),
+                cwd: "/tmp/repo".into(),
+                external_session_id: None,
+                agent: AgentInfo {
+                    status,
+                    agent_name: None,
+                    summary: summary.map(str::to_string),
+                    updated_at: 200,
+                    unread,
+                    blocked_kind,
+                    progress: None,
+                },
+                capabilities: AgentCapabilities::default(),
+                current_model: None,
+                current_mode: None,
+                active_subagents: 0,
+                pending_interactions: 0,
+                context_used: 0,
+                context_window: 0,
+                labels: BTreeMap::new(),
+                created_at: 100,
+                last_activity_at: 200,
+                epoch: 1,
+            }
+        };
+
+        let mut tracker = AgentStateTracker::new();
+        let node = NodeId("host-1".into());
+
+        // Initial seed suppresses historical Done session alert.
+        let s0 = make_session("as-0", AgentStatus::Done, true, None, Some("Old"));
+        tracker.seed_agent_sessions(&node, std::slice::from_ref(&s0));
+        assert!(tracker.observe_agent_session(&node, "Mac", &s0).is_none());
+
+        // New session starts Working -> transitions to Waiting -> fires alert using session_id as WindowId.
+        let s1_work = make_session("as-1", AgentStatus::Working, false, None, None);
+        assert!(
+            tracker
+                .observe_agent_session(&node, "Mac", &s1_work)
+                .is_none()
+        );
+
+        let s1_wait = make_session(
+            "as-1",
+            AgentStatus::Waiting,
+            true,
+            Some(BlockedKind::Permission),
+            Some("Approve tool"),
+        );
+        let alert = tracker
+            .observe_agent_session(&node, "Mac", &s1_wait)
+            .expect("expected alert on Waiting transition");
+        assert_eq!(alert.window_id, WindowId("as-1".into()));
+        assert_eq!(alert.agent_name.as_deref(), Some("Codex"));
+        assert_eq!(alert.blocked_kind, Some(BlockedKind::Permission));
+
+        // Dedup identical Waiting state.
+        assert!(
+            tracker
+                .observe_agent_session(&node, "Mac", &s1_wait)
+                .is_none()
+        );
+
+        // Removing clears state so a later observation behaves like first-seen.
+        tracker.remove_agent_session(&node, &AgentSessionId("as-1".into()));
+        assert!(
+            tracker
+                .observe_agent_session(&node, "Mac", &s1_wait)
+                .is_none()
+        );
     }
 }

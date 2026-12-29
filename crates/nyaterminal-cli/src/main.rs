@@ -6,9 +6,9 @@ use nyaterminal_core::{
 };
 use nyaterminal_crypto::{decode_32, generate_release_keypair, sign_release_manifest};
 use nyaterminal_proto::{
-    AgentStatus, ConflictPolicy, EnrollStatusKind, LABEL_GROUP, LabelPatch, NodeId,
-    StartUpgradeRequest, UpdateChannel, UpdateSource, UpgradeArchiveFormat, UpgradeErrorCode,
-    UpgradeSource, UpgradeStage, WindowId, normalize_version_str,
+    AgentProviderId, AgentSessionId, AgentStatus, ConflictPolicy, EnrollStatusKind, LABEL_GROUP,
+    LabelPatch, NodeId, StartUpgradeRequest, UpdateChannel, UpdateSource, UpgradeArchiveFormat,
+    UpgradeErrorCode, UpgradeSource, UpgradeStage, WindowId, normalize_version_str,
 };
 use nyaterminal_transport::TlsTrustMode;
 use qrcode::QrCode;
@@ -171,6 +171,11 @@ enum Command {
         window_id: String,
         kv: String,
     },
+    /// Manage Native Agent Sessions (`agy`, `claude`, `codex`) on a host node.
+    Agent {
+        #[command(subcommand)]
+        action: AgentCommand,
+    },
     /// Run a full automated end-to-end verification suite against a node.
     VerifyE2e {
         node_id: String,
@@ -178,6 +183,50 @@ enum Command {
         #[arg(long, default_value = "nyaterminald")]
         remote_daemon_bin: String,
     },
+}
+
+#[derive(Subcommand)]
+enum AgentCommand {
+    /// Probe installed native coding-agent providers on a host node.
+    Providers { node_id: String },
+    /// List active Native Agent Sessions on a host node.
+    List { node_id: String },
+    /// Create a new Native Agent Session on a host node.
+    Create {
+        node_id: String,
+        /// Agent provider (`agy`, `claude`, or `codex`).
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        #[arg(long)]
+        resume: Option<String>,
+    },
+    /// Send a prompt to an active Native Agent Session.
+    Prompt {
+        node_id: String,
+        session_id: String,
+        text: String,
+        #[arg(long, default_value_t = false)]
+        steer: bool,
+    },
+    /// Refresh and display account/subscription quota for a provider or session.
+    Quota {
+        node_id: String,
+        /// Agent provider (`agy`, `claude`, or `codex`).
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Close an active Native Agent Session.
+    Close { node_id: String, session_id: String },
 }
 
 fn build_tls_trust(insecure: bool, pin: Option<&str>, ca: Option<&str>) -> Result<TlsTrustMode> {
@@ -1177,6 +1226,152 @@ async fn main() -> Result<()> {
                 .await?;
             println!("Updated labels: {:?}", w.labels);
         }
+        Command::Agent { action } => match action {
+            AgentCommand::Providers { node_id } => {
+                let engine = setup_engine(&cli, &data_dir, Some(node_id)).await?;
+                let providers = engine
+                    .list_agent_providers(&NodeId(node_id.clone()))
+                    .await?;
+                for p in providers {
+                    println!(
+                        "{:<8} {:<14} installed={:<5} version={:<16} path={} detail={}",
+                        p.provider.as_str(),
+                        p.provider.display_name(),
+                        p.installed,
+                        p.version.as_deref().unwrap_or("-"),
+                        p.binary_path.as_deref().unwrap_or("-"),
+                        p.detail.as_deref().unwrap_or("-"),
+                    );
+                }
+            }
+            AgentCommand::List { node_id } => {
+                let engine = setup_engine(&cli, &data_dir, Some(node_id)).await?;
+                let sessions = engine.list_agent_sessions(&NodeId(node_id.clone())).await?;
+                if sessions.is_empty() {
+                    println!("No active agent sessions on {node_id}.");
+                } else {
+                    for s in sessions {
+                        println!(
+                            "{}  provider={:<6} status={:?}(unread={})  model={}  mode={}  subagents={}  pending={}  ctx={}/{}  title={:?}  cwd={:?}",
+                            s.session_id,
+                            s.provider.as_str(),
+                            s.agent.status,
+                            s.agent.unread,
+                            s.current_model.as_deref().unwrap_or("-"),
+                            s.current_mode.as_deref().unwrap_or("-"),
+                            s.active_subagents,
+                            s.pending_interactions,
+                            s.context_used,
+                            s.context_window,
+                            s.title,
+                            s.cwd,
+                        );
+                    }
+                }
+            }
+            AgentCommand::Create {
+                node_id,
+                provider,
+                cwd,
+                model,
+                mode,
+                effort,
+                resume,
+            } => {
+                let provider_id: AgentProviderId = provider.parse()?;
+                let engine = setup_engine(&cli, &data_dir, Some(node_id)).await?;
+                let info = engine
+                    .create_agent_session(
+                        &NodeId(node_id.clone()),
+                        provider_id,
+                        cwd.clone(),
+                        model.clone(),
+                        mode.clone(),
+                        effort.clone(),
+                        resume.clone(),
+                        BTreeMap::new(),
+                    )
+                    .await?;
+                println!(
+                    "Created {} session {} on {} (cwd={}, model={}, mode={}, external_id={})",
+                    info.provider.display_name(),
+                    info.session_id,
+                    node_id,
+                    info.cwd,
+                    info.current_model.as_deref().unwrap_or("-"),
+                    info.current_mode.as_deref().unwrap_or("-"),
+                    info.external_session_id.as_deref().unwrap_or("-"),
+                );
+            }
+            AgentCommand::Prompt {
+                node_id,
+                session_id,
+                text,
+                steer,
+            } => {
+                let engine = setup_engine(&cli, &data_dir, Some(node_id)).await?;
+                engine
+                    .send_agent_prompt(
+                        &NodeId(node_id.clone()),
+                        AgentSessionId(session_id.clone()),
+                        text.clone(),
+                        Vec::new(),
+                        *steer,
+                    )
+                    .await?;
+                println!("Sent prompt to agent session {session_id} on {node_id} (steer={steer}).");
+            }
+            AgentCommand::Quota {
+                node_id,
+                provider,
+                session,
+            } => {
+                let provider_id: AgentProviderId = provider.parse()?;
+                let engine = setup_engine(&cli, &data_dir, Some(node_id)).await?;
+                let quota = engine
+                    .refresh_agent_quota(
+                        &NodeId(node_id.clone()),
+                        session.clone().map(AgentSessionId),
+                        provider_id,
+                    )
+                    .await?;
+                if let Some(credits) = quota.credits_summary {
+                    println!("Credits: {credits}");
+                }
+                if quota.buckets.is_empty() {
+                    println!(
+                        "No quota buckets reported for {}.",
+                        provider_id.display_name()
+                    );
+                } else {
+                    for b in quota.buckets {
+                        println!(
+                            "  [{}/{}] {:<24} window={:<8} used={:>5.1}%  reset={}  detail={}",
+                            b.group,
+                            b.id,
+                            b.name,
+                            b.window,
+                            b.used_fraction * 100.0,
+                            b.reset_time.as_deref().unwrap_or("-"),
+                            b.detail.as_deref().unwrap_or("-"),
+                        );
+                    }
+                }
+            }
+            AgentCommand::Close {
+                node_id,
+                session_id,
+            } => {
+                let engine = setup_engine(&cli, &data_dir, Some(node_id)).await?;
+                engine
+                    .close_agent_session(
+                        &NodeId(node_id.clone()),
+                        AgentSessionId(session_id.clone()),
+                    )
+                    .await?;
+                println!("Closed agent session {session_id} on {node_id}.");
+            }
+        },
         Command::VerifyE2e {
             node_id,
             remote_daemon_bin,
@@ -1358,4 +1553,124 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_all_agent_subcommands() {
+        let cli = Cli::try_parse_from(["nyaterminal-cli", "agent", "providers", "local"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Agent {
+                action: AgentCommand::Providers { ref node_id }
+            } if node_id == "local"
+        ));
+
+        let cli = Cli::try_parse_from(["nyaterminal-cli", "agent", "list", "ntn_1"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Agent {
+                action: AgentCommand::List { ref node_id }
+            } if node_id == "ntn_1"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "nyaterminal-cli",
+            "agent",
+            "create",
+            "ntn_1",
+            "--provider",
+            "agy",
+            "--cwd",
+            "/repo",
+            "--model",
+            "gemini-4-neon",
+            "--mode",
+            "plan",
+            "--effort",
+            "high",
+            "--resume",
+            "ext-1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Agent {
+                action: AgentCommand::Create {
+                    ref node_id,
+                    ref provider,
+                    cwd: Some(ref cwd),
+                    model: Some(ref model),
+                    mode: Some(ref mode),
+                    effort: Some(ref effort),
+                    resume: Some(ref resume),
+                }
+            } if node_id == "ntn_1"
+                && provider == "agy"
+                && cwd == "/repo"
+                && model == "gemini-4-neon"
+                && mode == "plan"
+                && effort == "high"
+                && resume == "ext-1"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "nyaterminal-cli",
+            "agent",
+            "prompt",
+            "ntn_1",
+            "sess-1",
+            "hello world",
+            "--steer",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Agent {
+                action: AgentCommand::Prompt {
+                    ref node_id,
+                    ref session_id,
+                    ref text,
+                    steer: true,
+                }
+            } if node_id == "ntn_1" && session_id == "sess-1" && text == "hello world"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "nyaterminal-cli",
+            "agent",
+            "quota",
+            "ntn_1",
+            "--provider",
+            "codex",
+            "--session",
+            "sess-1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Agent {
+                action: AgentCommand::Quota {
+                    ref node_id,
+                    ref provider,
+                    session: Some(ref sess),
+                }
+            } if node_id == "ntn_1" && provider == "codex" && sess == "sess-1"
+        ));
+
+        let cli =
+            Cli::try_parse_from(["nyaterminal-cli", "agent", "close", "ntn_1", "sess-1"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Agent {
+                action: AgentCommand::Close {
+                    ref node_id,
+                    ref session_id,
+                }
+            } if node_id == "ntn_1" && session_id == "sess-1"
+        ));
+    }
 }

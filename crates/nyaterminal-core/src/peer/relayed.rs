@@ -1,8 +1,8 @@
 use super::{
-    ACK_FLUSH_INTERVAL, DownloadsMap, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT_MS,
+    ACK_FLUSH_INTERVAL, AgentSubsMap, DownloadsMap, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT_MS,
     MAX_CONSECUTIVE_DECRYPT_ERRORS, PROBE_TIMEOUT, PeerClient, PeerLifecycle, PeerRuntimeHooks,
     PendingRpcsMap, REKEY_TIMEOUT, TerminalSubsMap, dispatch_app_message, fail_all_pending,
-    mark_closed,
+    is_unknown_variant_err, mark_closed,
 };
 use anyhow::{Result, anyhow};
 use nyaterminal_crypto::NodeIdentity;
@@ -88,9 +88,13 @@ pub(crate) async fn connect_relayed_internal(
     let disconnect_notified = Arc::new(AtomicBool::new(false));
     let pending_rpcs: PendingRpcsMap = Arc::new(SyncMutex::new(HashMap::new()));
     let terminal_subs: TerminalSubsMap = Arc::new(SyncMutex::new(HashMap::new()));
+    let agent_subs: AgentSubsMap = Arc::new(SyncMutex::new(HashMap::new()));
+    let agent_sessions_supported = Arc::new(AtomicBool::new(false));
     let downloads: DownloadsMap = Arc::new(SyncMutex::new(HashMap::new()));
     let pending_rekey: Arc<SyncMutex<Option<(PendingRekey, tokio::time::Instant)>>> =
         Arc::new(SyncMutex::new(None));
+    let has_agent_events = hooks.agent_event_tx.is_some();
+    let agent_event_tx = hooks.agent_event_tx;
 
     let started_at = tokio::time::Instant::now();
     let last_rx_ms = Arc::new(AtomicU64::new(0));
@@ -255,6 +259,7 @@ pub(crate) async fn connect_relayed_internal(
     let r_on_disc = hooks.on_disconnect;
     let p_rpcs = pending_rpcs.clone();
     let t_subs = terminal_subs.clone();
+    let a_subs = agent_subs.clone();
     let dls = downloads.clone();
     let nid = target.node_id.clone();
     let r_pending_rekey = pending_rekey;
@@ -329,8 +334,17 @@ pub(crate) async fn connect_relayed_internal(
                         r_last_rx.store(started_at.elapsed().as_millis() as u64, Ordering::Release);
                         r_rx_pkts.fetch_add(1, Ordering::Release);
                         for (_l, msg) in msgs {
-                            dispatch_app_message(&nid, msg, &p_rpcs, &t_subs, &dls, &event_tx)
-                                .await;
+                            dispatch_app_message(
+                                &nid,
+                                msg,
+                                &p_rpcs,
+                                &t_subs,
+                                &a_subs,
+                                &dls,
+                                &event_tx,
+                                agent_event_tx.as_ref(),
+                            )
+                            .await;
                         }
                     }
                     Err(nyaterminal_transport::E2eeError::LaneReorderOverflow(ov_lane)) => {
@@ -359,7 +373,7 @@ pub(crate) async fn connect_relayed_internal(
             }
         }
         mark_closed(&r_closed, &r_shutdown, &r_disc_flag, &r_on_disc, &nid);
-        fail_all_pending(&p_rpcs, &t_subs, &dls);
+        fail_all_pending(&p_rpcs, &t_subs, &a_subs, &dls);
     });
 
     let lifecycle = Arc::new(PeerLifecycle {
@@ -383,12 +397,33 @@ pub(crate) async fn connect_relayed_internal(
         next_attach_id: Arc::new(AtomicU64::new(1)),
         pending_rpcs,
         terminal_subs,
+        agent_subs,
+        agent_sessions_supported: agent_sessions_supported.clone(),
         downloads,
         lifecycle,
     };
     if let Err(e) = client.rpc(RpcOp::SubscribeEvents).await {
         client.close();
         return Err(e);
+    }
+    if has_agent_events {
+        match client.subscribe_agent_sessions().await {
+            Ok(()) => {
+                agent_sessions_supported.store(true, Ordering::Release);
+            }
+            Err(e) if is_unknown_variant_err(&e) => {
+                debug!(
+                    "relayed peer {} does not support SubscribeAgentSessions (legacy daemon): {e}",
+                    client.remote_node_id()
+                );
+            }
+            Err(e) => {
+                warn!(
+                    "best-effort SubscribeAgentSessions failed for relayed peer {}: {e}",
+                    client.remote_node_id()
+                );
+            }
+        }
     }
     Ok(client)
 }

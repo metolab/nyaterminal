@@ -286,7 +286,7 @@ public final class AgentNotificationCoordinator: NSObject, UNUserNotificationCen
         let host = url.host?.lowercased() ?? ""
         let pathParts = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
 
-        if host == "window", pathParts.count >= 2 {
+        if (host == "window" || host == "agent"), pathParts.count >= 2 {
             store.selectWindowOrDefer(WindowSelection(nodeId: pathParts[0], windowId: pathParts[1]))
             return true
         }

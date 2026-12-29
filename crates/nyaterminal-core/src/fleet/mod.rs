@@ -1,3 +1,4 @@
+mod agent_sessions;
 pub mod agent_tracker;
 pub mod directory;
 pub mod relay_loop;
@@ -11,9 +12,9 @@ use agent_tracker::AgentStateTracker;
 use anyhow::{Result, anyhow};
 use nyaterminal_crypto::NodeIdentity;
 use nyaterminal_proto::{
-    Capabilities, ConflictPolicy, DaemonUpgradeProgress, HostEvent, LabelPatch, LaneId,
-    ListDirResult, NodeId, NodeInfo, PROTOCOL_VERSION, Platform, ReadFileResult, RelayWire,
-    UploadResult, WindowId, WindowInfo,
+    AgentHostEvent, AgentSessionId, AgentSessionInfo, Capabilities, ConflictPolicy,
+    DaemonUpgradeProgress, HostEvent, LabelPatch, LaneId, ListDirResult, NodeId, NodeInfo,
+    PROTOCOL_VERSION, Platform, ReadFileResult, RelayWire, UploadResult, WindowId, WindowInfo,
 };
 use nyaterminal_transport::{CarrierKind, RelayConnection};
 use parking_lot::Mutex as SyncMutex;
@@ -64,12 +65,21 @@ pub struct FleetNodeState {
     pub connected: bool,
     pub active_carrier: Option<String>,
     pub windows: Vec<WindowInfo>,
+    pub agent_sessions: Vec<AgentSessionInfo>,
     pub upgrade: Option<DaemonUpgradeProgress>,
 }
 
 pub(crate) struct ActiveStream {
     pub(crate) node_id: NodeId,
     pub(crate) window_id: WindowId,
+    pub(crate) attach_id: u64,
+    pub(crate) peer: PeerClient,
+    pub(crate) pump_task: tokio::task::JoinHandle<()>,
+}
+
+pub(crate) struct ActiveAgentStream {
+    pub(crate) node_id: NodeId,
+    pub(crate) session_id: AgentSessionId,
     pub(crate) attach_id: u64,
     pub(crate) peer: PeerClient,
     pub(crate) pump_task: tokio::task::JoinHandle<()>,
@@ -91,6 +101,7 @@ pub struct FleetEngine {
     pub(crate) node_protos: Arc<RwLock<HashMap<NodeId, u16>>>,
     pub(crate) peers: Arc<RwLock<HashMap<NodeId, PeerClient>>>,
     pub(crate) windows: Arc<RwLock<HashMap<NodeId, Vec<WindowInfo>>>>,
+    pub(crate) agent_sessions: Arc<RwLock<HashMap<NodeId, Vec<AgentSessionInfo>>>>,
     pub(crate) connecting: Arc<tokio::sync::Mutex<HashSet<NodeId>>>,
     pub(crate) reconnecting: Arc<tokio::sync::Mutex<HashSet<NodeId>>>,
     pub(crate) local_socket_info: Arc<RwLock<Option<(PathBuf, String)>>>,
@@ -101,9 +112,11 @@ pub struct FleetEngine {
     pub(crate) suspended: Arc<AtomicBool>,
     pub(crate) resume_tx: Arc<watch::Sender<u64>>,
     pub(crate) host_event_tx: mpsc::Sender<(NodeId, HostEvent)>,
+    pub(crate) agent_host_event_tx: mpsc::Sender<(NodeId, AgentHostEvent)>,
     pub(crate) peer_closed_tx: mpsc::UnboundedSender<NodeId>,
     pub(crate) update_tx: tokio::sync::broadcast::Sender<FleetUpdate>,
     pub(crate) streams: Arc<RwLock<HashMap<u64, ActiveStream>>>,
+    pub(crate) agent_streams: Arc<RwLock<HashMap<u64, ActiveAgentStream>>>,
     pub(crate) next_stream_token: Arc<AtomicU64>,
     pub(crate) snapshot_version: Arc<AtomicU64>,
     pub(crate) snapshot_dirty: Arc<AtomicBool>,
@@ -118,6 +131,8 @@ pub struct FleetEngine {
 impl FleetEngine {
     pub fn new(identity: NodeIdentity, client_version: impl Into<String>) -> Self {
         let (host_event_tx, mut host_event_rx) = mpsc::channel::<(NodeId, HostEvent)>(512);
+        let (agent_host_event_tx, mut agent_host_event_rx) =
+            mpsc::channel::<(NodeId, AgentHostEvent)>(512);
         let (peer_closed_tx, mut peer_closed_rx) = mpsc::unbounded_channel::<NodeId>();
         let (update_tx, _) = tokio::sync::broadcast::channel(256);
         let (resume_tx, _) = watch::channel(0u64);
@@ -130,6 +145,7 @@ impl FleetEngine {
             node_protos: Arc::new(RwLock::new(HashMap::new())),
             peers: Arc::new(RwLock::new(HashMap::new())),
             windows: Arc::new(RwLock::new(HashMap::new())),
+            agent_sessions: Arc::new(RwLock::new(HashMap::new())),
             connecting: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             reconnecting: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             local_socket_info: Arc::new(RwLock::new(None)),
@@ -140,9 +156,11 @@ impl FleetEngine {
             suspended: Arc::new(AtomicBool::new(false)),
             resume_tx: Arc::new(resume_tx),
             host_event_tx,
+            agent_host_event_tx,
             peer_closed_tx,
             update_tx,
             streams: Arc::new(RwLock::new(HashMap::new())),
+            agent_streams: Arc::new(RwLock::new(HashMap::new())),
             next_stream_token: Arc::new(AtomicU64::new(1)),
             snapshot_version: Arc::new(AtomicU64::new(1)),
             snapshot_dirty: Arc::new(AtomicBool::new(false)),
@@ -169,7 +187,22 @@ impl FleetEngine {
             }
         });
 
-        // 2. Background watcher for PeerClient disconnects.
+        // 2. Background aggregator for incoming AgentHostEvents from all connected PeerClients.
+        let eng_agent = engine.clone();
+        let cancel_agent = shutdown_token.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel_agent.cancelled() => break,
+                    item = agent_host_event_rx.recv() => {
+                        let Some((node_id, ev)) = item else { break; };
+                        eng_agent.apply_agent_host_event(node_id, ev).await;
+                    }
+                }
+            }
+        });
+
+        // 3. Background watcher for PeerClient disconnects.
         let eng_disc = engine.clone();
         let cancel_disc = shutdown_token.clone();
         tokio::spawn(async move {
@@ -312,6 +345,10 @@ impl FleetEngine {
             crate::fast_path::unregister_stream_writer(token);
             st.pump_task.abort();
         }
+        for (_, st) in self.agent_streams.write().await.drain() {
+            st.pump_task.abort();
+        }
+        self.agent_sessions.write().await.clear();
     }
 
     /// Wakes relay backoff, probes all active direct/relayed peers immediately, probes DirectTcp
@@ -383,11 +420,12 @@ impl FleetEngine {
         let local_id = NodeId("local".into());
         *self.local_socket_info.write().await =
             Some((socket_path.to_path_buf(), display_name.to_string()));
-        let peer = PeerClient::connect_local_unix_with_notify(
+        let peer = PeerClient::connect_local_unix_with_agent_events(
             socket_path,
             local_id.clone(),
             self.host_event_tx.clone(),
-            self.peer_closed_tx.clone(),
+            self.agent_host_event_tx.clone(),
+            Some(self.peer_closed_tx.clone()),
         )
         .await?;
         let wins = match peer.list_windows().await {
@@ -397,7 +435,16 @@ impl FleetEngine {
                 return Err(e);
             }
         };
-        self.agent_tracker.lock().await.seed(&local_id, &wins);
+        let initial_agent_sessions = if peer.supports_agent_sessions() {
+            peer.list_agent_sessions().await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        {
+            let mut tracker = self.agent_tracker.lock().await;
+            tracker.seed(&local_id, &wins);
+            tracker.seed_agent_sessions(&local_id, &initial_agent_sessions);
+        }
 
         let existing_labels = self
             .nodes
@@ -440,6 +487,10 @@ impl FleetEngine {
             old.close();
         }
         self.windows.write().await.insert(local_id.clone(), wins);
+        self.agent_sessions
+            .write()
+            .await
+            .insert(local_id.clone(), initial_agent_sessions);
         let _ = self
             .update_tx
             .send(FleetUpdate::NodeReconnected(local_id.clone()));
@@ -453,6 +504,7 @@ impl FleetEngine {
         let nodes_map = self.nodes.read().await;
         let peers_map = self.peers.read().await;
         let wins_map = self.windows.read().await;
+        let agent_sessions_map = self.agent_sessions.read().await;
         let upg_map = self.upgrade_states.read().await;
 
         let mut nodes: Vec<FleetNodeState> = nodes_map
@@ -464,6 +516,10 @@ impl FleetEngine {
                     connected: peer.is_some(),
                     active_carrier: peer.map(|p| p.carrier().as_str().to_string()),
                     windows: wins_map.get(&info.node_id).cloned().unwrap_or_default(),
+                    agent_sessions: agent_sessions_map
+                        .get(&info.node_id)
+                        .cloned()
+                        .unwrap_or_default(),
                     upgrade: upg_map.get(&info.node_id).cloned(),
                 }
             })

@@ -812,6 +812,7 @@ async fn test_ancestor_fallback_cli_flags_and_crash_loop_breaker() {
                 reported_at: now,
             }),
         }],
+        agent_sessions: Vec::new(),
     };
     SessionStore::write_state_blocking(&default_sessions_path(&cfg_dir), &seeded).unwrap();
 
@@ -907,6 +908,7 @@ async fn test_ctrl_c_on_restored_command_config_disable_and_corrupt_sessions() {
                 reported_at: now,
             }),
         }],
+        agent_sessions: Vec::new(),
     };
     SessionStore::write_state_blocking(&default_sessions_path(&cfg_dir), &seeded).unwrap();
 
@@ -997,6 +999,7 @@ async fn test_ctrl_c_on_restored_command_config_disable_and_corrupt_sessions() {
                 reported_at: now,
             }),
         }],
+        agent_sessions: Vec::new(),
     };
     SessionStore::write_state_blocking(&default_sessions_path(&cfg_dir), &seeded_disabled).unwrap();
 

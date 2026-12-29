@@ -660,7 +660,10 @@ impl E2eeSession {
 
     /// Reclaims state for a closed window or finished file transfer lane.
     pub fn close_lane(&self, lane: LaneId) {
-        if matches!(lane, LaneId::CONTROL | LaneId::EVENTS | LaneId::BULK_RPC) {
+        if matches!(
+            lane,
+            LaneId::CONTROL | LaneId::EVENTS | LaneId::BULK_RPC | LaneId::AGENT_STREAM
+        ) {
             return;
         }
         let mut lanes = self.lanes.lock();

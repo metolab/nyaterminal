@@ -8,6 +8,7 @@ let package = Package(
         .library(name: "NyaCore", targets: ["NyaCore"]),
         .library(name: "NyaTerminalUI", targets: ["NyaTerminalUI"]),
         .library(name: "NyaFilesUI", targets: ["NyaFilesUI"]),
+        .library(name: "NyaAgentUI", targets: ["NyaAgentUI"]),
         .library(name: "NyaApp", targets: ["NyaApp"]),
     ],
     dependencies: [
@@ -43,8 +44,13 @@ let package = Package(
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .target(
+            name: "NyaAgentUI",
+            dependencies: ["NyaCore", "NyaFilesUI"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        .target(
             name: "NyaApp",
-            dependencies: ["NyaCore", "NyaTerminalUI", "NyaFilesUI"],
+            dependencies: ["NyaCore", "NyaTerminalUI", "NyaFilesUI", "NyaAgentUI"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .testTarget(
@@ -52,6 +58,7 @@ let package = Package(
             dependencies: [
                 "NyaCore",
                 "NyaFilesUI",
+                "NyaAgentUI",
                 "NyaTerminalUI",
                 "NyaApp",
                 .product(name: "GhosttyTerminal", package: "libghostty-spm"),

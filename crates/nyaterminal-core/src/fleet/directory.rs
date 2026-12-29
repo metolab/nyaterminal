@@ -169,10 +169,12 @@ impl FleetEngine {
             p.close();
         }
         self.windows.write().await.remove(node_id);
+        self.agent_sessions.write().await.remove(node_id);
         self.relay_envelopes.write().await.remove(node_id);
         self.upgrade_states.write().await.remove(node_id);
         self.agent_tracker.lock().await.remove_node(node_id);
         self.detach_streams_for_node(node_id).await;
+        self.detach_agent_streams_for_node(node_id).await;
     }
 
     /// Connects to a Host node using Direct-first (Happy Eyeballs LAN + public endpoints, 900ms)
@@ -268,6 +270,11 @@ impl FleetEngine {
                 return Err(e);
             }
         };
+        let initial_agent_sessions = if peer.supports_agent_sessions() {
+            peer.list_agent_sessions().await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         // Re-verify node is still online & approved and engine wasn't suspended mid-handshake!
         let still_online = self
@@ -287,10 +294,11 @@ impl FleetEngine {
             ));
         }
 
-        self.agent_tracker
-            .lock()
-            .await
-            .seed(&node.node_id, &initial_windows);
+        {
+            let mut tracker = self.agent_tracker.lock().await;
+            tracker.seed(&node.node_id, &initial_windows);
+            tracker.seed_agent_sessions(&node.node_id, &initial_agent_sessions);
+        }
         if let Some(old) = self
             .peers
             .write()
@@ -303,6 +311,10 @@ impl FleetEngine {
             .write()
             .await
             .insert(node.node_id.clone(), initial_windows);
+        self.agent_sessions
+            .write()
+            .await
+            .insert(node.node_id.clone(), initial_agent_sessions);
         {
             let mut upg = self.upgrade_states.write().await;
             if upg
@@ -366,6 +378,11 @@ impl FleetEngine {
                     direct_peer.close();
                     return;
                 };
+                let agent_sessions = if direct_peer.supports_agent_sessions() {
+                    direct_peer.list_agent_sessions().await.unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 if eng.is_suspended() || eng.shutdown_token.is_cancelled() {
                     direct_peer.close();
                     return;
@@ -393,8 +410,16 @@ impl FleetEngine {
                     old.close();
                 }
                 eng.relay_envelopes.write().await.remove(&node.node_id);
-                eng.agent_tracker.lock().await.seed(&node.node_id, &wins);
+                {
+                    let mut tracker = eng.agent_tracker.lock().await;
+                    tracker.seed(&node.node_id, &wins);
+                    tracker.seed_agent_sessions(&node.node_id, &agent_sessions);
+                }
                 eng.windows.write().await.insert(node.node_id.clone(), wins);
+                eng.agent_sessions
+                    .write()
+                    .await
+                    .insert(node.node_id.clone(), agent_sessions);
                 let _ = eng
                     .update_tx
                     .send(FleetUpdate::NodeReconnected(node.node_id.clone()));
@@ -599,6 +624,7 @@ impl FleetEngine {
             suspended: self.suspended.clone(),
             resume_rx: self.resume_tx.subscribe(),
             on_disconnect: Some(self.peer_closed_tx.clone()),
+            agent_event_tx: Some(self.agent_host_event_tx.clone()),
         }
     }
 }

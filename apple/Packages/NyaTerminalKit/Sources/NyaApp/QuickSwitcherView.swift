@@ -8,7 +8,9 @@ import AppKit
 public struct QuickSwitcherItem: Identifiable {
     public enum Kind {
         case window(node: CoreNodeInfo, window: CoreWindowInfo)
+        case agentSession(node: CoreNodeInfo, session: CoreAgentSessionInfo)
         case newWindowOnNode(node: CoreNodeInfo)
+        case newAgentSessionOnNode(node: CoreNodeInfo)
         case action(id: String)
     }
 
@@ -25,6 +27,7 @@ public struct QuickSwitcherView: View {
     @Bindable var store: FleetStore
     let onOpenSettings: () -> Void
     let onCreateWindow: ((String) -> Void)?
+    let onCreateAgentSession: ((String) -> Void)?
     let onDismiss: () -> Void
 
     @State private var query: String = ""
@@ -40,11 +43,13 @@ public struct QuickSwitcherView: View {
         store: FleetStore,
         onOpenSettings: @escaping () -> Void,
         onCreateWindow: ((String) -> Void)? = nil,
+        onCreateAgentSession: ((String) -> Void)? = nil,
         onDismiss: @escaping () -> Void
     ) {
         self.store = store
         self.onOpenSettings = onOpenSettings
         self.onCreateWindow = onCreateWindow
+        self.onCreateAgentSession = onCreateAgentSession
         self.onDismiss = onDismiss
     }
 
@@ -56,8 +61,54 @@ public struct QuickSwitcherView: View {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var results: [QuickSwitcherItem] = []
 
-        // 1. Windows across all host nodes (identical unified order to Sidebar & ⌘[ / ⌘])
+        // 1. Native Agent Sessions & Terminal Windows across all host nodes
         for node in store.orderedHostNodes() {
+            for session in store.orderedAgentSessions(for: node) {
+                let title = agentSessionDisplayTitle(session)
+                let subtitleParts = [
+                    node.displayName,
+                    session.providerKind.displayName,
+                    session.currentModel,
+                    compactDisplayPath(session.cwd),
+                ].compactMap { value -> String? in
+                    guard let value, !value.isEmpty else { return nil }
+                    return value
+                }
+                let subtitle = subtitleParts.joined(separator: " · ")
+
+                if !q.isEmpty {
+                    let hay = "\(title) \(subtitle) \(session.provider) \(session.agent.summary ?? "") agent native".lowercased()
+                    if !hay.contains(q) { continue }
+                }
+
+                let badge: String? = if session.pendingInteractions > 0 {
+                    "Action (\(session.pendingInteractions))"
+                } else {
+                    switch session.agent.status {
+                    case "error": "Error"
+                    case "working":
+                        session.activeSubagents > 0 ? "Working · \(session.activeSubagents)" : "Working"
+                    case "waiting": "Waiting"
+                    case "done" where session.agent.unread: "Done"
+                    default:
+                        session.activeSubagents > 0 ? "\(session.activeSubagents) subagents" : "Agent"
+                    }
+                }
+                let dotState = sidebarDotState(for: session)
+                let tint: Color = dotState == .idle ? .accentColor : sidebarDotColor(for: dotState)
+                results.append(
+                    QuickSwitcherItem(
+                        id: "agent:\(node.nodeId):\(session.sessionId)",
+                        title: title,
+                        subtitle: subtitle,
+                        icon: session.providerKind.systemImage,
+                        tint: tint,
+                        badge: badge,
+                        kind: .agentSession(node: node, session: session)
+                    )
+                )
+            }
+
             let orderedWins: [CoreWindowInfo] = store.sidebarDirectoryEntries(for: node).flatMap { entry in
                 switch entry {
                 case .single(let w): return [w]
@@ -112,20 +163,40 @@ public struct QuickSwitcherView: View {
             }
         }
 
-        // 2. Online hosts → Quick New Window
+        // 2. Online hosts → Quick New Window & New Native Agent
         for node in store.orderedHostNodes() where node.connected {
-            let title = "New Window on \(node.displayName)"
-            let subtitle = "Remote host"
-            if q.isEmpty || title.lowercased().contains(q) || node.displayName.lowercased().contains(q) {
+            let winTitle = "New Window on \(node.displayName)"
+            let winSubtitle = "Terminal (TUI)"
+            if q.isEmpty || winTitle.lowercased().contains(q) || node.displayName.lowercased().contains(q) || "terminal tui".contains(q) {
                 results.append(
                     QuickSwitcherItem(
                         id: "new:\(node.nodeId)",
-                        title: title,
-                        subtitle: subtitle,
+                        title: winTitle,
+                        subtitle: winSubtitle,
                         icon: "plus.rectangle.on.rectangle",
                         tint: .secondary,
                         badge: nil,
                         kind: .newWindowOnNode(node: node)
+                    )
+                )
+            }
+
+            let agentTitle = "New Native Agent on \(node.displayName)…"
+            let agentSubtitle = "Structured Native Agent session"
+            if q.isEmpty
+                || agentTitle.lowercased().contains(q)
+                || agentSubtitle.lowercased().contains(q)
+                || node.displayName.lowercased().contains(q)
+            {
+                results.append(
+                    QuickSwitcherItem(
+                        id: "new-agent:\(node.nodeId)",
+                        title: agentTitle,
+                        subtitle: agentSubtitle,
+                        icon: "sparkles",
+                        tint: .accentColor,
+                        badge: nil,
+                        kind: .newAgentSessionOnNode(node: node)
                     )
                 )
             }
@@ -171,7 +242,7 @@ public struct QuickSwitcherView: View {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
                     .font(.title3)
-                TextField("Go anywhere — windows, machines, actions…", text: $query)
+                TextField("Go anywhere — agents, windows, machines, actions…", text: $query)
                     .textFieldStyle(.plain)
                     #if os(macOS)
                     .font(.title3)
@@ -394,11 +465,23 @@ public struct QuickSwitcherView: View {
         switch item.kind {
         case .window(let node, let win):
             store.selectWindow(WindowSelection(nodeId: node.nodeId, windowId: win.windowId))
+        case .agentSession(let node, let session):
+            store.selectAgentSession(AgentSessionSelection(nodeId: node.nodeId, sessionId: session.sessionId))
         case .newWindowOnNode(let node):
             if let onCreateWindow {
                 onCreateWindow(node.nodeId)
             } else {
                 Task { _ = try? await store.createWindow(on: node.nodeId) }
+            }
+        case .newAgentSessionOnNode(let node):
+            if let onCreateAgentSession {
+                #if os(macOS)
+                onCreateAgentSession(node.nodeId)
+                #else
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
+                    onCreateAgentSession(node.nodeId)
+                }
+                #endif
             }
         case .action(let id):
             switch id {

@@ -590,19 +590,37 @@ public protocol NyaTerminalClientProtocol : AnyObject {
     
     func acknowledgeAgent(nodeId: String, windowId: String) async throws 
     
+    func acknowledgeAgentSession(nodeId: String, sessionId: String) async throws 
+    
+    /**
+     * Attaches to a Native Agent Session event stream, delivering callbacks on a dedicated
+     * non-Tokio OS thread so Swift callbacks never block Tokio worker threads.
+     */
+    func attachAgentSession(nodeId: String, sessionId: String, resumeEpoch: UInt64?, lastSeq: UInt64?, callback: AgentSessionStreamCallback) async throws  -> UInt64
+    
     func attachTerminal(nodeId: String, windowId: String, cols: UInt16, rows: UInt16, takeControl: Bool, resumeEpoch: UInt64?, lastSeq: UInt64?) async throws  -> UInt64
+    
+    func cancelAgentTurn(nodeId: String, sessionId: String, subagentNodeId: String?) async throws 
     
     func cancelRemoteUpgrade(nodeId: String) async throws 
     
+    func closeAgentSession(nodeId: String, sessionId: String) async throws 
+    
     func closeWindow(nodeId: String, windowId: String) async throws 
+    
+    func connectLocalUnix(socketPath: String, displayName: String) async throws  -> String
     
     func connectRelay(relayUrl: String, insecure: Bool) async 
     
     func connectRelayWithTls(relayUrl: String, insecure: Bool, pinnedCertSha256: String?, customCaPem: String?) async 
     
+    func createAgentSession(nodeId: String, provider: String, cwd: String?, model: String?, mode: String?, effort: String?, resumeExternalId: String?, labels: [String: String]) async throws  -> CoreAgentSessionInfo
+    
     func createDir(nodeId: String, path: String) async throws 
     
     func createWindow(nodeId: String, cols: UInt16, rows: UInt16, cwd: String?, labels: [String: String]) async throws  -> CoreWindowInfo
+    
+    func detachAgentSession(token: UInt64) async 
     
     func detachTerminal(streamToken: UInt64) async 
     
@@ -624,11 +642,15 @@ public protocol NyaTerminalClientProtocol : AnyObject {
     
     func getHostInfo(nodeId: String) async throws  -> CoreHostRuntimeInfo
     
+    func listAgentProviders(nodeId: String) async throws  -> [CoreProviderAvailability]
+    
     func listDir(nodeId: String, path: String) async throws  -> CoreListDirResult
     
     func listDirBlocking(nodeId: String, path: String) throws  -> CoreListDirResult
     
     func nodeId()  -> String
+    
+    func patchAgentSessionLabels(nodeId: String, sessionId: String, set: [String: String], remove: [String]) async throws  -> CoreAgentSessionInfo
     
     func patchNodeLabels(nodeId: String, set: [String: String], remove: [String]) async throws 
     
@@ -644,9 +666,17 @@ public protocol NyaTerminalClientProtocol : AnyObject {
     
     func readFileRange(nodeId: String, path: String, offset: UInt64, length: UInt32, confinedRoot: String?) async throws  -> CoreReadFileResult
     
+    func refreshAgentQuota(nodeId: String, sessionId: String?, provider: String) async throws  -> String
+    
     func reloadNode(nodeId: String) async throws 
     
     func resizeTerminal(streamToken: UInt64, cols: UInt16, rows: UInt16, takeControl: Bool) async throws 
+    
+    func respondAgentInteraction(nodeId: String, sessionId: String, replyJson: String) async throws 
+    
+    func sendAgentPrompt(nodeId: String, sessionId: String, text: String, attachmentsJson: String?, steer: Bool) async throws 
+    
+    func setAgentConfig(nodeId: String, sessionId: String, optionId: String, value: String) async throws 
     
     func setLogCallback(callback: CoreLogCallback?) 
     
@@ -772,6 +802,44 @@ open func acknowledgeAgent(nodeId: String, windowId: String)async throws  {
         )
 }
     
+open func acknowledgeAgentSession(nodeId: String, sessionId: String)async throws  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_acknowledge_agent_session(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(sessionId)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_void,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_void,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
+    /**
+     * Attaches to a Native Agent Session event stream, delivering callbacks on a dedicated
+     * non-Tokio OS thread so Swift callbacks never block Tokio worker threads.
+     */
+open func attachAgentSession(nodeId: String, sessionId: String, resumeEpoch: UInt64?, lastSeq: UInt64?, callback: AgentSessionStreamCallback)async throws  -> UInt64 {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_attach_agent_session(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(sessionId),FfiConverterOptionUInt64.lower(resumeEpoch),FfiConverterOptionUInt64.lower(lastSeq),FfiConverterCallbackInterfaceAgentSessionStreamCallback.lower(callback)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_u64,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_u64,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_u64,
+            liftFunc: FfiConverterUInt64.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
 open func attachTerminal(nodeId: String, windowId: String, cols: UInt16, rows: UInt16, takeControl: Bool, resumeEpoch: UInt64?, lastSeq: UInt64?)async throws  -> UInt64 {
     return
         try  await uniffiRustCallAsync(
@@ -789,6 +857,23 @@ open func attachTerminal(nodeId: String, windowId: String, cols: UInt16, rows: U
         )
 }
     
+open func cancelAgentTurn(nodeId: String, sessionId: String, subagentNodeId: String?)async throws  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_cancel_agent_turn(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(sessionId),FfiConverterOptionString.lower(subagentNodeId)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_void,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_void,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
 open func cancelRemoteUpgrade(nodeId: String)async throws  {
     return
         try  await uniffiRustCallAsync(
@@ -796,6 +881,23 @@ open func cancelRemoteUpgrade(nodeId: String)async throws  {
                 uniffi_nyaterminal_core_fn_method_nyaterminalclient_cancel_remote_upgrade(
                     self.uniffiClonePointer(),
                     FfiConverterString.lower(nodeId)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_void,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_void,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
+open func closeAgentSession(nodeId: String, sessionId: String)async throws  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_close_agent_session(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(sessionId)
                 )
             },
             pollFunc: ffi_nyaterminal_core_rust_future_poll_void,
@@ -819,6 +921,23 @@ open func closeWindow(nodeId: String, windowId: String)async throws  {
             completeFunc: ffi_nyaterminal_core_rust_future_complete_void,
             freeFunc: ffi_nyaterminal_core_rust_future_free_void,
             liftFunc: { $0 },
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
+open func connectLocalUnix(socketPath: String, displayName: String)async throws  -> String {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_connect_local_unix(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(socketPath),FfiConverterString.lower(displayName)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
             errorHandler: FfiConverterTypeCoreError.lift
         )
 }
@@ -859,6 +978,23 @@ open func connectRelayWithTls(relayUrl: String, insecure: Bool, pinnedCertSha256
         )
 }
     
+open func createAgentSession(nodeId: String, provider: String, cwd: String?, model: String?, mode: String?, effort: String?, resumeExternalId: String?, labels: [String: String])async throws  -> CoreAgentSessionInfo {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_create_agent_session(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(provider),FfiConverterOptionString.lower(cwd),FfiConverterOptionString.lower(model),FfiConverterOptionString.lower(mode),FfiConverterOptionString.lower(effort),FfiConverterOptionString.lower(resumeExternalId),FfiConverterDictionaryStringString.lower(labels)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCoreAgentSessionInfo.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
 open func createDir(nodeId: String, path: String)async throws  {
     return
         try  await uniffiRustCallAsync(
@@ -890,6 +1026,24 @@ open func createWindow(nodeId: String, cols: UInt16, rows: UInt16, cwd: String?,
             freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeCoreWindowInfo.lift,
             errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
+open func detachAgentSession(token: UInt64)async  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_detach_agent_session(
+                    self.uniffiClonePointer(),
+                    FfiConverterUInt64.lower(token)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_void,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_void,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
         )
 }
     
@@ -1027,6 +1181,23 @@ open func getHostInfo(nodeId: String)async throws  -> CoreHostRuntimeInfo {
         )
 }
     
+open func listAgentProviders(nodeId: String)async throws  -> [CoreProviderAvailability] {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_list_agent_providers(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeCoreProviderAvailability.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
 open func listDir(nodeId: String, path: String)async throws  -> CoreListDirResult {
     return
         try  await uniffiRustCallAsync(
@@ -1058,6 +1229,23 @@ open func nodeId() -> String {
     uniffi_nyaterminal_core_fn_method_nyaterminalclient_node_id(self.uniffiClonePointer(),$0
     )
 })
+}
+    
+open func patchAgentSessionLabels(nodeId: String, sessionId: String, set: [String: String], remove: [String])async throws  -> CoreAgentSessionInfo {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_patch_agent_session_labels(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(sessionId),FfiConverterDictionaryStringString.lower(set),FfiConverterSequenceString.lower(remove)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCoreAgentSessionInfo.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
 }
     
 open func patchNodeLabels(nodeId: String, set: [String: String], remove: [String])async throws  {
@@ -1170,6 +1358,23 @@ open func readFileRange(nodeId: String, path: String, offset: UInt64, length: UI
         )
 }
     
+open func refreshAgentQuota(nodeId: String, sessionId: String?, provider: String)async throws  -> String {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_refresh_agent_quota(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterOptionString.lower(sessionId),FfiConverterString.lower(provider)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
 open func reloadNode(nodeId: String)async throws  {
     return
         try  await uniffiRustCallAsync(
@@ -1194,6 +1399,57 @@ open func resizeTerminal(streamToken: UInt64, cols: UInt16, rows: UInt16, takeCo
                 uniffi_nyaterminal_core_fn_method_nyaterminalclient_resize_terminal(
                     self.uniffiClonePointer(),
                     FfiConverterUInt64.lower(streamToken),FfiConverterUInt16.lower(cols),FfiConverterUInt16.lower(rows),FfiConverterBool.lower(takeControl)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_void,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_void,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
+open func respondAgentInteraction(nodeId: String, sessionId: String, replyJson: String)async throws  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_respond_agent_interaction(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(sessionId),FfiConverterString.lower(replyJson)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_void,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_void,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
+open func sendAgentPrompt(nodeId: String, sessionId: String, text: String, attachmentsJson: String?, steer: Bool)async throws  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_send_agent_prompt(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(sessionId),FfiConverterString.lower(text),FfiConverterOptionString.lower(attachmentsJson),FfiConverterBool.lower(steer)
+                )
+            },
+            pollFunc: ffi_nyaterminal_core_rust_future_poll_void,
+            completeFunc: ffi_nyaterminal_core_rust_future_complete_void,
+            freeFunc: ffi_nyaterminal_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeCoreError.lift
+        )
+}
+    
+open func setAgentConfig(nodeId: String, sessionId: String, optionId: String, value: String)async throws  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nyaterminal_core_fn_method_nyaterminalclient_set_agent_config(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(nodeId),FfiConverterString.lower(sessionId),FfiConverterString.lower(optionId),FfiConverterString.lower(value)
                 )
             },
             pollFunc: ffi_nyaterminal_core_rust_future_poll_void,
@@ -1662,6 +1918,208 @@ public func FfiConverterTypeCoreAgentInfo_lift(_ buf: RustBuffer) throws -> Core
 #endif
 public func FfiConverterTypeCoreAgentInfo_lower(_ value: CoreAgentInfo) -> RustBuffer {
     return FfiConverterTypeCoreAgentInfo.lower(value)
+}
+
+
+public struct CoreAgentSessionInfo {
+    public var sessionId: String
+    public var nodeId: String
+    public var provider: String
+    public var providerDisplayName: String
+    public var title: String
+    public var cwd: String
+    public var externalSessionId: String?
+    public var agent: CoreAgentInfo
+    public var capabilitiesJson: String
+    public var currentModel: String?
+    public var currentMode: String?
+    public var activeSubagents: UInt32
+    public var pendingInteractions: UInt32
+    public var contextUsed: UInt64
+    public var contextWindow: UInt64
+    public var labels: [String: String]
+    public var createdAt: Int64
+    public var lastActivityAt: Int64
+    public var epoch: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(sessionId: String, nodeId: String, provider: String, providerDisplayName: String, title: String, cwd: String, externalSessionId: String?, agent: CoreAgentInfo, capabilitiesJson: String, currentModel: String?, currentMode: String?, activeSubagents: UInt32, pendingInteractions: UInt32, contextUsed: UInt64, contextWindow: UInt64, labels: [String: String], createdAt: Int64, lastActivityAt: Int64, epoch: UInt64) {
+        self.sessionId = sessionId
+        self.nodeId = nodeId
+        self.provider = provider
+        self.providerDisplayName = providerDisplayName
+        self.title = title
+        self.cwd = cwd
+        self.externalSessionId = externalSessionId
+        self.agent = agent
+        self.capabilitiesJson = capabilitiesJson
+        self.currentModel = currentModel
+        self.currentMode = currentMode
+        self.activeSubagents = activeSubagents
+        self.pendingInteractions = pendingInteractions
+        self.contextUsed = contextUsed
+        self.contextWindow = contextWindow
+        self.labels = labels
+        self.createdAt = createdAt
+        self.lastActivityAt = lastActivityAt
+        self.epoch = epoch
+    }
+}
+
+
+
+extension CoreAgentSessionInfo: Equatable, Hashable {
+    public static func ==(lhs: CoreAgentSessionInfo, rhs: CoreAgentSessionInfo) -> Bool {
+        if lhs.sessionId != rhs.sessionId {
+            return false
+        }
+        if lhs.nodeId != rhs.nodeId {
+            return false
+        }
+        if lhs.provider != rhs.provider {
+            return false
+        }
+        if lhs.providerDisplayName != rhs.providerDisplayName {
+            return false
+        }
+        if lhs.title != rhs.title {
+            return false
+        }
+        if lhs.cwd != rhs.cwd {
+            return false
+        }
+        if lhs.externalSessionId != rhs.externalSessionId {
+            return false
+        }
+        if lhs.agent != rhs.agent {
+            return false
+        }
+        if lhs.capabilitiesJson != rhs.capabilitiesJson {
+            return false
+        }
+        if lhs.currentModel != rhs.currentModel {
+            return false
+        }
+        if lhs.currentMode != rhs.currentMode {
+            return false
+        }
+        if lhs.activeSubagents != rhs.activeSubagents {
+            return false
+        }
+        if lhs.pendingInteractions != rhs.pendingInteractions {
+            return false
+        }
+        if lhs.contextUsed != rhs.contextUsed {
+            return false
+        }
+        if lhs.contextWindow != rhs.contextWindow {
+            return false
+        }
+        if lhs.labels != rhs.labels {
+            return false
+        }
+        if lhs.createdAt != rhs.createdAt {
+            return false
+        }
+        if lhs.lastActivityAt != rhs.lastActivityAt {
+            return false
+        }
+        if lhs.epoch != rhs.epoch {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(sessionId)
+        hasher.combine(nodeId)
+        hasher.combine(provider)
+        hasher.combine(providerDisplayName)
+        hasher.combine(title)
+        hasher.combine(cwd)
+        hasher.combine(externalSessionId)
+        hasher.combine(agent)
+        hasher.combine(capabilitiesJson)
+        hasher.combine(currentModel)
+        hasher.combine(currentMode)
+        hasher.combine(activeSubagents)
+        hasher.combine(pendingInteractions)
+        hasher.combine(contextUsed)
+        hasher.combine(contextWindow)
+        hasher.combine(labels)
+        hasher.combine(createdAt)
+        hasher.combine(lastActivityAt)
+        hasher.combine(epoch)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCoreAgentSessionInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CoreAgentSessionInfo {
+        return
+            try CoreAgentSessionInfo(
+                sessionId: FfiConverterString.read(from: &buf), 
+                nodeId: FfiConverterString.read(from: &buf), 
+                provider: FfiConverterString.read(from: &buf), 
+                providerDisplayName: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                cwd: FfiConverterString.read(from: &buf), 
+                externalSessionId: FfiConverterOptionString.read(from: &buf), 
+                agent: FfiConverterTypeCoreAgentInfo.read(from: &buf), 
+                capabilitiesJson: FfiConverterString.read(from: &buf), 
+                currentModel: FfiConverterOptionString.read(from: &buf), 
+                currentMode: FfiConverterOptionString.read(from: &buf), 
+                activeSubagents: FfiConverterUInt32.read(from: &buf), 
+                pendingInteractions: FfiConverterUInt32.read(from: &buf), 
+                contextUsed: FfiConverterUInt64.read(from: &buf), 
+                contextWindow: FfiConverterUInt64.read(from: &buf), 
+                labels: FfiConverterDictionaryStringString.read(from: &buf), 
+                createdAt: FfiConverterInt64.read(from: &buf), 
+                lastActivityAt: FfiConverterInt64.read(from: &buf), 
+                epoch: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CoreAgentSessionInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.sessionId, into: &buf)
+        FfiConverterString.write(value.nodeId, into: &buf)
+        FfiConverterString.write(value.provider, into: &buf)
+        FfiConverterString.write(value.providerDisplayName, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.cwd, into: &buf)
+        FfiConverterOptionString.write(value.externalSessionId, into: &buf)
+        FfiConverterTypeCoreAgentInfo.write(value.agent, into: &buf)
+        FfiConverterString.write(value.capabilitiesJson, into: &buf)
+        FfiConverterOptionString.write(value.currentModel, into: &buf)
+        FfiConverterOptionString.write(value.currentMode, into: &buf)
+        FfiConverterUInt32.write(value.activeSubagents, into: &buf)
+        FfiConverterUInt32.write(value.pendingInteractions, into: &buf)
+        FfiConverterUInt64.write(value.contextUsed, into: &buf)
+        FfiConverterUInt64.write(value.contextWindow, into: &buf)
+        FfiConverterDictionaryStringString.write(value.labels, into: &buf)
+        FfiConverterInt64.write(value.createdAt, into: &buf)
+        FfiConverterInt64.write(value.lastActivityAt, into: &buf)
+        FfiConverterUInt64.write(value.epoch, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCoreAgentSessionInfo_lift(_ buf: RustBuffer) throws -> CoreAgentSessionInfo {
+    return try FfiConverterTypeCoreAgentSessionInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCoreAgentSessionInfo_lower(_ value: CoreAgentSessionInfo) -> RustBuffer {
+    return FfiConverterTypeCoreAgentSessionInfo.lower(value)
 }
 
 
@@ -2439,10 +2897,11 @@ public struct CoreNodeInfo {
     public var version: String?
     public var upgrade: CoreDaemonUpgradeProgress?
     public var windows: [CoreWindowInfo]
+    public var agentSessions: [CoreAgentSessionInfo]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(nodeId: String, displayName: String, platform: String, isHost: Bool, isClient: Bool, online: Bool, connected: Bool, activeCarrier: String?, lastSeenUnix: Int64, lanEndpoints: [String], publicEndpoints: [String], labels: [String: String], version: String?, upgrade: CoreDaemonUpgradeProgress?, windows: [CoreWindowInfo]) {
+    public init(nodeId: String, displayName: String, platform: String, isHost: Bool, isClient: Bool, online: Bool, connected: Bool, activeCarrier: String?, lastSeenUnix: Int64, lanEndpoints: [String], publicEndpoints: [String], labels: [String: String], version: String?, upgrade: CoreDaemonUpgradeProgress?, windows: [CoreWindowInfo], agentSessions: [CoreAgentSessionInfo]) {
         self.nodeId = nodeId
         self.displayName = displayName
         self.platform = platform
@@ -2458,6 +2917,7 @@ public struct CoreNodeInfo {
         self.version = version
         self.upgrade = upgrade
         self.windows = windows
+        self.agentSessions = agentSessions
     }
 }
 
@@ -2510,6 +2970,9 @@ extension CoreNodeInfo: Equatable, Hashable {
         if lhs.windows != rhs.windows {
             return false
         }
+        if lhs.agentSessions != rhs.agentSessions {
+            return false
+        }
         return true
     }
 
@@ -2529,6 +2992,7 @@ extension CoreNodeInfo: Equatable, Hashable {
         hasher.combine(version)
         hasher.combine(upgrade)
         hasher.combine(windows)
+        hasher.combine(agentSessions)
     }
 }
 
@@ -2554,7 +3018,8 @@ public struct FfiConverterTypeCoreNodeInfo: FfiConverterRustBuffer {
                 labels: FfiConverterDictionaryStringString.read(from: &buf), 
                 version: FfiConverterOptionString.read(from: &buf), 
                 upgrade: FfiConverterOptionTypeCoreDaemonUpgradeProgress.read(from: &buf), 
-                windows: FfiConverterSequenceTypeCoreWindowInfo.read(from: &buf)
+                windows: FfiConverterSequenceTypeCoreWindowInfo.read(from: &buf), 
+                agentSessions: FfiConverterSequenceTypeCoreAgentSessionInfo.read(from: &buf)
         )
     }
 
@@ -2574,6 +3039,7 @@ public struct FfiConverterTypeCoreNodeInfo: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.version, into: &buf)
         FfiConverterOptionTypeCoreDaemonUpgradeProgress.write(value.upgrade, into: &buf)
         FfiConverterSequenceTypeCoreWindowInfo.write(value.windows, into: &buf)
+        FfiConverterSequenceTypeCoreAgentSessionInfo.write(value.agentSessions, into: &buf)
     }
 }
 
@@ -2590,6 +3056,104 @@ public func FfiConverterTypeCoreNodeInfo_lift(_ buf: RustBuffer) throws -> CoreN
 #endif
 public func FfiConverterTypeCoreNodeInfo_lower(_ value: CoreNodeInfo) -> RustBuffer {
     return FfiConverterTypeCoreNodeInfo.lower(value)
+}
+
+
+public struct CoreProviderAvailability {
+    public var provider: String
+    public var displayName: String
+    public var installed: Bool
+    public var binaryPath: String?
+    public var version: String?
+    public var detail: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(provider: String, displayName: String, installed: Bool, binaryPath: String?, version: String?, detail: String?) {
+        self.provider = provider
+        self.displayName = displayName
+        self.installed = installed
+        self.binaryPath = binaryPath
+        self.version = version
+        self.detail = detail
+    }
+}
+
+
+
+extension CoreProviderAvailability: Equatable, Hashable {
+    public static func ==(lhs: CoreProviderAvailability, rhs: CoreProviderAvailability) -> Bool {
+        if lhs.provider != rhs.provider {
+            return false
+        }
+        if lhs.displayName != rhs.displayName {
+            return false
+        }
+        if lhs.installed != rhs.installed {
+            return false
+        }
+        if lhs.binaryPath != rhs.binaryPath {
+            return false
+        }
+        if lhs.version != rhs.version {
+            return false
+        }
+        if lhs.detail != rhs.detail {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(provider)
+        hasher.combine(displayName)
+        hasher.combine(installed)
+        hasher.combine(binaryPath)
+        hasher.combine(version)
+        hasher.combine(detail)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCoreProviderAvailability: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CoreProviderAvailability {
+        return
+            try CoreProviderAvailability(
+                provider: FfiConverterString.read(from: &buf), 
+                displayName: FfiConverterString.read(from: &buf), 
+                installed: FfiConverterBool.read(from: &buf), 
+                binaryPath: FfiConverterOptionString.read(from: &buf), 
+                version: FfiConverterOptionString.read(from: &buf), 
+                detail: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CoreProviderAvailability, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.provider, into: &buf)
+        FfiConverterString.write(value.displayName, into: &buf)
+        FfiConverterBool.write(value.installed, into: &buf)
+        FfiConverterOptionString.write(value.binaryPath, into: &buf)
+        FfiConverterOptionString.write(value.version, into: &buf)
+        FfiConverterOptionString.write(value.detail, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCoreProviderAvailability_lift(_ buf: RustBuffer) throws -> CoreProviderAvailability {
+    return try FfiConverterTypeCoreProviderAvailability.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCoreProviderAvailability_lower(_ value: CoreProviderAvailability) -> RustBuffer {
+    return FfiConverterTypeCoreProviderAvailability.lower(value)
 }
 
 
@@ -3156,9 +3720,15 @@ extension CoreError: Foundation.LocalizedError {
 
 
 
-public protocol CoreLogCallback : AnyObject {
+public protocol AgentSessionStreamCallback : AnyObject {
     
-    func onLog(level: String, target: String, message: String) 
+    func onSnapshot(snapshotJson: String, resync: Bool) 
+    
+    func onEvents(epoch: UInt64, eventsJson: String) 
+    
+    func onClosed(reason: String?) 
+    
+    func onError(message: String) 
     
 }
 
@@ -3169,6 +3739,181 @@ private let IDX_CALLBACK_FREE: Int32 = 0
 private let UNIFFI_CALLBACK_SUCCESS: Int32 = 0
 private let UNIFFI_CALLBACK_ERROR: Int32 = 1
 private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceAgentSessionStreamCallback {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    static var vtable: UniffiVTableCallbackInterfaceAgentSessionStreamCallback = UniffiVTableCallbackInterfaceAgentSessionStreamCallback(
+        onSnapshot: { (
+            uniffiHandle: UInt64,
+            snapshotJson: RustBuffer,
+            resync: Int8,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceAgentSessionStreamCallback.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onSnapshot(
+                     snapshotJson: try FfiConverterString.lift(snapshotJson),
+                     resync: try FfiConverterBool.lift(resync)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onEvents: { (
+            uniffiHandle: UInt64,
+            epoch: UInt64,
+            eventsJson: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceAgentSessionStreamCallback.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onEvents(
+                     epoch: try FfiConverterUInt64.lift(epoch),
+                     eventsJson: try FfiConverterString.lift(eventsJson)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onClosed: { (
+            uniffiHandle: UInt64,
+            reason: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceAgentSessionStreamCallback.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onClosed(
+                     reason: try FfiConverterOptionString.lift(reason)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onError: { (
+            uniffiHandle: UInt64,
+            message: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceAgentSessionStreamCallback.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onError(
+                     message: try FfiConverterString.lift(message)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            let result = try? FfiConverterCallbackInterfaceAgentSessionStreamCallback.handleMap.remove(handle: uniffiHandle)
+            if result == nil {
+                print("Uniffi callback interface AgentSessionStreamCallback: handle missing in uniffiFree")
+            }
+        }
+    )
+}
+
+private func uniffiCallbackInitAgentSessionStreamCallback() {
+    uniffi_nyaterminal_core_fn_init_callback_vtable_agentsessionstreamcallback(&UniffiCallbackInterfaceAgentSessionStreamCallback.vtable)
+}
+
+// FfiConverter protocol for callback interfaces
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterCallbackInterfaceAgentSessionStreamCallback {
+    fileprivate static var handleMap = UniffiHandleMap<AgentSessionStreamCallback>()
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+extension FfiConverterCallbackInterfaceAgentSessionStreamCallback : FfiConverter {
+    typealias SwiftType = AgentSessionStreamCallback
+    typealias FfiType = UInt64
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func lift(_ handle: UInt64) throws -> SwiftType {
+        try handleMap.get(handle: handle)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func lower(_ v: SwiftType) -> UInt64 {
+        return handleMap.insert(obj: v)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func write(_ v: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(v))
+    }
+}
+
+
+
+
+public protocol CoreLogCallback : AnyObject {
+    
+    func onLog(level: String, target: String, message: String) 
+    
+}
+
+
 
 // Put the implementation in a struct so we don't pollute the top-level namespace
 fileprivate struct UniffiCallbackInterfaceCoreLogCallback {
@@ -3667,6 +4412,31 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeCoreAgentSessionInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [CoreAgentSessionInfo]
+
+    public static func write(_ value: [CoreAgentSessionInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeCoreAgentSessionInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [CoreAgentSessionInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [CoreAgentSessionInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeCoreAgentSessionInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeCoreFileEntry: FfiConverterRustBuffer {
     typealias SwiftType = [CoreFileEntry]
 
@@ -3709,6 +4479,31 @@ fileprivate struct FfiConverterSequenceTypeCoreNodeInfo: FfiConverterRustBuffer 
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeCoreNodeInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeCoreProviderAvailability: FfiConverterRustBuffer {
+    typealias SwiftType = [CoreProviderAvailability]
+
+    public static func write(_ value: [CoreProviderAvailability], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeCoreProviderAvailability.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [CoreProviderAvailability] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [CoreProviderAvailability]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeCoreProviderAvailability.read(from: &buf))
         }
         return seq
     }
@@ -3829,13 +4624,28 @@ private var initializationResult: InitializationResult = {
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_acknowledge_agent() != 24015) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_acknowledge_agent_session() != 19266) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_attach_agent_session() != 894) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_attach_terminal() != 33589) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_cancel_agent_turn() != 28447) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_cancel_remote_upgrade() != 44640) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_close_agent_session() != 22147) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_close_window() != 10688) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_connect_local_unix() != 12680) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_connect_relay() != 9334) {
@@ -3844,10 +4654,16 @@ private var initializationResult: InitializationResult = {
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_connect_relay_with_tls() != 45336) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_create_agent_session() != 7937) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_create_dir() != 56681) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_create_window() != 13663) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_detach_agent_session() != 19171) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_detach_terminal() != 14398) {
@@ -3880,6 +4696,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_get_host_info() != 25356) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_list_agent_providers() != 63117) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_list_dir() != 50934) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3887,6 +4706,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_node_id() != 38383) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_patch_agent_session_labels() != 4743) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_patch_node_labels() != 4166) {
@@ -3910,10 +4732,22 @@ private var initializationResult: InitializationResult = {
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_read_file_range() != 19116) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_refresh_agent_quota() != 49856) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_reload_node() != 46185) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_resize_terminal() != 11901) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_respond_agent_interaction() != 25801) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_send_agent_prompt() != 35623) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_set_agent_config() != 23875) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nyaterminal_core_checksum_method_nyaterminalclient_set_log_callback() != 58419) {
@@ -3955,6 +4789,18 @@ private var initializationResult: InitializationResult = {
     if (uniffi_nyaterminal_core_checksum_constructor_nyaterminalclient_new() != 50516) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nyaterminal_core_checksum_method_agentsessionstreamcallback_on_snapshot() != 29984) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_agentsessionstreamcallback_on_events() != 64267) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_agentsessionstreamcallback_on_closed() != 44512) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nyaterminal_core_checksum_method_agentsessionstreamcallback_on_error() != 29706) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nyaterminal_core_checksum_method_corelogcallback_on_log() != 54846) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3974,6 +4820,7 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
 
+    uniffiCallbackInitAgentSessionStreamCallback()
     uniffiCallbackInitCoreLogCallback()
     uniffiCallbackInitFleetEventCallback()
     return InitializationResult.ok

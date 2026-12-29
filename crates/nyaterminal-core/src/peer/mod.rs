@@ -1,3 +1,4 @@
+pub mod agent_rpc;
 pub mod direct;
 pub mod files_rpc;
 pub mod relayed;
@@ -7,8 +8,8 @@ pub mod unix;
 use anyhow::{Result, anyhow};
 use nyaterminal_crypto::NodeIdentity;
 use nyaterminal_proto::{
-    AppMessage, HostEvent, LaneId, NodeId, NodeInfo, RpcOp, RpcValue, WindowId,
-    validate_external_http_url,
+    AgentHostEvent, AgentSessionId, AgentSessionSnapshot, AppMessage, HostEvent, LaneId, NodeId,
+    NodeInfo, RpcOp, RpcValue, SequencedAgentEvent, WindowId, validate_external_http_url,
 };
 use nyaterminal_transport::{CarrierKind, DirectPeerConn, RelayConnection};
 use parking_lot::Mutex as SyncMutex;
@@ -62,9 +63,26 @@ pub enum TerminalStreamEvent {
     },
 }
 
+#[derive(Debug, Clone)]
+pub enum AgentStreamEvent {
+    Snapshot {
+        snapshot: Box<AgentSessionSnapshot>,
+        resync: bool,
+    },
+    Events {
+        epoch: u64,
+        events: Vec<SequencedAgentEvent>,
+    },
+    Closed {
+        reason: Option<String>,
+    },
+}
+
 pub(crate) type PendingRpcsMap = Arc<SyncMutex<HashMap<u64, oneshot::Sender<Result<RpcValue>>>>>;
 pub(crate) type TerminalSubsMap =
     Arc<SyncMutex<HashMap<WindowId, (u64, mpsc::Sender<TerminalStreamEvent>)>>>;
+pub(crate) type AgentSubsMap =
+    Arc<SyncMutex<HashMap<AgentSessionId, (u64, mpsc::Sender<AgentStreamEvent>)>>>;
 pub(crate) type DownloadsMap = Arc<SyncMutex<HashMap<u64, mpsc::Sender<Result<(Vec<u8>, bool)>>>>>;
 
 /// Shared runtime suspension & resume signal passed from `FleetEngine` to `PeerClient`
@@ -74,6 +92,7 @@ pub struct PeerRuntimeHooks {
     pub suspended: Arc<AtomicBool>,
     pub resume_rx: watch::Receiver<u64>,
     pub on_disconnect: Option<mpsc::UnboundedSender<NodeId>>,
+    pub agent_event_tx: Option<mpsc::Sender<(NodeId, AgentHostEvent)>>,
 }
 
 impl Default for PeerRuntimeHooks {
@@ -83,6 +102,7 @@ impl Default for PeerRuntimeHooks {
             suspended: Arc::new(AtomicBool::new(false)),
             resume_rx: rx,
             on_disconnect: None,
+            agent_event_tx: None,
         }
     }
 }
@@ -122,6 +142,8 @@ pub struct PeerClient {
     pub(crate) next_attach_id: Arc<AtomicU64>,
     pub(crate) pending_rpcs: PendingRpcsMap,
     pub(crate) terminal_subs: TerminalSubsMap,
+    pub(crate) agent_subs: AgentSubsMap,
+    pub(crate) agent_sessions_supported: Arc<AtomicBool>,
     pub(crate) downloads: DownloadsMap,
     pub(crate) lifecycle: Arc<PeerLifecycle>,
 }
@@ -141,6 +163,10 @@ impl PeerClient {
 
     pub fn relay_protocol_version(&self) -> u16 {
         self.relay_proto
+    }
+
+    pub fn supports_agent_sessions(&self) -> bool {
+        self.agent_sessions_supported.load(Ordering::Acquire)
     }
 
     pub fn is_closed(&self) -> bool {
@@ -181,17 +207,42 @@ impl PeerClient {
         local_node_id: NodeId,
         event_tx: mpsc::Sender<(NodeId, HostEvent)>,
     ) -> Result<Self> {
-        unix::connect_local_unix_internal(socket_path, local_node_id, event_tx, None).await
+        unix::connect_local_unix_internal(socket_path, local_node_id, event_tx, None, None).await
     }
 
-    pub(crate) async fn connect_local_unix_with_notify(
+    pub async fn connect_local_unix_with_notify(
         socket_path: &Path,
         local_node_id: NodeId,
         event_tx: mpsc::Sender<(NodeId, HostEvent)>,
         on_disconnect: mpsc::UnboundedSender<NodeId>,
     ) -> Result<Self> {
-        unix::connect_local_unix_internal(socket_path, local_node_id, event_tx, Some(on_disconnect))
-            .await
+        unix::connect_local_unix_internal(
+            socket_path,
+            local_node_id,
+            event_tx,
+            Some(on_disconnect),
+            None,
+        )
+        .await
+    }
+
+    /// Connects directly to a local `nyaterminald` Unix domain socket and subscribes to
+    /// Native Agent Session host events (best-effort for legacy daemon compatibility).
+    pub async fn connect_local_unix_with_agent_events(
+        socket_path: &Path,
+        local_node_id: NodeId,
+        event_tx: mpsc::Sender<(NodeId, HostEvent)>,
+        agent_event_tx: mpsc::Sender<(NodeId, AgentHostEvent)>,
+        on_disconnect: Option<mpsc::UnboundedSender<NodeId>>,
+    ) -> Result<Self> {
+        unix::connect_local_unix_internal(
+            socket_path,
+            local_node_id,
+            event_tx,
+            on_disconnect,
+            Some(agent_event_tx),
+        )
+        .await
     }
 
     /// Connects directly to a `nyaterminald` over LAN / configured public endpoints (TCP).
@@ -337,13 +388,24 @@ pub(crate) fn mark_closed(
     }
 }
 
+pub(crate) fn is_unknown_variant_err(err: &anyhow::Error) -> bool {
+    let lc = err.to_string().to_ascii_lowercase();
+    lc.contains("codec error")
+        || lc.contains("deserial")
+        || lc.contains("variant")
+        || lc.contains("hit the end")
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_app_message(
     node_id: &NodeId,
     msg: AppMessage,
     pending_rpcs: &PendingRpcsMap,
     terminal_subs: &TerminalSubsMap,
+    agent_subs: &AgentSubsMap,
     downloads: &DownloadsMap,
     event_tx: &mpsc::Sender<(NodeId, HostEvent)>,
+    agent_event_tx: Option<&mpsc::Sender<(NodeId, AgentHostEvent)>>,
 ) {
     match msg {
         AppMessage::RpcResponse { req_id, result } => {
@@ -479,6 +541,39 @@ pub(crate) async fn dispatch_app_message(
         AppMessage::LaneAckBatch { .. } => {
             // Already applied inside `E2eeSession::open_on_lane`.
         }
+        AppMessage::AgentHostEventPush(ev) => {
+            if let Some(tx) = agent_event_tx {
+                let _ = tx.send((node_id.clone(), ev)).await;
+            }
+        }
+        AppMessage::AgentSessionSnapshot {
+            session_id,
+            snapshot,
+            resync,
+        } => {
+            let tx = agent_subs.lock().get(&session_id).map(|(_, tx)| tx.clone());
+            if let Some(tx) = tx {
+                let _ = tx
+                    .send(AgentStreamEvent::Snapshot { snapshot, resync })
+                    .await;
+            }
+        }
+        AppMessage::AgentSessionEvents {
+            session_id,
+            epoch,
+            events,
+        } => {
+            let tx = agent_subs.lock().get(&session_id).map(|(_, tx)| tx.clone());
+            if let Some(tx) = tx {
+                let _ = tx.send(AgentStreamEvent::Events { epoch, events }).await;
+            }
+        }
+        AppMessage::AgentSessionClosed { session_id, reason } => {
+            let tx = agent_subs.lock().remove(&session_id).map(|(_, tx)| tx);
+            if let Some(tx) = tx {
+                let _ = tx.send(AgentStreamEvent::Closed { reason }).await;
+            }
+        }
         other => {
             debug!("ignoring unexpected app message on client: {:?}", other);
         }
@@ -489,6 +584,7 @@ pub(crate) async fn dispatch_app_message(
 pub(crate) fn fail_all_pending(
     pending_rpcs: &PendingRpcsMap,
     terminal_subs: &TerminalSubsMap,
+    agent_subs: &AgentSubsMap,
     downloads: &DownloadsMap,
 ) {
     {
@@ -503,8 +599,9 @@ pub(crate) fn fail_all_pending(
             let _ = tx.try_send(Err(anyhow!("peer disconnected")));
         }
     }
-    // Drop terminal stream senders cleanly without synthesizing a fake PTY exit event;
-    // pump_task sees channel EOF and cleans up, while NodeReconnected triggers reattach.
+    // Drop terminal & agent stream senders cleanly without synthesizing fake exit events;
+    // pump tasks see channel EOF and clean up, while NodeReconnected triggers reattach.
     terminal_subs.lock().clear();
+    agent_subs.lock().clear();
     warn!("peer client disconnected");
 }

@@ -1,3 +1,4 @@
+pub mod agent_sessions;
 pub mod pty_spawn;
 pub mod rpc;
 pub mod transfers;
@@ -6,6 +7,7 @@ pub mod window_actor;
 pub use pty_spawn::ensure_browser_helper;
 
 use crate::agent::{AgentDetector, detect_git_branch, read_process_cwd};
+use crate::agent_runtime::{AgentSessionCommand, AgentSessionHandle};
 use crate::resume::{RESTORED_RESUME_GRACE, ResumeTracker};
 use crate::self_update::UpgradeController;
 use crate::session_store::{
@@ -17,8 +19,9 @@ use crate::upgrade::{HandoffWindow, adopt_inherited_pty_fds};
 use anyhow::{Result, anyhow};
 use chrono::Utc;
 use nyaterminal_proto::{
-    AgentInfo, AgentStatus, AppMessage, HostEvent, LABEL_AGENT_TITLE, LABEL_GIT_BRANCH, LabelPatch,
-    LaneId, NodeId, ProtoError, TerminalSize, WindowId, WindowInfo, validate_external_http_url,
+    AgentHostEvent, AgentInfo, AgentProviderId, AgentSessionId, AgentStatus, AppMessage, HostEvent,
+    LABEL_AGENT_TITLE, LABEL_GIT_BRANCH, LabelPatch, LaneId, NodeId, ProtoError, TerminalSize,
+    WindowId, WindowInfo, validate_external_http_url,
 };
 use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use pty_spawn::{SpawnPtyOptions, spawn_pty_window_sync, spawn_pty_window_with_opts};
@@ -133,6 +136,10 @@ pub struct HostManager {
     window_shutdown_cancel: CancellationToken,
     windows: Arc<RwLock<HashMap<WindowId, WindowHandle>>>,
     events_tx: broadcast::Sender<HostEvent>,
+    pub(crate) agent_sessions: Arc<RwLock<HashMap<AgentSessionId, AgentSessionHandle>>>,
+    pub(crate) agent_events_tx: broadcast::Sender<AgentHostEvent>,
+    pub(crate) agent_event_subs: Arc<SyncMutex<HashMap<u64, Arc<CancellationToken>>>>,
+    pub(crate) agent_binary_overrides: Arc<SyncRwLock<HashMap<AgentProviderId, PathBuf>>>,
     pub(crate) transfers: TransferRegistry,
     pub(crate) event_subs: Arc<SyncMutex<HashMap<u64, Arc<CancellationToken>>>>,
     rpc_exec_sems: Arc<SyncMutex<HashMap<u64, Arc<Semaphore>>>>,
@@ -144,6 +151,7 @@ pub struct HostManager {
 impl HostManager {
     pub fn new(node_id: NodeId, local_sock_path: PathBuf) -> Self {
         let (events_tx, _) = broadcast::channel(512);
+        let (agent_events_tx, _) = broadcast::channel(512);
         Self {
             node_id,
             local_sock_path,
@@ -152,6 +160,10 @@ impl HostManager {
             window_shutdown_cancel: CancellationToken::new(),
             windows: Arc::new(RwLock::new(HashMap::new())),
             events_tx,
+            agent_sessions: Arc::new(RwLock::new(HashMap::new())),
+            agent_events_tx,
+            agent_event_subs: Arc::new(SyncMutex::new(HashMap::new())),
+            agent_binary_overrides: Arc::new(SyncRwLock::new(HashMap::new())),
             transfers: TransferRegistry::new(),
             event_subs: Arc::new(SyncMutex::new(HashMap::new())),
             rpc_exec_sems: Arc::new(SyncMutex::new(HashMap::new())),
@@ -199,6 +211,10 @@ impl HostManager {
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<HostEvent> {
         self.events_tx.subscribe()
+    }
+
+    pub fn subscribe_agent_events(&self) -> broadcast::Receiver<AgentHostEvent> {
+        self.agent_events_tx.subscribe()
     }
 
     pub async fn window_count(&self) -> usize {
@@ -878,6 +894,9 @@ impl HostManager {
         if let Some(cancel) = self.event_subs.lock().remove(&sub_id) {
             cancel.cancel();
         }
+        if let Some(cancel) = self.agent_event_subs.lock().remove(&sub_id) {
+            cancel.cancel();
+        }
         self.rpc_pending_sems.lock().remove(&sub_id);
         self.rpc_exec_sems.lock().remove(&sub_id);
 
@@ -887,6 +906,14 @@ impl HostManager {
         };
         for tx in txs {
             let _ = tx.send(WindowCommand::Detach { sub_id }).await;
+        }
+
+        let agent_txs: Vec<mpsc::Sender<AgentSessionCommand>> = {
+            let map = self.agent_sessions.read().await;
+            map.values().map(|h| h.tx.clone()).collect()
+        };
+        for tx in agent_txs {
+            let _ = tx.send(AgentSessionCommand::Detach { sub_id }).await;
         }
 
         self.transfers.detach_session(sub_id);

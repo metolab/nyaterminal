@@ -422,6 +422,9 @@ struct MacSidebarView: View {
     let onCreateWindow: (String, String?) -> Void
     let onSelectWindow: (WindowSelection) -> Void
     let onCloseWindow: (WindowSelection) -> Void
+    let onSelectAgentSession: (AgentSessionSelection) -> Void
+    let onCloseAgentSession: (AgentSessionSelection) -> Void
+    let onCreateAgentSession: (String, String?) -> Void
     let onOpenDirectoryInFiles: (String, String) -> Void
     let onEditLabels: (LabelEditTarget) -> Void
     let onPickAndPushBinary: (String) -> Void
@@ -569,6 +572,8 @@ struct MacSidebarView: View {
     @ViewBuilder
     private func macHostBlock(node: CoreNodeInfo, allHostsCount: Int, isFirst: Bool) -> some View {
         let wins = store.orderedWindows(for: node)
+        let agentSessions = store.orderedAgentSessions(for: node)
+        let totalSessionCount = wins.count + agentSessions.count
         let expanded = store.isExpanded(node.nodeId)
         let dimmed = drag.isSourceDimmed(hostNodeId: node.nodeId)
 
@@ -576,7 +581,7 @@ struct MacSidebarView: View {
             MacMachineRowView(
                 node: node,
                 isExpanded: expanded,
-                rolledUpAgent: expanded ? nil : highestPriorityDotColor(in: wins),
+                rolledUpAgent: expanded ? nil : highestPriorityDotColor(in: wins, agentSessions: agentSessions),
                 isOutdated: store.isNodeOutdated(node),
                 isUpgrading: store.isNodeUpgrading(node),
                 tooltip: machineTooltip(node),
@@ -589,10 +594,14 @@ struct MacSidebarView: View {
                     }
                 },
                 onNewWindow: { onCreateWindow(node.nodeId, nil) },
+                onNewAgentSession: { onCreateAgentSession(node.nodeId, nil) },
                 onShowFiles: {
                     if let first = wins.first {
                         onSelectWindow(WindowSelection(nodeId: node.nodeId, windowId: first.windowId))
                         store.filesShown = true
+                    } else if let firstAgent = agentSessions.first {
+                        onSelectAgentSession(AgentSessionSelection(nodeId: node.nodeId, sessionId: firstAgent.sessionId))
+                        onOpenDirectoryInFiles(node.nodeId, firstAgent.cwd.isEmpty ? "~" : firstAgent.cwd)
                     } else {
                         store.fileJump = FileJumpRequest(nodeId: node.nodeId, path: "~")
                     }
@@ -618,41 +627,90 @@ struct MacSidebarView: View {
                 item: .host(nodeId: node.nodeId),
                 previewTitle: node.displayName,
                 previewIcon: "desktopcomputer",
-                previewBadge: wins.isEmpty ? nil : "\(wins.count)"
+                previewBadge: totalSessionCount == 0 ? nil : "\(totalSessionCount)"
             ))
 
             if expanded {
-                if wins.isEmpty && node.connected {
-                    Button {
-                        onCreateWindow(node.nodeId, nil)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 10, weight: .medium))
-                            Text("New Window")
-                                .font(.callout)
+                if wins.isEmpty && agentSessions.isEmpty && node.connected {
+                    HStack(spacing: 12) {
+                        Button {
+                            onCreateWindow(node.nodeId, nil)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 10, weight: .medium))
+                                Text("New Window")
+                                    .font(.callout)
+                            }
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
                         }
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, 26)
-                        .padding(.trailing, 14)
-                        .padding(.vertical, 4)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
+
+                        Button {
+                            onCreateAgentSession(node.nodeId, nil)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 10, weight: .medium))
+                                Text("New Agent")
+                                    .font(.callout)
+                            }
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
                     }
-                    .buttonStyle(.plain)
-                    .focusEffectDisabled()
+                    .padding(.leading, 26)
+                    .padding(.trailing, 14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
-                    let entries = store.sidebarDirectoryEntries(for: node, filteredWindows: wins)
-                    VStack(alignment: .leading, spacing: 1) {
-                        ForEach(entries) { entry in
-                            macEntryBlock(
-                                node: node,
-                                entry: entry,
-                                siblingEntryCount: entries.count
-                            )
+                    if !wins.isEmpty {
+                        let entries = store.sidebarDirectoryEntries(for: node, filteredWindows: wins)
+                        VStack(alignment: .leading, spacing: 1) {
+                            ForEach(entries) { entry in
+                                macEntryBlock(
+                                    node: node,
+                                    entry: entry,
+                                    siblingEntryCount: entries.count
+                                )
+                            }
                         }
+                        .trackSidebarFrame("scope:host:\(node.nodeId)", active: drag.isMeasuringFrames)
                     }
-                    .trackSidebarFrame("scope:host:\(node.nodeId)", active: drag.isMeasuringFrames)
+
+                    if !agentSessions.isEmpty {
+                        VStack(alignment: .leading, spacing: 1) {
+                            ForEach(agentSessions, id: \.sessionId) { session in
+                                let sel = AgentSessionSelection(nodeId: node.nodeId, sessionId: session.sessionId)
+                                MacAgentSessionRowView(
+                                    node: node,
+                                    session: session,
+                                    isSelected: store.agentSelection == sel,
+                                    hoverState: hoverState,
+                                    isDraggingAny: drag.isDragging,
+                                    onSelect: {
+                                        guard !drag.consumeTapSuppression() else { return }
+                                        onSelectAgentSession(sel)
+                                    },
+                                    onOpenDirectoryInFiles: {
+                                        onOpenDirectoryInFiles(node.nodeId, session.cwd.isEmpty ? "~" : session.cwd)
+                                    },
+                                    onNewAgentSessionInDir: {
+                                        onCreateAgentSession(node.nodeId, session.cwd.isEmpty ? nil : session.cwd)
+                                    },
+                                    onClose: {
+                                        onCloseAgentSession(sel)
+                                    }
+                                )
+                            }
+                        }
+                        .padding(.top, wins.isEmpty ? 0 : 2)
+                    }
                 }
             }
         }
@@ -704,6 +762,7 @@ struct MacSidebarView: View {
                         }
                     },
                     onNewWindowInDir: { onCreateWindow(node.nodeId, dirPath) },
+                    onNewAgentSessionInDir: { onCreateAgentSession(node.nodeId, dirPath) },
                     onShowFilesInDir: { onOpenDirectoryInFiles(node.nodeId, dirPath) }
                 )
                 .trackSidebarFrame("header:entry:\(entry.id)", active: drag.isMeasuringFrames)
@@ -785,14 +844,17 @@ struct MacSidebarView: View {
             onNewWindowInDir: {
                 onCreateWindow(node.nodeId, normalizedDirectoryKey(for: win))
             },
+            onNewAgentSessionInDir: {
+                onCreateAgentSession(node.nodeId, normalizedDirectoryKey(for: win))
+            },
             onClose: {
                 onCloseWindow(sel)
             }
         )
     }
 
-    private func highestPriorityDotColor(in wins: [CoreWindowInfo]) -> Color? {
-        guard let st = highestPriorityDotState(in: wins) else { return nil }
+    private func highestPriorityDotColor(in wins: [CoreWindowInfo], agentSessions: [CoreAgentSessionInfo] = []) -> Color? {
+        guard let st = highestPriorityDotState(windows: wins, agentSessions: agentSessions) else { return nil }
         return sidebarDotColor(for: st)
     }
 }
@@ -957,6 +1019,7 @@ private struct MacMachineRowView: View {
     let isDraggingAny: Bool
     let onToggleExpand: () -> Void
     let onNewWindow: () -> Void
+    let onNewAgentSession: () -> Void
     let onShowFiles: () -> Void
     let onReload: () -> Void
     let onEditLabels: () -> Void
@@ -1048,6 +1111,7 @@ private struct MacMachineRowView: View {
         .contextMenu {
             if node.connected {
                 Button("New Window", action: onNewWindow)
+                Button("New Native Agent Session…", action: onNewAgentSession)
                 Button("Show Files", action: onShowFiles)
             }
             Button("Reload", action: onReload)
@@ -1082,6 +1146,7 @@ private struct MacDirectoryGroupRowView: View {
     let isDraggingAny: Bool
     let onToggleExpand: () -> Void
     let onNewWindowInDir: () -> Void
+    let onNewAgentSessionInDir: () -> Void
     let onShowFilesInDir: () -> Void
 
     @State private var isLocalHovered: Bool = false
@@ -1158,6 +1223,7 @@ private struct MacDirectoryGroupRowView: View {
         .contextMenu {
             if connected {
                 Button("New Window in \(displayName)", action: onNewWindowInDir)
+                Button("New Native Agent Session…", action: onNewAgentSessionInDir)
                 Button("Show Files", action: onShowFilesInDir)
             }
         }
@@ -1178,6 +1244,7 @@ private struct MacWindowRowView: View {
     let onTogglePin: () -> Void
     let onShowFiles: () -> Void
     let onNewWindowInDir: () -> Void
+    let onNewAgentSessionInDir: () -> Void
     let onClose: () -> Void
 
     @State private var isLocalHovered: Bool = false
@@ -1229,9 +1296,72 @@ private struct MacWindowRowView: View {
             Button("Show Files", action: onShowFiles)
             if node.connected {
                 Button("New Window in Directory", action: onNewWindowInDir)
+                Button("New Native Agent Session…", action: onNewAgentSessionInDir)
             }
             Divider()
             Button("Close Window", role: .destructive, action: onClose)
+        }
+    }
+}
+
+private struct MacAgentSessionRowView: View {
+    let node: CoreNodeInfo
+    let session: CoreAgentSessionInfo
+    let isSelected: Bool
+    let hoverState: SidebarHoverState
+    let isDraggingAny: Bool
+    let onSelect: () -> Void
+    let onOpenDirectoryInFiles: () -> Void
+    let onNewAgentSessionInDir: () -> Void
+    let onClose: () -> Void
+
+    @State private var isLocalHovered: Bool = false
+    private var rowKey: String { "agent:\(node.nodeId):\(session.sessionId)" }
+
+    var body: some View {
+        let isHovered = !isDraggingAny && isLocalHovered
+        let rowOpacity: Double = node.connected ? 1.0 : 0.55
+
+        SidebarAgentSessionRowContent(
+            session: session,
+            isSelected: isSelected,
+            style: .macOS
+        )
+        .padding(.leading, 20)
+        .padding(.trailing, 8)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .opacity(rowOpacity)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(isSelected ? 0.11 : (isHovered ? 0.06 : 0)))
+                .animation(.easeOut(duration: 0.12), value: isHovered)
+        )
+        .padding(.horizontal, 8)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onSelect)
+        .onHover { inside in
+            if inside {
+                hoverState.claim(rowKey) { isLocalHovered = false }
+            } else {
+                hoverState.release(rowKey)
+            }
+            if isLocalHovered != inside { isLocalHovered = inside }
+        }
+        .onChange(of: hoverState.clearGeneration) { _, _ in
+            if isLocalHovered { isLocalHovered = false }
+        }
+        .onDisappear {
+            hoverState.release(rowKey)
+        }
+        .help(agentSessionTooltip(session))
+        .contextMenu {
+            if node.connected {
+                Button("Open Directory in Files", action: onOpenDirectoryInFiles)
+                Button("New Native Agent Session…", action: onNewAgentSessionInDir)
+                Divider()
+            }
+            Button("Close Agent Session", role: .destructive, action: onClose)
         }
     }
 }

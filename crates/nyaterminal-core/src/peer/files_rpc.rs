@@ -1,4 +1,4 @@
-use super::{FINISH_UPLOAD_TIMEOUT, PeerClient};
+use super::{FINISH_UPLOAD_TIMEOUT, PeerClient, is_unknown_variant_err};
 use anyhow::{Result, anyhow};
 use nyaterminal_proto::{
     AppMessage, ConflictPolicy, FILE_CHUNK_SIZE, HostRuntimeInfo, LabelPatch, LaneId,
@@ -791,12 +791,4 @@ impl PeerClient {
             },
         ));
     }
-}
-
-fn is_unknown_variant_err(err: &anyhow::Error) -> bool {
-    let lc = err.to_string().to_ascii_lowercase();
-    lc.contains("codec error")
-        || lc.contains("deserial")
-        || lc.contains("variant")
-        || lc.contains("hit the end")
 }

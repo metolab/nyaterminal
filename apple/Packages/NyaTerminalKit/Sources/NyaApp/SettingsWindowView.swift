@@ -933,16 +933,84 @@ public struct SettingsWindowView: View {
 
     private var sidebarPane: some View {
         let prefs = store.preferences
-        return settingsCard("Files & Workspace") {
-            VStack(alignment: .leading, spacing: 14) {
-                Toggle("Show Hidden Files in Files Browser", isOn: Binding(
-                    get: { prefs.showHiddenFiles },
-                    set: { prefs.showHiddenFiles = $0 }
-                ))
+        return VStack(alignment: .leading, spacing: 16) {
+            settingsCard("Session Launch Mode") {
+                VStack(alignment: .leading, spacing: 14) {
+                    #if os(macOS)
+                    LabeledContent("Default Launch Mode") {
+                        Picker("", selection: Binding(
+                            get: { prefs.defaultSessionLaunchMode },
+                            set: { prefs.defaultSessionLaunchMode = $0 }
+                        )) {
+                            ForEach(SessionLaunchMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 240)
+                    }
 
-                Text("Multi-device terminals automatically follow your latest interaction: clicking, switching windows, or typing on a device immediately takes over and fits the terminal to that screen, while idle or reconnecting devices never steal control.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    LabeledContent("Default Agent Provider") {
+                        Picker("", selection: Binding(
+                            get: { prefs.defaultAgentProvider },
+                            set: { prefs.defaultAgentProvider = $0 }
+                        )) {
+                            ForEach(AgentProviderKind.allCases) { provider in
+                                Text(provider.displayName).tag(provider)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 240)
+                    }
+                    #else
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Default Launch Mode")
+                        Picker("", selection: Binding(
+                            get: { prefs.defaultSessionLaunchMode },
+                            set: { prefs.defaultSessionLaunchMode = $0 }
+                        )) {
+                            ForEach(SessionLaunchMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    }
+
+                    Divider()
+
+                    LabeledContent("Default Agent Provider") {
+                        Picker("", selection: Binding(
+                            get: { prefs.defaultAgentProvider },
+                            set: { prefs.defaultAgentProvider = $0 }
+                        )) {
+                            ForEach(AgentProviderKind.allCases) { provider in
+                                Text(provider.displayName).tag(provider)
+                            }
+                        }
+                        .labelsHidden()
+                        .multilineTextAlignment(.trailing)
+                    }
+                    #endif
+
+                    Text("\(prefs.defaultAgentProvider.displayName): \(prefs.defaultAgentProvider.protocolSummary). Choose Terminal (TUI) for classic PTY windows or Native Agent for structured conversations, diffs, subagents, and approvals at session launch.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            settingsCard("Files & Workspace") {
+                VStack(alignment: .leading, spacing: 14) {
+                    Toggle("Show Hidden Files in Files Browser", isOn: Binding(
+                        get: { prefs.showHiddenFiles },
+                        set: { prefs.showHiddenFiles = $0 }
+                    ))
+
+                    Text("Multi-device terminals automatically follow your latest interaction: clicking, switching windows, or typing on a device immediately takes over and fits the terminal to that screen, while idle or reconnecting devices never steal control.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }

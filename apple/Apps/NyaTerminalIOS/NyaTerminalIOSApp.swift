@@ -77,6 +77,11 @@ struct NyaTerminalIOSApp: App {
                 }
                 .keyboardShortcut("n", modifiers: .command)
 
+                Button("New Native Agent Session…") {
+                    NotificationCenter.default.post(name: .nyaOpenNewAgentSession, object: nil)
+                }
+                .keyboardShortcut("n", modifiers: [.shift, .command])
+
                 Button("New Window in Current Directory") {
                     guard let target = store.currentDirectoryWindowTarget() else { return }
                     let dims = registry.activeViewportSize(for: store.selection)
@@ -93,13 +98,18 @@ struct NyaTerminalIOSApp: App {
             }
 
             CommandGroup(after: .newItem) {
-                Button("Close Window") {
+                Button(store.agentSelection != nil ? "Close Agent Session" : "Close Window") {
+                    if let asel = store.agentSelection {
+                        NotificationCenter.default.post(name: .nyaDetachAgentSession, object: asel)
+                        Task { try? await store.closeAgentSession(nodeId: asel.nodeId, sessionId: asel.sessionId) }
+                        return
+                    }
                     guard let sel = store.selection else { return }
                     registry.detachAndRemove(sel)
                     Task { try? await store.closeWindow(nodeId: sel.nodeId, windowId: sel.windowId) }
                 }
                 .keyboardShortcut("w", modifiers: .command)
-                .disabled(store.selection == nil)
+                .disabled(store.selection == nil && store.agentSelection == nil)
             }
 
             CommandMenu("Navigate") {
@@ -154,9 +164,11 @@ struct NyaTerminalIOSApp: App {
         store.onAgentNotification = { alert in
             let prefs = store.preferences
             let target = WindowSelection(nodeId: alert.nodeId, windowId: alert.windowId)
-            let isTargetFocused = registry.isAppForeground
-                && store.selection == target
+            let agentTarget = AgentSessionSelection(nodeId: alert.nodeId, sessionId: alert.windowId)
+            let isTerminalFocused = store.selection == target
                 && (registry.currentSession(for: target)?.isActiveInUI == true)
+            let isAgentFocused = store.agentSelection == agentTarget
+            let isTargetFocused = registry.isAppForeground && (isTerminalFocused || isAgentFocused)
             guard AgentNotificationPolicy.shouldPost(
                 alert: alert,
                 preferences: prefs,

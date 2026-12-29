@@ -2,12 +2,13 @@
 //! for cold-restart session restoration (`<config_dir>/sessions.json`).
 
 use crate::manager::MAX_WINDOWS;
+use crate::manager::agent_sessions::MAX_AGENT_SESSIONS;
 use crate::resume::{PersistedResume, validate_cwd};
 use anyhow::{Result, anyhow};
 use chrono::Utc;
 use nyaterminal_proto::{
-    MAX_LABEL_KEY_BYTES, MAX_LABEL_VALUE_BYTES, MAX_NODE_LABELS, WindowId, clamp_terminal_size,
-    is_runtime_label,
+    AgentProviderId, AgentSessionId, MAX_LABEL_KEY_BYTES, MAX_LABEL_VALUE_BYTES, MAX_NODE_LABELS,
+    WindowId, clamp_terminal_size, is_runtime_label,
 };
 use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,45 @@ pub struct PersistedSessionState {
     pub consecutive_rapid_restores: u32,
     pub last_restore_started_at: Option<i64>,
     pub windows: Vec<PersistedWindow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_sessions: Vec<PersistedAgentSession>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistedAgentSession {
+    pub session_id: AgentSessionId,
+    pub provider: AgentProviderId,
+    pub title: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_mode: Option<String>,
+    pub epoch: u64,
+    pub created_at: i64,
+    pub last_activity_at: i64,
+    pub labels: BTreeMap<String, String>,
+}
+
+impl Default for PersistedAgentSession {
+    fn default() -> Self {
+        Self {
+            session_id: AgentSessionId::new(),
+            provider: AgentProviderId::Agy,
+            title: String::new(),
+            cwd: "/tmp".into(),
+            external_session_id: None,
+            current_model: None,
+            current_mode: None,
+            epoch: 1,
+            created_at: 0,
+            last_activity_at: 0,
+            labels: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +273,14 @@ impl SessionStore {
     }
 
     pub fn build_state(&self, windows: Vec<PersistedWindow>) -> PersistedSessionState {
+        self.build_state_with_agents(windows, Vec::new())
+    }
+
+    pub fn build_state_with_agents(
+        &self,
+        windows: Vec<PersistedWindow>,
+        agent_sessions: Vec<PersistedAgentSession>,
+    ) -> PersistedSessionState {
         let (consecutive_rapid_restores, last_restore_started_at) = *self.crash_loop_state.lock();
         PersistedSessionState {
             schema_version: SESSION_SCHEMA_VERSION,
@@ -240,6 +288,7 @@ impl SessionStore {
             consecutive_rapid_restores,
             last_restore_started_at,
             windows,
+            agent_sessions,
         }
     }
 
@@ -329,12 +378,33 @@ impl SessionStore {
             windows.push(w);
         }
 
+        let mut seen_agent_ids: HashSet<String> = HashSet::new();
+        let mut agent_sessions =
+            Vec::with_capacity(raw.agent_sessions.len().min(MAX_AGENT_SESSIONS));
+        for mut a in raw.agent_sessions.into_iter().take(MAX_AGENT_SESSIONS) {
+            if !is_valid_window_id(&a.session_id.0)
+                || !seen_agent_ids.insert(a.session_id.0.clone())
+            {
+                a.session_id = AgentSessionId::new();
+                seen_agent_ids.insert(a.session_id.0.clone());
+            }
+            a.epoch = a.epoch.max(1);
+            a.labels = sanitize_persisted_labels(a.labels);
+            if !validate_cwd(&a.cwd) {
+                a.cwd = dirs::home_dir()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "/tmp".into());
+            }
+            agent_sessions.push(a);
+        }
+
         Ok(Some(PersistedSessionState {
             schema_version: SESSION_SCHEMA_VERSION,
             saved_at: raw.saved_at,
             consecutive_rapid_restores: raw.consecutive_rapid_restores,
             last_restore_started_at: raw.last_restore_started_at,
             windows,
+            agent_sessions,
         }))
     }
 
@@ -412,6 +482,21 @@ impl SessionStore {
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Vec<PersistedWindow>> + Send + 'static,
     {
+        self.arm_and_spawn_debouncer_full(cancel, move || {
+            let fut = snapshot_fn();
+            async move { (fut.await, Vec::new()) }
+        })
+    }
+
+    pub fn arm_and_spawn_debouncer_full<F, Fut>(
+        self: &Arc<Self>,
+        cancel: CancellationToken,
+        snapshot_fn: F,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = (Vec<PersistedWindow>, Vec<PersistedAgentSession>)> + Send + 'static,
+    {
         self.armed.store(true, Ordering::Release);
         let store = Arc::clone(self);
         tokio::spawn(async move {
@@ -429,8 +514,8 @@ impl SessionStore {
                 if store.frozen.load(Ordering::Acquire) || cancel.is_cancelled() {
                     break;
                 }
-                let windows = snapshot_fn().await;
-                let state = store.build_state(windows);
+                let (windows, agent_sessions) = snapshot_fn().await;
+                let state = store.build_state_with_agents(windows, agent_sessions);
                 let path = store.path.clone();
                 if let Err(e) =
                     tokio::task::spawn_blocking(move || Self::write_state_blocking(&path, &state))
@@ -452,10 +537,18 @@ impl SessionStore {
     where
         Fut: Future<Output = Vec<PersistedWindow>>,
     {
+        self.flush_and_freeze_full(async move { (snapshot_fut.await, Vec::new()) })
+            .await
+    }
+
+    pub async fn flush_and_freeze_full<Fut>(&self, snapshot_fut: Fut) -> Result<()>
+    where
+        Fut: Future<Output = (Vec<PersistedWindow>, Vec<PersistedAgentSession>)>,
+    {
         self.frozen.store(true, Ordering::Release);
         let _guard = self.write_lock.lock().await;
-        let windows = snapshot_fut.await;
-        let state = self.build_state(windows);
+        let (windows, agent_sessions) = snapshot_fut.await;
+        let state = self.build_state_with_agents(windows, agent_sessions);
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || Self::write_state_blocking(&path, &state)).await??;
         Ok(())
@@ -560,6 +653,7 @@ mod tests {
                     }),
                 },
             ],
+            agent_sessions: Vec::new(),
         };
 
         SessionStore::write_state_blocking(&path, &state).unwrap();

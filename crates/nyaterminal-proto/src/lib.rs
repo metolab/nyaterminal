@@ -2,6 +2,7 @@
 //! shared across all NyaTerminal components.
 
 pub mod agent;
+pub mod agent_session;
 pub mod files;
 pub mod rpc;
 pub mod terminal;
@@ -58,6 +59,15 @@ pub enum ProtoError {
 }
 
 pub use agent::{AgentInfo, AgentStatus, BlockedKind, ProgressState, TerminalProgress};
+pub use agent_session::{
+    AgentAttachment, AgentAttachmentKind, AgentBlockKind, AgentCapabilities, AgentConfigCategory,
+    AgentConfigChoice, AgentConfigOption, AgentEventKind, AgentHostEvent, AgentMessageRole,
+    AgentProviderId, AgentQuotaState, AgentSessionId, AgentSessionInfo, AgentSessionSnapshot,
+    AgentSlashCommand, AgentTimelineItem, AgentUsageState, ContextBreakdownItem, InteractionKind,
+    InteractionOption, InteractionQuestion, InteractionReply, NoticeLevel, PendingInteraction,
+    PlanEntry, ProviderAvailability, QuotaBucket, ROOT_AGENT_NODE_ID, SequencedAgentEvent,
+    SubagentInfo, SubagentStatus, TokenUsage, ToolCallStatus, ToolCategory, ToolDiff,
+};
 pub use files::{
     ConflictPolicy, FILE_CHUNK_SIZE, FileEntry, FileKind, ListDirResult, MAX_LIST_DIR_ENTRIES,
     ReadFileResult, UploadResult,

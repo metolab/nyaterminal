@@ -1,7 +1,9 @@
 use crate::{
-    AgentInfo, AgentStatus, Capabilities, ConflictPolicy, DaemonUpgradeProgress, FileEntry,
-    HostRuntimeInfo, LabelPatch, LaneId, ListDirResult, NodeId, NodeInfo, Platform, ProtoError,
-    ReadFileResult, RollbackNotice, StartUpgradeRequest, StartUpgradeResponse, UpdateChannel,
+    AgentAttachment, AgentHostEvent, AgentInfo, AgentProviderId, AgentQuotaState, AgentSessionId,
+    AgentSessionInfo, AgentSessionSnapshot, AgentStatus, Capabilities, ConflictPolicy,
+    DaemonUpgradeProgress, FileEntry, HostRuntimeInfo, InteractionReply, LabelPatch, LaneId,
+    ListDirResult, NodeId, NodeInfo, Platform, ProtoError, ProviderAvailability, ReadFileResult,
+    RollbackNotice, SequencedAgentEvent, StartUpgradeRequest, StartUpgradeResponse, UpdateChannel,
     UpdateSource, UpgradeArchiveFormat, UploadResult, WindowId, WindowInfo,
 };
 use serde::{Deserialize, Serialize};
@@ -96,6 +98,34 @@ pub enum AppMessage {
     /// End-to-end encrypted cumulative ACKs for unidirectional lanes (prevents unacked buffer retention).
     LaneAckBatch {
         acks: Vec<(LaneId, u64)>,
+    },
+    // --- Native Agent Session additions (appended for postcard compatibility) ---
+    AgentHostEventPush(AgentHostEvent),
+    AgentSessionAttach {
+        session_id: AgentSessionId,
+        resume_epoch: Option<u64>,
+        last_seq: Option<u64>,
+    },
+    AgentSessionDetach {
+        session_id: AgentSessionId,
+    },
+    AgentSessionCredit {
+        session_id: AgentSessionId,
+        credits: u32,
+    },
+    AgentSessionSnapshot {
+        session_id: AgentSessionId,
+        snapshot: Box<AgentSessionSnapshot>,
+        resync: bool,
+    },
+    AgentSessionEvents {
+        session_id: AgentSessionId,
+        epoch: u64,
+        events: Vec<SequencedAgentEvent>,
+    },
+    AgentSessionClosed {
+        session_id: AgentSessionId,
+        reason: Option<String>,
     },
 }
 
@@ -193,6 +223,52 @@ pub enum RpcOp {
         force: bool,
         allow_unsigned: bool,
     },
+    // --- Native Agent Session RPCs (appended for postcard compatibility) ---
+    ListAgentProviders,
+    ListAgentSessions,
+    CreateAgentSession {
+        provider: AgentProviderId,
+        cwd: Option<String>,
+        model: Option<String>,
+        mode: Option<String>,
+        effort: Option<String>,
+        resume_external_id: Option<String>,
+        labels: BTreeMap<String, String>,
+    },
+    CloseAgentSession {
+        session_id: AgentSessionId,
+    },
+    PatchAgentSessionLabels {
+        session_id: AgentSessionId,
+        patch: LabelPatch,
+    },
+    AcknowledgeAgentSession {
+        session_id: AgentSessionId,
+    },
+    SendAgentPrompt {
+        session_id: AgentSessionId,
+        text: String,
+        attachments: Vec<AgentAttachment>,
+        steer: bool,
+    },
+    RespondAgentInteraction {
+        session_id: AgentSessionId,
+        reply: InteractionReply,
+    },
+    SetAgentConfig {
+        session_id: AgentSessionId,
+        option_id: String,
+        value: String,
+    },
+    CancelAgentTurn {
+        session_id: AgentSessionId,
+        subagent_node_id: Option<String>,
+    },
+    RefreshAgentQuota {
+        session_id: Option<AgentSessionId>,
+        provider: AgentProviderId,
+    },
+    SubscribeAgentSessions,
 }
 
 /// NOTE: New variants MUST be appended at the end to preserve postcard compatibility with v3 peers.
@@ -233,6 +309,11 @@ pub enum RpcValue {
         info: HostRuntimeInfo,
         last_rollback: Option<RollbackNotice>,
     },
+    // --- Native Agent Session RPC values (appended for postcard compatibility) ---
+    AgentProviders(Vec<ProviderAvailability>),
+    AgentSessions(Vec<AgentSessionInfo>),
+    AgentSession(AgentSessionInfo),
+    AgentQuota(AgentQuotaState),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

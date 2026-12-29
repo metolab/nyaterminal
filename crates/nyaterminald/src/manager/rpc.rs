@@ -1,9 +1,10 @@
+use crate::agent_runtime::AgentSessionCommand;
 use crate::files::{create_dir, list_dir, list_dir_v2, read_file_range, read_file_range_v2};
 use crate::manager::{ClientSink, HostManager, WindowCommand, window_lane};
 use nyaterminal_proto::{
-    AppMessage, AutoUpgradePolicy, ConflictPolicy, HostEvent, HostRuntimeInfo, LaneId, NodeId,
-    PROTOCOL_VERSION, ProtoError, RpcOp, RpcValue, StartUpgradeRequest, UpdateChannel,
-    UpdateSource, UpgradeSource, current_arch, current_os_name,
+    AgentHostEvent, AppMessage, AutoUpgradePolicy, ConflictPolicy, HostEvent, HostRuntimeInfo,
+    LaneId, NodeId, PROTOCOL_VERSION, ProtoError, RpcOp, RpcValue, StartUpgradeRequest,
+    UpdateChannel, UpdateSource, UpgradeSource, current_arch, current_os_name,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -50,6 +51,9 @@ impl HostManager {
                         | RpcOp::ReadHistory { .. }
                         | RpcOp::CreateWindow { .. }
                         | RpcOp::CreateDir { .. }
+                        | RpcOp::ListAgentProviders
+                        | RpcOp::CreateAgentSession { .. }
+                        | RpcOp::RefreshAgentQuota { .. }
                 );
 
                 if run_concurrent {
@@ -185,6 +189,47 @@ impl HostManager {
             }
             AppMessage::FileAbort { transfer_id, .. } => {
                 self.transfers.cancel_transfer(sub_id, transfer_id);
+            }
+            AppMessage::AgentSessionAttach {
+                session_id,
+                resume_epoch,
+                last_seq,
+            } => {
+                if let Ok(tx) = self.get_agent_session_tx(&session_id).await {
+                    let _ = tx
+                        .send(AgentSessionCommand::Attach {
+                            sub_id,
+                            resume_epoch,
+                            last_seq,
+                            sink,
+                        })
+                        .await;
+                } else {
+                    let _ = sink
+                        .send((
+                            LaneId::AGENT_STREAM,
+                            AppMessage::AgentSessionClosed {
+                                session_id,
+                                reason: Some("agent session not found".into()),
+                            },
+                        ))
+                        .await;
+                }
+            }
+            AppMessage::AgentSessionDetach { session_id } => {
+                if let Ok(tx) = self.get_agent_session_tx(&session_id).await {
+                    let _ = tx.send(AgentSessionCommand::Detach { sub_id }).await;
+                }
+            }
+            AppMessage::AgentSessionCredit {
+                session_id,
+                credits,
+            } => {
+                if let Ok(tx) = self.get_agent_session_tx(&session_id).await {
+                    let _ = tx
+                        .send(AgentSessionCommand::Credit { sub_id, credits })
+                        .await;
+                }
             }
             _ => {}
         }
@@ -516,6 +561,161 @@ impl HostManager {
                         ProtoError::Internal("upgrade controller unavailable".into())
                     })?;
                 ctrl.cancel_upgrade().await?;
+                Ok(RpcValue::Ok)
+            }
+            RpcOp::ListAgentProviders => {
+                Ok(RpcValue::AgentProviders(self.list_agent_providers().await))
+            }
+            RpcOp::ListAgentSessions => {
+                Ok(RpcValue::AgentSessions(self.list_agent_sessions().await))
+            }
+            RpcOp::CreateAgentSession {
+                provider,
+                cwd,
+                model,
+                mode,
+                effort,
+                resume_external_id,
+                labels,
+            } => {
+                let info = self
+                    .create_agent_session(
+                        provider,
+                        cwd,
+                        model,
+                        mode,
+                        effort,
+                        resume_external_id,
+                        labels,
+                    )
+                    .await?;
+                Ok(RpcValue::AgentSession(info))
+            }
+            RpcOp::CloseAgentSession { session_id } => {
+                self.close_agent_session(&session_id).await?;
+                Ok(RpcValue::Ok)
+            }
+            RpcOp::PatchAgentSessionLabels { session_id, patch } => {
+                let info = self.patch_agent_session_labels(&session_id, patch).await?;
+                Ok(RpcValue::AgentSession(info))
+            }
+            RpcOp::AcknowledgeAgentSession { session_id } => {
+                self.acknowledge_agent_session(&session_id).await?;
+                Ok(RpcValue::Ok)
+            }
+            RpcOp::SendAgentPrompt {
+                session_id,
+                text,
+                attachments,
+                steer,
+            } => {
+                self.send_agent_prompt(&session_id, text, attachments, steer)
+                    .await?;
+                Ok(RpcValue::Ok)
+            }
+            RpcOp::RespondAgentInteraction { session_id, reply } => {
+                self.respond_agent_interaction(&session_id, reply).await?;
+                Ok(RpcValue::Ok)
+            }
+            RpcOp::SetAgentConfig {
+                session_id,
+                option_id,
+                value,
+            } => {
+                self.set_agent_config(&session_id, option_id, value).await?;
+                Ok(RpcValue::Ok)
+            }
+            RpcOp::CancelAgentTurn {
+                session_id,
+                subagent_node_id,
+            } => {
+                self.cancel_agent_turn(&session_id, subagent_node_id)
+                    .await?;
+                Ok(RpcValue::Ok)
+            }
+            RpcOp::RefreshAgentQuota {
+                session_id,
+                provider,
+            } => {
+                let quota = self
+                    .refresh_agent_quota(session_id.as_ref(), provider)
+                    .await?;
+                Ok(RpcValue::AgentQuota(quota))
+            }
+            RpcOp::SubscribeAgentSessions => {
+                let cancel = Arc::new(CancellationToken::new());
+                if let Some(prev) = self.agent_event_subs.lock().insert(sub_id, cancel.clone()) {
+                    prev.cancel();
+                }
+
+                let mut rx = self.subscribe_agent_events();
+                let snapshot = self.list_agent_sessions().await;
+                if sink
+                    .send((
+                        LaneId::EVENTS,
+                        AppMessage::AgentHostEventPush(AgentHostEvent::SessionSnapshot {
+                            sessions: snapshot,
+                        }),
+                    ))
+                    .await
+                    .is_err()
+                {
+                    cancel.cancel();
+                    let mut map = self.agent_event_subs.lock();
+                    if map
+                        .get(&sub_id)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &cancel))
+                    {
+                        map.remove(&sub_id);
+                    }
+                    return Ok(RpcValue::Ok);
+                }
+
+                let mgr_resync = self.clone();
+                let event_subs_ref = self.agent_event_subs.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let ev_res = tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = sink.closed() => break,
+                            res = rx.recv() => res,
+                        };
+                        match ev_res {
+                            Ok(ev) => {
+                                if sink
+                                    .send((LaneId::EVENTS, AppMessage::AgentHostEventPush(ev)))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                let snap = mgr_resync.list_agent_sessions().await;
+                                if sink
+                                    .send((
+                                        LaneId::EVENTS,
+                                        AppMessage::AgentHostEventPush(
+                                            AgentHostEvent::SessionSnapshot { sessions: snap },
+                                        ),
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    let mut map = event_subs_ref.lock();
+                    if map
+                        .get(&sub_id)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &cancel))
+                    {
+                        map.remove(&sub_id);
+                    }
+                });
                 Ok(RpcValue::Ok)
             }
         }

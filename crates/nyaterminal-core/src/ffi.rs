@@ -1,13 +1,16 @@
 use crate::fleet::{FleetEngine, FleetUpdate, load_or_create_client_identity};
 use crate::logging::{export_core_logs, init_core_logging, set_core_log_forwarder_for};
+use crate::peer::AgentStreamEvent;
 use nyaterminal_crypto::decode_32;
 use nyaterminal_proto::{
-    AgentStatus, BlockedKind, ConflictPolicy, DaemonUpgradeProgress, EnrollStatusKind, FileKind,
+    AgentAttachment, AgentProviderId, AgentSessionId, AgentSessionInfo, AgentStatus, BlockedKind,
+    ConflictPolicy, DaemonUpgradeProgress, EnrollStatusKind, FileKind, InteractionReply,
     LABEL_AGENT_TITLE, LABEL_GIT_BRANCH, LabelPatch, MIN_SUPPORTED_PROTOCOL_VERSION, NodeId,
-    PROTOCOL_VERSION, ProgressState, RollbackNotice, StartUpgradeRequest, UpdateChannel,
-    UpdateSource, UpgradeArchiveFormat, UpgradeSource, UpgradeStage, WindowId,
+    PROTOCOL_VERSION, ProgressState, ProviderAvailability, RollbackNotice, StartUpgradeRequest,
+    UpdateChannel, UpdateSource, UpgradeArchiveFormat, UpgradeSource, UpgradeStage, WindowId,
 };
 use nyaterminal_transport::TlsTrustMode;
+use parking_lot::Mutex as SyncMutex;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -126,6 +129,39 @@ pub struct CoreHostChannelManifest {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct CoreProviderAvailability {
+    pub provider: String,
+    pub display_name: String,
+    pub installed: bool,
+    pub binary_path: Option<String>,
+    pub version: Option<String>,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CoreAgentSessionInfo {
+    pub session_id: String,
+    pub node_id: String,
+    pub provider: String,
+    pub provider_display_name: String,
+    pub title: String,
+    pub cwd: String,
+    pub external_session_id: Option<String>,
+    pub agent: CoreAgentInfo,
+    pub capabilities_json: String,
+    pub current_model: Option<String>,
+    pub current_mode: Option<String>,
+    pub active_subagents: u32,
+    pub pending_interactions: u32,
+    pub context_used: u64,
+    pub context_window: u64,
+    pub labels: HashMap<String, String>,
+    pub created_at: i64,
+    pub last_activity_at: i64,
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct CoreNodeInfo {
     pub node_id: String,
     pub display_name: String,
@@ -142,6 +178,7 @@ pub struct CoreNodeInfo {
     pub version: Option<String>,
     pub upgrade: Option<CoreDaemonUpgradeProgress>,
     pub windows: Vec<CoreWindowInfo>,
+    pub agent_sessions: Vec<CoreAgentSessionInfo>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -215,6 +252,16 @@ pub trait CoreLogCallback: Send + Sync {
     fn on_log(&self, level: String, target: String, message: String);
 }
 
+#[uniffi::export(callback_interface)]
+pub trait AgentSessionStreamCallback: Send + Sync {
+    fn on_snapshot(&self, snapshot_json: String, resync: bool);
+    fn on_events(&self, epoch: u64, events_json: String);
+    fn on_closed(&self, reason: Option<String>);
+    fn on_error(&self, message: String);
+}
+
+type AgentStreamDetachedMap = Arc<SyncMutex<HashMap<u64, (String, String, Arc<AtomicBool>)>>>;
+
 /// UniFFI 0.28 Client handle.
 ///
 /// NOTE: Intentionally does NOT use `#[uniffi::export(async_runtime = "tokio")]` (which pulls in
@@ -226,6 +273,7 @@ pub struct NyaTerminalClient {
     client_id: u64,
     rt: Option<Runtime>,
     engine: FleetEngine,
+    agent_stream_detached: AgentStreamDetachedMap,
 }
 
 impl Drop for NyaTerminalClient {
@@ -263,6 +311,7 @@ impl NyaTerminalClient {
             client_id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
             rt: Some(rt),
             engine,
+            agent_stream_detached: Arc::new(SyncMutex::new(HashMap::new())),
         }))
     }
 
@@ -558,6 +607,23 @@ impl NyaTerminalClient {
             .await;
     }
 
+    pub async fn connect_local_unix(
+        &self,
+        socket_path: String,
+        display_name: String,
+    ) -> Result<String, CoreError> {
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        let node_id = rt
+            .spawn(async move {
+                eng.connect_local_unix(std::path::Path::new(&socket_path), &display_name)
+                    .await
+            })
+            .await
+            .map_err(|e| CoreError::Message(format!("connect_local_unix task failed: {e}")))??;
+        Ok(node_id.0)
+    }
+
     pub async fn snapshot(&self) -> CoreFleetSnapshot {
         let Ok(rt) = self.runtime() else {
             return CoreFleetSnapshot {
@@ -602,6 +668,11 @@ impl NyaTerminalClient {
                     version: n.info.version,
                     upgrade: n.upgrade.map(to_core_upgrade_progress),
                     windows: n.windows.into_iter().map(to_core_window).collect(),
+                    agent_sessions: n
+                        .agent_sessions
+                        .into_iter()
+                        .map(to_core_agent_session)
+                        .collect(),
                 })
                 .collect(),
         }
@@ -1097,6 +1168,349 @@ impl NyaTerminalClient {
             .map_err(|e| CoreError::Message(format!("cancel_remote_upgrade task failed: {e}")))??;
         Ok(())
     }
+
+    // --- Native Agent Session UniFFI APIs ---
+
+    pub async fn list_agent_providers(
+        &self,
+        node_id: String,
+    ) -> Result<Vec<CoreProviderAvailability>, CoreError> {
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        let providers = rt
+            .spawn(async move { eng.list_agent_providers(&NodeId(node_id)).await })
+            .await
+            .map_err(|e| CoreError::Message(format!("list_agent_providers task failed: {e}")))??;
+        Ok(providers
+            .into_iter()
+            .map(to_core_provider_availability)
+            .collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_agent_session(
+        &self,
+        node_id: String,
+        provider: String,
+        cwd: Option<String>,
+        model: Option<String>,
+        mode: Option<String>,
+        effort: Option<String>,
+        resume_external_id: Option<String>,
+        labels: HashMap<String, String>,
+    ) -> Result<CoreAgentSessionInfo, CoreError> {
+        let rt = self.runtime()?;
+        let provider_id: AgentProviderId = provider
+            .parse()
+            .map_err(|e: nyaterminal_proto::ProtoError| CoreError::Message(e.to_string()))?;
+        let eng = self.engine.clone();
+        let btree: BTreeMap<String, String> = labels.into_iter().collect();
+        let info = rt
+            .spawn(async move {
+                eng.create_agent_session(
+                    &NodeId(node_id),
+                    provider_id,
+                    cwd,
+                    model,
+                    mode,
+                    effort,
+                    resume_external_id,
+                    btree,
+                )
+                .await
+            })
+            .await
+            .map_err(|e| CoreError::Message(format!("create_agent_session task failed: {e}")))??;
+        Ok(to_core_agent_session(info))
+    }
+
+    pub async fn close_agent_session(
+        &self,
+        node_id: String,
+        session_id: String,
+    ) -> Result<(), CoreError> {
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        rt.spawn(async move {
+            eng.close_agent_session(&NodeId(node_id), AgentSessionId(session_id))
+                .await
+        })
+        .await
+        .map_err(|e| CoreError::Message(format!("close_agent_session task failed: {e}")))??;
+        Ok(())
+    }
+
+    pub async fn patch_agent_session_labels(
+        &self,
+        node_id: String,
+        session_id: String,
+        set: HashMap<String, String>,
+        remove: Vec<String>,
+    ) -> Result<CoreAgentSessionInfo, CoreError> {
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        let patch = LabelPatch {
+            set: set.into_iter().collect(),
+            remove,
+        };
+        let info = rt
+            .spawn(async move {
+                eng.patch_agent_session_labels(&NodeId(node_id), AgentSessionId(session_id), patch)
+                    .await
+            })
+            .await
+            .map_err(|e| {
+                CoreError::Message(format!("patch_agent_session_labels task failed: {e}"))
+            })??;
+        Ok(to_core_agent_session(info))
+    }
+
+    pub async fn acknowledge_agent_session(
+        &self,
+        node_id: String,
+        session_id: String,
+    ) -> Result<(), CoreError> {
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        rt.spawn(async move {
+            eng.acknowledge_agent_session(&NodeId(node_id), AgentSessionId(session_id))
+                .await
+        })
+        .await
+        .map_err(|e| CoreError::Message(format!("acknowledge_agent_session task failed: {e}")))??;
+        Ok(())
+    }
+
+    /// Attaches to a Native Agent Session event stream, delivering callbacks on a dedicated
+    /// non-Tokio OS thread so Swift callbacks never block Tokio worker threads.
+    pub async fn attach_agent_session(
+        &self,
+        node_id: String,
+        session_id: String,
+        resume_epoch: Option<u64>,
+        last_seq: Option<u64>,
+        callback: Box<dyn AgentSessionStreamCallback>,
+    ) -> Result<u64, CoreError> {
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        let shutdown = self.engine.shutdown_token.clone();
+
+        // Mark any previously attached stream for the exact same `(node_id, session_id)` as
+        // explicitly detached before `FleetEngine` replaces it so its OS thread exits silently.
+        {
+            let map = self.agent_stream_detached.lock();
+            for (nid, sid, flag) in map.values() {
+                if nid == &node_id && sid == &session_id {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let detached_flag = Arc::new(AtomicBool::new(false));
+        let nid_for_attach = node_id.clone();
+        let sid_for_attach = session_id.clone();
+
+        // Use the bounded Tokio channel (`attach_agent_session`) so `pump_task` applies
+        // real credit backpressure instead of flooding an unbounded `std::sync::mpsc` queue.
+        let (token, mut stream_rx) = rt
+            .spawn(async move {
+                eng.attach_agent_session(
+                    &NodeId(nid_for_attach),
+                    AgentSessionId(sid_for_attach),
+                    resume_epoch,
+                    last_seq,
+                )
+                .await
+            })
+            .await
+            .map_err(|e| CoreError::Message(format!("attach_agent_session task failed: {e}")))??;
+
+        self.agent_stream_detached
+            .lock()
+            .insert(token, (node_id, session_id, detached_flag.clone()));
+        let detached_map_cleanup = self.agent_stream_detached.clone();
+
+        let spawn_res = std::thread::Builder::new()
+            .name(format!("nyaterminal-agent-stream-{token}"))
+            .spawn(move || {
+                let mut saw_closed = false;
+                while let Some(ev) = stream_rx.blocking_recv() {
+                    if detached_flag.load(Ordering::Acquire) || shutdown.is_cancelled() {
+                        break;
+                    }
+                    match ev {
+                        AgentStreamEvent::Snapshot { snapshot, resync } => {
+                            match serde_json::to_string(&snapshot) {
+                                Ok(json) => callback.on_snapshot(json, resync),
+                                Err(e) => callback
+                                    .on_error(format!("failed to serialize agent snapshot: {e}")),
+                            }
+                        }
+                        AgentStreamEvent::Events { epoch, events } => {
+                            match serde_json::to_string(&events) {
+                                Ok(json) => callback.on_events(epoch, json),
+                                Err(e) => callback
+                                    .on_error(format!("failed to serialize agent events: {e}")),
+                            }
+                        }
+                        AgentStreamEvent::Closed { reason } => {
+                            saw_closed = true;
+                            callback.on_closed(reason);
+                            break;
+                        }
+                    }
+                }
+                detached_map_cleanup.lock().remove(&token);
+                if !saw_closed && !detached_flag.load(Ordering::Acquire) && !shutdown.is_cancelled()
+                {
+                    callback.on_error("agent session stream disconnected".into());
+                }
+            });
+
+        if let Err(e) = spawn_res {
+            self.agent_stream_detached.lock().remove(&token);
+            let eng_cleanup = self.engine.clone();
+            let _ = rt
+                .spawn(async move {
+                    eng_cleanup.detach_agent_session(token).await;
+                })
+                .await;
+            return Err(CoreError::Message(format!(
+                "failed to spawn agent stream delivery thread: {e}"
+            )));
+        }
+
+        Ok(token)
+    }
+
+    pub async fn detach_agent_session(&self, token: u64) {
+        if let Some((_, _, flag)) = self.agent_stream_detached.lock().remove(&token) {
+            flag.store(true, Ordering::Release);
+        }
+        let Ok(rt) = self.runtime() else {
+            return;
+        };
+        let eng = self.engine.clone();
+        let _ = rt
+            .spawn(async move {
+                eng.detach_agent_session(token).await;
+            })
+            .await;
+    }
+
+    pub async fn send_agent_prompt(
+        &self,
+        node_id: String,
+        session_id: String,
+        text: String,
+        attachments_json: Option<String>,
+        steer: bool,
+    ) -> Result<(), CoreError> {
+        let rt = self.runtime()?;
+        let attachments = parse_attachments_json(attachments_json.as_deref())?;
+        let eng = self.engine.clone();
+        rt.spawn(async move {
+            eng.send_agent_prompt(
+                &NodeId(node_id),
+                AgentSessionId(session_id),
+                text,
+                attachments,
+                steer,
+            )
+            .await
+        })
+        .await
+        .map_err(|e| CoreError::Message(format!("send_agent_prompt task failed: {e}")))??;
+        Ok(())
+    }
+
+    pub async fn respond_agent_interaction(
+        &self,
+        node_id: String,
+        session_id: String,
+        reply_json: String,
+    ) -> Result<(), CoreError> {
+        let rt = self.runtime()?;
+        let reply = parse_interaction_reply_json(&reply_json)?;
+        let eng = self.engine.clone();
+        rt.spawn(async move {
+            eng.respond_agent_interaction(&NodeId(node_id), AgentSessionId(session_id), reply)
+                .await
+        })
+        .await
+        .map_err(|e| CoreError::Message(format!("respond_agent_interaction task failed: {e}")))??;
+        Ok(())
+    }
+
+    pub async fn set_agent_config(
+        &self,
+        node_id: String,
+        session_id: String,
+        option_id: String,
+        value: String,
+    ) -> Result<(), CoreError> {
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        rt.spawn(async move {
+            eng.set_agent_config(
+                &NodeId(node_id),
+                AgentSessionId(session_id),
+                option_id,
+                value,
+            )
+            .await
+        })
+        .await
+        .map_err(|e| CoreError::Message(format!("set_agent_config task failed: {e}")))??;
+        Ok(())
+    }
+
+    pub async fn cancel_agent_turn(
+        &self,
+        node_id: String,
+        session_id: String,
+        subagent_node_id: Option<String>,
+    ) -> Result<(), CoreError> {
+        let rt = self.runtime()?;
+        let eng = self.engine.clone();
+        rt.spawn(async move {
+            eng.cancel_agent_turn(
+                &NodeId(node_id),
+                AgentSessionId(session_id),
+                subagent_node_id,
+            )
+            .await
+        })
+        .await
+        .map_err(|e| CoreError::Message(format!("cancel_agent_turn task failed: {e}")))??;
+        Ok(())
+    }
+
+    pub async fn refresh_agent_quota(
+        &self,
+        node_id: String,
+        session_id: Option<String>,
+        provider: String,
+    ) -> Result<String, CoreError> {
+        let rt = self.runtime()?;
+        let provider_id: AgentProviderId = provider
+            .parse()
+            .map_err(|e: nyaterminal_proto::ProtoError| CoreError::Message(e.to_string()))?;
+        let eng = self.engine.clone();
+        let quota = rt
+            .spawn(async move {
+                eng.refresh_agent_quota(
+                    &NodeId(node_id),
+                    session_id.map(AgentSessionId),
+                    provider_id,
+                )
+                .await
+            })
+            .await
+            .map_err(|e| CoreError::Message(format!("refresh_agent_quota task failed: {e}")))??;
+        serde_json::to_string(&quota)
+            .map_err(|e| CoreError::Message(format!("failed to serialize agent quota: {e}")))
+    }
 }
 
 fn resolve_ffi_tls_trust(
@@ -1228,6 +1642,74 @@ fn progress_state_str(s: ProgressState) -> &'static str {
     }
 }
 
+fn parse_attachments_json(raw: Option<&str>) -> Result<Vec<AgentAttachment>, CoreError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(json) => serde_json::from_str(json)
+            .map_err(|e| CoreError::Message(format!("invalid attachments_json: {e}"))),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn parse_interaction_reply_json(raw: &str) -> Result<InteractionReply, CoreError> {
+    serde_json::from_str(raw).map_err(|e| CoreError::Message(format!("invalid reply_json: {e}")))
+}
+
+fn to_core_provider_availability(p: ProviderAvailability) -> CoreProviderAvailability {
+    CoreProviderAvailability {
+        provider: p.provider.as_str().into(),
+        display_name: p.provider.display_name().into(),
+        installed: p.installed,
+        binary_path: p.binary_path,
+        version: p.version,
+        detail: p.detail,
+    }
+}
+
+fn to_core_agent_session(s: AgentSessionInfo) -> CoreAgentSessionInfo {
+    let agent_title = s
+        .labels
+        .get(LABEL_AGENT_TITLE)
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| Some(s.title.clone()).filter(|t| !t.is_empty()));
+    let capabilities_json =
+        serde_json::to_string(&s.capabilities).unwrap_or_else(|_| "{}".to_string());
+    CoreAgentSessionInfo {
+        session_id: s.session_id.0,
+        node_id: s.node_id.0,
+        provider: s.provider.as_str().into(),
+        provider_display_name: s.provider.display_name().into(),
+        title: s.title,
+        cwd: s.cwd,
+        external_session_id: s.external_session_id,
+        agent: CoreAgentInfo {
+            status: agent_status_str(s.agent.status).into(),
+            agent_name: s
+                .agent
+                .agent_name
+                .or_else(|| Some(s.provider.display_name().to_string())),
+            title: agent_title,
+            summary: s.agent.summary,
+            updated_at: s.agent.updated_at,
+            unread: s.agent.unread,
+            blocked_kind: s.agent.blocked_kind.map(|k| blocked_kind_str(k).into()),
+            progress: s.agent.progress,
+        },
+        capabilities_json,
+        current_model: s.current_model,
+        current_mode: s.current_mode,
+        active_subagents: s.active_subagents,
+        pending_interactions: s.pending_interactions,
+        context_used: s.context_used,
+        context_window: s.context_window,
+        labels: s.labels.into_iter().collect(),
+        created_at: s.created_at,
+        last_activity_at: s.last_activity_at,
+        epoch: s.epoch,
+    }
+}
+
 fn to_core_window(w: nyaterminal_proto::WindowInfo) -> CoreWindowInfo {
     let git_branch = w
         .labels
@@ -1306,5 +1788,82 @@ mod tests {
             resolve_ffi_tls_trust(true, None, None).unwrap(),
             TlsTrustMode::InsecureSkipCertOnly
         ));
+    }
+
+    #[test]
+    fn agent_session_ffi_conversions_and_json_parsers() {
+        use nyaterminal_proto::{AgentAttachmentKind, AgentCapabilities, AgentInfo};
+
+        let avail = to_core_provider_availability(ProviderAvailability {
+            provider: AgentProviderId::Agy,
+            installed: true,
+            binary_path: Some("/usr/local/bin/agy".into()),
+            version: Some("1.2.3".into()),
+            detail: None,
+        });
+        assert_eq!(avail.provider, "agy");
+        assert_eq!(avail.display_name, "Antigravity");
+        assert!(avail.installed);
+
+        let session = to_core_agent_session(AgentSessionInfo {
+            session_id: AgentSessionId("s-42".into()),
+            node_id: NodeId("ntn_host".into()),
+            provider: AgentProviderId::Claude,
+            title: "Fix tests".into(),
+            cwd: "/workspace".into(),
+            external_session_id: Some("ext-99".into()),
+            agent: AgentInfo {
+                status: AgentStatus::Waiting,
+                agent_name: None,
+                summary: Some("Approve bash".into()),
+                updated_at: 1234,
+                unread: true,
+                blocked_kind: Some(BlockedKind::Permission),
+                progress: Some(50),
+            },
+            capabilities: AgentCapabilities {
+                supports_thinking: true,
+                supports_subagents: true,
+                supports_quota: true,
+                ..Default::default()
+            },
+            current_model: Some("claude-sonnet".into()),
+            current_mode: Some("default".into()),
+            active_subagents: 2,
+            pending_interactions: 1,
+            context_used: 4000,
+            context_window: 200_000,
+            labels: BTreeMap::from([("env".into(), "dev".into())]),
+            created_at: 1000,
+            last_activity_at: 1234,
+            epoch: 3,
+        });
+        assert_eq!(session.session_id, "s-42");
+        assert_eq!(session.provider, "claude");
+        assert_eq!(session.provider_display_name, "Claude Code");
+        assert_eq!(session.agent.status, "waiting");
+        assert_eq!(session.agent.agent_name.as_deref(), Some("Claude Code"));
+        assert_eq!(session.agent.blocked_kind.as_deref(), Some("permission"));
+        let parsed_caps: AgentCapabilities =
+            serde_json::from_str(&session.capabilities_json).expect("valid capabilities json");
+        assert!(parsed_caps.supports_thinking && parsed_caps.supports_subagents);
+
+        assert!(parse_attachments_json(None).unwrap().is_empty());
+        assert!(parse_attachments_json(Some("   ")).unwrap().is_empty());
+        let atts = parse_attachments_json(Some(
+            r#"[{"kind":"image","path":"/tmp/a.png","mime_type":"image/png"}]"#,
+        ))
+        .unwrap();
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0].kind, AgentAttachmentKind::Image);
+        assert!(parse_attachments_json(Some("not-json")).is_err());
+
+        let reply = parse_interaction_reply_json(
+            r#"{"request_id":"req-1","selected_option_id":"allow_once","answers":{},"free_text":null,"allow":true}"#,
+        )
+        .unwrap();
+        assert_eq!(reply.request_id, "req-1");
+        assert!(reply.allow);
+        assert!(parse_interaction_reply_json("{bad").is_err());
     }
 }

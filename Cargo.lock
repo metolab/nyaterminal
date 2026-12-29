@@ -1848,6 +1848,7 @@ dependencies = [
  "parking_lot",
  "rand 0.8.8",
  "reqwest",
+ "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
@@ -1909,6 +1910,7 @@ version = "0.0.0"
 dependencies = [
  "postcard",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "ulid",
 ]

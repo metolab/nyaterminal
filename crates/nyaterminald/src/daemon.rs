@@ -261,11 +261,17 @@ impl RunningDaemon {
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let handoff_windows = self.manager.freeze_all_for_upgrade().await?;
+        let handoff_agents = self.manager.freeze_agent_sessions_for_upgrade().await;
         // Flush `sessions.json` AFTER freezing windows (so final `tail_batch` bytes are included)
         // and freeze the store so aborting tasks cannot overwrite it before `execve`.
         if let Err(e) = self
             .session_store
-            .flush_and_freeze(self.manager.snapshot_persisted_windows(false))
+            .flush_and_freeze_full(async {
+                (
+                    self.manager.snapshot_persisted_windows(false).await,
+                    self.manager.snapshot_persisted_agent_sessions().await,
+                )
+            })
             .await
         {
             warn!("failed flushing sessions.json before hot upgrade: {e}");
@@ -277,6 +283,7 @@ impl RunningDaemon {
             relay_url: self.relay_url.clone(),
             insecure_skip_tls_verify: self.insecure_skip_tls_verify,
             windows: handoff_windows,
+            agent_sessions: handoff_agents,
         };
 
         let state_path = self.config_dir.join("upgrade-state.bin");
@@ -344,7 +351,12 @@ impl RunningDaemon {
             }
         } else if let Err(e) = self
             .session_store
-            .flush_and_freeze(self.manager.snapshot_persisted_windows(true))
+            .flush_and_freeze_full(async {
+                (
+                    self.manager.snapshot_persisted_windows(true).await,
+                    self.manager.snapshot_persisted_agent_sessions().await,
+                )
+            })
             .await
         {
             warn!("failed persisting sessions on shutdown: {e}");
@@ -467,11 +479,15 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
     let mut spawn_crash_loop_health_timer = false;
     if let Some(state) = opts.restore_state {
         let count = manager.restore_handoff_windows(state.windows).await?;
+        let agent_count = manager
+            .restore_handoff_agent_sessions(state.agent_sessions)
+            .await;
         info!(
-            "hot upgrade complete (pid={}, generation={}, restored_windows={})",
+            "hot upgrade complete (pid={}, generation={}, restored_windows={}, restored_agents={})",
             std::process::id(),
             generation,
-            count
+            count,
+            agent_count
         );
     } else if opts.restore_sessions && stored_cfg.restore_sessions_on_start {
         match SessionStore::load(session_store.path()) {
@@ -486,27 +502,34 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
                     stored_cfg.restore_osc7577_programs,
                 );
                 session_store.set_crash_loop_state(rapid_count, started_at);
-                if has_windows {
+                if has_windows || !persisted.agent_sessions.is_empty() {
                     if stored_cfg.restore_osc7577_programs && !allow_osc7577_exec {
                         warn!(
                             rapid_count,
                             "rapid cold-restart crash loop detected; degrading OSC 7577 restores to directory-only shells"
                         );
                     }
-                    let pre_state = session_store.build_state(persisted.windows.clone());
+                    let pre_state = session_store.build_state_with_agents(
+                        persisted.windows.clone(),
+                        persisted.agent_sessions.clone(),
+                    );
                     if let Err(e) = session_store.write_state_locked(pre_state).await {
                         warn!("failed updating pre-restore crash-loop metadata: {e}");
                     }
                     let count = manager
                         .restore_persisted_sessions(persisted.windows, allow_osc7577_exec)
                         .await;
+                    let agent_count = manager
+                        .restore_persisted_agent_sessions(persisted.agent_sessions)
+                        .await;
                     info!(
-                        "cold restore complete (pid={}, restored_windows={}, osc7577_exec={})",
+                        "cold restore complete (pid={}, restored_windows={}, restored_agents={}, osc7577_exec={})",
                         std::process::id(),
                         count,
+                        agent_count,
                         allow_osc7577_exec
                     );
-                    spawn_crash_loop_health_timer = true;
+                    spawn_crash_loop_health_timer = has_windows;
                 }
             }
             Ok(None) => {}
@@ -577,12 +600,18 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
     // never overwrite `sessions.json`.
     {
         let mgr = manager.clone();
-        tasks.push(
-            session_store.arm_and_spawn_debouncer(acceptors_cancel.clone(), move || {
+        tasks.push(session_store.arm_and_spawn_debouncer_full(
+            acceptors_cancel.clone(),
+            move || {
                 let mgr = mgr.clone();
-                async move { mgr.snapshot_persisted_windows(false).await }
-            }),
-        );
+                async move {
+                    (
+                        mgr.snapshot_persisted_windows(false).await,
+                        mgr.snapshot_persisted_agent_sessions().await,
+                    )
+                }
+            },
+        ));
     }
     if spawn_crash_loop_health_timer {
         let store = session_store.clone();

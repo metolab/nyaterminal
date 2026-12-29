@@ -4,7 +4,9 @@
 
 use crate::resume::HandoffResumeState;
 use anyhow::{Result, anyhow};
-use nyaterminal_proto::{AgentInfo, AgentStatus, BlockedKind, NodeId, WindowId};
+use nyaterminal_proto::{
+    AgentInfo, AgentSessionSnapshot, AgentStatus, BlockedKind, NodeId, WindowId,
+};
 pub use nyaterminal_proto::{
     SemVer, compare_semver, normalize_version_str, parse_semver, policy_allows_upgrade,
 };
@@ -221,6 +223,11 @@ impl Default for HandoffWindow {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffAgentSession {
+    pub snapshot: AgentSessionSnapshot,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpgradeHandoffState {
@@ -230,6 +237,8 @@ pub struct UpgradeHandoffState {
     pub relay_url: Option<String>,
     pub insecure_skip_tls_verify: bool,
     pub windows: Vec<HandoffWindow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_sessions: Vec<HandoffAgentSession>,
 }
 
 impl UpgradeHandoffState {
@@ -1062,6 +1071,7 @@ mod tests {
                     grace_remaining_ms: 0,
                 }),
             }],
+            agent_sessions: Vec::new(),
         };
 
         let encoded = state.encode_versioned().unwrap();

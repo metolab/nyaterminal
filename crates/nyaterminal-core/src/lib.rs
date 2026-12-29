@@ -11,4 +11,4 @@ pub use fleet::{
     default_client_data_dir, load_or_create_client_identity,
 };
 pub use logging::{export_core_logs, init_core_logging, set_core_log_forwarder};
-pub use peer::{PeerClient, PeerRuntimeHooks, TerminalStreamEvent};
+pub use peer::{AgentStreamEvent, PeerClient, PeerRuntimeHooks, TerminalStreamEvent};

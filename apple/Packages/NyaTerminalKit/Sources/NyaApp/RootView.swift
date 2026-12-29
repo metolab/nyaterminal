@@ -1,3 +1,4 @@
+import NyaAgentUI
 import NyaCore
 import NyaFilesUI
 import NyaTerminalUI
@@ -214,12 +215,22 @@ public final class AppSessionRegistry {
     }
 }
 
+struct NewSessionLaunchTarget: Identifiable {
+    let id = UUID()
+    let nodeId: String?
+    let cwd: String?
+    let mode: SessionLaunchMode
+}
+
 public struct NyaRootView: View {
     @Bindable var store: FleetStore
     public let registry: AppSessionRegistry
     private let onOpenSettings: (() -> Void)?
 
     @State private var activeSession: GhosttyWindowSession?
+    @State private var agentRegistry = AgentSessionRegistry()
+    @State private var newSessionPrompt: NewSessionLaunchTarget?
+    @State private var agentLaunchError: String?
     @State private var lastHandledUserSelectionRevision: UInt64 = 0
     @State private var fileWorkspace = FileWorkspaceStore()
     @State private var previewCoordinator: FilePreviewCoordinator
@@ -290,6 +301,89 @@ public struct NyaRootView: View {
         Task { _ = try? await store.createWindow(on: nodeId, cwd: cwd, cols: cols, rows: rows) }
     }
 
+    private func inheritedDirectoryForNewSession(on nodeId: String?) -> String? {
+        guard let nodeId else { return nil }
+        if let agent = store.selectedAgentSession(),
+           agent.nodeId == nodeId {
+            let trimmed = agent.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        if let win = store.selectedWindow(),
+           win.nodeId == nodeId,
+           let dir = normalizedDirectoryKey(for: win) {
+            return dir
+        }
+        if store.filesShown,
+           let activeFiles = fileWorkspace.activeModel,
+           activeFiles.nodeId == nodeId {
+            let trimmed = activeFiles.currentPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    private func presentNewSessionLauncher(
+        on nodeId: String?,
+        cwd: String?,
+        preferredMode: SessionLaunchMode? = nil
+    ) {
+        let resolvedNodeId = nodeId
+            ?? store.selectedNode()?.nodeId
+            ?? store.orderedHostNodes().first(where: { $0.connected })?.nodeId
+        let trimmedExplicit = cwd?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedCwd = (trimmedExplicit?.isEmpty == false)
+            ? trimmedExplicit
+            : inheritedDirectoryForNewSession(on: resolvedNodeId)
+        let mode = preferredMode ?? store.preferences.defaultSessionLaunchMode
+        #if !os(macOS)
+        SoftwareKeyboard.dismiss()
+        #endif
+        newSessionPrompt = NewSessionLaunchTarget(
+            nodeId: resolvedNodeId,
+            cwd: resolvedCwd,
+            mode: mode
+        )
+    }
+
+    private func launchNativeAgentSession(
+        on nodeId: String,
+        provider: AgentProviderKind,
+        cwd: String?,
+        model: String?,
+        mode: String?,
+        effort: String?
+    ) {
+        Task { @MainActor in
+            do {
+                let info = try await store.createAgentSession(
+                    on: nodeId,
+                    provider: provider,
+                    cwd: cwd,
+                    model: model,
+                    mode: mode,
+                    effort: effort
+                )
+                let sel = AgentSessionSelection(nodeId: nodeId, sessionId: info.sessionId)
+                _ = agentRegistry.controller(for: sel, store: store, initialInfo: info)
+                store.selectAgentSession(sel)
+                #if !os(macOS)
+                iosCompactColumn = .detail
+                #endif
+            } catch {
+                agentLaunchError = error.nyaDisplayMessage
+            }
+        }
+    }
+
+    private func closeAgentSession(_ sel: AgentSessionSelection) {
+        agentRegistry.detachAndRemove(sel, store: store)
+        Task { try? await store.closeAgentSession(nodeId: sel.nodeId, sessionId: sel.sessionId) }
+    }
+
     private func wireFileModelCallbacks(_ model: FileBrowserModel) {
         model.onRequestPreview = { [previewCoordinator] nodeId, siblings, row in
             previewCoordinator.open(nodeId: nodeId, siblings: siblings, selected: row)
@@ -297,23 +391,47 @@ public struct NyaRootView: View {
         model.onSelectionChangedForPreview = { [previewCoordinator] nodeId, siblings, row in
             previewCoordinator.followSelectionIfVisible(nodeId: nodeId, siblings: siblings, selected: row)
         }
-        model.onInsertPathsInTerminal = { [registry, store] paths in
-            guard let sel = store.selection, let sess = registry.currentSession(for: sel) else {
-                model.clipboardService.copyPaths(paths)
-                model.showToast("Copied path (no active terminal)")
+        model.onInsertPathsInTerminal = { [registry, agentRegistry, store] paths in
+            let escaped = paths.map(shellQuotePath).joined(separator: " ")
+            if let sel = store.selection, let sess = registry.currentSession(for: sel) {
+                #if !os(macOS)
+                iosCompactColumn = .detail
+                registry.setActiveSelection(sel)
+                #endif
+                sess.pasteText(escaped)
+                #if os(macOS)
+                sess.focusTerminal()
+                #else
+                showIOSFilesSheet = false
+                #endif
                 return
             }
-            let escaped = paths.map(shellQuotePath).joined(separator: " ")
-            #if !os(macOS)
-            iosCompactColumn = .detail
-            registry.setActiveSelection(sel)
-            #endif
-            sess.pasteText(escaped)
-            #if os(macOS)
-            sess.focusTerminal()
-            #else
-            showIOSFilesSheet = false
-            #endif
+            if let asel = store.agentSelection, let ctrl = agentRegistry.currentController(for: asel) {
+                if model.nodeId == asel.nodeId {
+                    ctrl.attachHostPaths(paths, store: store)
+                } else {
+                    let refs = paths.map { p -> FileTransferRef in
+                        let name = URL(fileURLWithPath: p).lastPathComponent
+                        let row = model.rows.first(where: { $0.path == p })
+                        return FileTransferRef(
+                            nodeId: model.nodeId,
+                            path: p,
+                            name: name,
+                            isDirectory: row?.isDirectory ?? false,
+                            size: row?.size ?? 0
+                        )
+                    }
+                    ctrl.ingestClipboardPayload(.nyaFiles(refs), store: store)
+                }
+                ctrl.requestComposerFocus()
+                #if !os(macOS)
+                iosCompactColumn = .detail
+                showIOSFilesSheet = false
+                #endif
+                return
+            }
+            model.clipboardService.copyPaths(paths)
+            model.showToast("Copied path (no active session)")
         }
     }
 
@@ -322,7 +440,8 @@ public struct NyaRootView: View {
         let windowId = (overrideNodeId == nil || overrideNodeId == store.selection?.nodeId)
             ? store.selection?.windowId
             : nil
-        let defaultPath = overrideDirectory ?? store.selectedWindow()?.cwd ?? "~"
+        let agentCwd = store.selectedAgentSession().flatMap { $0.cwd.isEmpty ? nil : $0.cwd }
+        let defaultPath = overrideDirectory ?? agentCwd ?? store.selectedWindow()?.cwd ?? "~"
         let model = fileWorkspace.ensureModel(
             store: store,
             nodeId: nodeId,
@@ -363,9 +482,18 @@ public struct NyaRootView: View {
 
     private func focusActiveTerminal() {
         #if os(macOS)
-        guard let sel = store.selection else { return }
-        DispatchQueue.main.async {
-            registry.currentSession(for: sel)?.focusTerminal()
+        if let sel = store.selection {
+            DispatchQueue.main.async {
+                registry.currentSession(for: sel)?.focusTerminal()
+            }
+        } else if let asel = store.agentSelection {
+            DispatchQueue.main.async {
+                agentRegistry.controller(
+                    for: asel,
+                    store: store,
+                    initialInfo: store.selectedAgentSession()
+                ).requestComposerFocus()
+            }
         }
         #endif
     }
@@ -377,8 +505,9 @@ public struct NyaRootView: View {
         previewCoordinator.onOpenDirectory = { nodeId, path in
             openDirectoryInFiles(nodeId: nodeId, path: path)
         }
-        store.onNodeReconnected = { [registry] nodeId in
+        store.onNodeReconnected = { [registry, agentRegistry, store] nodeId in
             registry.reattachAll(onNode: nodeId)
+            agentRegistry.reattachAll(onNode: nodeId, store: store)
         }
         store.onOpenURLRequest = { [registry, store] nodeId, windowId, url in
             guard store.preferences.remoteOpenURL == .ask else { return }
@@ -392,13 +521,15 @@ public struct NyaRootView: View {
                   NSApp.keyWindow?.identifier == NyaTheme.mainWindowIdentifier,
                   !showSettingsSheet,
                   !store.showQuickSwitcher,
-                  labelEditorTarget == nil
+                  labelEditorTarget == nil,
+                  newSessionPrompt == nil
             else { return }
             #else
             guard UIApplication.shared.applicationState == .active,
                   !showIOSFilesSheet,
                   !showSettingsSheet,
-                  !store.showQuickSwitcher
+                  !store.showQuickSwitcher,
+                  newSessionPrompt == nil
             else { return }
             #endif
             session.enqueueRemoteOpenURL(url)
@@ -412,6 +543,9 @@ public struct NyaRootView: View {
         #endif
         store.start()
         syncActiveSession(for: store.selection)
+        if let asel = store.agentSelection {
+            _ = agentRegistry.controller(for: asel, store: store, initialInfo: store.selectedAgentSession())
+        }
         #if canImport(AppKit)
         DispatchQueue.main.async {
             FileTypes.prewarmCommonIcons()
@@ -426,9 +560,9 @@ public struct NyaRootView: View {
         }
         #if !os(macOS)
         SoftwareKeyboard.dismiss()
-        if next == nil {
+        if next == nil && store.agentSelection == nil {
             iosCompactColumn = .sidebar
-        } else if shouldClaim {
+        } else if next != nil && shouldClaim {
             iosCompactColumn = .detail
         }
         #endif
@@ -436,6 +570,32 @@ public struct NyaRootView: View {
         if let sel = next {
             if shouldClaim {
                 store.acknowledgeAgent(nodeId: sel.nodeId, windowId: sel.windowId)
+            }
+            if store.filesShown {
+                syncFileWorkspace()
+            }
+            focusActiveTerminal()
+        }
+    }
+
+    private func handleAgentSelectionChange(_ next: AgentSessionSelection?) {
+        let shouldClaim = store.userSelectionRevision != lastHandledUserSelectionRevision
+        if shouldClaim {
+            lastHandledUserSelectionRevision = store.userSelectionRevision
+        }
+        #if !os(macOS)
+        SoftwareKeyboard.dismiss()
+        if next == nil && store.selection == nil {
+            iosCompactColumn = .sidebar
+        } else if next != nil && shouldClaim {
+            iosCompactColumn = .detail
+        }
+        #endif
+        if let asel = next {
+            registry.setActiveSelection(nil)
+            _ = agentRegistry.controller(for: asel, store: store, initialInfo: store.selectedAgentSession())
+            if shouldClaim {
+                store.acknowledgeAgentSession(nodeId: asel.nodeId, sessionId: asel.sessionId)
             }
             if store.filesShown {
                 syncFileWorkspace()
@@ -484,6 +644,8 @@ public struct NyaRootView: View {
                 }
                 store.acknowledgeAgentIfNeeded(nodeId: sel.nodeId, windowId: sel.windowId)
             }
+        } else if let asel = store.agentSelection, isIOSTerminalDetailVisible {
+            store.acknowledgeAgentSession(nodeId: asel.nodeId, sessionId: asel.sessionId)
         }
     }
     #endif
@@ -503,6 +665,22 @@ public struct NyaRootView: View {
             }
             .onChange(of: labelEditorTarget?.id) { _, id in
                 if id == nil { focusActiveTerminal() }
+            }
+            .onChange(of: newSessionPrompt?.id) { _, id in
+                if id == nil { focusActiveTerminal() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .nyaOpenNewAgentSession)) { _ in
+                let target = store.currentDirectoryWindowTarget()
+                presentNewSessionLauncher(
+                    on: target?.nodeId,
+                    cwd: target?.cwd,
+                    preferredMode: .nativeAgent
+                )
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .nyaDetachAgentSession)) { note in
+                if let sel = note.object as? AgentSessionSelection {
+                    agentRegistry.detachAndRemove(sel, store: store)
+                }
             }
             .onChange(of: store.fileJump?.id) { _, _ in
                 guard let req = store.fileJump else { return }
@@ -538,12 +716,51 @@ public struct NyaRootView: View {
                 store: store,
                 onOpenSettings: { triggerSettings() },
                 onCreateWindow: { nodeId in createWindowUsingActiveViewport(on: nodeId) },
+                onCreateAgentSession: { nodeId in
+                    presentNewSessionLauncher(on: nodeId, cwd: nil, preferredMode: .nativeAgent)
+                },
                 onDismiss: { store.showQuickSwitcher = false }
+            )
+            .preferredColorScheme(store.preferences.appearance.swiftUIScheme)
+        }
+        .sheet(item: $newSessionPrompt) { target in
+            NewSessionSheet(
+                store: store,
+                initialNodeId: target.nodeId,
+                initialCwd: target.cwd,
+                initialMode: target.mode,
+                onCreateTerminal: { nodeId, cwd in
+                    newSessionPrompt = nil
+                    createWindowUsingActiveViewport(on: nodeId, cwd: cwd)
+                },
+                onCreateAgent: { nodeId, provider, cwd, model, mode, effort in
+                    newSessionPrompt = nil
+                    launchNativeAgentSession(
+                        on: nodeId,
+                        provider: provider,
+                        cwd: cwd,
+                        model: model,
+                        mode: mode,
+                        effort: effort
+                    )
+                }
             )
             .preferredColorScheme(store.preferences.appearance.swiftUIScheme)
         }
         .sheet(item: $labelEditorTarget) { target in
             LabelEditorSheet(store: store, target: target)
+        }
+        .alert(
+            "Unable to Start Agent Session",
+            isPresented: Binding(
+                get: { agentLaunchError != nil },
+                set: { if !$0 { agentLaunchError = nil } }
+            ),
+            presenting: agentLaunchError
+        ) { _ in
+            Button("OK", role: .cancel) { agentLaunchError = nil }
+        } message: { message in
+            Text(message)
         }
     }
 
@@ -626,12 +843,26 @@ public struct NyaRootView: View {
                     syncActiveSession(for: sel)
                 }
             }
+            .onChange(of: store.nodes) { _, nextNodes in
+                agentRegistry.pruneDeadSessions(using: nextNodes, store: store)
+            }
             .onChange(of: store.selection) { _, next in
                 handleSelectionChange(next)
+            }
+            .onChange(of: store.agentSelection) { _, next in
+                handleAgentSelectionChange(next)
             }
             .onChange(of: store.userSelectionRevision) { _, rev in
                 guard rev != lastHandledUserSelectionRevision else { return }
                 lastHandledUserSelectionRevision = rev
+                if let asel = store.agentSelection {
+                    #if !os(macOS)
+                    iosCompactColumn = .detail
+                    #endif
+                    store.acknowledgeAgentSession(nodeId: asel.nodeId, sessionId: asel.sessionId)
+                    _ = agentRegistry.controller(for: asel, store: store, initialInfo: store.selectedAgentSession())
+                    return
+                }
                 guard let sel = store.selection else { return }
                 #if !os(macOS)
                 iosCompactColumn = .detail
@@ -644,7 +875,7 @@ public struct NyaRootView: View {
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
                 guard let win = note.object as? NSWindow,
                       win.identifier == NyaTheme.mainWindowIdentifier else { return }
-                if !showSettingsSheet && !store.showQuickSwitcher && labelEditorTarget == nil {
+                if !showSettingsSheet && !store.showQuickSwitcher && labelEditorTarget == nil && newSessionPrompt == nil {
                     activeSession?.claimControl()
                 }
             }
@@ -735,15 +966,69 @@ public struct NyaRootView: View {
                 }
                 store.filesShown.toggle()
             },
+            newSessionMenu: { macNewSessionMenu },
             moreMenu: { macMoreMenu }
         ))
+    }
+
+    private var macNewSessionMenu: some View {
+        let target = store.currentDirectoryWindowTarget()
+        let defaultMode = store.preferences.defaultSessionLaunchMode
+        return Menu {
+            Button {
+                if let target {
+                    createWindowUsingActiveViewport(on: target.nodeId, cwd: target.cwd)
+                }
+            } label: {
+                Label("New Terminal (TUI)", systemImage: "terminal")
+            }
+            .disabled(target == nil)
+
+            Button {
+                presentNewSessionLauncher(
+                    on: target?.nodeId,
+                    cwd: target?.cwd,
+                    preferredMode: .nativeAgent
+                )
+            } label: {
+                Label("New Native Agent…", systemImage: "sparkles")
+            }
+            .disabled(target == nil)
+
+            Divider()
+
+            Button {
+                presentNewSessionLauncher(
+                    on: target?.nodeId,
+                    cwd: target?.cwd,
+                    preferredMode: defaultMode
+                )
+            } label: {
+                Label("New Session… (Mode: \(defaultMode.shortTitle))", systemImage: defaultMode.systemImage)
+            }
+            .disabled(target == nil)
+        } label: {
+            Image(systemName: "plus")
+        }
+        .menuIndicator(.hidden)
+        .help("New Session (Default: \(defaultMode.title))")
+        .focusEffectDisabled()
     }
 
     private var macMoreMenu: some View {
         Menu {
             if let node = store.selectedNode() {
-                Button("New Window") {
+                Button("New Terminal (TUI)") {
                     createWindowUsingActiveViewport(on: node.nodeId)
+                }
+                .disabled(!node.connected)
+
+                Button("New Native Agent…") {
+                    presentNewSessionLauncher(
+                        on: node.nodeId,
+                        cwd: store.currentDirectoryWindowTarget()?.cwd,
+                        preferredMode: .nativeAgent
+                    )
                 }
                 .disabled(!node.connected)
             }
@@ -754,6 +1039,10 @@ public struct NyaRootView: View {
                 }
                 Button(win.labels[LabelKey.pinned] == "true" ? "Unpin Window" : "Pin Window") {
                     store.toggleWindowPinned(nodeId: win.nodeId, windowId: win.windowId)
+                }
+            } else if let agent = store.selectedAgentSession() {
+                Button("Close Agent Session") {
+                    closeAgentSession(AgentSessionSelection(nodeId: agent.nodeId, sessionId: agent.sessionId))
                 }
             }
 
@@ -804,6 +1093,15 @@ public struct NyaRootView: View {
                     try? await store.closeWindow(nodeId: sel.nodeId, windowId: sel.windowId)
                 }
             },
+            onSelectAgentSession: { sel in
+                store.selectAgentSession(sel)
+            },
+            onCloseAgentSession: { sel in
+                closeAgentSession(sel)
+            },
+            onCreateAgentSession: { nodeId, cwd in
+                presentNewSessionLauncher(on: nodeId, cwd: cwd, preferredMode: .nativeAgent)
+            },
             onOpenDirectoryInFiles: { nodeId, dirPath in
                 openDirectoryInFiles(nodeId: nodeId, path: dirPath)
             },
@@ -831,10 +1129,54 @@ public struct NyaRootView: View {
         }
     }
 
-    /// Full-bleed terminal extending all the way up under the transparent toolbar (zero header!).
+    /// Full-bleed terminal or Native Agent surface.
     @ViewBuilder
     private var terminalDetailArea: some View {
-        if let sel = store.selection {
+        if let asel = store.agentSelection {
+            let node = store.nodes.first(where: { $0.nodeId == asel.nodeId })
+            let info = store.selectedAgentSession()
+            let controller = agentRegistry.controller(for: asel, store: store, initialInfo: info, autoAttach: false)
+
+            VStack(spacing: 0) {
+                if let node, !node.connected {
+                    HStack(spacing: 8) {
+                        Circle().fill(Color.orange).frame(width: 7, height: 7)
+                        Text("\(node.displayName) is disconnected")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Reconnect") {
+                            store.reloadNode(node.nodeId)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial)
+                }
+
+                NyaAgentSurface(
+                    controller: controller,
+                    store: store,
+                    onOpenFile: { path, line in
+                        store.fileJump = FileJumpRequest(nodeId: asel.nodeId, path: path, line: line)
+                    },
+                    onCloseSession: {
+                        closeAgentSession(asel)
+                    },
+                    onNewSession: {
+                        presentNewSessionLauncher(
+                            on: asel.nodeId,
+                            cwd: info.flatMap { $0.cwd.isEmpty ? nil : $0.cwd },
+                            preferredMode: .nativeAgent
+                        )
+                    }
+                )
+                .id(asel)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        } else if let sel = store.selection {
             let node = store.nodes.first(where: { $0.nodeId == sel.nodeId })
             let hasNotice = (node != nil && !(node?.connected ?? true))
             let session = (activeSession?.nodeId == sel.nodeId && activeSession?.windowId == sel.windowId)
@@ -920,6 +1262,16 @@ public struct NyaRootView: View {
                 },
                 onEditLabels: { target in
                     labelEditorTarget = target
+                },
+                onSelectAgentSession: { sel in
+                    iosCompactColumn = .detail
+                    store.selectAgentSession(sel)
+                },
+                onCloseAgentSession: { sel in
+                    closeAgentSession(sel)
+                },
+                onCreateAgentSession: { nodeId, cwd in
+                    presentNewSessionLauncher(on: nodeId, cwd: cwd, preferredMode: .nativeAgent)
                 }
             )
             .navigationTitle(Brand.name)
@@ -927,18 +1279,169 @@ public struct NyaRootView: View {
             .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 340)
             .modifier(IOSSidebarToolbar(
                 hostUpgradeState: SidebarHostUpgradeState.resolve(store: store, requireSidebarShown: false),
+                hasConnectedNode: store.orderedHostNodes().contains(where: { $0.connected }),
                 onTriggerSettings: { triggerSettings() },
                 onUpgradeAllHosts: {
                     Task { await store.upgradeAllOutdatedHosts() }
+                },
+                onNewTerminal: {
+                    if let target = store.currentDirectoryWindowTarget() {
+                        createWindowUsingActiveViewport(on: target.nodeId, cwd: target.cwd)
+                    }
+                },
+                onNewNativeAgent: {
+                    let target = store.currentDirectoryWindowTarget()
+                    presentNewSessionLauncher(on: target?.nodeId, cwd: target?.cwd, preferredMode: .nativeAgent)
                 }
             ))
         } detail: {
-            if let sel = store.selection {
+            if let asel = store.agentSelection {
+                iOSAgentDetail(sel: asel)
+            } else if let sel = store.selection {
                 iOSTerminalDetail(sel: sel)
             } else {
                 emptyDetailView
                     .navigationTitle(Brand.name)
                     .navigationBarTitleDisplayMode(.inline)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func iOSAgentDetail(sel: AgentSessionSelection) -> some View {
+        let node = store.nodes.first(where: { $0.nodeId == sel.nodeId })
+        let info = store.selectedAgentSession()
+        let controller = agentRegistry.controller(for: sel, store: store, initialInfo: info, autoAttach: false)
+        let title = info.map(agentSessionDisplayTitle) ?? "Agent"
+        let providerLabel = info?.providerKind.displayName ?? "Native Agent"
+        let subtitle: String? = {
+            guard let node else { return providerLabel }
+            if !node.connected {
+                return "\(node.displayName) · \(node.online ? "Reconnecting…" : "Offline")"
+            }
+            return "\(node.displayName) · \(providerLabel)"
+        }()
+        let cwdPath = info.flatMap { $0.cwd.isEmpty ? nil : $0.cwd }
+
+        VStack(spacing: 0) {
+            if let node, !node.connected {
+                HStack(spacing: 8) {
+                    Circle().fill(Color.orange).frame(width: 7, height: 7)
+                    Text("\(node.displayName) is \(node.online ? "reconnecting…" : "disconnected")")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("Reconnect") {
+                        store.reloadNode(node.nodeId)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(.bar)
+                Divider()
+            }
+
+            NyaAgentSurface(
+                controller: controller,
+                store: store,
+                onOpenFile: { path, line in
+                    store.fileJump = FileJumpRequest(nodeId: sel.nodeId, path: path, line: line)
+                },
+                onCloseSession: {
+                    closeAgentSession(sel)
+                },
+                onNewSession: {
+                    presentNewSessionLauncher(
+                        on: sel.nodeId,
+                        cwd: cwdPath,
+                        preferredMode: .nativeAgent
+                    )
+                }
+            )
+            .id(sel)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(NyaTheme.terminalBackground.ignoresSafeArea())
+        .navigationTitle(title)
+        .nyaIOSSubtitle(subtitle)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    SoftwareKeyboard.dismiss()
+                    openDirectoryInFiles(nodeId: sel.nodeId, path: cwdPath ?? "~")
+                } label: {
+                    Label("Files", systemImage: showIOSFilesSheet ? "folder.fill" : "folder")
+                }
+                .disabled(!(node?.connected ?? false))
+                .accessibilityIdentifier("files.toggle")
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    Section {
+                        Button {
+                            presentNewSessionLauncher(
+                                on: sel.nodeId,
+                                cwd: cwdPath,
+                                preferredMode: .nativeAgent
+                            )
+                        } label: {
+                            Label("New Native Agent…", systemImage: "sparkles")
+                        }
+                        .disabled(!(node?.connected ?? false))
+
+                        Button {
+                            createWindowUsingActiveViewport(on: sel.nodeId, cwd: cwdPath)
+                        } label: {
+                            Label("New Terminal (TUI)", systemImage: "terminal")
+                        }
+                        .disabled(!(node?.connected ?? false))
+
+                        Button {
+                            SoftwareKeyboard.dismiss()
+                            store.showQuickSwitcher = true
+                        } label: {
+                            Label("Go Anywhere…", systemImage: "magnifyingglass")
+                        }
+                    }
+
+                    Section {
+                        Button {
+                            SoftwareKeyboard.dismiss()
+                            openDirectoryInFiles(nodeId: sel.nodeId, path: cwdPath ?? "~")
+                        } label: {
+                            Label("Show Files", systemImage: "folder")
+                        }
+                        .disabled(!(node?.connected ?? false))
+
+                        Button {
+                            store.reloadNode(sel.nodeId)
+                        } label: {
+                            Label("Reload \(node?.displayName ?? sel.nodeId)", systemImage: "arrow.clockwise")
+                        }
+
+                        Button {
+                            SoftwareKeyboard.dismiss()
+                            triggerSettings()
+                        } label: {
+                            Label("Settings…", systemImage: "gearshape")
+                        }
+                    }
+
+                    Section {
+                        Button(role: .destructive) {
+                            closeAgentSession(sel)
+                        } label: {
+                            Label("Close Session", systemImage: "xmark")
+                        }
+                    }
+                } label: {
+                    Label("More", systemImage: "ellipsis")
+                }
+                .accessibilityIdentifier("agent.more")
             }
         }
     }
@@ -1075,6 +1578,13 @@ public struct NyaRootView: View {
                     onNewWindow: {
                         createWindowUsingActiveViewport(on: sel.nodeId)
                     },
+                    onNewNativeAgent: {
+                        presentNewSessionLauncher(
+                            on: sel.nodeId,
+                            cwd: win.flatMap(normalizedDirectoryKey(for:)),
+                            preferredMode: .nativeAgent
+                        )
+                    },
                     onGoAnywhere: {
                         SoftwareKeyboard.dismiss()
                         store.showQuickSwitcher = true
@@ -1109,19 +1619,45 @@ public struct NyaRootView: View {
     // MARK: - Shared Helpers
 
     private var emptyDetailView: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "terminal")
+        let defaultMode = store.preferences.defaultSessionLaunchMode
+        return VStack(spacing: 14) {
+            Image(systemName: defaultMode.systemImage)
                 .font(.system(size: 34, weight: .light))
                 .foregroundStyle(.tertiary)
-            Text("No Terminal Selected")
+            Text("No Session Selected")
                 .font(.headline)
                 .foregroundStyle(.secondary)
             HStack(spacing: 10) {
                 if let node = store.orderedHostNodes().first(where: { $0.connected }) {
-                    Button("New Window") {
-                        createWindowUsingActiveViewport(on: node.nodeId)
+                    if defaultMode == .nativeAgent {
+                        Button {
+                            presentNewSessionLauncher(on: node.nodeId, cwd: nil, preferredMode: .nativeAgent)
+                        } label: {
+                            Label("New Native Agent…", systemImage: "sparkles")
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        Button {
+                            createWindowUsingActiveViewport(on: node.nodeId)
+                        } label: {
+                            Label("New Terminal (TUI)", systemImage: "terminal")
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        Button {
+                            createWindowUsingActiveViewport(on: node.nodeId)
+                        } label: {
+                            Label("New Terminal (TUI)", systemImage: "terminal")
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        Button {
+                            presentNewSessionLauncher(on: node.nodeId, cwd: nil, preferredMode: .nativeAgent)
+                        } label: {
+                            Label("New Native Agent…", systemImage: "sparkles")
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.borderedProminent)
                 }
                 if store.relayURL.isEmpty {
                     Button("Configure Relay…") {
@@ -1343,12 +1879,13 @@ private struct HostUpgradeToolbarButton: View {
 #if os(macOS)
 // MARK: - Original NyaTerminal Chromeless Floating macOS Toolbar (No Sidebar Toggle Button)
 
-private struct ChromelessMacToolbar<MoreMenu: View>: ViewModifier {
+private struct ChromelessMacToolbar<NewSessionMenu: View, MoreMenu: View>: ViewModifier {
     let hostUpgradeState: SidebarHostUpgradeState?
     let onUpgradeAllHosts: () -> Void
     let showFilesToggle: Bool
     let filesOpen: Bool
     let toggleFiles: () -> Void
+    @ViewBuilder let newSessionMenu: () -> NewSessionMenu
     @ViewBuilder let moreMenu: () -> MoreMenu
 
     func body(content: Content) -> some View {
@@ -1375,6 +1912,7 @@ private struct ChromelessMacToolbar<MoreMenu: View>: ViewModifier {
                     ToolbarSpacer(.flexible)
 
                     ToolbarItemGroup(placement: .primaryAction) {
+                        newSessionMenu()
                         if showFilesToggle {
                             Button(action: toggleFiles) {
                                 Image(systemName: filesOpen ? "folder.fill" : "folder")
@@ -1401,6 +1939,7 @@ private struct ChromelessMacToolbar<MoreMenu: View>: ViewModifier {
                     }
 
                     ToolbarItemGroup(placement: .primaryAction) {
+                        newSessionMenu()
                         if showFilesToggle {
                             Button(action: toggleFiles) {
                                 Image(systemName: filesOpen ? "folder.fill" : "folder")
@@ -1426,6 +1965,7 @@ private struct ChromelessMacToolbar<MoreMenu: View>: ViewModifier {
                     }
 
                     ToolbarItemGroup(placement: .primaryAction) {
+                        newSessionMenu()
                         if showFilesToggle {
                             Button(action: toggleFiles) {
                                 Image(systemName: filesOpen ? "folder.fill" : "folder")
@@ -1440,12 +1980,15 @@ private struct ChromelessMacToolbar<MoreMenu: View>: ViewModifier {
     }
 }
 #else
-// MARK: - iOS Sidebar Navigation Bar (Settings + Host Batch Upgrade + Brand Logo)
+// MARK: - iOS Sidebar Navigation Bar (Settings + Host Batch Upgrade + Brand Logo + New Session Menu)
 
 private struct IOSSidebarToolbar: ViewModifier {
     let hostUpgradeState: SidebarHostUpgradeState?
+    let hasConnectedNode: Bool
     let onTriggerSettings: () -> Void
     let onUpgradeAllHosts: () -> Void
+    let onNewTerminal: () -> Void
+    let onNewNativeAgent: () -> Void
 
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
@@ -1470,6 +2013,9 @@ private struct IOSSidebarToolbar: ViewModifier {
                 ToolbarItem(placement: .principal) {
                     brandLockup
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    newSessionMenu
+                }
             }
         } else {
             content.toolbar {
@@ -1492,8 +2038,29 @@ private struct IOSSidebarToolbar: ViewModifier {
                 ToolbarItem(placement: .principal) {
                     brandLockup
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    newSessionMenu
+                }
             }
         }
+    }
+
+    private var newSessionMenu: some View {
+        Menu {
+            Button(action: onNewTerminal) {
+                Label("New Terminal (TUI)", systemImage: "terminal")
+            }
+            .disabled(!hasConnectedNode)
+
+            Button(action: onNewNativeAgent) {
+                Label("New Native Agent…", systemImage: "sparkles")
+            }
+            .disabled(!hasConnectedNode)
+        } label: {
+            Image(systemName: "plus")
+        }
+        .disabled(!hasConnectedNode)
+        .accessibilityLabel("New Session")
     }
 
     private var brandLockup: some View {
@@ -1626,6 +2193,7 @@ private struct IOSTerminalMoreMenu: View, Equatable {
     let onShowFiles: () -> Void
     let onNewWindowInDirectory: () -> Void
     let onNewWindow: () -> Void
+    let onNewNativeAgent: () -> Void
     let onGoAnywhere: () -> Void
     let onRename: () -> Void
     let onTogglePin: () -> Void
@@ -1658,6 +2226,10 @@ private struct IOSTerminalMoreMenu: View, Equatable {
                 }
                 Button(action: onNewWindow) {
                     Label("New Window", systemImage: "plus")
+                }
+                .disabled(!spec.nodeConnected)
+                Button(action: onNewNativeAgent) {
+                    Label("New Native Agent…", systemImage: "sparkles")
                 }
                 .disabled(!spec.nodeConnected)
                 Button(action: onGoAnywhere) {

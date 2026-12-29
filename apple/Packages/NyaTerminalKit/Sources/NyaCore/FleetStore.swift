@@ -160,6 +160,8 @@ public final class FleetStore {
     }
 
     public var selection: WindowSelection?
+    public var agentSelection: AgentSessionSelection?
+    public internal(set) var agentProvidersByNode: [String: [CoreProviderAvailability]] = [:]
     /// Monotonically increments on every explicit user-driven window selection / switch.
     public internal(set) var userSelectionRevision: UInt64 = 0
     public var autoSelectFirstWindow: Bool = {
@@ -213,6 +215,7 @@ public final class FleetStore {
     }()
 
     @ObservationIgnored private let ephemeralEnvConfig: Bool
+    @ObservationIgnored private let localSocketPath: String?
     @ObservationIgnored internal let client: NyaTerminalClient?
     @ObservationIgnored private var hasStarted: Bool = false
     @ObservationIgnored private var activeRefreshTask: Task<Void, Never>?
@@ -237,7 +240,9 @@ public final class FleetStore {
     public init() {
         let env = ProcessInfo.processInfo.environment
         let hasEnvDataDir = env["NYATERMINAL_DATA_DIR"] != nil
-        self.ephemeralEnvConfig = hasEnvDataDir || env["NYATERMINAL_RELAY_URL"] != nil
+        let rawLocalSock = env["NYATERMINAL_LOCAL_SOCKET"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.localSocketPath = (rawLocalSock?.isEmpty == false) ? rawLocalSock : nil
+        self.ephemeralEnvConfig = hasEnvDataDir || env["NYATERMINAL_RELAY_URL"] != nil || self.localSocketPath != nil
 
         if let customRelay = env["NYATERMINAL_RELAY_URL"] {
             self.relayURL = customRelay
@@ -355,6 +360,17 @@ public final class FleetStore {
         #endif
         startNetworkPathMonitor()
 
+        if let sockPath = localSocketPath, let client {
+            let displayName = Self.localMachineDisplayName
+            Task { @MainActor [weak self] in
+                do {
+                    _ = try await client.connectLocalUnix(socketPath: sockPath, displayName: displayName)
+                    self?.refreshSnapshot()
+                } catch {
+                    self?.relayError = "Local daemon connect failed: \(error.nyaDisplayMessage)"
+                }
+            }
+        }
         if !relayURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             connectRelay()
         }
@@ -471,12 +487,20 @@ public final class FleetStore {
     /// seconds without allocating a session for an unknown window, applying it as soon as the
     /// target window arrives in a snapshot (e.g. cold-launch notification tap or deep link).
     public func selectWindowOrDefer(_ target: WindowSelection, ttl: TimeInterval = 15) {
-        let exists = nodes.contains { n in
+        let winExists = nodes.contains { n in
             n.nodeId == target.nodeId && n.windows.contains { $0.windowId == target.windowId }
         }
-        if exists {
+        if winExists {
             pendingDeferredSelection = nil
             selectWindow(target)
+            return
+        }
+        let agentExists = nodes.contains { n in
+            n.nodeId == target.nodeId && n.agentSessions.contains { $0.sessionId == target.windowId }
+        }
+        if agentExists {
+            pendingDeferredSelection = nil
+            selectAgentSession(AgentSessionSelection(nodeId: target.nodeId, sessionId: target.windowId))
         } else {
             pendingDeferredSelection = (target, Date().addingTimeInterval(max(1, ttl)))
         }
@@ -581,12 +605,32 @@ public final class FleetStore {
                 pendingDeferredSelection = nil
             } else {
                 let target = deferred.selection
-                let exists = nodes.contains { n in
+                let winExists = nodes.contains { n in
                     n.nodeId == target.nodeId && n.windows.contains { $0.windowId == target.windowId }
                 }
-                if exists {
+                let agentExists = nodes.contains { n in
+                    n.nodeId == target.nodeId && n.agentSessions.contains { $0.sessionId == target.windowId }
+                }
+                if winExists {
                     pendingDeferredSelection = nil
                     selectWindow(target)
+                } else if agentExists {
+                    pendingDeferredSelection = nil
+                    selectAgentSession(AgentSessionSelection(nodeId: target.nodeId, sessionId: target.windowId))
+                }
+            }
+        }
+
+        if let asel = agentSelection {
+            let exists = nodes.contains { n in
+                n.nodeId == asel.nodeId && n.agentSessions.contains { $0.sessionId == asel.sessionId }
+            }
+            if !exists {
+                agentSelection = nil
+                if let fallback = orderedHostNodes().first(where: { !$0.agentSessions.isEmpty })?.agentSessions.first {
+                    agentSelection = AgentSessionSelection(nodeId: fallback.nodeId, sessionId: fallback.sessionId)
+                } else if autoSelectFirstWindow, let first = flatOrderedWindows().first {
+                    selection = first
                 }
             }
         }
@@ -602,8 +646,12 @@ public final class FleetStore {
                     nextNodes: nodes
                 )
             }
-        } else if autoSelectFirstWindow, let first = flatOrderedWindows().first {
-            selection = first
+        } else if agentSelection == nil, autoSelectFirstWindow {
+            if let first = flatOrderedWindows().first {
+                selection = first
+            } else if let firstAgent = orderedHostNodes().first(where: { !$0.agentSessions.isEmpty })?.agentSessions.first {
+                agentSelection = AgentSessionSelection(nodeId: firstAgent.nodeId, sessionId: firstAgent.sessionId)
+            }
         }
 
         let observers = Array(snapshotObservers.values)

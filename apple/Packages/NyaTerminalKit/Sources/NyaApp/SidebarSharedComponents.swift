@@ -172,3 +172,178 @@ enum SidebarHostUpgradeMenuLabels {
     static let relayViaThisDevice = "Relay via This Device (E2EE)"
     #endif
 }
+
+// MARK: - Native Agent Session Sidebar Presentation
+
+func highestPriorityDotState(
+    windows: [CoreWindowInfo],
+    agentSessions: [CoreAgentSessionInfo]
+) -> SidebarAgentDotState? {
+    var best = highestPriorityDotState(in: windows)
+    if best == .error { return .error }
+    for session in agentSessions {
+        let st = sidebarDotState(for: session)
+        switch st {
+        case .error:
+            return .error
+        case .waiting:
+            best = .waiting
+        case .done:
+            if best != .waiting { best = .done }
+        case .working:
+            if best == nil { best = .working }
+        case .idle:
+            break
+        }
+    }
+    return best
+}
+
+func agentSessionDisplayTitle(_ session: CoreAgentSessionInfo) -> String {
+    if let custom = session.labels[LabelKey.name]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !custom.isEmpty {
+        return custom
+    }
+    let trimmed = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmed.isEmpty {
+        return trimmed
+    }
+    if let agentTitle = session.agent.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !agentTitle.isEmpty {
+        return agentTitle
+    }
+    return "\(session.providerKind.displayName) Session"
+}
+
+func agentSessionSubtitle(_ session: CoreAgentSessionInfo) -> String {
+    var parts: [String] = []
+    if !session.cwd.isEmpty {
+        let compact = compactDisplayPath(session.cwd) ?? session.cwd
+        let leaf = (compact as NSString).lastPathComponent
+        parts.append(leaf.isEmpty || leaf == "/" ? compact : leaf)
+    }
+    parts.append(session.providerKind.shortLabel)
+    return parts.joined(separator: " · ")
+}
+
+func agentSessionTooltip(_ session: CoreAgentSessionInfo) -> String {
+    var parts: [String] = []
+    let provider = session.providerKind.displayName
+    let stateLabel: String = switch sidebarDotState(for: session) {
+    case .error: "Error"
+    case .waiting: "Waiting"
+    case .done: "Done"
+    case .working: "Working"
+    case .idle: "Ready"
+    }
+    parts.append("\(provider) · \(stateLabel)")
+    if let model = session.currentModel?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+        parts.append("Model: \(model)")
+    }
+    if session.pendingInteractions > 0 {
+        parts.append("\(session.pendingInteractions) pending interaction(s)")
+    }
+    if session.activeSubagents > 0 {
+        parts.append("\(session.activeSubagents) active subagent(s)")
+    }
+    if !session.cwd.isEmpty, let path = compactDisplayPath(session.cwd) {
+        parts.append(path)
+    }
+    return parts.joined(separator: "\n")
+}
+
+struct SidebarAgentSessionRowContent: View {
+    enum PlatformStyle {
+        case macOS
+        case iOS
+    }
+
+    let session: CoreAgentSessionInfo
+    let isSelected: Bool
+    let style: PlatformStyle
+
+    private var dotState: SidebarAgentDotState {
+        sidebarDotState(for: session)
+    }
+
+    private var titleFont: Font {
+        switch style {
+        case .macOS: return .body.weight(.medium)
+        case .iOS: return .callout.weight(isSelected ? .semibold : .medium)
+        }
+    }
+
+    private var subtitleFont: Font {
+        switch style {
+        case .macOS: return .subheadline
+        case .iOS: return .footnote
+        }
+    }
+
+    var body: some View {
+        let isPinned = session.labels[LabelKey.pinned] == "true"
+
+        VStack(alignment: .leading, spacing: 1.5) {
+            HStack(spacing: 0) {
+                Circle()
+                    .fill(sidebarDotColor(for: dotState))
+                    .frame(width: 7, height: 7)
+                    .frame(width: 15, alignment: .leading)
+
+                Image(systemName: session.providerKind.systemImage)
+                    .font(.system(size: style == .macOS ? 10 : 11, weight: .medium))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    .padding(.trailing, 5)
+
+                Text(agentSessionDisplayTitle(session))
+                    .font(titleFont)
+                    .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(style == .macOS ? 0.84 : 0.86))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 4)
+
+                if session.pendingInteractions > 0 {
+                    HStack(spacing: 2) {
+                        Image(systemName: "hand.raised.fill")
+                            .font(.system(size: 8, weight: .semibold))
+                        Text("\(session.pendingInteractions)")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                    }
+                    .foregroundStyle(NyaTheme.agentWaiting)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(NyaTheme.agentWaiting.opacity(0.14), in: Capsule())
+                }
+
+                if session.activeSubagents > 0 {
+                    HStack(spacing: 2) {
+                        Image(systemName: "point.3.connected.trianglepath.dotted")
+                            .font(.system(size: 8, weight: .semibold))
+                        Text("\(session.activeSubagents)")
+                            .font(.caption2.monospacedDigit().weight(.medium))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    .padding(.leading, session.pendingInteractions > 0 ? 3 : 0)
+                }
+
+                if isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: style == .macOS ? 8 : 9))
+                        .foregroundStyle(.tertiary)
+                        .padding(.leading, 4)
+                }
+            }
+
+            Text(agentSessionSubtitle(session))
+                .font(subtitleFont)
+                .foregroundStyle(isSelected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .padding(.leading, 15)
+        }
+    }
+}

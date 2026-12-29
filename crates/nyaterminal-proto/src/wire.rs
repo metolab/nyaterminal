@@ -186,6 +186,8 @@ impl LaneId {
     /// Bulk control RPC lane (P2) keeping large ListDir/ReadFileRange/ReadHistory responses
     /// from head-of-line blocking interactive P0 keystrokes on `CONTROL`.
     pub const BULK_RPC: Self = Self(3);
+    /// Structured native agent session event streaming lane (P2, inside reserved `2..=15` range).
+    pub const AGENT_STREAM: Self = Self(4);
 
     // Legacy v3 ranges (240 terminal slots, 256 file slots)
     pub const TERMINAL_BASE: u16 = 16;

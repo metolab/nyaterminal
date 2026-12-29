@@ -60,6 +60,34 @@ public enum RemoteOpenURLPolicy: String, CaseIterable, Identifiable {
     }
 }
 
+public enum SessionLaunchMode: String, CaseIterable, Identifiable, Sendable {
+    case tui
+    case nativeAgent
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .tui: return "Terminal (TUI)"
+        case .nativeAgent: return "Native Agent"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .tui: return "TUI"
+        case .nativeAgent: return "Native"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .tui: return "terminal"
+        case .nativeAgent: return "sparkles"
+        }
+    }
+}
+
 public enum AppearanceMode: String, CaseIterable, Identifiable {
     case system
     case dark
@@ -149,6 +177,18 @@ public final class AppPreferences {
             save(showHiddenFiles, key: "showHiddenFiles", bumpsTerminalRevision: false)
         }
     }
+    public var defaultSessionLaunchMode: SessionLaunchMode {
+        didSet {
+            guard defaultSessionLaunchMode != oldValue else { return }
+            save(defaultSessionLaunchMode.rawValue, key: "defaultSessionLaunchMode", bumpsTerminalRevision: false)
+        }
+    }
+    public var defaultAgentProvider: AgentProviderKind {
+        didSet {
+            guard defaultAgentProvider != oldValue else { return }
+            save(defaultAgentProvider.rawValue, key: "defaultAgentProvider", bumpsTerminalRevision: false)
+        }
+    }
 
     public var notificationsEnabled: Bool {
         didSet {
@@ -200,6 +240,10 @@ public final class AppPreferences {
         self.remoteOpenURL = d.string(forKey: p + "remoteOpenURL").flatMap(RemoteOpenURLPolicy.init(rawValue:)) ?? .ask
         self.appearance = d.string(forKey: p + "appearance").flatMap(AppearanceMode.init(rawValue:)) ?? .system
         self.showHiddenFiles = d.object(forKey: p + "showHiddenFiles") as? Bool ?? false
+        self.defaultSessionLaunchMode = d.string(forKey: p + "defaultSessionLaunchMode")
+            .flatMap(SessionLaunchMode.init(rawValue:)) ?? .tui
+        self.defaultAgentProvider = d.string(forKey: p + "defaultAgentProvider")
+            .flatMap(AgentProviderKind.init(rawValue:)) ?? .agy
         self.notificationsEnabled = d.object(forKey: p + "notificationsEnabled") as? Bool ?? true
         self.notifyOnDone = d.object(forKey: p + "notifyOnDone") as? Bool ?? true
         self.notifyOnWaiting = d.object(forKey: p + "notifyOnWaiting") as? Bool ?? true

@@ -14,6 +14,7 @@ final class MenuState: ObservableObject {
     @Published var hasConnectedNode: Bool = false
     @Published var hasAnyNode: Bool = false
     @Published var hasSelection: Bool = false
+    @Published var hasAgentSelection: Bool = false
     @Published var sidebarShown: Bool = true
     @Published var filesShown: Bool = false
     @Published var windowCount: Int = 0
@@ -23,6 +24,7 @@ final class MenuState: ObservableObject {
         let nextConnected = store.nodes.contains(where: { $0.connected })
         let nextAny = !store.nodes.isEmpty
         let nextSelection = store.selection != nil
+        let nextAgentSelection = store.agentSelection != nil
         let nextSidebar = store.sidebarShown
         let nextFiles = store.filesShown
         let nextCount = store.flatOrderedWindows().count
@@ -30,6 +32,7 @@ final class MenuState: ObservableObject {
         if hasConnectedNode != nextConnected { hasConnectedNode = nextConnected }
         if hasAnyNode != nextAny { hasAnyNode = nextAny }
         if hasSelection != nextSelection { hasSelection = nextSelection }
+        if hasAgentSelection != nextAgentSelection { hasAgentSelection = nextAgentSelection }
         if sidebarShown != nextSidebar { sidebarShown = nextSidebar }
         if filesShown != nextFiles { filesShown = nextFiles }
         if windowCount != nextCount { windowCount = nextCount }
@@ -128,6 +131,7 @@ struct NyaTerminalMacApp: App {
             }
             .onChange(of: store.nodes) { _, _ in menuState.sync(from: store) }
             .onChange(of: store.selection) { _, _ in menuState.sync(from: store) }
+            .onChange(of: store.agentSelection) { _, _ in menuState.sync(from: store) }
             .onChange(of: store.sidebarShown) { _, _ in menuState.sync(from: store) }
             .onChange(of: store.filesShown) { _, _ in menuState.sync(from: store) }
             .onReceive(NotificationCenter.default.publisher(for: NyaTheme.mainWindowDidConfigureNotification)) { _ in
@@ -187,12 +191,19 @@ struct NyaTerminalMacApp: App {
                 .keyboardShortcut(",", modifiers: .command)
             }
 
-            // File menu: New Window (⌘N), New Window in Current Directory (⌘T) & smart Close (⌘W)
+            // File menu: New Window (⌘N), New Native Agent Session… (⇧⌘N), New Window in Current Directory (⌘T) & smart Close (⌘W)
             CommandGroup(replacing: .newItem) {
                 Button("New Window") {
                     createWindowOnActiveNode()
                 }
                 .keyboardShortcut("n", modifiers: .command)
+                .disabled(!menuState.hasConnectedNode)
+
+                Button("New Native Agent Session…") {
+                    ensureMainWindowVisible()
+                    NotificationCenter.default.post(name: .nyaOpenNewAgentSession, object: nil)
+                }
+                .keyboardShortcut("n", modifiers: [.shift, .command])
                 .disabled(!menuState.hasConnectedNode)
 
                 Button("New Window in Current Directory") {
@@ -303,10 +314,17 @@ struct NyaTerminalMacApp: App {
 
                 Button("Paste File or Image") {
                     guard isMainWindowContext() else { return }
-                    registry.currentSession(for: store.selection)?.pasteClipboardFileOrImage()
+                    if store.selection != nil {
+                        registry.currentSession(for: store.selection)?.pasteClipboardFileOrImage()
+                    } else if store.agentSelection != nil {
+                        NotificationCenter.default.post(
+                            name: Notification.Name("moe.lyn.nyaterminal.agent.pasteFileOrImage"),
+                            object: nil
+                        )
+                    }
                 }
                 .keyboardShortcut("v", modifiers: [.shift, .command])
-                .disabled(!menuState.hasSelection || !menuState.isMainWindowKey)
+                .disabled((!menuState.hasSelection && !menuState.hasAgentSelection) || !menuState.isMainWindowKey)
             }
         }
 
@@ -371,7 +389,10 @@ struct NyaTerminalMacApp: App {
                 && !(keyWin?.isMiniaturized ?? false)
                 && (keyWin?.occlusionState.contains(.visible) ?? false)
             let target = WindowSelection(nodeId: alert.nodeId, windowId: alert.windowId)
-            let isTargetFocused = NSApp.isActive && mainVisibleAndKey && store.selection == target
+            let agentTarget = AgentSessionSelection(nodeId: alert.nodeId, sessionId: alert.windowId)
+            let isTargetFocused = NSApp.isActive
+                && mainVisibleAndKey
+                && (store.selection == target || store.agentSelection == agentTarget)
             guard AgentNotificationPolicy.shouldPost(
                 alert: alert,
                 preferences: prefs,
@@ -467,10 +488,15 @@ struct NyaTerminalMacApp: App {
         }
 
         // 3. When main window is key: close focused Files panel if user is inside Files,
-        //    otherwise close the selected terminal window (or empty main window).
+        //    otherwise close the active Native Agent session, selected terminal window, or empty main window.
         if let keyWin = NSApp.keyWindow {
             if (keyWin.firstResponder is NSTableView || keyWin.firstResponder is NSTextView), store.filesShown {
                 store.filesShown = false
+                return
+            }
+            if let asel = store.agentSelection {
+                NotificationCenter.default.post(name: .nyaDetachAgentSession, object: asel)
+                Task { try? await store.closeAgentSession(nodeId: asel.nodeId, sessionId: asel.sessionId) }
                 return
             }
             guard let sel = store.selection else {

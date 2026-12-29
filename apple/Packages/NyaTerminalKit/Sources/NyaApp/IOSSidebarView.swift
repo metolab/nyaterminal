@@ -19,6 +19,33 @@ struct IOSSidebarView: View {
     let onCreateWindow: (String, String?) -> Void
     let onOpenDirectoryInFiles: (String, String) -> Void
     let onEditLabels: (LabelEditTarget) -> Void
+    let onSelectAgentSession: (AgentSessionSelection) -> Void
+    let onCloseAgentSession: (AgentSessionSelection) -> Void
+    let onCreateAgentSession: (String, String?) -> Void
+
+    init(
+        store: FleetStore,
+        onTriggerSettings: @escaping () -> Void,
+        onSelectWindow: @escaping (WindowSelection) -> Void,
+        onCloseWindow: @escaping (WindowSelection) -> Void,
+        onCreateWindow: @escaping (String, String?) -> Void,
+        onOpenDirectoryInFiles: @escaping (String, String) -> Void,
+        onEditLabels: @escaping (LabelEditTarget) -> Void,
+        onSelectAgentSession: @escaping (AgentSessionSelection) -> Void = { _ in },
+        onCloseAgentSession: @escaping (AgentSessionSelection) -> Void = { _ in },
+        onCreateAgentSession: @escaping (String, String?) -> Void = { _, _ in }
+    ) {
+        self.store = store
+        self.onTriggerSettings = onTriggerSettings
+        self.onSelectWindow = onSelectWindow
+        self.onCloseWindow = onCloseWindow
+        self.onCreateWindow = onCreateWindow
+        self.onOpenDirectoryInFiles = onOpenDirectoryInFiles
+        self.onEditLabels = onEditLabels
+        self.onSelectAgentSession = onSelectAgentSession
+        self.onCloseAgentSession = onCloseAgentSession
+        self.onCreateAgentSession = onCreateAgentSession
+    }
 
     var body: some View {
         let nodes = store.orderedHostNodes()
@@ -40,6 +67,7 @@ struct IOSSidebarView: View {
                 showRelayBanner: showRelayBanner,
                 relayError: store.relayError,
                 selection: store.selection,
+                agentSelection: store.agentSelection,
                 latestHostVersion: store.latestHostVersion,
                 upgradeBusy: store.nodeUpgradeBusy,
                 onTriggerSettings: onTriggerSettings,
@@ -47,7 +75,10 @@ struct IOSSidebarView: View {
                 onCloseWindow: onCloseWindow,
                 onCreateWindow: onCreateWindow,
                 onOpenDirectoryInFiles: onOpenDirectoryInFiles,
-                onEditLabels: onEditLabels
+                onEditLabels: onEditLabels,
+                onSelectAgentSession: onSelectAgentSession,
+                onCloseAgentSession: onCloseAgentSession,
+                onCreateAgentSession: onCreateAgentSession
             )
             .ignoresSafeArea(.container, edges: .bottom)
         }
@@ -78,6 +109,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
     let showRelayBanner: Bool
     let relayError: String?
     let selection: WindowSelection?
+    let agentSelection: AgentSessionSelection?
     let latestHostVersion: String?
     let upgradeBusy: Set<String>
     let onTriggerSettings: () -> Void
@@ -86,6 +118,9 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
     let onCreateWindow: (String, String?) -> Void
     let onOpenDirectoryInFiles: (String, String) -> Void
     let onEditLabels: (LabelEditTarget) -> Void
+    let onSelectAgentSession: (AgentSessionSelection) -> Void
+    let onCloseAgentSession: (AgentSessionSelection) -> Void
+    let onCreateAgentSession: (String, String?) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -136,16 +171,24 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
             case host(String)
         }
 
+        private enum TableRow: Hashable {
+            case layout(SidebarFlatLayout.Row)
+            case agentSession(nodeId: String, sessionId: String)
+        }
+
         private var parent: IOSSidebarTableRepresentable
         private weak var tableView: UITableView?
-        private var dataSource: UITableViewDiffableDataSource<SectionID, SidebarFlatLayout.Row>?
+        private var dataSource: UITableViewDiffableDataSource<SectionID, TableRow>?
 
         private var layout: SidebarFlatLayout
         private var nodeById: [String: CoreNodeInfo] = [:]
         private var orderedWindowsByNode: [String: [CoreWindowInfo]] = [:]
+        private var orderedAgentSessionsByNode: [String: [CoreAgentSessionInfo]] = [:]
         private var windowBySel: [WindowSelection: CoreWindowInfo] = [:]
+        private var agentSessionBySel: [AgentSessionSelection: CoreAgentSessionInfo] = [:]
         private var folderInfoByKey: [String: (displayName: String, windows: [CoreWindowInfo])] = [:]
-        private var rowFingerprints: [SidebarFlatLayout.Row: Int] = [:]
+        private var tableRowCountBySection: [Int: Int] = [:]
+        private var rowFingerprints: [TableRow: Int] = [:]
 
         private var isDragActive: Bool = false
         private var isDropActive: Bool = false
@@ -169,7 +212,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
             self.tableView = tableView
             tableView.register(UITableViewCell.self, forCellReuseIdentifier: "SidebarCell")
 
-            let ds = UITableViewDiffableDataSource<SectionID, SidebarFlatLayout.Row>(
+            let ds = UITableViewDiffableDataSource<SectionID, TableRow>(
                 tableView: tableView
             ) { [weak self] tableView, indexPath, row in
                 let cell = tableView.dequeueReusableCell(withIdentifier: "SidebarCell", for: indexPath)
@@ -208,8 +251,10 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
 
             var nextNodeById: [String: CoreNodeInfo] = [:]
             var nextOrderedWindowsByNode: [String: [CoreWindowInfo]] = [:]
+            var nextOrderedAgentSessionsByNode: [String: [CoreAgentSessionInfo]] = [:]
             var nextEntriesByNode: [String: [SidebarDirectoryEntry]] = [:]
             var nextWindowBySel: [WindowSelection: CoreWindowInfo] = [:]
+            var nextAgentSessionBySel: [AgentSessionSelection: CoreAgentSessionInfo] = [:]
             var nextFolderInfo: [String: (String, [CoreWindowInfo])] = [:]
 
             for node in nodes {
@@ -218,6 +263,11 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                 nextOrderedWindowsByNode[node.nodeId] = wins
                 for w in wins {
                     nextWindowBySel[WindowSelection(nodeId: node.nodeId, windowId: w.windowId)] = w
+                }
+                let agentSessions = store.orderedAgentSessions(for: node)
+                nextOrderedAgentSessionsByNode[node.nodeId] = agentSessions
+                for s in agentSessions {
+                    nextAgentSessionBySel[AgentSessionSelection(nodeId: node.nodeId, sessionId: s.sessionId)] = s
                 }
                 let entries = store.sidebarDirectoryEntries(for: node, filteredWindows: wins)
                 nextEntriesByNode[node.nodeId] = entries
@@ -239,21 +289,46 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
 
             self.nodeById = nextNodeById
             self.orderedWindowsByNode = nextOrderedWindowsByNode
+            self.orderedAgentSessionsByNode = nextOrderedAgentSessionsByNode
             self.windowBySel = nextWindowBySel
+            self.agentSessionBySel = nextAgentSessionBySel
             self.folderInfoByKey = nextFolderInfo
             self.layout = nextLayout
 
-            var snapshot = NSDiffableDataSourceSnapshot<SectionID, SidebarFlatLayout.Row>()
-            var nextFingerprints: [SidebarFlatLayout.Row: Int] = [:]
-            var changedExistingRows: [SidebarFlatLayout.Row] = []
+            var snapshot = NSDiffableDataSourceSnapshot<SectionID, TableRow>()
+            var nextFingerprints: [TableRow: Int] = [:]
+            var changedExistingRows: [TableRow] = []
+            var nextRowCounts: [Int: Int] = [:]
 
             for (secIdx, sec) in nextLayout.sections.enumerated() {
                 let secId: SectionID = sec.nodeId.map(SectionID.host) ?? .relayBanner
                 snapshot.appendSections([secId])
-                snapshot.appendItems(sec.rows, toSection: secId)
+
+                let tableRows: [TableRow]
+                if let nid = sec.nodeId,
+                   store.isExpanded(nid),
+                   let agentSessions = nextOrderedAgentSessionsByNode[nid],
+                   !agentSessions.isEmpty
+                {
+                    let baseRows: [TableRow] = sec.rows.compactMap { row in
+                        if case .hostEmptyPlaceholder = row {
+                            return nil
+                        }
+                        return .layout(row)
+                    }
+                    let agentRows = agentSessions.map {
+                        TableRow.agentSession(nodeId: nid, sessionId: $0.sessionId)
+                    }
+                    tableRows = baseRows + agentRows
+                } else {
+                    tableRows = sec.rows.map(TableRow.layout)
+                }
+
+                snapshot.appendItems(tableRows, toSection: secId)
+                nextRowCounts[secIdx] = tableRows.count
 
                 let hostGapAbove = sec.nodeId != nil && (secIdx - nextLayout.hostSectionOffset) > 0
-                for row in sec.rows {
+                for row in tableRows {
                     let fp = computeFingerprint(for: row, hostGapAbove: hostGapAbove)
                     nextFingerprints[row] = fp
                     if let prev = rowFingerprints[row], prev != fp {
@@ -265,57 +340,78 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
             if !changedExistingRows.isEmpty {
                 snapshot.reconfigureItems(changedExistingRows)
             }
+            tableRowCountBySection = nextRowCounts
             rowFingerprints = nextFingerprints
 
             dataSource?.apply(snapshot, animatingDifferences: animated)
         }
 
-        private func computeFingerprint(for row: SidebarFlatLayout.Row, hostGapAbove: Bool) -> Int {
+        private func computeFingerprint(for row: TableRow, hostGapAbove: Bool) -> Int {
             var h = Hasher()
             let store = parent.store
             switch row {
-            case .relayBanner:
-                h.combine(parent.relayError)
-            case .hostHeader(let nid):
-                h.combine(hostGapAbove)
-                h.combine(store.isExpanded(nid))
-                if let n = nodeById[nid] {
-                    h.combine(n.displayName)
-                    h.combine(n.online)
-                    h.combine(n.connected)
-                    h.combine(store.isNodeOutdated(n))
-                    h.combine(store.isNodeUpgrading(n))
-                    let wins = orderedWindowsByNode[nid] ?? []
-                    h.combine(highestPriorityDotState(in: wins))
+            case .layout(let layoutRow):
+                switch layoutRow {
+                case .relayBanner:
+                    h.combine(parent.relayError)
+                case .hostHeader(let nid):
+                    h.combine(hostGapAbove)
+                    h.combine(store.isExpanded(nid))
+                    if let n = nodeById[nid] {
+                        h.combine(n.displayName)
+                        h.combine(n.online)
+                        h.combine(n.connected)
+                        h.combine(store.isNodeOutdated(n))
+                        h.combine(store.isNodeUpgrading(n))
+                        let wins = orderedWindowsByNode[nid] ?? []
+                        let agents = orderedAgentSessionsByNode[nid] ?? []
+                        h.combine(highestPriorityDotState(windows: wins, agentSessions: agents))
+                    }
+                case .hostUpgradeStatus:
+                    break
+                case .hostEmptyPlaceholder(let nid):
+                    if let n = nodeById[nid] {
+                        h.combine(n.online)
+                        h.combine(n.connected)
+                    }
+                case .folderHeader(let nid, let gid, _):
+                    h.combine(store.isDirectoryExpanded(gid))
+                    h.combine(nodeById[nid]?.connected)
+                    if let info = folderInfoByKey[gid] {
+                        h.combine(info.displayName)
+                        h.combine(info.windows.count)
+                        h.combine(highestPriorityDotState(in: info.windows))
+                    }
+                case .singleWindow(let nid, _, let wid):
+                    let sel = WindowSelection(nodeId: nid, windowId: wid)
+                    h.combine(parent.selection == sel)
+                    h.combine(nodeById[nid]?.connected)
+                    if let w = windowBySel[sel] {
+                        combineWindowHash(&h, win: w, grouped: false)
+                    }
+                case .folderWindow(let nid, _, let wid):
+                    let sel = WindowSelection(nodeId: nid, windowId: wid)
+                    h.combine(parent.selection == sel)
+                    h.combine(nodeById[nid]?.connected)
+                    if let w = windowBySel[sel] {
+                        combineWindowHash(&h, win: w, grouped: true)
+                    }
                 }
-            case .hostUpgradeStatus:
-                break
-            case .hostEmptyPlaceholder(let nid):
-                if let n = nodeById[nid] {
-                    h.combine(n.online)
-                    h.combine(n.connected)
-                }
-            case .folderHeader(let nid, let gid, _):
-                h.combine(store.isDirectoryExpanded(gid))
+            case .agentSession(let nid, let sid):
+                let sel = AgentSessionSelection(nodeId: nid, sessionId: sid)
+                h.combine(parent.agentSelection == sel)
                 h.combine(nodeById[nid]?.connected)
-                if let info = folderInfoByKey[gid] {
-                    h.combine(info.displayName)
-                    h.combine(info.windows.count)
-                    h.combine(highestPriorityDotState(in: info.windows))
-                }
-            case .singleWindow(let nid, _, let wid):
-                let sel = WindowSelection(nodeId: nid, windowId: wid)
-                h.combine(parent.selection == sel)
-                h.combine(nodeById[nid]?.connected)
-                if let w = windowBySel[sel] {
-                    combineWindowHash(&h, win: w, grouped: false)
-                }
-            case .folderWindow(let nid, _, let wid):
-                let sel = WindowSelection(nodeId: nid, windowId: wid)
-                h.combine(parent.selection == sel)
-                h.combine(nodeById[nid]?.connected)
-                if let w = windowBySel[sel] {
-                    combineWindowHash(&h, win: w, grouped: true)
+                if let s = agentSessionBySel[sel] {
+                    h.combine(s.provider)
+                    h.combine(s.title)
+                    h.combine(s.cwd)
+                    h.combine(s.agent.status)
+                    h.combine(s.agent.unread)
+                    h.combine(s.agent.title)
+                    h.combine(s.activeSubagents)
+                    h.combine(s.pendingInteractions)
+                    h.combine(s.labels[LabelKey.name])
+                    h.combine(s.labels[LabelKey.pinned])
                 }
             }
             return h.finalize()
@@ -334,7 +430,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
             h.combine(win.agent.progress)
         }
 
-        private func configure(cell: UITableViewCell, for row: SidebarFlatLayout.Row, indexPath: IndexPath) {
+        private func configure(cell: UITableViewCell, for row: TableRow, indexPath: IndexPath) {
             cell.backgroundColor = .clear
             cell.selectionStyle = .none
             var bg = UIBackgroundConfiguration.clear()
@@ -344,6 +440,21 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
             let store = parent.store
             let hostGapAbove = indexPath.section > layout.hostSectionOffset
 
+            switch row {
+            case .agentSession(let nid, let sid):
+                configureAgentSessionCell(cell, nodeId: nid, sessionId: sid)
+                return
+            case .layout(let layoutRow):
+                configureLayoutCell(cell, for: layoutRow, store: store, hostGapAbove: hostGapAbove)
+            }
+        }
+
+        private func configureLayoutCell(
+            _ cell: UITableViewCell,
+            for row: SidebarFlatLayout.Row,
+            store: FleetStore,
+            hostGapAbove: Bool
+        ) {
             switch row {
             case .relayBanner:
                 cell.contentConfiguration = UIHostingConfiguration {
@@ -378,6 +489,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
             case .hostHeader(let nid):
                 guard let node = nodeById[nid] else { return }
                 let wins = orderedWindowsByNode[nid] ?? []
+                let agentSessions = orderedAgentSessionsByNode[nid] ?? []
                 let expanded = store.isExpanded(nid)
                 let upgrading = store.isNodeUpgrading(node)
                 let outdated = store.isNodeOutdated(node)
@@ -408,7 +520,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                         if upgrading {
                             ProgressView()
                                 .controlSize(.mini)
-                        } else if !expanded, let rolledDot = highestPriorityDotState(in: wins) {
+                        } else if !expanded, let rolledDot = highestPriorityDotState(windows: wins, agentSessions: agentSessions) {
                             Circle()
                                 .fill(sidebarDotColor(for: rolledDot))
                                 .frame(width: 6.5, height: 6.5)
@@ -440,13 +552,34 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
 
             case .hostEmptyPlaceholder(let nid):
                 guard let node = nodeById[nid] else { return }
+                let onCreateWindow = parent.onCreateWindow
+                let onCreateAgentSession = parent.onCreateAgentSession
                 cell.contentConfiguration = UIHostingConfiguration {
                     if node.connected {
-                        HStack(spacing: 6) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 11, weight: .medium))
-                            Text("New Window")
-                                .font(.callout)
+                        HStack(spacing: 14) {
+                            Button {
+                                onCreateWindow(node.nodeId, nil)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 11, weight: .medium))
+                                    Text("New Window")
+                                        .font(.callout)
+                                }
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                onCreateAgentSession(node.nodeId, nil)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "sparkles")
+                                        .font(.system(size: 11, weight: .medium))
+                                    Text("New Agent")
+                                        .font(.callout)
+                                }
+                            }
+                            .buttonStyle(.plain)
                         }
                         .foregroundStyle(.secondary)
                         .padding(.leading, 24)
@@ -559,6 +692,35 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
             .minSize(height: 0)
         }
 
+        private func configureAgentSessionCell(
+            _ cell: UITableViewCell,
+            nodeId: String,
+            sessionId: String
+        ) {
+            let sel = AgentSessionSelection(nodeId: nodeId, sessionId: sessionId)
+            guard let node = nodeById[nodeId], let session = agentSessionBySel[sel] else { return }
+            let isSelected = parent.agentSelection == sel
+
+            cell.contentConfiguration = UIHostingConfiguration {
+                SidebarAgentSessionRowContent(
+                    session: session,
+                    isSelected: isSelected,
+                    style: .iOS
+                )
+                .padding(.leading, 22)
+                .padding(.vertical, 4)
+                .padding(.trailing, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(isSelected ? Color.primary.opacity(0.09) : Color.clear)
+                )
+                .opacity(node.connected ? 1.0 : 0.6)
+            }
+            .margins(.all, EdgeInsets(top: 1, leading: 12, bottom: 1, trailing: 16))
+            .minSize(height: 0)
+        }
+
         // MARK: - Refresh Control
 
         @objc func handleRefresh(_ sender: UIRefreshControl) {
@@ -576,19 +738,21 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
             tableView.deselectRow(at: indexPath, animated: true)
             guard let row = dataSource?.itemIdentifier(for: indexPath) else { return }
             switch row {
-            case .hostHeader(let nid):
+            case .layout(.hostHeader(let nid)):
                 parent.store.toggleExpanded(nid)
                 rebuildAndApply(animated: true)
-            case .folderHeader(_, let gid, _):
+            case .layout(.folderHeader(_, let gid, _)):
                 parent.store.toggleDirectoryExpanded(gid)
                 rebuildAndApply(animated: true)
-            case .singleWindow(let nid, _, let wid), .folderWindow(let nid, _, let wid):
+            case .layout(.singleWindow(let nid, _, let wid)), .layout(.folderWindow(let nid, _, let wid)):
                 parent.onSelectWindow(WindowSelection(nodeId: nid, windowId: wid))
-            case .hostEmptyPlaceholder(let nid):
+            case .layout(.hostEmptyPlaceholder(let nid)):
                 if nodeById[nid]?.connected == true {
                     parent.onCreateWindow(nid, nil)
                 }
-            case .relayBanner, .hostUpgradeStatus:
+            case .agentSession(let nid, let sid):
+                parent.onSelectAgentSession(AgentSessionSelection(nodeId: nid, sessionId: sid))
+            case .layout(.relayBanner), .layout(.hostUpgradeStatus):
                 break
             }
         }
@@ -598,10 +762,24 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
             leadingSwipeActionsConfigurationForRowAt indexPath: IndexPath
         ) -> UISwipeActionsConfiguration? {
             guard let row = dataSource?.itemIdentifier(for: indexPath) else { return nil }
+            if case .agentSession(let nid, let sid) = row {
+                let sel = AgentSessionSelection(nodeId: nid, sessionId: sid)
+                guard let node = nodeById[nid], node.connected,
+                      let session = agentSessionBySel[sel] else { return nil }
+                let filesAction = UIContextualAction(style: .normal, title: "Files") { [weak self] _, _, done in
+                    self?.parent.onOpenDirectoryInFiles(nid, session.cwd.isEmpty ? "~" : session.cwd)
+                    done(true)
+                }
+                filesAction.image = UIImage(systemName: "folder")
+                filesAction.backgroundColor = .systemIndigo
+                let config = UISwipeActionsConfiguration(actions: [filesAction])
+                config.performsFirstActionWithFullSwipe = true
+                return config
+            }
             let nid: String
             let wid: String
             switch row {
-            case .singleWindow(let n, _, let w), .folderWindow(let n, _, let w):
+            case .layout(.singleWindow(let n, _, let w)), .layout(.folderWindow(let n, _, let w)):
                 nid = n; wid = w
             default:
                 return nil
@@ -639,10 +817,21 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
             trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath
         ) -> UISwipeActionsConfiguration? {
             guard let row = dataSource?.itemIdentifier(for: indexPath) else { return nil }
+            if case .agentSession(let nid, let sid) = row {
+                let sel = AgentSessionSelection(nodeId: nid, sessionId: sid)
+                let closeAction = UIContextualAction(style: .destructive, title: "Close") { [weak self] _, _, done in
+                    self?.parent.onCloseAgentSession(sel)
+                    done(true)
+                }
+                closeAction.image = UIImage(systemName: "xmark.circle")
+                let config = UISwipeActionsConfiguration(actions: [closeAction])
+                config.performsFirstActionWithFullSwipe = false
+                return config
+            }
             let nid: String
             let wid: String
             switch row {
-            case .singleWindow(let n, _, let w), .folderWindow(let n, _, let w):
+            case .layout(.singleWindow(let n, _, let w)), .layout(.folderWindow(let n, _, let w)):
                 nid = n; wid = w
             default:
                 return nil
@@ -677,7 +866,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
             let store = parent.store
 
             switch row {
-            case .hostHeader(let nid):
+            case .layout(.hostHeader(let nid)):
                 guard let node = nodeById[nid] else { return nil }
                 let upgrading = store.isNodeUpgrading(node)
                 return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
@@ -686,6 +875,9 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                     if node.connected {
                         items.append(UIAction(title: "New Window", image: UIImage(systemName: "plus")) { _ in
                             self.parent.onCreateWindow(node.nodeId, nil)
+                        })
+                        items.append(UIAction(title: "New Native Agent Session…", image: UIImage(systemName: "sparkles")) { _ in
+                            self.parent.onCreateAgentSession(node.nodeId, nil)
                         })
                         items.append(UIAction(title: "Show Files", image: UIImage(systemName: "folder")) { _ in
                             self.parent.onOpenDirectoryInFiles(node.nodeId, "~")
@@ -730,7 +922,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                     return UIMenu(children: items)
                 }
 
-            case .folderHeader(let nid, let gid, let dirPath):
+            case .layout(.folderHeader(let nid, let gid, let dirPath)):
                 guard let node = nodeById[nid], node.connected,
                       let info = folderInfoByKey[gid] else { return nil }
                 return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
@@ -739,13 +931,16 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                         UIAction(title: "New Window in \(info.displayName)", image: UIImage(systemName: "plus")) { _ in
                             self.parent.onCreateWindow(node.nodeId, dirPath)
                         },
+                        UIAction(title: "New Native Agent Session…", image: UIImage(systemName: "sparkles")) { _ in
+                            self.parent.onCreateAgentSession(node.nodeId, dirPath)
+                        },
                         UIAction(title: "Show Files", image: UIImage(systemName: "folder")) { _ in
                             self.parent.onOpenDirectoryInFiles(node.nodeId, dirPath)
                         },
                     ])
                 }
 
-            case .singleWindow(let nid, _, let wid), .folderWindow(let nid, _, let wid):
+            case .layout(.singleWindow(let nid, _, let wid)), .layout(.folderWindow(let nid, _, let wid)):
                 let sel = WindowSelection(nodeId: nid, windowId: wid)
                 guard let node = nodeById[nid], let win = windowBySel[sel] else { return nil }
                 let isPinned = win.labels[LabelKey.pinned] == "true"
@@ -772,6 +967,12 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                         ) { _ in
                             self.parent.onCreateWindow(nid, normalizedDirectoryKey(for: win))
                         })
+                        items.append(UIAction(
+                            title: "New Native Agent Session…",
+                            image: UIImage(systemName: "sparkles")
+                        ) { _ in
+                            self.parent.onCreateAgentSession(nid, normalizedDirectoryKey(for: win))
+                        })
                     }
                     let destructive = UIMenu(options: .displayInline, children: [
                         UIAction(
@@ -786,7 +987,34 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                     return UIMenu(children: items)
                 }
 
-            case .relayBanner, .hostUpgradeStatus, .hostEmptyPlaceholder:
+            case .agentSession(let nid, let sid):
+                let sel = AgentSessionSelection(nodeId: nid, sessionId: sid)
+                guard let node = nodeById[nid], let session = agentSessionBySel[sel] else { return nil }
+                return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+                    guard let self else { return nil }
+                    var items: [UIMenuElement] = []
+                    if node.connected {
+                        items.append(UIAction(title: "Open Directory in Files", image: UIImage(systemName: "folder")) { _ in
+                            self.parent.onOpenDirectoryInFiles(nid, session.cwd.isEmpty ? "~" : session.cwd)
+                        })
+                        items.append(UIAction(title: "New Native Agent Session…", image: UIImage(systemName: "sparkles")) { _ in
+                            self.parent.onCreateAgentSession(nid, session.cwd.isEmpty ? nil : session.cwd)
+                        })
+                    }
+                    let destructive = UIMenu(options: .displayInline, children: [
+                        UIAction(
+                            title: "Close Agent Session",
+                            image: UIImage(systemName: "xmark.circle"),
+                            attributes: .destructive
+                        ) { _ in
+                            self.parent.onCloseAgentSession(sel)
+                        },
+                    ])
+                    items.append(destructive)
+                    return UIMenu(children: items)
+                }
+
+            case .layout(.relayBanner), .layout(.hostUpgradeStatus), .layout(.hostEmptyPlaceholder):
                 return nil
             }
         }
@@ -798,6 +1026,9 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
             itemsForBeginning session: UIDragSession,
             at indexPath: IndexPath
         ) -> [UIDragItem] {
+            guard case .layout = dataSource?.itemIdentifier(for: indexPath) else {
+                return []
+            }
             let connectedIds = Set(nodeById.values.filter(\.connected).map(\.nodeId))
             guard let dragItemModel = layout.dragItem(
                 atSection: indexPath.section,
@@ -858,6 +1089,34 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
             return true
         }
 
+        private func resolveTableDrop(
+            of item: SidebarDragItem,
+            at destination: IndexPath?
+        ) -> SidebarFlatLayout.DropResolution {
+            guard let dest = destination else {
+                return layout.resolveDrop(of: item, atSection: nil, row: nil)
+            }
+            guard layout.sections.indices.contains(dest.section) else {
+                return .forbidden
+            }
+            let layoutRowCount = layout.sections[dest.section].rows.count
+            let totalRowCount = tableRowCountBySection[dest.section] ?? layoutRowCount
+
+            if case .host = item {
+                if dest.row == 0 {
+                    return layout.resolveDrop(of: item, atSection: dest.section, row: 0)
+                } else if dest.row >= totalRowCount {
+                    return layout.resolveDrop(of: item, atSection: dest.section, row: layoutRowCount)
+                } else {
+                    return .forbidden
+                }
+            }
+            if dest.row > layoutRowCount {
+                return .forbidden
+            }
+            return layout.resolveDrop(of: item, atSection: dest.section, row: dest.row)
+        }
+
         func tableView(
             _ tableView: UITableView,
             dropSessionDidUpdate session: UIDropSession,
@@ -867,11 +1126,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                   let box = session.items.first?.localObject as? IOSDragItemBox else {
                 return UITableViewDropProposal(operation: .forbidden)
             }
-            let resolution = layout.resolveDrop(
-                of: box.item,
-                atSection: destinationIndexPath?.section,
-                row: destinationIndexPath?.row
-            )
+            let resolution = resolveTableDrop(of: box.item, at: destinationIndexPath)
             if resolution == .forbidden {
                 return UITableViewDropProposal(operation: .forbidden)
             }
@@ -887,11 +1142,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                 return
             }
             let dest = coordinator.destinationIndexPath
-            let resolution = layout.resolveDrop(
-                of: box.item,
-                atSection: dest?.section,
-                row: dest?.row
-            )
+            let resolution = resolveTableDrop(of: box.item, at: dest)
             guard resolution != .forbidden else { return }
 
             let store = parent.store
@@ -922,6 +1173,7 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                 showRelayBanner: !store.relayURL.isEmpty && !store.relayConnected,
                 relayError: store.relayError,
                 selection: store.selection,
+                agentSelection: store.agentSelection,
                 latestHostVersion: store.latestHostVersion,
                 upgradeBusy: store.nodeUpgradeBusy,
                 onTriggerSettings: parent.onTriggerSettings,
@@ -929,7 +1181,10 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
                 onCloseWindow: parent.onCloseWindow,
                 onCreateWindow: parent.onCreateWindow,
                 onOpenDirectoryInFiles: parent.onOpenDirectoryInFiles,
-                onEditLabels: parent.onEditLabels
+                onEditLabels: parent.onEditLabels,
+                onSelectAgentSession: parent.onSelectAgentSession,
+                onCloseAgentSession: parent.onCloseAgentSession,
+                onCreateAgentSession: parent.onCreateAgentSession
             )
             self.parent = updatedParent
             rebuildAndApply(animated: true)
@@ -945,19 +1200,19 @@ private struct IOSSidebarTableRepresentable: UIViewRepresentable {
             }
         }
 
-        private func findRow(for item: SidebarDragItem) -> SidebarFlatLayout.Row? {
+        private func findRow(for item: SidebarDragItem) -> TableRow? {
             for sec in layout.sections {
                 for row in sec.rows {
                     switch (item, row) {
                     case let (.host(nid), .hostHeader(rnid)) where nid == rnid:
-                        return row
+                        return .layout(row)
                     case let (.hostEntry(nid, eid), .singleWindow(rnid, reid, _)) where nid == rnid && eid == reid:
-                        return row
+                        return .layout(row)
                     case let (.hostEntry(nid, eid), .folderHeader(rnid, reid, _)) where nid == rnid && eid == reid:
-                        return row
+                        return .layout(row)
                     case let (.directoryWindow(nid, dir, wid), .folderWindow(rnid, rdir, rwid))
                         where nid == rnid && dir == rdir && wid == rwid:
-                        return row
+                        return .layout(row)
                     default:
                         break
                     }

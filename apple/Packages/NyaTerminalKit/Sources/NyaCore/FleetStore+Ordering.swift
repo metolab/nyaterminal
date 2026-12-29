@@ -56,6 +56,9 @@ extension FleetStore {
     }
 
     public func selectWindow(_ target: WindowSelection) {
+        if agentSelection != nil {
+            agentSelection = nil
+        }
         if selection != target {
             selection = target
         }
@@ -131,6 +134,10 @@ extension FleetStore {
     }
 
     public func selectedNode() -> CoreNodeInfo? {
+        if let asel = agentSelection,
+           let node = nodes.first(where: { $0.nodeId == asel.nodeId }) {
+            return node
+        }
         guard let sel = selection else { return orderedHostNodes().first(where: { $0.connected }) }
         return nodes.first(where: { $0.nodeId == sel.nodeId })
     }
@@ -143,6 +150,11 @@ extension FleetStore {
     }
 
     public func currentDirectoryWindowTarget() -> (nodeId: String, cwd: String?)? {
+        if let agent = selectedAgentSession(),
+           let node = nodes.first(where: { $0.nodeId == agent.nodeId }),
+           node.connected {
+            return (node.nodeId, agent.cwd.isEmpty ? nil : agent.cwd)
+        }
         if let win = selectedWindow(),
            let node = nodes.first(where: { $0.nodeId == win.nodeId }),
            node.connected {
