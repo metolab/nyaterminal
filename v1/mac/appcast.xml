@@ -4,6 +4,15 @@
     <title>NyaTerminal Next Updates</title>
     <language>en</language>
     <item>
+      <title>NyaTerminal Next 0.4.1</title>
+      <pubDate>Tue, 29 Dec 2026 10:45:37 +0000</pubDate>
+      <sparkle:version>21</sparkle:version>
+      <sparkle:shortVersionString>0.4.1</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[<ul><li>NyaTerminal Next 0.4.1 (build 21)</li><li>### Terminal Resize, Ownership &amp; Multi-Device Hardening</li><li>Fixed DEC Mode 2048 (`CSI ? 2048 h`) end-to-end across snapshot RIS resets, daemon takeover resizes, and hot upgrades, preventing modern CLI agents/TUIs from becoming permanently stuck in narrow columns.</li><li>Fixed silent dead-stream / zombie LRU sessions by adding C-ABI `on_disconnected` + `nyaterminal_is_stream_alive` notifications, per-window serialized attach/detach, cancel-safe `PeerClient` ops, process-global fast-path stream token allocation, and automatic self-healing reattach.</li><li>Fixed macOS sudden resize on click &amp; unrecoverable narrow-width states: FIFO-serialized Ghostty resize callbacks, 100ms post-mount settle with unchanged-bounds fast flush, explicit live-drag / fullscreen / split-commit control claiming (`takeControl: true`), `MacTerminalHostContainerView` frame enforcement, minimum terminal width clamping (`&gt;= 260pt`), and unified `didBecomeKeyNotification` / foreground / notification-click handling.</li><li>Fixed daemon ghost `active_sub_id` lockouts, zero-dimension clamping (`0 -&gt; 10 cols`), passive fallback click shrinks, lagging-subscriber controller notification drops, kernel `TIOCGWINSZ` drift healing, and transport v4 rekey `CONTROL` / `LaneReorderOverflow` deadlocks.</li><li>Hardened iOS foreground resume ordering, `IOSHeightHold` shared height retention across window switches, non-stealing `becomeFirstResponder()` (preserving iPad trackpad clicks), and passive fallback window close.</li></ul>]]></description>
+      <enclosure url="https://github.com/metolab/nyaterminal/releases/download/mac-v0.4.1/NyaTerminalNext-0.4.1-arm64.zip" length="14507633" type="application/octet-stream" sparkle:edSignature="j4wEG4PowXb2XxLYnF3jrgWtJ9JUePu+AMrs+YF+Zhb1Nh748StLurw5JrbcsHoAWjVRtwmbSZdLQu0vhVqlBg==" />
+    </item>
+    <item>
       <title>NyaTerminal Next 0.4.0</title>
       <pubDate>Sat, 26 Dec 2026 13:47:36 +0000</pubDate>
       <sparkle:version>20</sparkle:version>
