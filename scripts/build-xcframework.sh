@@ -6,22 +6,29 @@ cd "$ROOT_DIR"
 
 PROFILE="release"
 MACOS_ONLY=0
+HOST_ARCH=0
 
 for arg in "$@"; do
   case "$arg" in
     debug|release) PROFILE="$arg" ;;
     --macos-only) MACOS_ONLY=1 ;;
+    --host-arch) HOST_ARCH=1 ;;
     -h|--help)
-      echo "usage: $0 [debug|release] [--macos-only]" >&2
+      echo "usage: $0 [debug|release] [--macos-only] [--host-arch]" >&2
       exit 0
       ;;
     *)
       echo "Unknown argument: $arg" >&2
-      echo "usage: $0 [debug|release] [--macos-only]" >&2
+      echo "usage: $0 [debug|release] [--macos-only] [--host-arch]" >&2
       exit 2
       ;;
   esac
 done
+
+MAC_RUST_TARGET="aarch64-apple-darwin"
+if [ "$HOST_ARCH" -eq 1 ] && [ "$(uname -m)" = "x86_64" ]; then
+  MAC_RUST_TARGET="x86_64-apple-darwin"
+fi
 
 CARGO_FLAG=""
 TARGET_SUBDIR="debug"
@@ -31,8 +38,8 @@ if [ "$PROFILE" = "release" ]; then
 fi
 
 if [ "$MACOS_ONLY" -eq 1 ]; then
-  echo "==> Building nyaterminal-core for macOS (14.0+, arm64) ($PROFILE)..."
-  MACOSX_DEPLOYMENT_TARGET=14.0 cargo build $CARGO_FLAG -p nyaterminal-core --target aarch64-apple-darwin
+  echo "==> Building nyaterminal-core for macOS (14.0+, $MAC_RUST_TARGET) ($PROFILE)..."
+  MACOSX_DEPLOYMENT_TARGET=14.0 cargo build $CARGO_FLAG -p nyaterminal-core --target "$MAC_RUST_TARGET"
 else
   echo "==> Building nyaterminal-core for macOS (14.0+), iOS (18.0+), and iOS Simulator (18.0+) ($PROFILE)..."
   MACOSX_DEPLOYMENT_TARGET=14.0 cargo build $CARGO_FLAG -p nyaterminal-core --target aarch64-apple-darwin
@@ -40,7 +47,7 @@ else
   IPHONEOS_DEPLOYMENT_TARGET=18.0 cargo build $CARGO_FLAG -p nyaterminal-core --target aarch64-apple-ios-sim
 fi
 
-MAC_LIB="target/aarch64-apple-darwin/$TARGET_SUBDIR/libnyaterminal_core.a"
+MAC_LIB="target/$MAC_RUST_TARGET/$TARGET_SUBDIR/libnyaterminal_core.a"
 IOS_LIB="target/aarch64-apple-ios/$TARGET_SUBDIR/libnyaterminal_core.a"
 SIM_LIB="target/aarch64-apple-ios-sim/$TARGET_SUBDIR/libnyaterminal_core.a"
 
