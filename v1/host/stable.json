@@ -2,32 +2,32 @@
   "schema": 1,
   "component": "host",
   "channel": "stable",
-  "release_seq": 3,
-  "version": "0.4.2",
-  "tag": "host-v0.4.2",
+  "release_seq": 4,
+  "version": "0.4.3",
+  "tag": "host-v0.4.3",
   "protocol_version": 4,
   "min_protocol_version": 3,
-  "published_at": "2026-12-29T10:55:19Z",
+  "published_at": "2026-12-30T08:52:33Z",
   "assets": {
     "darwin-aarch64": {
-      "filename": "nyaterminald-0.4.2-darwin-aarch64.tar.gz",
-      "sha256": "0ecc805e669223664740f4afbef25d92aced5dd8ba2475b867528543e5b0ec7f",
-      "size": 4002787
+      "filename": "nyaterminald-0.4.3-darwin-aarch64.tar.gz",
+      "sha256": "503bee5129a9dd07e54e1e422051690382d89e353cf11a799479cb2b8a366a31",
+      "size": 4002582
     },
     "darwin-x86_64": {
-      "filename": "nyaterminald-0.4.2-darwin-x86_64.tar.gz",
-      "sha256": "3d3d771829e2e82b83520913660103e8255b8297756864470f61e40b2027e4dc",
-      "size": 4422412
+      "filename": "nyaterminald-0.4.3-darwin-x86_64.tar.gz",
+      "sha256": "93104c0fe9536a613a16c5bf9263873eaab5347bc92b1e7bfa157e26a1d0b714",
+      "size": 4423056
     },
     "linux-aarch64": {
-      "filename": "nyaterminald-0.4.2-linux-aarch64.tar.gz",
-      "sha256": "d42ae39983462e0312229cf9e7eedff5ef9c09a7b3c78f6b58e2576093dc3e88",
-      "size": 4370653
+      "filename": "nyaterminald-0.4.3-linux-aarch64.tar.gz",
+      "sha256": "d458ea934d816b9cd3e6201035c04d87304c9ab196c1d87d33790b1d149ec3cd",
+      "size": 4371421
     },
     "linux-x86_64": {
-      "filename": "nyaterminald-0.4.2-linux-x86_64.tar.gz",
-      "sha256": "6b410c9518829f0f05e65bef58cefd58459a77a1f65eb3258bf1f75602a10083",
-      "size": 4593843
+      "filename": "nyaterminald-0.4.3-linux-x86_64.tar.gz",
+      "sha256": "ab7f4bb75ba8b5c5fabdddb2f5faf088dcf0ff2a7767584df898f66f20b92453",
+      "size": 4594411
     }
   }
 }
