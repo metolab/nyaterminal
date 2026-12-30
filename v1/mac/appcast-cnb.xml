@@ -4,6 +4,15 @@
     <title>NyaTerminal Next Updates</title>
     <language>en</language>
     <item>
+      <title>NyaTerminal Next 0.4.3</title>
+      <pubDate>Wed, 30 Dec 2026 08:49:27 +0000</pubDate>
+      <sparkle:version>23</sparkle:version>
+      <sparkle:shortVersionString>0.4.3</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[<ul><li>NyaTerminal Next 0.4.3 (build 23)</li><li>Overhaul macOS Ghostty rendering pipeline: eliminate secondary CVDisplayLink contention and main-thread synchronous wakeup refresh()/draw() stalls (0 ms wakeup blocking on main thread), and isolate occluded background surface wakeups.</li><li>Port same-frame tracked smooth-scroll presentation (Patches/ghostty/0023) to macOS trackpad scrolling with adaptive display-refresh turn budgeting, strict zero-leeway row snap timing, and opaque 4K IOSurfaceLayer compositing.</li><li>Add 60 Hz frame-paced trackpad scroll coalescing for fullscreen TUI apps (mouse-reporting / alt-screen) with 0 ms gesture-start latency and 100% travel preservation, eliminating remote TUI redraw backlogs.</li><li>Coalesce per-keystroke MainActor input tasks, index unacknowledged agent alerts in O(1), pause credit replenishment for inactive background cached tabs, and tune macOS LRU session cache cap to 6.</li><li>Auto-upgrade matching co-located macOS nyaterminald hosts to Unix domain sockets (`local-unix`, bypassing local TCP/transparent proxies/E2EE) with zero duplicate sidebar entries.</li></ul>]]></description>
+      <enclosure url="https://cnb.cool/lynmoe/nyaterminal/-/releases/download/mac-v0.4.3/NyaTerminalNext-0.4.3-arm64.zip" length="14990886" type="application/octet-stream" sparkle:edSignature="xkGtpPMqeeA1ir/r/IYCY2Xt9bD+COMGZru0zPSJIqrfcagcZbVBmmLmB5hCcTCiEmjZX7AKFoGjLNa/labQBQ==" />
+    </item>
+    <item>
       <title>NyaTerminal Next 0.4.2</title>
       <pubDate>Wed, 30 Dec 2026 06:19:49 +0000</pubDate>
       <sparkle:version>22</sparkle:version>
@@ -83,15 +92,6 @@
       <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
       <description><![CDATA[<ul><li>NyaTerminal Next 0.3.1 (build 14)</li></ul>]]></description>
       <enclosure url="https://cnb.cool/lynmoe/nyaterminal/-/releases/download/mac-v0.3.1/NyaTerminalNext-0.3.1-arm64.zip" length="12787816" type="application/octet-stream" sparkle:edSignature="xG8GlBGKX+iQPe0dPQOeiSve/bpK90fBLIPdoMRcahSrgDlgEGrK5W8/xv3N0P3r6PqLOfk4KHukuCMNfkVcAw==" />
-    </item>
-    <item>
-      <title>NyaTerminal Next 0.3.0</title>
-      <pubDate>Sun, 20 Dec 2026 11:45:27 +0000</pubDate>
-      <sparkle:version>13</sparkle:version>
-      <sparkle:shortVersionString>0.3.0</sparkle:shortVersionString>
-      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-      <description><![CDATA[<ul><li>NyaTerminal Next 0.3.0 (build 13)</li></ul>]]></description>
-      <enclosure url="https://cnb.cool/lynmoe/nyaterminal/-/releases/download/mac-v0.3.0/NyaTerminalNext-0.3.0-arm64.zip" length="12795515" type="application/octet-stream" sparkle:edSignature="V7evvUXJFvOcZuoHn5q+fC11aVAwcEXvKtRoZ0RbjruXbW+7U4UDVek8QvNxo/t4oDPg6dC0STipObtHzEywBA==" />
     </item>
   </channel>
 </rss>
