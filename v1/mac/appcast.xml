@@ -4,6 +4,15 @@
     <title>NyaTerminal Next Updates</title>
     <language>en</language>
     <item>
+      <title>NyaTerminal Next 0.4.2</title>
+      <pubDate>Wed, 30 Dec 2026 06:19:49 +0000</pubDate>
+      <sparkle:version>22</sparkle:version>
+      <sparkle:shortVersionString>0.4.2</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[<ul><li>NyaTerminal Next 0.4.2 (build 22)</li><li>Upgrade libghostty-spm to 2.2.2026122402 (Ghostty 5123a918e0fc), including upstream PR #14691 fixing macOS renderer thread deadlocks in CVDisplayLinkStop() during display sleep/wake and monitor reconfiguration.</li><li>Includes latest libghostty-spm macOS/iOS scrolling, input, and surface lifecycle improvements.</li></ul>]]></description>
+      <enclosure url="https://github.com/metolab/nyaterminal/releases/download/mac-v0.4.2/NyaTerminalNext-0.4.2-arm64.zip" length="14968304" type="application/octet-stream" sparkle:edSignature="2Y88q0eM8lQTPZDapEE85DIh/VO6SKsWbcZVCkOyKps/Er+fJQ2Fs1PjjPJDwcEOk9TNn0PQAYikg0ZDXvFRCw==" />
+    </item>
+    <item>
       <title>NyaTerminal Next 0.4.1</title>
       <pubDate>Tue, 29 Dec 2026 10:45:37 +0000</pubDate>
       <sparkle:version>21</sparkle:version>
