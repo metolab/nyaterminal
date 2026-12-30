@@ -52,7 +52,10 @@ rm -rf "$GEN_DIR" "$HDR_DIR" "$OUT_XCF"
 mkdir -p "$GEN_DIR" "$HDR_DIR" "$(dirname "$OUT_XCF")"
 
 echo "==> Generating UniFFI Swift bindings..."
+# Pass `--no-format` so generated Swift bindings are byte-for-byte deterministic across
+# developer Macs and CI runners regardless of whether `swiftformat` is installed in PATH.
 cargo run -p uniffi-bindgen -- generate \
+  --no-format \
   --library "$MAC_LIB" \
   --language swift \
   --out-dir "$GEN_DIR"

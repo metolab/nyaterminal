@@ -109,5 +109,29 @@ jobs:
           ./scripts/build-xcframework.sh debug --macos-only
           git diff --exit-code apple/Packages/NyaTerminalKit/Sources/NyaCore/Generated/nyaterminal_core.swift
 
+      - name: Run vendored libghostty-spm core rendering & lifecycle tests
+        run: >-
+          swift test --package-path apple/Packages/libghostty-spm
+          --filter "TerminalWakeupDraw|TerminalSmoothScrollSettlerVelocity|TerminalLifecycle"
+
       - name: Run NyaTerminalKit Swift tests
         run: swift test --package-path apple/Packages/NyaTerminalKit
+
+      - name: Build NyaTerminalMac app target
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          cd apple
+          xcodegen generate --quiet
+          plutil -lint Apps/NyaTerminalMac/Info.plist
+          plutil -lint Apps/NyaTerminalIOS/Info.plist
+          if ! xcodebuild -project NyaTerminal.xcodeproj -scheme NyaTerminalMac \
+            -destination 'platform=macOS,arch=arm64' -derivedDataPath build/mac \
+            CODE_SIGNING_ALLOWED=NO build > /tmp/ci-mac-build.log 2>&1; then
+            grep -E "error:|BUILD FAILED" -A 3 /tmp/ci-mac-build.log | head -n 60 || true
+            tail -n 40 /tmp/ci-mac-build.log
+            exit 1
+          fi
+          tail -n 5 /tmp/ci-mac-build.log

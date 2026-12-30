@@ -25,7 +25,9 @@ echo "==> 5/7 Building universal Apple XCFramework (macOS + iOS + iOS Simulator)
 ./scripts/build-xcframework.sh release
 git diff --exit-code apple/Packages/NyaTerminalKit/Sources/NyaCore/Generated/nyaterminal_core.swift
 
-echo "==> 6/7 Running NyaTerminalKit Swift tests & building NyaTerminalMac + NyaTerminalIOS..."
+echo "==> 6/7 Running libghostty-spm + NyaTerminalKit Swift tests & building NyaTerminalMac + NyaTerminalIOS..."
+swift test --package-path apple/Packages/libghostty-spm \
+  --filter "TerminalWakeupDraw|TerminalSmoothScrollSettlerVelocity|TerminalLifecycle"
 swift test --package-path apple/Packages/NyaTerminalKit
 (
   cd apple
