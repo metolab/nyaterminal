@@ -32,6 +32,7 @@ swift test --package-path apple/Packages/NyaTerminalKit
 (
   cd apple
   xcodegen generate
+  plutil -lint Apps/NyaTerminalMac/Info.plist
   plutil -lint Apps/NyaTerminalIOS/Info.plist
   xcodebuild -project NyaTerminal.xcodeproj -scheme NyaTerminalMac \
     -destination 'platform=macOS,arch=arm64' -derivedDataPath build/mac \
