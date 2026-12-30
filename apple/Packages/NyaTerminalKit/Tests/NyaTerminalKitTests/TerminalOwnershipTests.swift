@@ -172,6 +172,32 @@ final class TerminalOwnershipTests: XCTestCase {
                 localNodeId: "mac-client-abc"
             )
         )
+
+        // Co-located Unix socket carrier matches `<host>-local-<sub_id>`, while remote carriers do not
+        XCTAssertTrue(
+            GhosttyWindowSession.controllerMatchesSelf(
+                controller: "mac-host-1-local-7",
+                nodeId: "mac-host-1",
+                localNodeId: "mac-client-abc",
+                activeCarrier: "local-unix"
+            )
+        )
+        XCTAssertFalse(
+            GhosttyWindowSession.controllerMatchesSelf(
+                controller: "mac-host-1-local-7",
+                nodeId: "mac-host-1",
+                localNodeId: "ios-client-xyz",
+                activeCarrier: "direct-tcp"
+            )
+        )
+        XCTAssertFalse(
+            GhosttyWindowSession.controllerMatchesSelf(
+                controller: "mac-host-1-local-7",
+                nodeId: "mac-host-1",
+                localNodeId: "ios-client-xyz",
+                activeCarrier: "relay-wss"
+            )
+        )
     }
 
     func testPassiveAttachNeverStealsControl() {

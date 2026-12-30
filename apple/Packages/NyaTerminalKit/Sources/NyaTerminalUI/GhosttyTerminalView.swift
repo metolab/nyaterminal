@@ -183,9 +183,14 @@ public final class NyaMacTerminalView: TerminalView {
     public var canAcquireDeferredFocus: (() -> Bool)?
 
     private var pendingFocus = false
+    private var tuiScrollCoalescer = MacTUIScrollCoalescer()
+    private var tuiScrollFlushWorkItem: DispatchWorkItem?
+    private var lastTUIScrollMomentum: TerminalScrollModifiers.Momentum = .none
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        // NyaTerminal palettes are opaque solid backgrounds; avoid 4K full-screen alpha blending.
+        isSurfaceOpaque = true
         // Remote sessions must upload files/images via FileTransferService rather than letting
         // AppTerminalView stage local macOS temp paths. Text and web URL drops still pass through.
         acceptsFileDrops = false
@@ -212,7 +217,11 @@ public final class NyaMacTerminalView: TerminalView {
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil && pendingFocus {
+        if window == nil {
+            cancelPendingTUIScrollFlush()
+            return
+        }
+        if pendingFocus {
             pendingFocus = false
             DispatchQueue.main.async { [weak self] in
                 guard let self,
@@ -246,7 +255,71 @@ public final class NyaMacTerminalView: TerminalView {
 
     public override func scrollWheel(with event: NSEvent) {
         onUserScroll?()
-        super.scrollWheel(with: event)
+        // When in fullscreen TUI mouse-reporting or alt-screen mode (where Ghostty's local pixel
+        // smooth scrolling is unavailable), pace 120–144 Hz trackpad deltas to ~60 Hz so remote
+        // TUIs receive crisp batched steps instead of a 30-frame serial redraw backlog.
+        guard event.hasPreciseScrollingDeltas, !isSmoothScrollAvailable else {
+            flushPendingTUIScrollNow()
+            super.scrollWheel(with: event)
+            return
+        }
+
+        let isGestureStart = !event.phase.isDisjoint(with: [.mayBegin, .began])
+        let isGestureEnd = !event.phase.isDisjoint(with: [.ended, .cancelled])
+            || !event.momentumPhase.isDisjoint(with: [.ended, .cancelled])
+        let momentum: TerminalScrollModifiers.Momentum
+        if event.momentumPhase.contains(.began) {
+            momentum = .began
+        } else if event.momentumPhase.contains(.stationary) {
+            momentum = .stationary
+        } else if event.momentumPhase.contains(.changed) {
+            momentum = .changed
+        } else {
+            momentum = .none
+        }
+        lastTUIScrollMomentum = momentum
+
+        let action = tuiScrollCoalescer.ingest(
+            deltaX: event.scrollingDeltaX,
+            deltaY: event.scrollingDeltaY,
+            now: CACurrentMediaTime(),
+            isGestureStart: isGestureStart,
+            isGestureEnd: isGestureEnd
+        )
+        switch action {
+        case .passThrough:
+            super.scrollWheel(with: event)
+        case .flushImmediate(let dx, let dy):
+            tuiScrollFlushWorkItem?.cancel()
+            tuiScrollFlushWorkItem = nil
+            sendCoalescedPrecisionScroll(deltaPoints: CGPoint(x: dx, y: dy), momentum: momentum)
+        case .buffered(let flushDelay):
+            guard tuiScrollFlushWorkItem == nil else { return }
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.tuiScrollFlushWorkItem = nil
+                self.flushPendingTUIScrollNow()
+            }
+            tuiScrollFlushWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + flushDelay, execute: item)
+        }
+    }
+
+    private func flushPendingTUIScrollNow() {
+        tuiScrollFlushWorkItem?.cancel()
+        tuiScrollFlushWorkItem = nil
+        if let pending = tuiScrollCoalescer.drainPending(now: CACurrentMediaTime()) {
+            sendCoalescedPrecisionScroll(
+                deltaPoints: CGPoint(x: pending.deltaX, y: pending.deltaY),
+                momentum: lastTUIScrollMomentum
+            )
+        }
+    }
+
+    private func cancelPendingTUIScrollFlush() {
+        tuiScrollFlushWorkItem?.cancel()
+        tuiScrollFlushWorkItem = nil
+        tuiScrollCoalescer.reset()
     }
 
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -406,6 +479,7 @@ public final class GhosttyWindowSession:
     private let streamTokenBox = OSAllocatedUnfairLock<UInt64?>(initialState: nil)
     private let ownershipBox: OSAllocatedUnfairLock<OwnershipGateState>
     private let outputBackloggedBox = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private let genuineInputNoticeScheduledBox = OSAllocatedUnfairLock<Bool>(initialState: false)
     private let resumeCursorBox = OSAllocatedUnfairLock<StreamResumeCursor?>(initialState: nil)
     private let latestViewportBox = OSAllocatedUnfairLock<LatestViewportState>(initialState: LatestViewportState())
     private let selfHealAttemptsBox = OSAllocatedUnfairLock<Int>(initialState: 0)
@@ -633,9 +707,17 @@ public final class GhosttyWindowSession:
                 }
             }
         }
+        let genuineInputScheduledBox = self.genuineInputNoticeScheduledBox
         genuineInputRef.withLock {
             $0 = { [weak self] in
+                let shouldSchedule = genuineInputScheduledBox.withLock { scheduled -> Bool in
+                    guard !scheduled else { return false }
+                    scheduled = true
+                    return true
+                }
+                guard shouldSchedule else { return }
                 Task { @MainActor [weak self] in
+                    genuineInputScheduledBox.withLock { $0 = false }
                     guard let self else { return }
                     self.snapshotScrollRestoreTask?.cancel()
                     self.snapshotScrollRestoreTask = nil
@@ -667,9 +749,12 @@ public final class GhosttyWindowSession:
         }
 
         // Wire Ghostty backpressure watermarks directly into Rust's pause-aware credit replenishment!
+        // Combine parser backlog with UI visibility so noisy background cached tabs pause credit
+        // replenishment (retaining up to 4 MiB in daemon ring buffer) until switched back.
         memSession.setOutputBacklogHandler(highWater: 256 * 1024, lowWater: 64 * 1024) { backlogged in
             backlogBox.withLock { $0 = backlogged }
-            fpBox.withLock { $0 }?.setPaused(backlogged)
+            let active = ownBox.withLock { $0.isActiveInUI }
+            fpBox.withLock { $0 }?.setPaused(backlogged || !active)
         }
 
         surfaceView.setSurfaceVisible(initiallyActiveInUI)
@@ -705,6 +790,7 @@ public final class GhosttyWindowSession:
             isSurfaceActive = active
         }
         surfaceView.setSurfaceVisible(active)
+        syncStreamPauseState()
         if !active {
             #if canImport(AppKit)
             surfaceView.cancelPendingFocus()
@@ -796,10 +882,18 @@ public final class GhosttyWindowSession:
     public nonisolated static func controllerMatchesSelf(
         controller: String?,
         nodeId: String,
-        localNodeId: String?
+        localNodeId: String?,
+        activeCarrier: String? = nil
     ) -> Bool {
         guard let ctrl = controller, !ctrl.isEmpty else { return false }
         if let local = localNodeId, !local.isEmpty, ctrl == local {
+            return true
+        }
+        // When connected to a co-located `nyaterminald` over `local-unix`, the daemon tags
+        // Unix-socket clients as `<host_node_id>-local-<sub_id>`. Only accept that prefix when
+        // our active carrier to `nodeId` is actually `local-unix` so remote devices viewing the
+        // same host never misidentify the host's local client as themselves.
+        if activeCarrier == "local-unix", !nodeId.isEmpty, ctrl.hasPrefix("\(nodeId)-local-") {
             return true
         }
         return false
@@ -808,6 +902,11 @@ public final class GhosttyWindowSession:
     /// Marks this window's agent alert/done state as read only when it currently needs ack.
     public func acknowledgeAgentIfNeeded() {
         store?.acknowledgeAgentIfNeeded(nodeId: nodeId, windowId: windowId)
+    }
+
+    private func syncStreamPauseState() {
+        let paused = outputBackloggedBox.withLock { $0 } || !ownershipBox.withLock { $0.isActiveInUI }
+        fastPathBox.withLock { $0 }?.setPaused(paused)
     }
 
     private func cancelPendingSnapshotScrollRestore() {
@@ -1475,6 +1574,7 @@ public final class GhosttyWindowSession:
                 let claimBox = self.claimStateBox
                 let healAttemptsBox = self.selfHealAttemptsBox
                 let initialPaused = self.outputBackloggedBox.withLock { $0 }
+                    || !self.ownershipBox.withLock { $0.isActiveInUI }
                 #if canImport(UIKit)
                 let heightHold = SharedGhosttyController.shared.heightHold
                 #endif
@@ -1518,7 +1618,8 @@ public final class GhosttyWindowSession:
                         let isSelf = Self.controllerMatchesSelf(
                             controller: ctrl,
                             nodeId: nid,
-                            localNodeId: store?.threadSafeLocalNodeId
+                            localNodeId: store?.threadSafeLocalNodeId,
+                            activeCarrier: store?.threadSafeActiveCarrier(for: nid)
                         )
                         ownBox.withLock { $0.isConfirmedController = isSelf }
                         claimBox.withLock {
@@ -1566,7 +1667,7 @@ public final class GhosttyWindowSession:
 
                 // Re-sync backpressure immediately after activating `bridge` so any `backlogged = true`
                 // signal raised synchronously during `pending_before_sink` replay is never dropped.
-                bridge.setPaused(self.outputBackloggedBox.withLock { $0 })
+                self.syncStreamPauseState()
 
                 // If a user claim became pending or the real viewport settled while
                 // `attachTerminal` was in flight, immediately apply the follow-up resize.

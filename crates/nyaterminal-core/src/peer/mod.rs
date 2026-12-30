@@ -21,6 +21,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+pub(crate) const UNIX_MAGIC_IPC: u8 = 0x01;
 pub(crate) const UNIX_MAGIC_CLIENT: u8 = 0x02;
 pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const FINISH_UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -174,6 +175,14 @@ impl PeerClient {
         if !self.is_closed() {
             self.probe_notify.notify_waiters();
         }
+    }
+
+    /// Probes a local `nyaterminald` Unix socket for its cryptographic `NodeId` via `Status` IPC.
+    pub(crate) async fn probe_local_unix_node_id(
+        socket_path: &Path,
+        timeout: Duration,
+    ) -> Option<NodeId> {
+        unix::probe_local_unix_node_id(socket_path, timeout).await
     }
 
     /// Connects directly to a local `nyaterminald` Unix domain socket (macOS local host / CLI).

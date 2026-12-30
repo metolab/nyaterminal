@@ -693,3 +693,137 @@ fn test_resolve_profile_dir_classic_and_build_dir_layouts() {
         ))
     );
 }
+
+/// Verifies transparent co-located Unix socket fast-path in `FleetEngine::connect_host_peer`:
+/// - When `local_unix_probe_path` points to a daemon whose `Status` IPC `NodeId` matches the
+///   target host, `connect_host_peer` transparently connects over `CarrierKind::LocalUnix`
+///   (bypassing TCP/E2EE/proxies) with zero duplicate nodes in the fleet snapshot.
+/// - When the socket belongs to a different `NodeId`, `connect_host_peer` cleanly falls back to
+///   `CarrierKind::DirectTcp`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_local_unix_fast_path_upgrades_only_matching_node_id() {
+    use nyaterminal_core::FleetEngine;
+    use nyaterminal_proto::{Capabilities, NodeInfo, Platform};
+    use nyaterminal_transport::CarrierKind;
+
+    let tmp = TempDirGuard::new("local-unix-fast-path");
+    let host_id = NodeIdentity::generate();
+    let other_host_id = NodeIdentity::generate();
+    let client_id = NodeIdentity::generate();
+
+    let sock_a = tmp.path().join("daemon-a/nyaterminald.sock");
+    let mut opts_a = default_daemon_options(
+        host_id.clone(),
+        tmp.path().join("daemon-a"),
+        sock_a.clone(),
+        None,
+        true,
+    );
+    opts_a.extra_trusted_peers = vec![(client_id.node_id().clone(), client_id.x25519_pubkey())];
+    let daemon_a = start_daemon(opts_a).await.unwrap();
+
+    let sock_b = tmp.path().join("daemon-b/nyaterminald.sock");
+    let mut opts_b = default_daemon_options(
+        other_host_id.clone(),
+        tmp.path().join("daemon-b"),
+        sock_b.clone(),
+        None,
+        true,
+    );
+    opts_b.extra_trusted_peers = vec![(client_id.node_id().clone(), client_id.x25519_pubkey())];
+    let daemon_b = start_daemon(opts_b).await.unwrap();
+
+    let info_a = NodeInfo {
+        node_id: host_id.node_id().clone(),
+        display_name: "local-mac".into(),
+        ed25519_pubkey: host_id.ed25519_pubkey(),
+        x25519_pubkey: host_id.x25519_pubkey(),
+        platform: Platform::current(),
+        capabilities: Capabilities {
+            host: true,
+            client: false,
+        },
+        online: true,
+        last_seen_unix: 0,
+        lan_endpoints: vec![format!("127.0.0.1:{}", daemon_a.direct_addr.port())],
+        public_endpoints: vec![],
+        labels: BTreeMap::new(),
+        relay_carrier: None,
+        version: None,
+    };
+    let info_b = NodeInfo {
+        node_id: other_host_id.node_id().clone(),
+        display_name: "remote-host".into(),
+        ed25519_pubkey: other_host_id.ed25519_pubkey(),
+        x25519_pubkey: other_host_id.x25519_pubkey(),
+        platform: Platform::current(),
+        capabilities: Capabilities {
+            host: true,
+            client: false,
+        },
+        online: true,
+        last_seen_unix: 0,
+        lan_endpoints: vec![format!("127.0.0.1:{}", daemon_b.direct_addr.port())],
+        public_endpoints: vec![],
+        labels: BTreeMap::new(),
+        relay_carrier: None,
+        version: None,
+    };
+
+    let engine = FleetEngine::new(client_id, "0.4.2-test");
+    engine.set_local_unix_probe_path(Some(sock_a.clone())).await;
+
+    // Seed both online hosts into the directory as if discovered via relay.
+    engine
+        .reconcile_directory_for_test(vec![info_a.clone(), info_b.clone()])
+        .await;
+
+    // Wait for both peers to connect and verify carriers:
+    // - host A matches `sock_a` -> transparently upgraded to `local-unix`
+    // - host B does not match `sock_a` -> stays on `direct-tcp`
+    let connected = wait_until(
+        Duration::from_secs(6),
+        Duration::from_millis(40),
+        || async {
+            let snap = engine.snapshot().await;
+            let na = snap
+                .nodes
+                .iter()
+                .find(|n| n.info.node_id == *host_id.node_id())?;
+            let nb = snap
+                .nodes
+                .iter()
+                .find(|n| n.info.node_id == *other_host_id.node_id())?;
+            if na.connected && nb.connected {
+                Some((
+                    snap.nodes.len(),
+                    na.active_carrier.clone(),
+                    nb.active_carrier.clone(),
+                ))
+            } else {
+                None
+            }
+        },
+    )
+    .await
+    .expect("both hosts must connect");
+
+    assert_eq!(
+        connected.0, 2,
+        "must not duplicate local node in fleet snapshot"
+    );
+    assert_eq!(
+        connected.1.as_deref(),
+        Some(CarrierKind::LocalUnix.as_str()),
+        "matching local daemon must transparently upgrade to LocalUnix"
+    );
+    assert_eq!(
+        connected.2.as_deref(),
+        Some(CarrierKind::DirectTcp.as_str()),
+        "non-matching daemon must fall back cleanly to DirectTcp"
+    );
+
+    engine.shutdown_sync();
+    drop(daemon_a);
+    drop(daemon_b);
+}

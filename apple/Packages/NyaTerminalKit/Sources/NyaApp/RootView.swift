@@ -18,7 +18,7 @@ public final class AppSessionRegistry {
     #if os(iOS)
     public nonisolated static let defaultMaxCachedSessions: Int = 4
     #else
-    public nonisolated static let defaultMaxCachedSessions: Int = 10
+    public nonisolated static let defaultMaxCachedSessions: Int = 6
     #endif
 
     public let maxCachedSessions: Int
@@ -1390,6 +1390,7 @@ public struct NyaRootView: View {
 
     private func humanCarrier(_ carrier: String) -> String {
         switch carrier {
+        case "local-unix": return "Local (Unix)"
         case "direct-tcp": return "Direct"
         case "relay-wss": return "Relay (WSS)"
         default: return carrier

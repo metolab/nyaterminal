@@ -23,7 +23,7 @@ final class SessionRegistryLRUTests: XCTestCase {
         #if os(iOS)
         XCTAssertEqual(expectedCap, 4)
         #else
-        XCTAssertEqual(expectedCap, 10)
+        XCTAssertEqual(expectedCap, 6)
         #endif
         XCTAssertEqual(registry.maxCachedSessions, expectedCap)
 

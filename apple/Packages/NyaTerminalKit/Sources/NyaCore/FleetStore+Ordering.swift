@@ -441,11 +441,19 @@ extension FleetStore {
         }
     }
 
+    internal func rebuildUnackedAgentSelections() {
+        var next: Set<WindowSelection> = []
+        for node in nodes {
+            for win in node.windows where win.agent.unread || win.agent.status == "done" {
+                next.insert(WindowSelection(nodeId: node.nodeId, windowId: win.windowId))
+            }
+        }
+        unackedAgentSelections = next
+    }
+
     public func windowNeedsAgentAck(nodeId: String, windowId: String) -> Bool {
-        guard let node = nodes.first(where: { $0.nodeId == nodeId }),
-              let win = node.windows.first(where: { $0.windowId == windowId })
-        else { return false }
-        return win.agent.unread || win.agent.status == "done"
+        guard !unackedAgentSelections.isEmpty else { return false }
+        return unackedAgentSelections.contains(WindowSelection(nodeId: nodeId, windowId: windowId))
     }
 
     public func acknowledgeAgentIfNeeded(nodeId: String, windowId: String) {

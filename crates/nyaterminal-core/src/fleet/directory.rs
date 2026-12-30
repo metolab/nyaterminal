@@ -12,6 +12,10 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 impl FleetEngine {
+    pub async fn reconcile_directory_for_test(&self, dir: Vec<NodeInfo>) {
+        self.reconcile_directory(dir).await;
+    }
+
     pub(crate) async fn reconcile_directory(&self, dir: Vec<NodeInfo>) {
         let wrapped = dir
             .into_iter()
@@ -120,9 +124,10 @@ impl FleetEngine {
             let mut peers = self.peers.write().await;
             let mut envs = self.relay_envelopes.write().await;
             for id in &to_close {
-                let keep_direct = peers
-                    .get(id)
-                    .is_some_and(|p| !p.is_closed() && p.carrier() == CarrierKind::DirectTcp);
+                let keep_direct = peers.get(id).is_some_and(|p| {
+                    !p.is_closed()
+                        && matches!(p.carrier(), CarrierKind::DirectTcp | CarrierKind::LocalUnix)
+                });
                 if !keep_direct && let Some(p) = peers.remove(id) {
                     p.close();
                 }
@@ -206,56 +211,106 @@ impl FleetEngine {
             .unwrap_or(3);
         let hooks = self.peer_runtime_hooks();
 
-        let direct_res = if !node.lan_endpoints.is_empty() || !node.public_endpoints.is_empty() {
-            PeerClient::connect_direct_with_hooks(
-                &self.identity,
-                &node,
-                target_proto,
-                Duration::from_millis(900),
-                self.host_event_tx.clone(),
-                hooks.clone(),
-            )
-            .await
-        } else {
-            Err(anyhow!("no direct endpoints"))
-        };
-
+        // Fast-path: if a local `nyaterminald.sock` exists on this machine and its `Status` IPC
+        // reports the exact same cryptographic `NodeId`, connect directly over Unix domain socket.
+        // This transparently bypasses local TCP, corporate transparent proxies, and Noise E2EE
+        // without creating duplicate sidebar nodes.
         let mut used_relay = false;
-        let peer = match direct_res {
-            Ok(p) => p,
-            Err(direct_err) => {
-                debug!(
-                    "direct dial to {} fell back to relay: {}",
-                    node.node_id, direct_err
-                );
-                let relay = self
-                    .relay_conn
-                    .read()
+        let local_unix_peer = {
+            let candidate_sock = match self.local_socket_info.read().await.as_ref() {
+                Some((p, _)) => Some(p.clone()),
+                None => self.local_unix_probe_path.read().await.clone(),
+            };
+            if let Some(sock) = candidate_sock
+                && sock.exists()
+                && PeerClient::probe_local_unix_node_id(&sock, Duration::from_millis(150))
                     .await
-                    .clone()
-                    .ok_or_else(|| anyhow!("relay not connected"))?;
-                let (env_tx, env_rx) = mpsc::channel(512);
-                self.relay_envelopes
-                    .write()
-                    .await
-                    .insert(node.node_id.clone(), env_tx);
-                used_relay = true;
-                match PeerClient::connect_relayed_with_hooks(
-                    &self.identity,
-                    &node,
-                    target_proto,
-                    relay,
-                    env_rx,
-                    Duration::from_secs(6),
+                    .as_ref()
+                    == Some(&node.node_id)
+            {
+                match PeerClient::connect_local_unix_with_notify(
+                    &sock,
+                    node.node_id.clone(),
                     self.host_event_tx.clone(),
-                    hooks,
+                    self.peer_closed_tx.clone(),
                 )
                 .await
                 {
-                    Ok(p) => p,
+                    Ok(p) => {
+                        info!(
+                            node_id = %node.node_id,
+                            socket = %sock.display(),
+                            "connected to matching local host via Unix socket fast-path"
+                        );
+                        Some(p)
+                    }
                     Err(e) => {
-                        self.relay_envelopes.write().await.remove(&node.node_id);
-                        return Err(e);
+                        debug!(
+                            "local Unix socket fast-path to {} failed, falling back to DirectTcp: {}",
+                            node.node_id, e
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        };
+
+        let peer = if let Some(p) = local_unix_peer {
+            p
+        } else {
+            let direct_res = if !node.lan_endpoints.is_empty() || !node.public_endpoints.is_empty()
+            {
+                PeerClient::connect_direct_with_hooks(
+                    &self.identity,
+                    &node,
+                    target_proto,
+                    Duration::from_millis(900),
+                    self.host_event_tx.clone(),
+                    hooks.clone(),
+                )
+                .await
+            } else {
+                Err(anyhow!("no direct endpoints"))
+            };
+
+            match direct_res {
+                Ok(p) => p,
+                Err(direct_err) => {
+                    debug!(
+                        "direct dial to {} fell back to relay: {}",
+                        node.node_id, direct_err
+                    );
+                    let relay = self
+                        .relay_conn
+                        .read()
+                        .await
+                        .clone()
+                        .ok_or_else(|| anyhow!("relay not connected"))?;
+                    let (env_tx, env_rx) = mpsc::channel(512);
+                    self.relay_envelopes
+                        .write()
+                        .await
+                        .insert(node.node_id.clone(), env_tx);
+                    used_relay = true;
+                    match PeerClient::connect_relayed_with_hooks(
+                        &self.identity,
+                        &node,
+                        target_proto,
+                        relay,
+                        env_rx,
+                        Duration::from_secs(6),
+                        self.host_event_tx.clone(),
+                        hooks,
+                    )
+                    .await
+                    {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.relay_envelopes.write().await.remove(&node.node_id);
+                            return Err(e);
+                        }
                     }
                 }
             }

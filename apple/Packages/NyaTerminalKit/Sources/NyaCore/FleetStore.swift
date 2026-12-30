@@ -50,14 +50,31 @@ public final class FleetStore {
     public private(set) var dataDirectory: URL
     public private(set) var localNodeId: String = ""
     @ObservationIgnored private let localNodeIdLock = OSAllocatedUnfairLock<String>(initialState: "")
+    @ObservationIgnored private let nodeCarrierLock = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
     public nonisolated var threadSafeLocalNodeId: String {
         localNodeIdLock.withLock { $0 }
+    }
+    public nonisolated func threadSafeActiveCarrier(for nodeId: String) -> String? {
+        nodeCarrierLock.withLock { $0[nodeId] }
     }
     public private(set) var fingerprint: String = ""
     public private(set) var relayConnected: Bool = false
     public private(set) var relayCarrier: String?
     public internal(set) var relayError: String?
-    public internal(set) var nodes: [CoreNodeInfo] = []
+    public internal(set) var nodes: [CoreNodeInfo] = [] {
+        didSet {
+            rebuildUnackedAgentSelections()
+            var carriers: [String: String] = [:]
+            for node in nodes {
+                if let carrier = node.activeCarrier {
+                    carriers[node.nodeId] = carrier
+                }
+            }
+            let carrierSnapshot = carriers
+            nodeCarrierLock.withLock { $0 = carrierSnapshot }
+        }
+    }
+    @ObservationIgnored internal var unackedAgentSelections: Set<WindowSelection> = []
     public internal(set) var lastAlert: CoreAgentAlert?
     public internal(set) var pendingEnrollment: CoreEnrollmentTicket?
     public internal(set) var enrollmentStatus: String?

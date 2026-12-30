@@ -1,10 +1,11 @@
 use super::{
     DownloadsMap, PeerClient, PeerLifecycle, PendingRpcsMap, TerminalSubsMap, UNIX_MAGIC_CLIENT,
-    dispatch_app_message, fail_all_pending, mark_closed,
+    UNIX_MAGIC_IPC, dispatch_app_message, fail_all_pending, mark_closed,
 };
 use anyhow::Result;
 use nyaterminal_proto::{
-    AppMessage, HostEvent, LaneId, NodeId, PROTOCOL_VERSION, RpcOp, decode_wire, encode_wire,
+    AppMessage, HostEvent, LaneId, LocalIpcRequest, LocalIpcResponse, NodeId, PROTOCOL_VERSION,
+    RpcOp, decode_wire, encode_wire,
 };
 use nyaterminal_transport::{CarrierKind, read_length_prefixed, write_length_prefixed};
 use parking_lot::Mutex as SyncMutex;
@@ -12,10 +13,36 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
+
+/// Queries a local `nyaterminald` Unix socket (`UNIX_MAGIC_IPC` + `LocalIpcRequest::Status`) to
+/// verify whether the local daemon owns the target `NodeId` before upgrading a host connection to
+/// `CarrierKind::LocalUnix`.
+pub(crate) async fn probe_local_unix_node_id(
+    socket_path: &Path,
+    timeout: Duration,
+) -> Option<NodeId> {
+    tokio::time::timeout(timeout, async {
+        let mut stream = UnixStream::connect(socket_path).await.ok()?;
+        stream.write_all(&[UNIX_MAGIC_IPC]).await.ok()?;
+        let req_bytes = encode_wire(&LocalIpcRequest::Status).ok()?;
+        write_length_prefixed(&mut stream, &req_bytes).await.ok()?;
+        stream.flush().await.ok()?;
+        let resp_bytes = read_length_prefixed(&mut stream).await.ok()?;
+        match decode_wire::<LocalIpcResponse>(&resp_bytes).ok()? {
+            LocalIpcResponse::Status { node_id, .. }
+            | LocalIpcResponse::StatusV2 { node_id, .. } => Some(node_id),
+            _ => None,
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
 
 pub(crate) async fn connect_local_unix_internal(
     socket_path: &Path,

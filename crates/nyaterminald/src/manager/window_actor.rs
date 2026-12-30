@@ -30,7 +30,9 @@ use tokio::sync::{RwLock, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-const INITIAL_SUBSCRIBER_CREDITS: u32 = 128;
+const INITIAL_SUBSCRIBER_CREDITS: u32 = 256;
+const MAX_SUBSCRIBER_CREDITS: u32 = 1024;
+const FLUSH_RETRY_DELAY: Duration = Duration::from_millis(5);
 const STREAM_CHUNK_MAX: usize = 16 * 1024;
 const MAX_PTY_INPUT_QUEUE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SUBSCRIBERS_PER_WINDOW: usize = 64;
@@ -85,7 +87,7 @@ pub(crate) async fn run_window_actor(
     let mut last_input_client_id: Option<NodeId> =
         info_shared.read().await.active_controller.clone();
     let mut poll_interval = tokio::time::interval(Duration::from_millis(1200));
-    let mut flush_retry_interval = tokio::time::interval(Duration::from_millis(60));
+    let mut pending_flush_deadline: Option<tokio::time::Instant> = None;
     let mut read_buf = [0u8; 8192];
     let mut input_queue: VecDeque<u8> = VecDeque::new();
     let mut pending_title: Option<(String, tokio::time::Instant)> = None;
@@ -109,6 +111,21 @@ pub(crate) async fn run_window_actor(
             .as_ref()
             .map(|(_, at)| *at)
             .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600));
+        let has_pending_flush = subs.values().any(|s| {
+            (s.sent_seq < term.seq() && s.credits > 0)
+                || (s.sent_resize_gen < term.resize_gen()
+                    && (s.credits > 0
+                        || term
+                            .next_resize_after(s.sent_seq, s.sent_resize_gen)
+                            .is_some_and(|ev| ev.seq == s.sent_seq)))
+        });
+        let flush_deadline = if has_pending_flush {
+            *pending_flush_deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + FLUSH_RETRY_DELAY)
+        } else {
+            pending_flush_deadline = None;
+            tokio::time::Instant::now() + Duration::from_secs(3600)
+        };
 
         tokio::select! {
             biased;
@@ -686,7 +703,10 @@ pub(crate) async fn run_window_actor(
 
                     WindowCommand::Credit { sub_id, credits } => {
                         if let Some(sub) = subs.get_mut(&sub_id) {
-                            sub.credits = sub.credits.saturating_add(credits).min(512);
+                            sub.credits = sub
+                                .credits
+                                .saturating_add(credits)
+                                .min(MAX_SUBSCRIBER_CREDITS);
                         }
                         flush_subscriber(
                             &window_id,
@@ -1115,7 +1135,8 @@ pub(crate) async fn run_window_actor(
                 }
             }
 
-            _ = flush_retry_interval.tick() => {
+            _ = tokio::time::sleep_until(flush_deadline), if has_pending_flush => {
+                pending_flush_deadline = None;
                 let needs_flush: Vec<u64> = subs
                     .iter()
                     .filter(|(_, s)| {

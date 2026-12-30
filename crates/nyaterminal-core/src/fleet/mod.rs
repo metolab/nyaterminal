@@ -113,6 +113,7 @@ pub struct FleetEngine {
     pub(crate) connecting: Arc<tokio::sync::Mutex<HashSet<NodeId>>>,
     pub(crate) reconnecting: Arc<tokio::sync::Mutex<HashSet<NodeId>>>,
     pub(crate) local_socket_info: Arc<RwLock<Option<(PathBuf, String)>>>,
+    pub(crate) local_unix_probe_path: Arc<RwLock<Option<PathBuf>>>,
     pub(crate) relay_conn: Arc<RwLock<Option<RelayConnection>>>,
     pub(crate) relay_envelopes: RelayEnvelopesMap,
     pub(crate) relay_status: Arc<RwLock<(bool, Option<String>)>>,
@@ -152,6 +153,7 @@ impl FleetEngine {
             connecting: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             reconnecting: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             local_socket_info: Arc::new(RwLock::new(None)),
+            local_unix_probe_path: Arc::new(RwLock::new(default_local_unix_probe_path())),
             relay_conn: Arc::new(RwLock::new(None)),
             relay_envelopes: Arc::new(RwLock::new(HashMap::new())),
             relay_status: Arc::new(RwLock::new((false, None))),
@@ -229,6 +231,12 @@ impl FleetEngine {
 
     pub fn identity(&self) -> &NodeIdentity {
         &self.identity
+    }
+
+    /// Overrides (or disables with `None`) the local `nyaterminald.sock` path probed for
+    /// transparent zero-proxy Unix socket upgrades when connecting to a matching local Host node.
+    pub async fn set_local_unix_probe_path(&self, path: Option<PathBuf>) {
+        *self.local_unix_probe_path.write().await = path;
     }
 
     pub fn subscribe_updates(&self) -> tokio::sync::broadcast::Receiver<FleetUpdate> {
@@ -1039,4 +1047,26 @@ pub fn default_client_data_dir() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("nyaterminal-client")
+}
+
+/// Resolves the default co-located `nyaterminald.sock` path probed for transparent local Unix
+/// socket upgrades (`NYATERMINAL_LOCAL_SOCKET` overrides; setting it empty / `"0"` / `"off"`
+/// disables auto-probing).
+pub(crate) fn default_local_unix_probe_path() -> Option<PathBuf> {
+    if let Some(raw) = std::env::var_os("NYATERMINAL_LOCAL_SOCKET") {
+        let s = raw.to_string_lossy();
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        return Some(PathBuf::from(trimmed));
+    }
+    #[cfg(all(unix, not(target_os = "ios")))]
+    {
+        dirs::config_dir().map(|d| d.join("nyaterminal").join("nyaterminald.sock"))
+    }
+    #[cfg(not(all(unix, not(target_os = "ios"))))]
+    {
+        None
+    }
 }

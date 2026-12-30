@@ -11,7 +11,7 @@ let package = Package(
         .library(name: "NyaApp", targets: ["NyaApp"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/Lakr233/libghostty-spm", exact: "2.2.2026122402"),
+        .package(path: "../libghostty-spm"),
     ],
     targets: [
         .binaryTarget(
